@@ -33,6 +33,42 @@ fn command_aliases_and_modifier_order_share_one_runtime_identity() {
     assert_ne!(gpui_binding_combo("ctrl+shift+k"), expected);
 }
 
+#[test]
+fn scratch_terminal_shortcut_can_be_rebound_and_cleared_without_stale_default() {
+    use gpui::{KeyContext, Keymap, Keystroke};
+    let contexts = [
+        KeyContext::parse("Root").unwrap(),
+        KeyContext::parse(scratch_terminal::KEY_CONTEXT).unwrap(),
+    ];
+    let default_binding = scratch_terminal_binding(pebrel_settings::ScratchTerminal::DEFAULT_SHORTCUT)
+        .expect("default scratch shortcut")
+        .with_meta(USER_KEY_BINDING_SOURCE);
+    let initial = Keymap::new(vec![default_binding]);
+    let (bindings, pending) =
+        initial.bindings_for_input(&[Keystroke::parse("ctrl-alt-j").unwrap()], &contexts);
+    assert!(!pending && bindings.len() == 1);
+    assert!(bindings[0].action().as_any().is::<scratch_terminal::ToggleScratchTerminal>());
+
+    let rebound_binding =
+        scratch_terminal_binding("ctrl+shift+j").expect("custom scratch shortcut");
+    let rebound = Keymap::new(with_user_keybindings(&initial, vec![rebound_binding]));
+    let (old_bindings, _) =
+        rebound.bindings_for_input(&[Keystroke::parse("ctrl-alt-j").unwrap()], &contexts);
+    assert!(old_bindings.is_empty(), "old default must not remain active after rebind");
+    let (new_bindings, pending) =
+        rebound.bindings_for_input(&[Keystroke::parse("ctrl-shift-j").unwrap()], &contexts);
+    assert!(!pending && new_bindings.len() == 1);
+    assert!(new_bindings[0].action().as_any().is::<scratch_terminal::ToggleScratchTerminal>());
+
+    assert!(scratch_terminal_binding("").is_none());
+    let cleared = Keymap::new(with_user_keybindings(&rebound, Vec::new()));
+    for combo in ["ctrl-alt-j", "ctrl-shift-j"] {
+        let (bindings, _) =
+            cleared.bindings_for_input(&[Keystroke::parse(combo).unwrap()], &contexts);
+        assert!(bindings.is_empty(), "{combo} must be unbound after clearing");
+    }
+}
+
 mod macos_command_keys {
     use super::*;
 

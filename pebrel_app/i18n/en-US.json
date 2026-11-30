@@ -231,7 +231,10 @@
   },
   "scratch": {
     "terminal_title": "Scratch terminal",
-    "terminal_shortcut": "Toggle scratch terminal (Ctrl+Alt+J)",
+    "terminal_toggle": "Toggle scratch terminal",
+    "terminal_shortcut": "Toggle scratch terminal ({shortcut})",
+    "shortcut": "Shortcut",
+    "shortcut_help": "Click to record a new shortcut. Press Backspace to unbind or Esc to cancel.",
     "terminal_hide": "Hide and keep shell running",
     "terminal_end": "Close scratch terminal",
     "terminal_end_all": "Close all scratch shells",

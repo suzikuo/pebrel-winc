@@ -231,7 +231,10 @@
   },
   "scratch": {
     "terminal_title": "临时终端",
-    "terminal_shortcut": "展开或收起临时终端（Ctrl+Alt+J）",
+    "terminal_toggle": "展开或收起临时终端",
+    "terminal_shortcut": "展开或收起临时终端（{shortcut}）",
+    "shortcut": "快捷键",
+    "shortcut_help": "点击后按下新的快捷键；按 Backspace 解除绑定，按 Esc 取消。",
     "terminal_hide": "收起并保留 Shell",
     "terminal_end": "关闭临时终端",
     "terminal_end_all": "关闭全部临时 Shell",

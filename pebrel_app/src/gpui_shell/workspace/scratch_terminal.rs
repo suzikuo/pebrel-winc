@@ -14,7 +14,6 @@ use std::collections::HashMap;
 
 pub(super) const KEY_CONTEXT: &str = "ScratchTerminalEnabled";
 pub(super) const ESCAPE_CONTEXT: &str = "ScratchTerminalEscape";
-pub(super) const SHORTCUT: &str = "ctrl-alt-j";
 gpui::actions!(scratch_terminal, [ToggleScratchTerminal, HideScratchTerminal]);
 
 struct Session {
@@ -392,6 +391,13 @@ impl NebulaWorkspace {
     pub(super) fn scratch_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         self.scratch.available.then(|| {
             let language = crate::gpui_shell::config::ui_language(cx);
+            let shortcut =
+                crate::display::keymap::display_stored_combo(&self.scratch.settings.shortcut);
+            let tooltip = if shortcut.is_empty() {
+                language.text(Message::ScratchTerminalToggle).to_owned()
+            } else {
+                language.format(Message::ScratchTerminalShortcut, &[("shortcut", shortcut.as_str())])
+            };
             toolbar_button(
                 "scratch-terminal-toggle",
                 Icon::new(Icon::empty()).path(crate::gpui_shell::assets::nav::TERMINAL),
@@ -400,7 +406,7 @@ impl NebulaWorkspace {
             .selected(self.visible_scratch().is_some())
             .debug_selector(|| "scratch-terminal-toggle".into())
             .aria_label(language.text(Message::ScratchTerminalTitle))
-            .tooltip(language.text(Message::ScratchTerminalShortcut))
+            .tooltip(tooltip)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_scratch_terminal(window, cx)))
         })
     }

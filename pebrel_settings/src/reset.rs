@@ -112,6 +112,7 @@ const RESET_KEYS: &[&str] = &[
     crate::ScratchTerminal::FONT_SIZE,
     crate::ScratchTerminal::INHERIT_DIRECTORY,
     crate::ScratchTerminal::ESCAPE_TO_HIDE,
+    crate::ScratchTerminal::SHORTCUT,
     "quick_terminal_width",
     "quick_terminal_height",
     "pane_card_radius",

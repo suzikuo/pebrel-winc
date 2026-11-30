@@ -833,6 +833,10 @@ impl SettingsPane {
                 cur.scratch_terminal.escape_to_hide != def.scratch_terminal.escape_to_hide,
                 "0".into(),
             )),
+            pebrel_settings::ScratchTerminal::SHORTCUT => Some((
+                cur.scratch_terminal.shortcut != def.scratch_terminal.shortcut,
+                def.scratch_terminal.shortcut.clone(),
+            )),
             "copy_on_select" => flag!(copy_on_select),
             "focus_follows_mouse" => Some((cur.focus_follows_mouse.is_some(), String::new())),
             "dim_inactive_panes" => flag!(dim_inactive_panes),

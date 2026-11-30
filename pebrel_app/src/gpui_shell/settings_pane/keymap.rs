@@ -12,6 +12,18 @@
 
 use super::*;
 
+/// Virtual keymap row for the optional Scratch Terminal plugin shortcut.
+/// Kept outside `0..keymap::editable_row_count()` so static action indices
+/// and `display::keymap::GROUPS` remain unchanged.
+pub(super) const SCRATCH_TERMINAL_KEYMAP_ROW: usize = usize::MAX;
+
+pub(super) struct KeymapClashes {
+    pub rows: Vec<bool>,
+    pub scratch: bool,
+    pub note: Option<String>,
+    pub scratch_note: Option<String>,
+}
+
 /// A bare printable key (Enter/space/letters/digits/backspace without
 /// modifiers) bound to a workspace-level action swallows normal typing. The
 /// editor asks for confirmation before assigning one; the real fix for a
@@ -62,6 +74,17 @@ impl SettingsPane {
         }
     }
 
+    pub(super) fn scratch_terminal_plugin_installed(&self) -> bool {
+        self.plugins.listing.as_ref().is_some_and(|result| {
+            result.as_ref().is_ok_and(|listing| {
+                listing
+                    .plugins
+                    .iter()
+                    .any(|plugin| plugin.workspace.as_ref().is_some_and(|ui| ui.scratch_terminal))
+            })
+        })
+    }
+
     pub(super) fn keymap_matches_query(
         &self,
         query: &str,
@@ -76,6 +99,8 @@ impl SettingsPane {
                     || *flat != keymap::QUICK_TERMINAL_ROW
             })
             .any(|flat| matches(self.keymap_row_haystack(flat, language)))
+            || (self.scratch_terminal_plugin_installed()
+                && matches(self.keymap_row_haystack(SCRATCH_TERMINAL_KEYMAP_ROW, language)))
             || keymap::GPUI
                 .readonly_rows()
                 .iter()
@@ -92,6 +117,8 @@ impl SettingsPane {
         let custom = keymap::build_bindings(&self.keymap_binds);
         let combo = if flat == keymap::QUICK_TERMINAL_ROW {
             keymap::display_stored_combo(&self.runtime.quick_terminal_hotkey)
+        } else if flat == SCRATCH_TERMINAL_KEYMAP_ROW {
+            keymap::display_stored_combo(&self.runtime.scratch_terminal.shortcut)
         } else {
             keymap::EDITABLE_ACTIONS
                 .get(flat - 1)
@@ -104,6 +131,12 @@ impl SettingsPane {
                 "快速终端",
                 "Quick terminal",
                 language.text(crate::i18n::Message::SettingsKeymapQuickTerminal),
+            )
+        } else if flat == SCRATCH_TERMINAL_KEYMAP_ROW {
+            (
+                "临时终端",
+                "Scratch terminal",
+                language.text(crate::i18n::Message::ScratchTerminalTitle),
             )
         } else {
             keymap::EDITABLE_ACTIONS
@@ -139,7 +172,11 @@ impl SettingsPane {
 
     /// 冲突检测（旧壳 `keymap_clash_info` 同义）：同一 combo 多动作 → 逐行
     /// 标记 + 只报第一组的提示条。
-    fn keymap_clashes(&self, language: crate::display::UiLanguage) -> (Vec<bool>, Option<String>) {
+    pub(super) fn keymap_clashes(
+        &self,
+        language: crate::display::UiLanguage,
+        include_scratch: bool,
+    ) -> KeymapClashes {
         use crate::display::keymap;
         let total = keymap::editable_row_count();
         let custom = keymap::build_bindings(&self.keymap_binds);
@@ -185,7 +222,34 @@ impl SettingsPane {
                 }
             }
         }
-        (rows, note)
+        let mut scratch = false;
+        let mut scratch_note = None;
+        if include_scratch {
+            let scratch_combo = keymap::display_stored_combo(&self.runtime.scratch_terminal.shortcut);
+            if !scratch_combo.is_empty() {
+                let scratch_name = language.text(crate::i18n::Message::ScratchTerminalTitle);
+                for (a, combo_a) in combos.iter().enumerate() {
+                    let Some(combo_a) = combo_a else { continue };
+                    if !combo_a.eq_ignore_ascii_case(&scratch_combo) {
+                        continue;
+                    }
+                    rows[a] = true;
+                    scratch = true;
+                    if scratch_note.is_none() {
+                        let a_name = name(a);
+                        let msg = language.tr_args(
+                            "settings.keymap.conflict",
+                            &[("combo", combo_a), ("first", &a_name), ("second", scratch_name)],
+                        );
+                        if note.is_none() {
+                            note = Some(msg.clone());
+                        }
+                        scratch_note = Some(msg);
+                    }
+                }
+            }
+        }
+        KeymapClashes { rows, scratch, note, scratch_note }
     }
 
     /// interceptor 与修饰键预览共用的录制状态机；按键是否应被独占由调用
@@ -263,13 +327,17 @@ impl SettingsPane {
             self.persist(&[("quick_terminal_hotkey", combo)], cx);
             return;
         }
+        if row == SCRATCH_TERMINAL_KEYMAP_ROW {
+            self.persist(&[(pebrel_settings::ScratchTerminal::SHORTCUT, combo)], cx);
+            return;
+        }
         let Some((action, ..)) = keymap::EDITABLE_ACTIONS.get(row - 1) else { return };
         keymap::GPUI.rebind_action(&mut self.keymap_binds, action, combo);
         self.persist_keybinds(cx);
     }
 
     /// Bare Backspace and the clear button both disable the binding.
-    fn keymap_clear_custom(&mut self, row: usize, cx: &mut Context<Self>) {
+    pub(super) fn keymap_clear_custom(&mut self, row: usize, cx: &mut Context<Self>) {
         use crate::display::keymap;
         self.keymap_capture = None;
         self.keymap_capture_preview.clear();
@@ -277,18 +345,32 @@ impl SettingsPane {
             self.persist(&[("quick_terminal_hotkey", String::new())], cx);
             return;
         }
+        if row == SCRATCH_TERMINAL_KEYMAP_ROW {
+            self.persist(&[(pebrel_settings::ScratchTerminal::SHORTCUT, String::new())], cx);
+            return;
+        }
         let Some((action, ..)) = keymap::EDITABLE_ACTIONS.get(row - 1) else { return };
         keymap::GPUI.clear_action(&mut self.keymap_binds, action);
         self.persist_keybinds(cx);
     }
 
-    fn keymap_reset_binding(&mut self, row: usize, cx: &mut Context<Self>) {
+    pub(super) fn keymap_reset_binding(&mut self, row: usize, cx: &mut Context<Self>) {
         use crate::display::keymap;
         self.keymap_capture = None;
         self.keymap_capture_preview.clear();
         if row == keymap::QUICK_TERMINAL_ROW {
             self.persist(
                 &[("quick_terminal_hotkey", keymap::DEFAULT_QUICK_TERMINAL_HOTKEY.into())],
+                cx,
+            );
+            return;
+        }
+        if row == SCRATCH_TERMINAL_KEYMAP_ROW {
+            self.persist(
+                &[(
+                    pebrel_settings::ScratchTerminal::SHORTCUT,
+                    pebrel_settings::ScratchTerminal::DEFAULT_SHORTCUT.into(),
+                )],
                 cx,
             );
             return;
@@ -314,7 +396,7 @@ impl SettingsPane {
 
     /// 键帽 chip：捕获行回显预览；自定义 accent 描边；冲突 danger 底；
     /// 默认 ink_dim；未绑定 ink_faint（旧壳墨色分级裁定）。
-    fn keymap_keycap(
+    pub(super) fn keymap_keycap(
         &self,
         text: &str,
         custom: bool,
@@ -367,6 +449,8 @@ impl SettingsPane {
         let custom = keymap::build_bindings(&self.keymap_binds);
         let label: SharedString = if flat == keymap::QUICK_TERMINAL_ROW {
             language.text(crate::i18n::Message::SettingsKeymapQuickTerminal).into()
+        } else if flat == SCRATCH_TERMINAL_KEYMAP_ROW {
+            language.text(crate::i18n::Message::ScratchTerminalTitle).into()
         } else {
             keymap::EDITABLE_ACTIONS
                 .get(flat - 1)
@@ -378,6 +462,12 @@ impl SettingsPane {
             (
                 keymap::display_stored_combo(&self.runtime.quick_terminal_hotkey),
                 self.runtime.quick_terminal_hotkey != keymap::DEFAULT_QUICK_TERMINAL_HOTKEY,
+            )
+        } else if flat == SCRATCH_TERMINAL_KEYMAP_ROW {
+            (
+                keymap::display_stored_combo(&self.runtime.scratch_terminal.shortcut),
+                self.runtime.scratch_terminal.shortcut
+                    != pebrel_settings::ScratchTerminal::DEFAULT_SHORTCUT,
             )
         } else {
             keymap::EDITABLE_ACTIONS
@@ -445,9 +535,18 @@ impl SettingsPane {
     pub(super) fn section_keymap(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         use crate::display::keymap;
 
+        if self.plugins.listing.is_none() && !self.plugins.loading {
+            self.refresh_plugins(cx);
+        }
         let language = crate::gpui_shell::config::ui_language(cx);
+        let query = self.keymap_query(cx);
         let visible = self.keymap_visible(cx);
-        let (clash_rows, clash_note) = self.keymap_clashes(language);
+        let scratch_installed = self.scratch_terminal_plugin_installed();
+        let scratch_visible = scratch_installed && {
+            let haystack = self.keymap_row_haystack(SCRATCH_TERMINAL_KEYMAP_ROW, language);
+            query.split_whitespace().all(|word| haystack.contains(word))
+        };
+        let clashes = self.keymap_clashes(language, scratch_installed);
 
         // 分组渲染（旧壳无框分组裁定）：组内可见行为空的组整组隐藏；组
         // 标题 0.86× 小字压在行块上方。
@@ -463,11 +562,17 @@ impl SettingsPane {
         let mut start = 0usize;
         for (group, (.., count)) in keymap::GROUPS.iter().enumerate() {
             let end = start + count;
-            let rows: Vec<_> = visible
+            let mut rows: Vec<_> = visible
                 .iter()
                 .filter(|flat| (start..end).contains(*flat))
-                .map(|flat| self.keymap_row(*flat, clash_rows[*flat], cx))
+                .map(|flat| self.keymap_row(*flat, clashes.rows[*flat], cx).into_any_element())
                 .collect();
+            if group == 0 && scratch_visible {
+                rows.push(
+                    self.keymap_row(SCRATCH_TERMINAL_KEYMAP_ROW, clashes.scratch, cx)
+                        .into_any_element(),
+                );
+            }
             if !rows.is_empty() {
                 groups_block = groups_block.child(
                     div()
@@ -485,7 +590,6 @@ impl SettingsPane {
         }
 
         // 只读键位和确认对话框快捷键（不可编辑），随搜索过滤。
-        let query = self.keymap_query(cx);
         let mut readonly: Vec<(&str, &str)> = keymap::GPUI
             .readonly_rows()
             .iter()
@@ -565,7 +669,7 @@ impl SettingsPane {
             })
             // 冲突是允许存在的可见状态，用组件库的 Warning Alert 呈现；
             // 不再用自绘 danger 色块，也不静默删掉另一个动作。
-            .when_some(clash_note, |section, note| {
+            .when_some(clashes.note, |section, note| {
                 section.child(Alert::warning("keymap-clash-warning", note).small())
             })
             .child(groups_block)

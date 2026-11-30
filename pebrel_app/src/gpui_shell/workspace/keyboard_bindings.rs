@@ -67,18 +67,16 @@ pub(super) fn gpui_binding_combo(combo: &str) -> String {
 /// 注册工作区快捷键；在 `gpui_component::init` 之后调用一次。
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys(default_workspace_bindings());
-    cx.bind_keys([
-        KeyBinding::new(
-            scratch_terminal::SHORTCUT,
-            scratch_terminal::ToggleScratchTerminal,
-            Some(scratch_terminal::KEY_CONTEXT),
-        ),
-        KeyBinding::new(
-            "escape",
-            scratch_terminal::HideScratchTerminal,
-            Some(scratch_terminal::ESCAPE_CONTEXT),
-        ),
-    ]);
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        scratch_terminal::HideScratchTerminal,
+        Some(scratch_terminal::ESCAPE_CONTEXT),
+    )]);
+    if let Some(binding) =
+        scratch_terminal_binding(pebrel_settings::ScratchTerminal::DEFAULT_SHORTCUT)
+    {
+        cx.bind_keys([binding.with_meta(USER_KEY_BINDING_SOURCE)]);
+    }
     let modifier = if crate::platform::Platform::current() == crate::platform::Platform::MacOS {
         "cmd"
     } else {
@@ -340,6 +338,16 @@ fn workspace_binding_in_context(
     }
 }
 
+pub(super) fn scratch_terminal_binding(shortcut: &str) -> Option<KeyBinding> {
+    let (mods, key) = crate::display::keymap::parse_combo(shortcut)?;
+    let combo = crate::display::keymap::canonical_combo(mods, &key)?;
+    Some(KeyBinding::new(
+        &gpui_binding_combo(&combo),
+        scratch_terminal::ToggleScratchTerminal,
+        Some(scratch_terminal::KEY_CONTEXT),
+    ))
+}
+
 /// Replace this application's user-override source while preserving all other
 /// registrations, including component bindings added since the last update.
 /// GPUI processes NoAction before Unbind, so Unbind cannot revoke a prior null.
@@ -376,6 +384,9 @@ impl NebulaWorkspace {
                     break;
                 }
             }
+        }
+        if let Some(binding) = scratch_terminal_binding(&self.scratch.settings.shortcut) {
+            current_bindings.push(binding);
         }
         // The keymap belongs to App, not to an individual window. Replace the
         // current source in one UI-thread update instead of accumulating stale
