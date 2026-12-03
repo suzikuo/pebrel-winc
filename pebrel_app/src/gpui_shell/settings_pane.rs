@@ -271,6 +271,9 @@ pub struct SettingsPane {
     /// `keybind=` 行的工作镜像。模型层（combo 解析/展示/冲突/默认表）复用
     /// `display::keymap`，两壳同一套存储与语义。
     keymap_capture: Option<usize>,
+    keymap_shortcut_pending: bool,
+    keymap_shortcut_task: Option<Task<()>>,
+    keymap_shortcut_feedback: Option<(bool, String)>,
     keymap_capture_preview: String,
     keymap_binds: Vec<(String, String)>,
     /// 不透明度滑块的落盘 debounce。滑块只有 `Change` 事件（没有"松手"），
@@ -1117,7 +1120,7 @@ impl SettingsPane {
                                 slider.capture_any_mouse_down(cx.listener(
                                     |this, event: &MouseDownEvent, _, cx| {
                                         if event.button == MouseButton::Left
-                                            && super::wallpaper::wallpaper_available_for_preview(cx)
+                                            && super::wallpaper::settings_wallpaper_visible(cx)
                                         {
                                             this.set_wallpaper_peek(true, cx);
                                         }
@@ -1631,127 +1634,6 @@ impl SettingsPane {
         }
         .into_any_element()
     }
-
-    fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui::IntoElement as _;
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        // 选中底直接取 workspace 侧栏那一枚 token。两处都是"当前在哪"的
-        // 指示，中间只隔着一条 hairline，用两种蓝会读成两套系统。
-        let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
-        let active_icon = theme.primary;
-        let foreground = theme.foreground;
-        let hover_bg = crate::gpui_shell::theme::settings_hover_bg(cx, false);
-        let hairline = crate::gpui_shell::theme::settings_hairline(cx);
-        let glass = crate::gpui_shell::theme::selection_glass(cx);
-        // 返回入口和分类共用紧凑菜单尺寸；字号与搜索框一致，不继承终端配置字号。
-        let nav = v_flex()
-            .debug_selector(|| "settings-sidebar".to_owned())
-            .bg(crate::gpui_shell::theme::settings_readability_bg(cx))
-            .w(px(SETTINGS_NAV_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .px_2()
-            .pt(px(12.0))
-            .pb(px(8.0))
-            .gap(px(2.0))
-            .text_sm()
-            .line_height(px(20.0))
-            .opacity(if self.wallpaper_peeking() { 0.16 } else { 1.0 })
-            .when(!theme.is_dark(), |nav| nav.border_r_1().border_color(hairline))
-            .child(
-                div()
-                    .id("settings-back")
-                    .mx_1()
-                    .mb(px(10.0))
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .hover(move |item| item.bg(hover_bg).text_color(foreground))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsPaneEvent::Close)))
-                    .child(Icon::new(IconName::ArrowLeft).size(px(SETTINGS_NAV_ICON_SIZE)))
-                    .child(language.pick("返回工作区", "Back to workspace")),
-            )
-            .child(self.render_nav_search(window, cx));
-        let searching = !self.settings_search_input.read(cx).value().trim().is_empty();
-        let mut items = v_flex().w_full().gap(px(2.0));
-        let mut previous_group = None;
-        for ix in self.matching_settings_sections(cx) {
-            let group = NAV_GROUPS.iter().position(|(_, sections)| sections.contains(&ix));
-            if !searching && previous_group.is_some() && previous_group != group {
-                items = items.child(div().h(px(10.0)).flex_shrink_0());
-            }
-            previous_group = group;
-            if ix == 1 && !searching {
-                items = items.child(self.appearance_navigation(glass, cx));
-                continue;
-            }
-            let active = ix == self.active_section;
-            items = items.child(
-                div()
-                    .id(("settings-nav", ix))
-                    .debug_selector(move || format!("settings-nav-{ix}"))
-                    .px(px(10.0))
-                    .ml_1()
-                    .mr_1()
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    // 选中态同时改变底色、墨色和字重，余光扫过也能确认当前位置。
-                    .font_weight(if active {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .when_some(glass, |item, glass| {
-                        if active { glass.apply(item) } else { glass.reserve(item) }
-                    })
-                    .when(active, |item| {
-                        item.text_color(active_fg).when(glass.is_none(), |item| item.bg(active_bg))
-                    })
-                    .when(!active, |item| item.text_color(muted).hover(|s| s.bg(hover_bg)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_section = ix;
-                        this.about_sponsor_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::default()
-                            .path(section_icon(ix))
-                            .size(px(SETTINGS_NAV_ICON_SIZE))
-                            .flex_shrink_0()
-                            .text_color(if active { active_icon } else { muted }),
-                    )
-                    .child(section_label(ix, language)),
-            );
-        }
-        nav.child(div().flex_1().min_h_0().overflow_y_scrollbar().child(items))
-            .child(
-                Button::new("settings-restore-defaults")
-                    .icon(IconName::Undo2)
-                    .label(language.pick("恢复默认设置", "Restore defaults"))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .justify_start()
-                    .px_3()
-                    .text_color(muted)
-                    .tooltip(language.pick("恢复设置与快捷键；保留 SSH 主机、凭据和历史，并备份原设置。", "Restores settings and shortcuts. Keeps SSH hosts, credentials and history, and backs up current settings."))
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_reset_all_settings(window, cx))),
-            )
-            .into_any_element()
-    }
 }
 
 impl EventEmitter<SettingsPaneEvent> for SettingsPane {}
@@ -1765,7 +1647,8 @@ impl Focusable for SettingsPane {
 impl Render for SettingsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::gpui_shell::theme::sync_component_focus_ring(window, cx);
-        let nav = self.render_nav(window, cx);
+        let (sidebar_bg, content_bg) = crate::gpui_shell::theme::settings_surface_colors(cx);
+        let nav = self.render_nav(sidebar_bg, window, cx);
         let content = self.section_content(window, cx);
         // 设置页复用 UI 西文与本机中文回退，终端字体不参与表单排版。
         let base_px = self.font_size_px(cx);
@@ -1784,7 +1667,6 @@ impl Render for SettingsPane {
         let mobile_page = self.active_section == MOBILE_SECTION;
         let plugins_page = self.active_section == PLUGINS_SECTION;
         let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
-        let has_cards = form_page || mobile_page || self.active_section == 9;
         let peeking = self.wallpaper_peeking();
 
         div()
@@ -1832,7 +1714,6 @@ impl Render for SettingsPane {
                 ))
             })
             // 背景和圆角归 workspace 卡容器；此处再次铺底会叠加不透明度。
-            .rounded(crate::gpui_shell::theme::card_radius(cx))
             .text_color(cx.theme().foreground)
             // 正文继承主字号；导航和搜索使用组件小字号，说明与徽标单独缩小。
             .text_size(px(base_px))
@@ -1840,13 +1721,23 @@ impl Render for SettingsPane {
             .flex()
             .flex_row()
             .child(nav)
+            .when(!cx.theme().is_dark(), |root| {
+                root.child(
+                    div()
+                        .debug_selector(|| "settings-nav-divider".into())
+                        .w(px(1.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(crate::gpui_shell::theme::settings_hairline(cx)),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .debug_selector(|| "settings-content".to_owned())
-                    .when(has_cards, |pane| pane.bg(crate::gpui_shell::theme::settings_canvas_tint(cx)))
+                    .bg(content_bg)
                     .when(plugins_page && !cx.theme().is_dark(), |pane| {
                         pane.bg(crate::gpui_shell::theme::settings_readability_bg(cx))
                     })
