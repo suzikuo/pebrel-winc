@@ -992,6 +992,7 @@ impl NebulaWorkspace {
                 };
                 RuntimeTab {
                     tab_id: self.tab_meta.get(index).map(|meta| meta.runtime_id.0.clone()),
+                    group_id: self.tab_group_at(index),
                     file: tab.runtime_file_info(cx),
                     index,
                     active: index == self.active,
@@ -1017,6 +1018,7 @@ impl NebulaWorkspace {
                 session_exempt: false,
                 active_tab: self.active,
                 focused_pane_id,
+                tab_groups: self.tab_groups.runtime_snapshot(),
                 tabs,
             },
         )

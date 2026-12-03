@@ -1,5 +1,6 @@
 <resources>
     <string name="app_name">Pebrel</string>
+    <string name="proxy_debug_app_name">Pebrel 公网调试版</string>
     <string name="back">返回</string>
     <string name="settings">设置</string>
     <string name="sessions">会话</string>
@@ -264,4 +265,5 @@
     <string name="computer_address_hint">填写电脑“手机远程”设置中显示的地址。保留原配对和权限，连接成功后才保存新地址。</string>
     <string name="computer_address_invalid">请输入有效的电脑地址和端口。</string>
     <string name="computer_lan_relay">局域网 + 中转</string>
+    <string name="tab_group_ungrouped">未分组</string>
 </resources>

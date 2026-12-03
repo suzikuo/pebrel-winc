@@ -14,6 +14,7 @@ mod handover;
 pub(crate) mod mobile_bridge;
 mod mobile_screen;
 mod orchestrate;
+mod screen_stream;
 mod server;
 pub(crate) mod tabs;
 mod terminal_read;
@@ -450,6 +451,16 @@ impl RuntimeSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeTabGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeWindow {
     pub id: u64,
@@ -457,6 +468,8 @@ pub struct RuntimeWindow {
     pub session_exempt: bool,
     pub active_tab: usize,
     pub focused_pane_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_groups: Vec<RuntimeTabGroup>,
     pub tabs: Vec<RuntimeTab>,
 }
 
@@ -464,6 +477,8 @@ pub struct RuntimeWindow {
 pub struct RuntimeTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<tabs::FileInfo>,
     pub index: usize,
@@ -839,6 +854,7 @@ impl EventSink {
 #[derive(Clone, Default)]
 pub struct RuntimeHub {
     predictions: Arc<crate::prompt_suggestions::service::Service>,
+    screens: Arc<screen_stream::ScreenStreams>,
     inner: Arc<Mutex<HubState>>,
 }
 
@@ -961,12 +977,18 @@ impl RuntimeHub {
         self.lock().current.clone()
     }
 
+    pub(crate) fn record_screen_changed(&self, window_id: u64, pane_id: u64) {
+        self.screens.changed((window_id, pane_id));
+    }
+
     pub(crate) fn record_pane_closed(&self, window_id: u64, pane_id: u64) {
         self.record_pane_lifecycle(window_id, pane_id, RuntimePaneLifecycleKind::Closed);
+        self.record_screen_changed(window_id, pane_id);
     }
 
     pub(crate) fn record_pane_exited(&self, window_id: u64, pane_id: u64) {
         self.record_pane_lifecycle(window_id, pane_id, RuntimePaneLifecycleKind::Exited);
+        self.record_screen_changed(window_id, pane_id);
     }
 
     /// 活体 pane 跨窗口移动时同步修正进程级 Agent / run 等待身份。

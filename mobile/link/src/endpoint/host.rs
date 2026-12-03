@@ -3,7 +3,7 @@ use super::{
     approval::{Approvals, Ticket},
     runtime::Authorization,
 };
-use super::{RelayAccess, authentication, context, invalid};
+use super::{ProxyAccess, RelayAccess, authentication, context, invalid};
 use crate::{
     crypto::{HostKey, SecureChannel},
     identity::{Secret, device_id},
@@ -37,6 +37,7 @@ pub struct HostState {
 pub enum Route {
     Lan,
     Relay,
+    Proxy,
 }
 
 /// Public display data only: never expose grant secrets to a settings view.
@@ -149,14 +150,43 @@ impl HostState {
         now: u64,
     ) -> io::Result<String> {
         access.validate()?;
+        self.issue_invitation(
+            serde_json::json!({"version":2,"mode":"relay","url":access.url,
+                "device":access.room,"token":access.mobile_token,"tlsPin":access.tls_pin,"name":name}),
+            name, allow_input, now,
+        )
+    }
+
+    pub(super) fn issue_proxy(
+        &mut self,
+        access: &ProxyAccess,
+        name: &str,
+        allow_input: bool,
+        now: u64,
+    ) -> io::Result<String> {
+        self.issue_invitation(
+            serde_json::json!({"version":2,"mode":"proxy","url":access.url,
+                "device":access.token.hash(),"token":&*access.token.expose_encoded(),"name":name}),
+            name,
+            allow_input,
+            now,
+        )
+    }
+
+    fn issue_invitation(
+        &mut self,
+        mut invitation: serde_json::Value,
+        name: &str,
+        allow_input: bool,
+        now: u64,
+    ) -> io::Result<String> {
         if name.is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
             return Err(invalid());
         }
         let invite = self.book.issue(now, allow_input).map_err(io::Error::other)?;
-        Ok(serde_json::json!({"version":2,"mode":"relay","url":access.url,
-            "device":access.room,"token":access.mobile_token,"tlsPin":access.tls_pin,"name":name,
-            "secure":{"host":URL_SAFE_NO_PAD.encode(self.key.public()),"grant":invite.id,
-            "secret":&*invite.secret.expose_encoded(),"invitation":true,"expiresAt":invite.expires_at}}).to_string())
+        invitation["secure"] = serde_json::json!({"host":URL_SAFE_NO_PAD.encode(self.key.public()),"grant":invite.id,
+            "secret":&*invite.secret.expose_encoded(),"invitation":true,"expiresAt":invite.expires_at});
+        Ok(invitation.to_string())
     }
 
     pub fn cancel_invitation(&mut self, id: &str) {
@@ -275,7 +305,7 @@ impl HostState {
         let connected = Arc::new(AtomicBool::new(false));
         // 同一设备的 LAN 连接优先；其他设备与另一条传输仍可独立在线。
         if self.active.get(&id).is_some_and(|(access, online, via)| {
-            route == Route::Relay
+            route != Route::Lan
                 && *via == Route::Lan
                 && access.is_active()
                 && online.load(Ordering::Acquire)

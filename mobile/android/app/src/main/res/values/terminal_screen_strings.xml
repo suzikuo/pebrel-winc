@@ -4,6 +4,15 @@
     <string name="terminal_waiting">Waiting for terminal output</string>
     <string name="terminal_latest_output">Latest output ↓</string>
     <string name="terminal_display_mode">Display</string>
+    <string name="terminal_update_mode">Screen updates</string>
+    <string name="terminal_update_push">Desktop push</string>
+    <string name="terminal_update_poll">Phone polling</string>
+    <string name="terminal_latency_round_trip">Connection round trip</string>
+    <string name="terminal_latency_desktop">Desktop frame preparation</string>
+    <string name="terminal_latency_phone">Phone frame preparation</string>
+    <string name="terminal_latency_ms">%1$.1f ms</string>
+    <string name="terminal_latency_ms_int">%1$d ms</string>
+    <string name="terminal_latency_unavailable">—</string>
     <string name="terminal_color_grid">Color terminal grid</string>
     <string name="terminal_plain_text">Plain text</string>
     <string name="terminal_edit_command_short">Edit</string>

@@ -13,11 +13,11 @@ pub mod runtime;
 mod tls;
 mod transport;
 
-pub use access::RelayAccess;
+pub use access::{ProxyAccess, RelayAccess};
 pub use approval::PairingRequest;
 pub use host::{DeviceSummary, HostState, PersistHost, Route};
 #[cfg(feature = "preview")]
-pub use lan::start_lan;
+pub use lan::{start_lan, start_proxy};
 pub use transport::{Handle, start_relay};
 
 pub(crate) fn invalid() -> std::io::Error {

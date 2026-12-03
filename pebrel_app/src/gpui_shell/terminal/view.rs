@@ -205,6 +205,8 @@ fn ui_language() -> crate::display::UiLanguage {
 pub enum TerminalViewEvent {
     /// OSC 标题变化，宿主应刷新 Tab 标题。
     TitleChanged,
+    /// PTY output or a terminal grid size change.
+    ScreenChanged,
     /// Newly confirmed native recovery metadata must reach a checkpoint promptly.
     SessionIdentityChanged,
     /// 会话结束（子进程退出或 PTY 故障），只发一次。
@@ -668,6 +670,7 @@ impl TerminalView {
                     self.restart_cursor_blink(cx);
                 }
                 self.schedule_output_frame(cx);
+                cx.emit(TerminalViewEvent::ScreenChanged);
             },
             TermEvent::MouseCursorDirty => {
                 cx.notify();

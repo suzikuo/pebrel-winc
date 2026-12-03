@@ -8,6 +8,7 @@ use crate::{
 };
 use pebrel_mobile_link::{endpoint::RelayAccess, qr::PairingQr};
 
+mod proxy;
 mod relay;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
@@ -52,6 +53,11 @@ pub(super) struct MobileState {
     saved_relay: Option<String>,
     server_select: SharedSelect,
     server_hosts: Vec<(String, String)>,
+    proxy_open: bool,
+    proxy_focus: FocusHandle,
+    proxy_url_input: Entity<InputState>,
+    proxy_port_input: Entity<InputState>,
+    proxy_result: Option<Message>,
 }
 
 impl MobileState {
@@ -59,6 +65,16 @@ impl MobileState {
         let port_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .pattern(regex::Regex::new(r"^\d{0,5}$").expect("port pattern"))
+        });
+        let proxy_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                crate::gpui_shell::config::ui_language(cx).text(Message::MobileProxyUrlPlaceholder),
+            )
+        });
+        let proxy_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(connection::DEFAULT_PROXY_PORT.to_string())
+                .pattern(regex::Regex::new(r"^\d{0,5}$").expect("proxy port pattern"))
         });
         let port_focus_subscription = cx.subscribe(&port_input, |this, _, event, cx| {
             let focused = match event {
@@ -105,6 +121,11 @@ impl MobileState {
             server_select: cx
                 .new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx)),
             server_hosts: Vec::new(),
+            proxy_open: false,
+            proxy_focus: cx.focus_handle(),
+            proxy_url_input,
+            proxy_port_input,
+            proxy_result: None,
         }
     }
 
@@ -342,8 +363,14 @@ impl SettingsPane {
                     Ok(snapshot) => {
                         this.mobile.display_snapshot(snapshot);
                         if close_relay {
-                            this.mobile.saved_relay = this.mobile_relay_json(cx).ok();
-                            this.mobile.relay_open = false;
+                            if this.mobile.relay_open {
+                                this.mobile.saved_relay = this.mobile_relay_json(cx).ok();
+                                this.mobile.relay_open = false;
+                            }
+                            if this.mobile.proxy_open {
+                                this.mobile.proxy_open = false;
+                                this.mobile.proxy_result = None;
+                            }
                             window.focus(&this.focus_handle, cx);
                         }
                     },
@@ -409,7 +436,7 @@ impl SettingsPane {
         let mut preferences = self.mobile.preferences();
         preferences.enabled = true;
         preferences.address = self.mobile_selected_address(cx).or(preferences.address);
-        if !preferences.lan_enabled && !preferences.relay_enabled {
+        if !preferences.lan_enabled && !preferences.relay_enabled && !preferences.proxy_enabled {
             preferences.lan_enabled = true;
         }
         self.mobile.pairing_open =
@@ -456,6 +483,12 @@ impl SettingsPane {
                 self.mobile_open_relay(window, cx);
                 return;
             }
+            if mode == Mode::Proxy
+                && connection::effective_proxy_url(&self.mobile.preferences()).is_none()
+            {
+                self.mobile_open_proxy(window, cx);
+                return;
+            }
             let mut preferences = self.mobile.preferences();
             preferences.enabled = true;
             match mode {
@@ -464,6 +497,7 @@ impl SettingsPane {
                     preferences.address = self.mobile_selected_address(cx).or(preferences.address);
                 },
                 Mode::Relay => preferences.relay_enabled = true,
+                Mode::Proxy => preferences.proxy_enabled = true,
             }
             self.mobile_apply(preferences, None, Some(mode), false, window, cx);
         } else {

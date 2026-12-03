@@ -299,8 +299,8 @@ Runtime 先启动 workflow 中的所有 Agent，再并行等待各自被 registr
 ## 命名 Agent 与隔离 worktree
 
 `agent.start` 提供稳定的 `agent_id + generation + name`。冷启动命令只开放经过各 Provider
-官方 CLI 文档核实的 `claude`、`codex`、`opencode`、`cursor`、`pi`、`omp` 与 `kimi`；其中
-Cursor 的实际可执行文件名是 `agent`。恢复/会话分叉只在对应 Provider 有已核实语法时出现，
+官方 CLI 文档核实的 `claude`、`codex`、`opencode`、`cursor`、`pi`、`antigravity`、`omp` 与 `kimi`；其中
+Cursor 的实际可执行文件名是 `agent`，Antigravity 的实际可执行文件名是 `agy`。恢复/会话分叉只在对应 Provider 有已核实语法时出现，
 不会由显示名或检测 slug 猜命令。`agent.fork` 在此基础上增加 Git 隔离，完整顺序是：
 
 1. 由 `source_pane_id` 从 RuntimeHub 权威 snapshot 解析 cwd；没有 Pane 时必须提供绝对
@@ -384,6 +384,14 @@ hook；原生通知沿用解析器已接受的类别。屏幕规则、OSC 7501 �
 
 SSH pane 只有进入 `Ready` 后允许读取或写入。解析、连接、认证、打开 Shell 或 Failed 阶段会
 返回 `ssh_not_ready`，避免把密码提示和连接错误屏误当成远端 Agent 的正常输出。
+
+GPUI 的 `pane.screen.subscribe` 允许移动端订阅一个明确的窗口和 pane。`runtime.describe` 的
+`pane.screen.stream.history.v1` 表示订阅支持 `screen_history`。首帧发送完整网格。后续帧可引用前一帧的
+`screen_seq` 发送变动行，客户端应用画面后通过 `pane.screen.ack` 确认帧序号。服务端最多保留四个在途帧，
+将拥塞期间的多次变化合并为后续网格。换 pane 或历史锚点时结束旧订阅，新订阅从完整网格开始。
+请求与事件结构见 [Runtime API schema](runtime-api-v1.schema.json#/$defs/screen_event)。
+
+较新桌面在画面事件里附带 `desktop_ms`，表示从终端变化被标记到画面帧组装完成的毫秒数，包含节流和等待确认额度的时间。移动桥接的轮询响应同样可包含该字段，范围是桌面处理本次读取请求的时间。Android 的终端详情把该值与本机画面准备耗时、通过当前连接测得的请求往返耗时一起显示。
 
 GPUI 的进程级窗口分发器处理 `window.create`，为每个新 workspace 分配稳定的
 `window_id`，并返回首个 Pane 的 ID。Shell/AI 事件通过窗口注册表路由到对应 workspace，

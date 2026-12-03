@@ -1,6 +1,7 @@
 package io.github.kuddev.pebrel.mobile.connection
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 
@@ -11,8 +12,8 @@ class RelayProfile(val url: String, val device: String, val token: String, val n
         internal set
     @Volatile var hostOs: String = "term"
         internal set
-    @Volatile internal var alternate: RelayProfile? = null
-        private set
+    @Volatile private var alternates: List<RelayProfile> = emptyList()
+    internal val alternate: RelayProfile? get() = alternates.firstOrNull()
     val version: Int = if (secure == null) 1 else 2
     internal val legacyId: String = digest("$url/$device" + (tlsPin?.let { "/$it" } ?: "") + (secure?.let { "/${it.host}" } ?: ""))
     // 地址、房间和授权可以轮换；电脑身份只跟随 Noise 公钥，认证成功前不写入保存记录。
@@ -27,17 +28,31 @@ class RelayProfile(val url: String, val device: String, val token: String, val n
     }
     internal val canRediscover: Boolean get() = mode == "lan" && tlsPin != null && secure?.invitation == false
 
-    internal fun connectionRoutes(): List<RelayProfile> = listOfNotNull(this, alternate).sortedBy { it.mode != "lan" }
+    internal val transportName: String get() = when (mode) {
+        "lan" -> "LAN"
+        "proxy" -> "WSS"
+        else -> "Relay"
+    }
+
+    internal fun connectionRoutes(): List<RelayProfile> = (listOf(this) + alternates).sortedBy { it.mode != "lan" }
 
     // Called only for authenticated saved records, never for an imported invitation.
     internal fun retainRoutes(previous: RelayProfile?) {
         if (previous == null || id != previous.id || secure?.invitation != false || previous.secure?.invitation != false) return
-        alternate = if (mode == previous.mode) alternate ?: previous.alternate else
-            RelayProfile(previous.url, previous.device, previous.token, previous.name, previous.tlsPin, previous.mode, previous.secure)
-                .also { it.hostOs = previous.hostOs }
+        alternates = (alternates + previous.connectionRoutes())
+            .filter { it.mode != mode }.distinctBy { it.mode }.map { route ->
+                RelayProfile(route.url, route.device, route.token, route.name, route.tlsPin, route.mode, route.secure)
+                    .also { it.hostOs = route.hostOs }
+            }
     }
 
-    internal fun toStoredJson(): JSONObject = toJson().apply { alternate?.let { put("alternate", it.toJson()) } }
+    internal fun toStoredJson(): JSONObject = toJson().apply {
+        when (alternates.size) {
+            1 -> put("alternate", alternates.single().toJson())
+            2 -> put("alternate", JSONArray(alternates.map { it.toJson() }))
+            else -> Unit
+        }
+    }
 
     internal fun discoveredAt(computer: PairingComputer): RelayProfile? {
         // mDNS 不是授权来源：只移动已配对且 SPKI 匹配的端点，绝不采纳广播中的新凭据。
@@ -82,14 +97,23 @@ class RelayProfile(val url: String, val device: String, val token: String, val n
         internal fun parseStored(text: String): RelayProfile {
             require(text.length <= 16384)
             val data = JSONObject(text)
-            val alternate = data.remove("alternate")
+            val alternates = when (val value = data.remove("alternate")) {
+                null -> emptyList()
+                is JSONObject -> listOf(value)
+                is JSONArray -> {
+                    require(value.length() == 2)
+                    (0 until value.length()).map(value::getJSONObject)
+                }
+                else -> throw IllegalArgumentException("invalid_saved_routes")
+            }
             return parse(data.toString()).also { profile ->
-                if (alternate != null) {
-                    require(alternate is JSONObject && !alternate.has("alternate"))
-                    val route = parse(alternate.toString())
-                    require(profile.id == route.id && profile.mode != route.mode &&
-                        profile.secure?.invitation == false && route.secure?.invitation == false)
-                    profile.retainRoutes(route)
+                val modes = mutableSetOf(profile.mode)
+                profile.alternates = alternates.map { alternate ->
+                    require(!alternate.has("alternate"))
+                    parse(alternate.toString()).also { route ->
+                        require(profile.id == route.id && modes.add(route.mode) &&
+                            profile.secure?.invitation == false && route.secure?.invitation == false)
+                    }
                 }
             }
         }
@@ -113,10 +137,14 @@ class RelayProfile(val url: String, val device: String, val token: String, val n
             val pin = data.optString("tlsPin").takeIf { it.isNotEmpty() }
             require(pin == null || Regex("sha256/[A-Za-z0-9+/]{43}=").matches(pin))
             val mode = data.optString("mode", "relay")
-            require(mode in setOf("lan", "relay"))
-            require(mode != "lan" || pin != null)
+            require(mode in setOf("lan", "relay", "proxy"))
             val secure = if (version == 2) SecureRelayProfile.parse(data.getJSONObject("secure")) else null
-            require(version != 2 || pin != null)
+            if (mode == "proxy") {
+                require(secure != null && !data.has("tlsPin") && url.port == 443 &&
+                    url.host.contains('.') && url.host.substringAfterLast('.').any { it in 'a'..'z' })
+            } else {
+                require((mode != "lan" && version != 2) || pin != null)
+            }
             return RelayProfile(url.toString().replaceFirst("https://", "wss://").trimEnd('/'), device, token, name, pin, mode, secure).also {
                 it.hostOs = desktopOsIcon(data.optString("hostOs"))
             }

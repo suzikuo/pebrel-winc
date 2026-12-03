@@ -83,6 +83,9 @@
             "pane.prompt",
             "pane.paste",
             "pane.read",
+            "pane.screen.subscribe",
+            "pane.screen.ack",
+            "pane.screen.unsubscribe",
             "pane.procs",
             "pane.send_key",
             "pane.scroll",
@@ -522,6 +525,40 @@
                 "$ref": "#/$defs/read_params"
               }
             }
+          }
+        },
+        {
+          "if": {
+            "properties": { "method": { "const": "pane.screen.subscribe" } }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/read_params",
+                "required": ["window_id", "pane_id"],
+                "properties": {
+                  "window_id": { "type": "integer", "minimum": 1 },
+                  "pane_id": { "minimum": 1 },
+                  "screen": { "const": true }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "method": { "enum": ["pane.screen.ack", "pane.screen.unsubscribe"] } }
+          },
+          "then": {
+            "properties": { "params": { "$ref": "#/$defs/screen_control_params" } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "method": { "const": "pane.screen.ack" } }
+          },
+          "then": {
+            "properties": { "params": { "required": ["sequence"] } }
           }
         },
         {
@@ -1312,6 +1349,7 @@
         "opencode",
         "cursor",
         "pi",
+        "antigravity",
         "omp",
         "kimi"
       ],
@@ -2247,6 +2285,59 @@
       "additionalProperties": false
     },
     "event": {
+      "oneOf": [
+        { "$ref": "#/$defs/snapshot_event" },
+        { "$ref": "#/$defs/screen_event" }
+      ]
+    },
+    "screen_control_params": {
+      "type": "object",
+      "required": ["window_id", "pane_id", "subscription_id"],
+      "properties": {
+        "window_id": { "type": "integer", "minimum": 1 },
+        "pane_id": { "type": "integer", "minimum": 1 },
+        "subscription_id": { "type": "integer", "minimum": 1 },
+        "sequence": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "screen_event": {
+      "type": "object",
+      "required": ["protocol", "version", "event", "subscription_id"],
+      "properties": {
+        "protocol": { "const": "nebula.runtime" },
+        "version": { "const": 1 },
+        "event": { "enum": ["pane.screen.frame", "pane.screen.heartbeat", "pane.screen.error"] },
+        "subscription_id": { "type": "integer", "minimum": 1 },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "data": {
+          "type": "object",
+          "required": ["window_id", "pane_id", "screen_seq"],
+          "properties": {
+            "window_id": { "type": "integer", "minimum": 1 },
+            "pane_id": { "type": "integer", "minimum": 1 },
+            "screen_seq": { "type": "integer", "minimum": 1 },
+            "desktop_ms": { "type": "number", "minimum": 0 },
+            "screen": { "$ref": "#/$defs/terminal_screen_v1" },
+            "screen_delta": { "type": "object", "required": ["base", "rows", "cursor", "palette"] }
+          },
+          "oneOf": [ { "required": ["screen"] }, { "required": ["screen_delta"] } ]
+        },
+        "error": { "type": "object", "required": ["code", "message"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "event": { "const": "pane.screen.frame" } } },
+          "then": { "required": ["sequence", "data"] }
+        },
+        {
+          "if": { "properties": { "event": { "const": "pane.screen.error" } } },
+          "then": { "required": ["error"] }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "snapshot_event": {
       "type": "object",
       "required": [
         "protocol",
@@ -2350,11 +2441,40 @@
             "null"
           ]
         },
+        "tab_groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tab_group"
+          }
+        },
         "tabs": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/tab"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "tab_group": {
+      "type": "object",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string"
+        },
+        "collapsed": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2429,6 +2549,11 @@
           "type": "string",
           "pattern": "^[a-fA-F0-9]{32}$",
           "description": "Ephemeral identity, preserved by reorder and split. Absent on older runtimes."
+        },
+        "group_id": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Owning tab group ID when this tab belongs to a group."
         },
         "file": {
           "$ref": "#/$defs/tab_file"

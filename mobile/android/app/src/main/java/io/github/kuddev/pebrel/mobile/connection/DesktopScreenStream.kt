@@ -17,12 +17,13 @@ internal class DesktopScreenStream(
 ) {
     private class Desynchronized(cause: Throwable? = null) : java.io.IOException("screen_resync_required", cause)
     private val owner = Mutex()
-    @Volatile private var inbox: Channel<JSONObject>? = null
+    private data class ReceivedFrame(val event: JSONObject, val receivedAtNanos: Long)
+    @Volatile private var inbox: Channel<ReceivedFrame>? = null
 
     fun receive(frame: JSONObject) {
         if (frame.optString("event") == "pane.screen.heartbeat") return
         val target = inbox ?: return
-        if (target.trySend(frame).isFailure) target.close(Desynchronized())
+        if (target.trySend(ReceivedFrame(frame, System.nanoTime())).isFailure) target.close(Desynchronized())
     }
 
     fun close(cause: Throwable) { inbox?.close(cause) }
@@ -43,18 +44,21 @@ internal class DesktopScreenStream(
     }
 
     private suspend fun subscribe(params: JSONObject, consume: suspend (DesktopPaneRead) -> Unit) {
-        val frames = Channel<JSONObject>(8)
+        val frames = Channel<ReceivedFrame>(32)
         inbox = frames
         var subscription = 0L
         try {
-            subscription = request("pane.screen.subscribe", params).getLong("subscription_id")
+            subscription = withContext(NonCancellable) {
+                withTimeout(15_000) { request("pane.screen.subscribe", params).getLong("subscription_id") }
+            }
             require(subscription > 0)
             val identity = "${params.getLong("window_id")}:${params.getLong("pane_id")}"
             val sync = DesktopScreenSync()
             var sequence = 0L
+            var unacked = 0
             coroutineScope {
-                val credit = Semaphore(4)
-                for (frame in frames) {
+                val credit = Semaphore(16)
+                for ((frame, receivedAtNanos) in frames) {
                     if (frame.optLong("subscription_id") != subscription) continue
                     if (frame.optString("event") == "pane.screen.error") throw DesktopRpcFailure(
                         frame.optJSONObject("error")?.optString("code") ?: "screen_stream_failed")
@@ -65,17 +69,23 @@ internal class DesktopScreenStream(
                             val data = frame.getJSONObject("data")
                             require(data.getLong("window_id") == params.getLong("window_id") &&
                                 data.getLong("pane_id") == params.getLong("pane_id"))
-                            next to sync.apply(identity, data)
+                            next to sync.apply(identity, data, receivedAtNanos)
                         } catch (error: Exception) { throw Desynchronized(error) }
                     }
                     consume(read)
                     sequence = next
-                    credit.acquire()
-                    val receipt = try { acknowledge(control(params, subscription).put("sequence", next)) }
-                    catch (error: Throwable) { credit.release(); throw error }
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        try { receipt.await() }
-                        finally { receipt.cancel(); credit.release() }
+                    unacked++
+                    // Cumulative ack: when frames arrive in a burst on a high-RTT link,
+                    // coalesce intermediate acks instead of burning an RPC per frame.
+                    if (frames.isEmpty || unacked >= 4) {
+                        unacked = 0
+                        credit.acquire()
+                        val receipt = try { acknowledge(control(params, subscription).put("sequence", next)) }
+                        catch (error: Throwable) { credit.release(); throw error }
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            try { receipt.await() }
+                            finally { receipt.cancel(); credit.release() }
+                        }
                     }
                 }
             }

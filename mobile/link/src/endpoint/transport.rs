@@ -1,5 +1,7 @@
 use super::{
-    HostState, PersistHost, RelayAccess, Route, authentication,
+    HostState, PersistHost, RelayAccess, Route,
+    access::InvitationEndpoint,
+    authentication,
     host::Hello,
     invalid, now,
     runtime::{AuthorizedFactory, MAX_REQUEST, Status, bridge},
@@ -27,8 +29,8 @@ pub struct Handle {
     pub(super) pairing_code: Arc<Mutex<Option<super::pairing_code::PairingCode>>>,
     #[cfg(feature = "preview")]
     pub(super) discovery: Option<super::discovery::Advertisement>,
-    host: Arc<Mutex<HostState>>,
-    access: RelayAccess,
+    pub(super) host: Arc<Mutex<HostState>>,
+    access: InvitationEndpoint,
     name: String,
     route: Route,
 }
@@ -50,28 +52,35 @@ impl Handle {
                 }
             }
         }
-        let mut value: Value =
-            serde_json::from_str(&host.issue(&self.access, &self.name, allow_input, now()?)?)
-                .map_err(|_| invalid())?;
-        value["mode"] = json!(match self.route {
-            Route::Lan => "lan",
-            Route::Relay => "relay",
-        });
-        let invitation = value.to_string();
-        *self.pairing_code.lock().map_err(|_| invalid())? = if self.route == Route::Lan {
-            Some(super::pairing_code::PairingCode::new(
-                &invitation,
-                value["secure"]["grant"].as_str().ok_or_else(invalid)?,
-            )?)
-        } else {
-            None
+        let (invitation, short_code) = match &self.access {
+            InvitationEndpoint::Pinned(access) => {
+                let mut value: Value =
+                    serde_json::from_str(&host.issue(access, &self.name, allow_input, now()?)?)
+                        .map_err(|_| invalid())?;
+                let short_code = if self.route == Route::Lan {
+                    value["mode"] = json!("lan");
+                    Some(value["secure"]["grant"].as_str().ok_or_else(invalid)?.to_owned())
+                } else {
+                    None
+                };
+                (value.to_string(), short_code)
+            },
+            InvitationEndpoint::Proxy(access) => {
+                (host.issue_proxy(access, &self.name, allow_input, now()?)?, None)
+            },
         };
+        *self.pairing_code.lock().map_err(|_| invalid())? = short_code
+            .map(|grant| super::pairing_code::PairingCode::new(&invitation, &grant))
+            .transpose()?;
         *slot = Some(invitation);
         Ok(())
     }
 
     pub fn address(&self) -> &str {
-        &self.access.url
+        match &self.access {
+            InvitationEndpoint::Pinned(access) => &access.url,
+            InvitationEndpoint::Proxy(access) => &access.url,
+        }
     }
 
     pub fn pairing_code(&self) -> Option<String> {
@@ -86,7 +95,7 @@ impl Handle {
     }
 
     pub(super) fn new(
-        access: RelayAccess,
+        access: impl Into<InvitationEndpoint>,
         host: Arc<Mutex<HostState>>,
         name: &str,
         route: Route,
@@ -100,7 +109,7 @@ impl Handle {
             #[cfg(feature = "preview")]
             discovery: None,
             host,
-            access,
+            access: access.into(),
             name: name.to_owned(),
             route,
         };

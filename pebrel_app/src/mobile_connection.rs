@@ -2,7 +2,7 @@
 
 use crate::runtime_api::mobile_bridge::BridgeSession;
 use pebrel_mobile_link::{
-    endpoint::{self, HostState, RelayAccess},
+    endpoint::{self, HostState, ProxyAccess, RelayAccess},
     preview::{self, LanCredentials},
 };
 use std::{
@@ -18,7 +18,7 @@ mod preferences;
 mod recovery;
 pub(crate) use endpoint::runtime::Status;
 pub(crate) use endpoint::{DeviceSummary, PairingRequest, Route as Mode};
-pub(crate) use preferences::Preferences;
+pub(crate) use preferences::{DEFAULT_PROXY_PORT, Preferences};
 pub(crate) use preview::network::{LanAddress, addresses};
 pub(crate) use recovery::available_address;
 
@@ -55,6 +55,7 @@ pub(crate) struct Snapshot {
     pub preferences: Preferences,
     pub lan: Option<ConnectionSnapshot>,
     pub relay: Option<ConnectionSnapshot>,
+    pub proxy: Option<ConnectionSnapshot>,
     pub devices: Vec<DeviceSummary>,
     pub requests: Vec<PairingRequest>,
 }
@@ -64,6 +65,7 @@ impl Snapshot {
         match mode {
             Mode::Lan => self.lan.as_ref(),
             Mode::Relay => self.relay.as_ref(),
+            Mode::Proxy => self.proxy.as_ref(),
         }
     }
 }
@@ -87,6 +89,7 @@ struct Manager {
     configuration: preferences::Configuration,
     lan: Option<Active>,
     relay: Option<Active>,
+    proxy: Option<Active>,
 }
 
 fn manager() -> &'static Mutex<Manager> {
@@ -162,12 +165,13 @@ pub(crate) fn snapshot() -> Result<Snapshot, Failure> {
         let host = host.lock().map_err(|_| Failure::Credentials)?;
         (host.devices(), host.pairing_requests(now()))
     };
-    let (preferences, lan, relay) = {
+    let (preferences, lan, relay, proxy) = {
         let manager = manager().lock().map_err(|_| Failure::Connection)?;
         (
             manager.configuration.preferences.clone(),
             manager.lan.as_ref().map(|a| a.handle.clone()),
             manager.relay.as_ref().map(|a| a.handle.clone()),
+            manager.proxy.as_ref().map(|a| a.handle.clone()),
         )
     };
     let view = |handle: Arc<endpoint::Handle>| ConnectionSnapshot {
@@ -177,7 +181,14 @@ pub(crate) fn snapshot() -> Result<Snapshot, Failure> {
         pairing_code: handle.pairing_code(),
         discoverable: handle.discoverable(),
     };
-    Ok(Snapshot { preferences, lan: lan.map(view), relay: relay.map(view), devices, requests })
+    Ok(Snapshot {
+        preferences,
+        lan: lan.map(view),
+        relay: relay.map(view),
+        proxy: proxy.map(view),
+        devices,
+        requests,
+    })
 }
 
 pub(crate) fn begin() -> u64 {
@@ -250,11 +261,59 @@ pub(crate) fn saved_relay() -> Result<Option<String>, Failure> {
     Ok(manager().lock().map_err(|_| Failure::Connection)?.configuration.relay.clone())
 }
 
+fn env_proxy_url() -> Option<&'static str> {
+    static URL: OnceLock<Option<String>> = OnceLock::new();
+    URL.get_or_init(|| {
+        if cfg!(debug_assertions) {
+            std::env::var("PEBREL_MOBILE_PROXY_URL")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    })
+    .as_deref()
+}
+
+pub(crate) fn normalize_proxy_url(raw: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(Failure::Invalid);
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if trimmed.starts_with("wss://") {
+        trimmed.to_owned()
+    } else if trimmed.contains("://") {
+        return Err(Failure::Invalid);
+    } else {
+        format!("wss://{trimmed}")
+    };
+    ProxyAccess::new(&normalized, None).map_err(|_| Failure::Invalid)?;
+    Ok(normalized)
+}
+
+pub(crate) fn effective_proxy_url(preferences: &Preferences) -> Option<String> {
+    preferences
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| env_proxy_url().map(str::to_owned))
+}
+
+pub(crate) fn effective_proxy_port(preferences: &Preferences) -> u16 {
+    if preferences.proxy_port == 0 { DEFAULT_PROXY_PORT } else { preferences.proxy_port }
+}
+
 fn route_enabled(preferences: &Preferences, mode: Mode) -> bool {
     preferences.enabled
         && match mode {
             Mode::Lan => preferences.lan_enabled,
             Mode::Relay => preferences.relay_enabled,
+            Mode::Proxy => preferences.proxy_enabled,
         }
 }
 
@@ -270,6 +329,11 @@ fn route_identity(configuration: &preferences::Configuration, mode: Mode) -> Str
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         },
+        Mode::Proxy => format!(
+            "{}:{}",
+            effective_proxy_url(&configuration.preferences).unwrap_or_default(),
+            effective_proxy_port(&configuration.preferences)
+        ),
     }
 }
 
@@ -282,6 +346,32 @@ fn start_route(
     let scope = Arc::new(AtomicBool::new(false));
     let runtime = runtime()?;
     let handle = match mode {
+        Mode::Proxy => {
+            let raw = effective_proxy_url(preferences).ok_or(Failure::Invalid)?;
+            let url = normalize_proxy_url(&raw)?;
+            let port = effective_proxy_port(preferences);
+            let stored = preferences::load("proxy-token")?;
+            let saved_token = stored
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()
+                .map_err(|_| Failure::Credentials)?;
+            let access = ProxyAccess::new(&url, saved_token).map_err(|_| Failure::Invalid)?;
+            if stored.is_none() {
+                preferences::store("proxy-token", access.saved_token().as_bytes())?;
+            }
+            runtime
+                .block_on(endpoint::start_proxy(
+                    access,
+                    port,
+                    host,
+                    persist_host(),
+                    "Pebrel",
+                    preferences.default_input,
+                    factory(scope.clone()),
+                ))
+                .map_err(classify)?
+        },
         Mode::Lan => {
             let address = preferences
                 .address
@@ -357,14 +447,18 @@ fn apply_locked(
 ) -> Result<Snapshot, Failure> {
     initialize()?;
     current(generation)?;
-    if preferences.enabled && !preferences.lan_enabled && !preferences.relay_enabled {
+    if preferences.enabled
+        && !preferences.lan_enabled
+        && !preferences.relay_enabled
+        && !preferences.proxy_enabled
+    {
         preferences.enabled = false;
     }
-    let lan_available = if route_enabled(&preferences, Mode::Lan) {
+    let lan_available = if !route_enabled(&preferences, Mode::Lan) {
+        false
+    } else {
         let available = addresses().map_err(|_| Failure::Address)?;
         recovery::prepare_lan_address(&mut preferences, &available)
-    } else {
-        false
     };
     let previous = manager().lock().map_err(|_| Failure::Connection)?.configuration.clone();
     let mut configuration = previous.clone();
@@ -377,16 +471,20 @@ fn apply_locked(
         RelayAccess::parse(configuration.relay.as_deref().ok_or(Failure::Invalid)?.as_bytes())
             .map_err(|_| Failure::Invalid)?;
     }
+    if route_enabled(&configuration.preferences, Mode::Proxy) {
+        let url = effective_proxy_url(&configuration.preferences).ok_or(Failure::Invalid)?;
+        configuration.preferences.proxy_url = Some(normalize_proxy_url(&url)?);
+    }
     let mut replaced = Vec::new();
     let mut written = false;
     let result = (|| {
         let mut candidates = Vec::new();
-        for mode in [Mode::Lan, Mode::Relay] {
-            // 网卡编辑和 LAN 恢复不重连中转，否则中转离线会撤销已建立的新监听。
+        for mode in [Mode::Lan, Mode::Relay, Mode::Proxy] {
+            // 网卡编辑和 LAN 恢复不重连中转或代理，否则离线会撤销已建立的新监听。
             if route.is_some_and(|selected| selected != mode) {
                 continue;
             }
-            // 原 LAN 接口离线时保持等待；不能阻止独立的 relay 启动或复用。
+            // 原 LAN 接口离线时保持等待；不能阻止独立的 relay/proxy 启动或复用。
             if !route_enabled(&configuration.preferences, mode)
                 || (mode == Mode::Lan && !lan_available)
             {
@@ -398,6 +496,7 @@ fn apply_locked(
                 let active = match mode {
                     Mode::Lan => &mut manager.lan,
                     Mode::Relay => &mut manager.relay,
+                    Mode::Proxy => &mut manager.proxy,
                 };
                 let reuse = active.as_ref().is_some_and(|a| {
                     a.identity == identity
@@ -426,6 +525,7 @@ fn apply_locked(
             *match mode {
                 Mode::Lan => &mut manager.lan,
                 Mode::Relay => &mut manager.relay,
+                Mode::Proxy => &mut manager.proxy,
             } = Some(active);
         }
         if !route_enabled(&configuration.preferences, Mode::Lan) || !lan_available {
@@ -433,6 +533,9 @@ fn apply_locked(
         }
         if !route_enabled(&configuration.preferences, Mode::Relay) {
             manager.relay.take();
+        }
+        if !route_enabled(&configuration.preferences, Mode::Proxy) {
+            manager.proxy.take();
         }
         NOTIFICATIONS.store(configuration.preferences.notifications, Ordering::Release);
         manager.configuration = configuration;
@@ -451,6 +554,7 @@ fn apply_locked(
                     *match mode {
                         Mode::Lan => &mut manager.lan,
                         Mode::Relay => &mut manager.relay,
+                        Mode::Proxy => &mut manager.proxy,
                     } = Some(active);
                 },
                 Err(failure) => log::warn!("mobile route restoration: {failure:?}"),
@@ -468,6 +572,7 @@ pub(crate) fn refresh_invitation(mode: Mode) -> Result<Snapshot, Failure> {
         let active = match mode {
             Mode::Lan => &manager.lan,
             Mode::Relay => &manager.relay,
+            Mode::Proxy => &manager.proxy,
         }
         .as_ref()
         .ok_or(Failure::Connection)?;

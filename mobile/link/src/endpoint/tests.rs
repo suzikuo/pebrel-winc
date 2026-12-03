@@ -77,7 +77,19 @@ async fn phone(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     SecureChannel,
 ) {
-    let mut socket = connect(access, "mobile").await.unwrap();
+    let socket = connect(access, "mobile").await.unwrap();
+    phone_handshake(socket, secure).await
+}
+
+async fn phone_handshake(
+    mut socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    secure: &Value,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    SecureChannel,
+) {
     let epoch = notice(&mut socket, true).await.unwrap().unwrap();
     let host = secure["host"].as_str().unwrap();
     let grant = secure["grant"].as_str().unwrap();
@@ -252,6 +264,56 @@ async fn lan_pairing_waits_for_approval_refreshes_and_pauses_without_losing_devi
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "preview")]
+#[tokio::test]
+async fn proxy_admits_only_link_with_bearer_and_requires_noise_approval() {
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("ws://{}", listener.local_addr().unwrap());
+        let host = Arc::new(Mutex::new(HostState::generate().unwrap()));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let persist: PersistHost = Arc::new(|_| Ok(()));
+        let handle = lan::serve_proxy(
+            listener, ProxyAccess::new("wss://proxy.example.test", None).unwrap(),
+            host.clone(), persist.clone(), "PC", true, runtime(opens.clone(), true),
+        ).unwrap();
+        let invite: Value = serde_json::from_str(&handle.invitation().unwrap()).unwrap();
+        assert_eq!(invite["mode"], "proxy");
+        assert_eq!(invite["url"], "wss://proxy.example.test");
+        assert!(invite.get("tlsPin").is_none());
+        assert!(handle.pairing_code().is_none() && !handle.discoverable());
+
+        let url = format!("{origin}/v2/link?device={}&role=mobile", invite["device"].as_str().unwrap());
+        let bearer = format!("Bearer {}", invite["token"].as_str().unwrap());
+        let mut pair = format!("{origin}/v2/pair").into_client_request().unwrap();
+        pair.headers_mut().insert("authorization", bearer.parse().unwrap());
+        assert!(matches!(connect_async(pair).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401));
+        assert!(matches!(connect_async(url.as_str()).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401));
+
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert("authorization", bearer.parse().unwrap());
+        let (socket, _) = connect_async(request).await.unwrap();
+        let (mut socket, mut channel) = phone_handshake(socket, &invite["secure"]).await;
+        let pending: Value = serde_json::from_slice(&plaintext(&mut socket, &mut channel).await.unwrap()).unwrap();
+        assert_eq!(pending["type"], "secure.approval");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        let request = host.lock().unwrap().pairing_requests(now().unwrap()).remove(0);
+        assert_eq!(request.verification_code, channel.verification_code().unwrap());
+        host.lock().unwrap().decide_pairing(&request.id, Some(true), now().unwrap()).unwrap();
+        let enrolled: Value = serde_json::from_slice(&plaintext(&mut socket, &mut channel).await.unwrap()).unwrap();
+        let ack = json!({"type":"secure.ack", "grant":enrolled["grant"]});
+        encrypted(&mut socket, &mut channel, &serde_json::to_vec(&ack).unwrap()).await.unwrap();
+        let ready: Value = serde_json::from_slice(&plaintext(&mut socket, &mut channel).await.unwrap()).unwrap();
+        assert_eq!(ready["type"], "mobile.ready");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        let device = host.lock().unwrap().devices()[0].id.clone();
+        host.lock().unwrap().revoke(&device, &persist).unwrap();
+        assert!(plaintext(&mut socket, &mut channel).await.is_err());
+    }).await.unwrap();
 }
 
 #[test]

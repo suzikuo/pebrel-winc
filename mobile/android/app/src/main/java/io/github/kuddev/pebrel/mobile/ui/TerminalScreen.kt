@@ -30,6 +30,7 @@ import io.github.kuddev.pebrel.mobile.connection.DesktopReconnect
 import io.github.kuddev.pebrel.mobile.connection.SshFailureKind
 import io.github.kuddev.pebrel.mobile.connection.SshSessionMode
 import io.github.kuddev.pebrel.mobile.connection.RemoteAttachment
+import io.github.kuddev.pebrel.mobile.session.DesktopScreenTiming
 import io.github.kuddev.pebrel.mobile.session.DesktopWorkspace
 import io.github.kuddev.pebrel.mobile.session.LocalSession
 import io.github.kuddev.pebrel.mobile.session.SessionRepository
@@ -128,13 +129,31 @@ fun DesktopTerminalScreen(desktop: DesktopWorkspace, pane: DesktopPane, reposito
             repository.watchDesktop(desktop.id, pane)
         }
     }
+    var roundTrip by remember(identity, desktop.connectionGeneration) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(identity, desktop.connectionGeneration, desktop.status, lifecycle) {
+        if (desktop.status == "ready") lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                roundTrip = repository.desktopRoundTripMillis(desktop.id)
+                delay(6000)
+            }
+        }
+    }
     DisposableEffect(identity) { onDispose { repository.leaveDesktopPane() } }
+    val current = output.takeIf { it.target == identity }
+    val liveTiming = current?.timing.takeIf { desktop.status == "ready" }
+    val liveRoundTrip = roundTrip.takeIf { desktop.status == "ready" }
+    val latencyDetail = if (desktop.status == "ready") {
+        val ms = liveRoundTrip?.let { stringResource(R.string.terminal_latency_ms_int, it) }
+            ?: liveTiming?.desktopMillis?.let { stringResource(R.string.terminal_latency_ms_int, it.toLong()) }
+        if (ms != null) "${desktop.transport} · $ms" else desktop.transport
+    } else null
     DesktopTerminalTheme(if (output.target == identity) output.frame else null) {
     Column(Modifier.fillMaxSize()) {
     if (!focused) TerminalHeader(pane.displayTitle, desktop.host.name, desktop.status, onBack, onSessions,
         onGit = onGit.takeIf { pane.sshDestination == null }, gitEnabled = desktop.status == "ready",
         onDetails = { showDetails = true }, onConversation = onConversation.takeIf { pane.agent != null },
-        wrapLines = wrapLines, onToggleWrap = { repository.display.update { it.copy(desktopWrapLines = !it.desktopWrapLines) } })
+        wrapLines = wrapLines, onToggleWrap = { repository.display.update { it.copy(desktopWrapLines = !it.desktopWrapLines) } },
+        detail = latencyDetail)
     Column(Modifier.fillMaxSize()) {
         if (desktop.status != "ready") Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -172,12 +191,17 @@ fun DesktopTerminalScreen(desktop: DesktopWorkspace, pane: DesktopPane, reposito
         title = { Text(stringResource(R.string.composer_pc_enable_input)) },
         text = { Text(stringResource(R.string.composer_pc_read_only)) },
         confirmButton = { TextButton({ showPermission = false }) { Text(stringResource(R.string.close)) } })
-    if (showDetails) DesktopPaneDetails(desktop, pane, output.target == identity && output.frame != null) { showDetails = false }
+    if (showDetails) {
+        DesktopPaneDetails(desktop, pane, current?.frame != null, liveTiming, liveRoundTrip) {
+            showDetails = false
+        }
+    }
     }
 }
 
 @Composable
-private fun DesktopPaneDetails(desktop: DesktopWorkspace, pane: DesktopPane, colorGrid: Boolean, onDismiss: () -> Unit) {
+private fun DesktopPaneDetails(desktop: DesktopWorkspace, pane: DesktopPane, colorGrid: Boolean,
+                               timing: DesktopScreenTiming?, roundTrip: Long?, onDismiss: () -> Unit) {
     AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.terminal_details)) },
         text = {
             SelectionContainer {
@@ -199,6 +223,29 @@ private fun DesktopPaneDetails(desktop: DesktopWorkspace, pane: DesktopPane, col
                         HelperText(stringResource(R.string.terminal_display_mode))
                         Text(stringResource(if (colorGrid) R.string.terminal_color_grid else R.string.terminal_plain_text))
                         if (!colorGrid) HelperText(stringResource(R.string.desktop_legacy_text))
+                    }
+                    Column {
+                        HelperText(stringResource(R.string.terminal_update_mode))
+                        Text(stringResource(when (timing?.pushed) {
+                            true -> R.string.terminal_update_push
+                            false -> R.string.terminal_update_poll
+                            null -> R.string.terminal_latency_unavailable
+                        }))
+                    }
+                    Column {
+                        HelperText(stringResource(R.string.terminal_latency_round_trip))
+                        Text(roundTrip?.let { stringResource(R.string.terminal_latency_ms, it.toDouble()) }
+                            ?: stringResource(R.string.terminal_latency_unavailable))
+                    }
+                    Column {
+                        HelperText(stringResource(R.string.terminal_latency_desktop))
+                        Text(timing?.desktopMillis?.let { stringResource(R.string.terminal_latency_ms, it) }
+                            ?: stringResource(R.string.terminal_latency_unavailable))
+                    }
+                    Column {
+                        HelperText(stringResource(R.string.terminal_latency_phone))
+                        Text(timing?.phoneMillis?.let { stringResource(R.string.terminal_latency_ms, it) }
+                            ?: stringResource(R.string.terminal_latency_unavailable))
                     }
                 }
             }

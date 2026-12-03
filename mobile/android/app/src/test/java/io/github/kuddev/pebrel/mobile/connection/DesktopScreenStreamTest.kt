@@ -72,6 +72,25 @@ class DesktopScreenStreamTest {
         second.cancelAndJoin()
     }
 
+    @Test fun cancellingDuringSubscribeRetiresTheServerWatcher() = runTest {
+        val reply = CompletableDeferred<JSONObject>()
+        val methods = mutableListOf<String>()
+        val stream = DesktopScreenStream({ method, params ->
+            methods += method
+            if (method == "pane.screen.subscribe") reply.await()
+            else {
+                assertEquals(12L, params.getLong("subscription_id"))
+                JSONObject()
+            }
+        }, { CompletableDeferred(Unit) }, StandardTestDispatcher(testScheduler))
+        val job = launch { stream.run(params()) { error("cancelled page published") } }
+        runCurrent()
+        job.cancel()
+        reply.complete(JSONObject().put("subscription_id", 12))
+        job.join()
+        assertEquals(listOf("pane.screen.subscribe", "pane.screen.unsubscribe"), methods)
+    }
+
     @Test fun malformedStreamsStopAfterTwoReadOnlyRecoveries() = runTest {
         var subscriptions = 0L
         val stream = DesktopScreenStream({ method, _ ->

@@ -194,11 +194,16 @@ fn start_subscription(
         std::thread::Builder::new().name("pebrel-mobile-events".into()).spawn(move || {
             while !stopped.load(Ordering::Acquire) && !worker_cancelled.load(Ordering::Acquire) {
                 let Ok(Some(frame)) = read_frame(&mut reader, MAX_BRIDGE_FRAME) else { break };
-                let Ok(event) = serde_json::from_slice::<Value>(&frame) else { break };
-                if write_frame(&output, &event).is_err() {
+                #[derive(Deserialize)]
+                struct EventKind<'a> {
+                    event: &'a str,
+                }
+                let Ok(kind) = serde_json::from_slice::<EventKind<'_>>(&frame) else { break };
+                let screen_ended = screen_only && kind.event == "pane.screen.error";
+                if output(frame).is_err() {
                     break;
                 }
-                if screen_only && event["event"] == "pane.screen.error" {
+                if screen_ended {
                     return;
                 }
             }
@@ -217,7 +222,7 @@ fn start_subscription(
     Ok(Subscription { id, cancelled, shutdown, thread })
 }
 
-fn screen_capabilities(endpoint: &Endpoint) -> (bool, bool, bool, bool) {
+fn screen_capabilities(endpoint: &Endpoint) -> (bool, bool, bool, bool, bool) {
     let request = ApiRequest::new(endpoint.token.clone(), "runtime.describe", json!({}));
     let result = (|| -> io::Result<ApiResponse> {
         let mut reader = BufReader::new(connect(endpoint, &request)?);
@@ -226,7 +231,7 @@ fn screen_capabilities(endpoint: &Endpoint) -> (bool, bool, bool, bool) {
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     })();
     let Some(value) = result.ok().filter(|reply| reply.ok).and_then(|reply| reply.result) else {
-        return (false, false, false, false);
+        return (false, false, false, false, false);
     };
     let stream = value["capabilities"]
         .as_array()
@@ -243,7 +248,12 @@ fn screen_capabilities(endpoint: &Endpoint) -> (bool, bool, bool, bool) {
     let history = value["features"].as_array().is_some_and(|features| {
         features.iter().any(|feature| feature == "pane.read.screen.history.v1")
     });
-    (stream, grid, scroll, history)
+    let history_stream = stream
+        && history
+        && value["features"].as_array().is_some_and(|features| {
+            features.iter().any(|feature| feature == "pane.screen.stream.history.v1")
+        });
+    (stream, grid, scroll, history, history_stream)
 }
 
 pub(crate) fn run(allow_input: bool) -> Result<(), Box<dyn Error>> {
@@ -284,7 +294,7 @@ impl BridgeSession {
         let endpoint =
             read_endpoint().ok_or_else(|| io::Error::other("no resident Pebrel runtime"))?;
         let stopped = Arc::new(AtomicBool::new(false));
-        let (screen_stream, screen_grid, terminal_scroll, terminal_history) =
+        let (screen_stream, screen_grid, terminal_scroll, terminal_history, history_stream) =
             screen_capabilities(&endpoint);
         write_frame(
             &output,
@@ -295,7 +305,7 @@ impl BridgeSession {
                     "input": allow_input, "exclusive_input": false, "replay_notifications": false,
                     "terminal_grid_stream": screen_stream, "screen_delta": screen_grid,
                     "terminal_grid": screen_grid, "terminal_scroll": terminal_scroll,
-                    "terminal_history": terminal_history
+                    "terminal_history": terminal_history, "terminal_history_stream": history_stream
                 },
                 "max_request_bytes": MAX_BRIDGE_REQUEST,
                 "max_frame_bytes": MAX_BRIDGE_FRAME
@@ -417,6 +427,7 @@ impl BridgeSession {
         };
         // Never rediscover the endpoint mid-channel: a runtime replacement
         // must cause disconnect, not retarget a queued prompt to a new pane.
+        let read_started = (local.method == "pane.read").then(Instant::now);
         let response = (|| -> io::Result<ApiResponse> {
             let mut reader = BufReader::new(connect(&endpoint, &local)?);
             let frame = read_frame(&mut reader, MAX_BRIDGE_FRAME)?
@@ -436,6 +447,11 @@ impl BridgeSession {
                     && let (Some(result), Some(sequence)) = (&mut response.result, baseline)
                 {
                     screen.encode(result, sequence);
+                }
+                if response.ok
+                    && let (Some(started), Some(result)) = (read_started, response.result.as_mut())
+                {
+                    result["desktop_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
                 }
                 write_frame(&output, &response)?;
                 if unsubscribe {

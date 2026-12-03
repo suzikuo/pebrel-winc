@@ -14,6 +14,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import io.github.kuddev.pebrel.ssh.NativeSshException
 import kotlinx.coroutines.sync.Mutex
@@ -38,10 +39,13 @@ data class DesktopWorkspace(val id: String, val host: HostProfile, val panes: Li
                             val hasConnected: Boolean = false, val relayProfile: RelayProfile? = null,
                             val connectionGeneration: Long = 0, val runtimeProcess: Long? = null,
                             val pairingApproval: DesktopPairingApproval? = null,
-                            val tabs: List<DesktopTab> = emptyList(), val windows: List<Long> = emptyList())
+                            val tabs: List<DesktopTab> = emptyList(), val windows: List<Long> = emptyList(),
+                            val groups: List<DesktopTabGroup> = emptyList())
 data class TrustRequest(val ownerId: String, val host: HostProfile, val fingerprint: String, val answer: CompletableFuture<Boolean>)
+data class DesktopScreenTiming(val pushed: Boolean, val desktopMillis: Double?, val phoneMillis: Double)
 data class DesktopOutput(val target: String = "", val text: String = "", val loading: Boolean = false,
-                         val frame: io.github.kuddev.pebrel.terminal.TerminalFrame? = null)
+                         val frame: io.github.kuddev.pebrel.terminal.TerminalFrame? = null,
+                         val timing: DesktopScreenTiming? = null)
 
 /** Application owns sessions; activities only attach views. Metadata never updates per cell. */
 class SessionRepository(private val context: Context,
@@ -91,8 +95,8 @@ class SessionRepository(private val context: Context,
     private var readJob: Job? = null
     private var readGeneration = 0L
     private var desktopReader: DesktopReadScheduler? = null
-    private var desktopHistoryStart: Long? = null
-    private var desktopHistoryRevision = 0L
+    private data class HistoryPage(val start: Long? = null, val revision: Long = 0)
+    private val desktopHistory = MutableStateFlow(HistoryPage())
     private val desktopClients = java.util.concurrent.ConcurrentHashMap<String, DesktopRuntimeClient>()
     private val desktopTransitions = mutableMapOf<String, DesktopTransitions>()
     private val desktopRoutes = mutableMapOf<String, RelayRouteAttempt>()
@@ -716,7 +720,7 @@ class SessionRepository(private val context: Context,
         val host = HostProfile(profile.id, profile.name, profile.url, 443, "", icon = profile.hostOs)
         val id = previous?.id ?: "relay:${profile.id}"
         desktopRoutes[id] = attempt
-        return addDesktop(host, true, relayTransport(profile), if (profile.mode == "lan") "LAN" else "Relay",
+        return addDesktop(host, true, relayTransport(profile), profile.transportName,
             id = id, relayProfile = profile, lanFallback = profile.mode == "lan" && attempt.hasFallback)
     }
     fun connectDesktop(host: HostProfile, password: CharArray, allowInput: Boolean): String {
@@ -746,6 +750,7 @@ class SessionRepository(private val context: Context,
         lateinit var client: DesktopRuntimeClient
         client = DesktopRuntimeClient(transport, { snapshot ->
             val tabs = parseDesktopTabs(snapshot)
+            val groups = parseDesktopTabGroups(snapshot)
             val panes = tabs.flatMap { it.panes }
             val windows = snapshot.getJSONArray("windows").let { rows -> (0 until rows.length()).map { rows.getJSONObject(it).getLong("id") } }
             main.post {
@@ -768,7 +773,7 @@ class SessionRepository(private val context: Context,
                 val input = allowInput && (snapshot.optJSONObject("mobile_policy")?.optBoolean("allow_input") ?: negotiatedInput.get())
                 computers.value = computers.value.map { if (it.id == id) it.copy(panes = panes, status = "ready", hasConnected = true, failure = null,
                     allowInput = input, pairingApproval = null,
-                    runtimeProcess = snapshot.getLong("process_id"), tabs = tabs, windows = windows) else it }
+                    runtimeProcess = snapshot.getLong("process_id"), tabs = tabs, windows = windows, groups = groups) else it }
                 refreshLanDiscovery()
                 events.forEach { SessionNotices.task(context, id, host.name, it, snapshot.getLong("process_id")) }
             }
@@ -834,9 +839,9 @@ class SessionRepository(private val context: Context,
     fun requestDesktopHistory(id: String, pane: DesktopPane, start: Long?) {
         if (output.value.target != "$id:${pane.window}:${pane.id}" ||
             desktopClients[id]?.terminalHistorySupported != true || start != null && start < 0) return
-        if (desktopHistoryStart == start) return
-        desktopHistoryStart = start
-        desktopHistoryRevision++
+        val previous = desktopHistory.value
+        if (previous.start == start) return
+        desktopHistory.value = HistoryPage(start, previous.revision + 1)
         desktopReader?.refresh()
     }
     suspend fun watchDesktop(id: String, pane: DesktopPane) {
@@ -847,50 +852,67 @@ class SessionRepository(private val context: Context,
         val reader = DesktopReadScheduler()
         desktopReader = reader
         readJob = currentCoroutineContext().job
-        if (output.value.target != identity) { desktopHistoryStart = null; desktopHistoryRevision++ }
-        output.value = if (output.value.target == identity) output.value else DesktopOutput(identity, loading = true)
+        if (output.value.target != identity) desktopHistory.value = HistoryPage()
+        output.value = if (output.value.target == identity) output.value.copy(timing = null)
+            else DesktopOutput(identity, loading = true)
         try {
-            suspend fun publish(read: DesktopPaneRead) {
-                val previous = output.value
-                val next = withContext(Dispatchers.IO) {
-                    val response = read.response
-                    val frame = if (!read.screenChanged && previous.frame != null) previous.frame else response.optJSONObject("screen")?.let {
-                        decodeDesktopScreen(it, checkNotNull(terminalColors))
+            val decoder = DesktopScreenDecoder()
+            fun params(page: HistoryPage, previous: DesktopOutput): JSONObject = target(pane).put("lines", 100).apply {
+                if (client.terminalHistorySupported) {
+                    val liveRows = previous.frame?.history?.liveRows
+                    val rows = when {
+                        page.start != null -> 200
+                        liveRows != null -> (liveRows + 16).coerceAtMost(200)
+                        else -> 48
                     }
-                    DesktopOutput(identity, response.optString("text"), frame = frame)
+                    put("screen_history", JSONObject().put("rows", rows).apply {
+                        page.start?.let { put("start", it) }
+                    })
                 }
+            }
+            fun decode(read: DesktopPaneRead, previous: DesktopOutput, pushed: Boolean): DesktopOutput {
+                val response = read.response
+                val frame = if (!read.screenChanged && previous.frame != null) previous.frame
+                    else response.optJSONObject("screen")?.let { decoder.decode(it, checkNotNull(terminalColors)) }
+                val text = response.optString("text")
+                val timing = previous.timing?.takeIf { frame === previous.frame && text == previous.text }
+                    ?: DesktopScreenTiming(pushed,
+                        response.optDouble("desktop_ms").takeIf { it.isFinite() && it >= 0 },
+                        (System.nanoTime() - read.receivedAtNanos) / 1_000_000.0)
+                return DesktopOutput(identity, text, frame = frame, timing = timing)
+            }
+            suspend fun checkOwner() {
                 currentCoroutineContext().ensureActive()
                 if (generation != readGeneration || desktopClients[id] !== client) throw CancellationException()
-                output.value = next
             }
-            // Negotiated change stream: no pane.read timer or input-triggered
-            // round trip. Older desktops retain the explicit snapshot fallback.
-            if (client.streamPane(target(pane).put("lines", 100), ::publish)) return
+            if (client.canStreamPane) {
+                // Each history anchor gets its own baseline. Stop the old stream before
+                // opening the new one so a delayed frame cannot restore the old page.
+                desktopHistory.collectLatest { page ->
+                    client.streamPane(params(page, output.value)) { read ->
+                        val previous = output.value
+                        val next = withContext(Dispatchers.Default) { decode(read, previous, pushed = true) }
+                        checkOwner()
+                        if (desktopHistory.value == page) output.value = next
+                    }
+                }
+                return
+            }
             reader.run {
                 val previous = output.value
-                val pageRevision = desktopHistoryRevision
-                val params = target(pane).put("lines", 100)
-                if (client.terminalHistorySupported) params.put("screen_history", JSONObject().put("rows", 200)
-                    .apply { desktopHistoryStart?.let { put("start", it) } })
+                val page = desktopHistory.value
                 val result = runCatching {
-                    withContext(Dispatchers.IO) {
-                        val read = client.readPane(params)
-                        val response = read.response
-                        val frame = if (!read.screenChanged && previous.frame != null) previous.frame else response.optJSONObject("screen")?.let {
-                            decodeDesktopScreen(it, checkNotNull(terminalColors))
-                        }
-                        DesktopOutput(identity, response.optString("text"), frame = frame)
-                    }
+                    val read = client.readPane(params(page, previous))
+                    withContext(Dispatchers.Default) { decode(read, previous, pushed = false) }
                 }
-                currentCoroutineContext().ensureActive()
-                if (generation != readGeneration || desktopClients[id] !== client) throw CancellationException()
-                // 新的阅读页请求已经取代旧请求，旧回包不得把手机拉回之前的页。
-                if (pageRevision != desktopHistoryRevision) {
-                    // 丢弃的回包已经推进解码基线；下一页须重建，不能复用仍在显示的旧帧。
+                checkOwner()
+                // The discarded read still advanced the delta baseline. Reset before
+                // fetching the new page so it cannot reuse the older visible frame.
+                if (page != desktopHistory.value) {
                     client.resetScreen()
                     return@run false
                 }
-                val next = result.getOrNull() ?: previous.copy(loading = false)
+                val next = result.getOrNull() ?: previous.copy(loading = false, timing = null)
                 output.value = next
                 if (result.isFailure) {
                     client.resetScreen()
@@ -902,7 +924,7 @@ class SessionRepository(private val context: Context,
             throw cancelled
         } catch (_: Exception) {
             if (generation == readGeneration) {
-                output.value = output.value.copy(loading = false)
+                output.value = output.value.copy(loading = false, timing = null)
                 error.value = "desktop_read_failed"
             }
         } finally {
@@ -912,12 +934,23 @@ class SessionRepository(private val context: Context,
             }
         }
     }
+    internal suspend fun desktopRoundTripMillis(id: String): Long? {
+        val client = desktopClients[id] ?: return null
+        return try {
+            client.measureRoundTripMillis()?.takeIf { desktopClients[id] === client }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun leaveDesktopPane(clearOutput: Boolean = false) {
         readGeneration++
         readJob?.cancel()
         desktopReader = null
         // 只保留最近一帧供页面重建，读取任务仍立即结束；主动关闭时释放它。
-        if (clearOutput) { output.value = DesktopOutput(); desktopHistoryStart = null; desktopHistoryRevision++ }
+        if (clearOutput) { output.value = DesktopOutput(); desktopHistory.value = HistoryPage() }
     }
     fun desktopInput(id: String, pane: DesktopPane): DesktopTerminalInput {
         val client = desktopClients[id]

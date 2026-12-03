@@ -4,6 +4,15 @@
     <string name="terminal_waiting">等待终端输出</string>
     <string name="terminal_latest_output">最新输出 ↓</string>
     <string name="terminal_display_mode">显示方式</string>
+    <string name="terminal_update_mode">回显模式</string>
+    <string name="terminal_update_push">桌面推送</string>
+    <string name="terminal_update_poll">手机轮询</string>
+    <string name="terminal_latency_round_trip">连接往返</string>
+    <string name="terminal_latency_desktop">桌面画面准备</string>
+    <string name="terminal_latency_phone">手机画面准备</string>
+    <string name="terminal_latency_ms">%1$.1f ms</string>
+    <string name="terminal_latency_ms_int">%1$d ms</string>
+    <string name="terminal_latency_unavailable">—</string>
     <string name="terminal_color_grid">彩色终端网格</string>
     <string name="terminal_plain_text">纯文本</string>
     <string name="terminal_edit_command_short">编辑</string>

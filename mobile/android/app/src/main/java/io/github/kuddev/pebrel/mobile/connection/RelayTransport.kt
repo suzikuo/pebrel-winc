@@ -13,6 +13,10 @@ class RelayTransport(
     private val profile: RelayProfile,
     private val client: OkHttpClient = profile.tlsPin?.let { PinnedDesktopTls.client(sharedClient, it) } ?: sharedClient,
 ) : DesktopTransport {
+    init {
+        require(profile.mode != "proxy" || profile.version == 2 && profile.tlsPin == null)
+    }
+
     private val closed = AtomicBoolean()
     @Volatile private var link: String? = null
     @Volatile private var socket: WebSocket? = null

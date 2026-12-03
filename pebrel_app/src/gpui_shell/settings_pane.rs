@@ -1662,6 +1662,7 @@ impl Render for SettingsPane {
         let theme_package_modal = self.theme_package_modal(window, cx);
         let backup_drawer = self.backup_drawer(window, cx);
         let mobile_relay_modal = self.mobile_relay_modal(cx);
+        let mobile_proxy_modal = self.mobile_proxy_modal(cx);
         let provider_drawer = self.provider_drawer(window, cx);
         let application_page = self.active_section == 0;
         let mobile_page = self.active_section == MOBILE_SECTION;
@@ -1790,6 +1791,7 @@ impl Render for SettingsPane {
             .when_some(theme_transfer_modal, |root, modal| root.child(modal))
             .when_some(theme_package_modal, |root, modal| root.child(modal))
             .when_some(mobile_relay_modal, |root, modal| root.child(modal))
+            .when_some(mobile_proxy_modal, |root, modal| root.child(modal))
             .when(font_picker_open, |root| {
                 root
                     // 搜索框是当前焦点时 Escape 仍沿元素树冒泡到设置根；

@@ -99,8 +99,10 @@ fn snapshot(state: RuntimeTaskState) -> RuntimeSnapshot {
             session_exempt: false,
             active_tab: 0,
             focused_pane_id: Some(3),
+            tab_groups: Vec::new(),
             tabs: vec![RuntimeTab {
                 tab_id: None,
+                group_id: None,
                 file: None,
                 index: 0,
                 active: true,
@@ -210,9 +212,11 @@ fn delegation_snapshot(
             session_exempt: false,
             active_tab: 0,
             focused_pane_id: Some(3),
+            tab_groups: Vec::new(),
             tabs: vec![
                 RuntimeTab {
                     tab_id: None,
+                    group_id: None,
                     file: None,
                     index: 0,
                     active: true,
@@ -232,6 +236,7 @@ fn delegation_snapshot(
                 },
                 RuntimeTab {
                     tab_id: None,
+                    group_id: None,
                     file: None,
                     index: 1,
                     active: false,

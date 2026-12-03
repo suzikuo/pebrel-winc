@@ -45,6 +45,9 @@ impl NebulaWorkspace {
             return;
         }
         match event {
+            TerminalViewEvent::ScreenChanged => {
+                self.runtime_hub.record_screen_changed(self.runtime_window_id, view.read(cx).pane_id);
+            },
             TerminalViewEvent::SessionIdentityChanged => {
                 if let Err(error) = windowing::save_current_window_session(
                     self.runtime_window_id,

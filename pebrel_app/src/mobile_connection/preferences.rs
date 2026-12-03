@@ -2,12 +2,22 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) const DEFAULT_PROXY_PORT: u16 = 18443;
+
+fn default_proxy_port() -> u16 {
+    DEFAULT_PROXY_PORT
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Preferences {
     pub enabled: bool,
     pub lan_enabled: bool,
     pub relay_enabled: bool,
+    pub proxy_enabled: bool,
+    pub proxy_url: Option<String>,
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
     pub address: Option<IpAddr>,
     pub port: u16,
     pub default_input: bool,
@@ -20,6 +30,9 @@ impl Default for Preferences {
             enabled: false,
             lan_enabled: true,
             relay_enabled: false,
+            proxy_enabled: false,
+            proxy_url: None,
+            proxy_port: DEFAULT_PROXY_PORT,
             address: None,
             port: 0,
             default_input: false,

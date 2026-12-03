@@ -102,6 +102,7 @@ impl WindowContext {
                 });
                 RuntimeTab {
                     tab_id: None,
+                    group_id: None,
                     file: None,
                     index,
                     active: index == self.active_tab,
@@ -126,6 +127,7 @@ impl WindowContext {
                 .get(self.active_tab)
                 .filter(|tab| tab.doc.is_none() && tab.image.is_none() && !tab.settings)
                 .map(|tab| tab.active_pane),
+            tab_groups: Vec::new(),
             tabs,
         }
     }

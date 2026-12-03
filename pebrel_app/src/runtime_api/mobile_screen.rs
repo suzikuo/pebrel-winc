@@ -15,9 +15,13 @@ impl ScreenBaseline {
         let Some(target) = result["window_id"].as_u64().zip(result["pane_id"].as_u64()) else {
             return;
         };
-        let Some(screen) = result.get("screen").filter(|value| value.is_object()).cloned() else {
+        let Some(screen) = result.as_object_mut().and_then(|object| object.remove("screen")) else {
             return;
         };
+        if !screen.is_object() {
+            result["screen"] = screen;
+            return;
+        }
         let compatible = self.target == Some(target)
             && acknowledged == self.sequence
             && self.screen.as_ref().is_some_and(|previous| {
@@ -31,29 +35,37 @@ impl ScreenBaseline {
             self.sequence += 1;
         }
         result["screen_seq"] = json!(self.sequence);
-        if compatible {
-            let previous = self.screen.as_ref().unwrap();
-            let rows: Vec<_> = screen["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .filter(|(index, row)| previous["rows"][*index] != **row)
-                .map(|(index, row)| json!([index, row]))
-                .collect();
-            let mut delta = json!({"base":base,"rows":rows,"cursor":screen["cursor"],"palette":screen["palette"]});
-            if let Some(wrapped) = screen.get("wrapped") {
-                delta["wrapped"] = wrapped.clone();
-            }
-            // 行位置元数据与单元格使用同一序列，不能让新行配上旧历史锚点。
-            delta["history"] = screen.get("history").cloned().unwrap_or(Value::Null);
-            // During a full redraw the normal snapshot can be smaller than indexed rows.
-            if serde_json::to_vec(&delta).unwrap().len()
-                < serde_json::to_vec(&screen).unwrap().len()
-            {
-                result.as_object_mut().unwrap().remove("screen");
-                result["screen_delta"] = delta;
-            }
+        let sent_delta = compatible
+            && {
+                let previous = self.screen.as_ref().unwrap();
+                let rows: Vec<_> = screen["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, row)| previous["rows"][*index] != **row)
+                    .map(|(index, row)| json!([index, row]))
+                    .collect();
+                let unchanged_rows = rows.is_empty();
+                let mut delta = json!({"base":base,"rows":rows,"cursor":screen["cursor"],"palette":screen["palette"]});
+                if let Some(wrapped) = screen.get("wrapped") {
+                    delta["wrapped"] = wrapped.clone();
+                }
+                // 行位置元数据与单元格使用同一序列，不能让新行配上旧历史锚点。
+                delta["history"] = screen.get("history").cloned().unwrap_or(Value::Null);
+                // During a full redraw the normal snapshot can be smaller than indexed rows.
+                if unchanged_rows
+                    || serde_json::to_vec(&delta).unwrap().len()
+                        < serde_json::to_vec(&screen).unwrap().len()
+                {
+                    result["screen_delta"] = delta;
+                    true
+                } else {
+                    false
+                }
+            };
+        if !sent_delta {
+            result["screen"] = screen.clone();
         }
         self.target = Some(target);
         self.screen = Some(screen);

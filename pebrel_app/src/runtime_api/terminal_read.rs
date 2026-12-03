@@ -229,7 +229,7 @@ pub(crate) fn capture_terminal_tail<T: EventListener>(
     let screen_lines = term.screen_lines();
     let total_lines = term.total_lines();
     let history_available = total_lines.saturating_sub(screen_lines);
-    if columns == 0 || screen_lines == 0 || total_lines == 0 {
+    if requested_lines == 0 || columns == 0 || screen_lines == 0 || total_lines == 0 {
         return RuntimePaneRead {
             window_id,
             pane_id,

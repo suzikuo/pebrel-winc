@@ -18,6 +18,7 @@ android {
         providers.gradleProperty("pebrelVersionCode").orNull?.let { versionCode = it.toInt() }
         providers.gradleProperty("pebrelVersionName").orNull?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["pebrelAppLabel"] = "@string/app_name"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildFeatures { compose = true }
@@ -38,6 +39,12 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (providers.gradleProperty("pebrelProxyDebug").orNull == "true") {
+                applicationIdSuffix = ".proxydebug"
+                manifestPlaceholders["pebrelAppLabel"] = "@string/proxy_debug_app_name"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

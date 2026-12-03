@@ -17,6 +17,7 @@ fn fixture(enabled: bool, paired: bool) -> Snapshot {
             discoverable: true,
         }),
         relay: None,
+        proxy: None,
         devices: if paired {
             vec![DeviceSummary {
                 id: "fixture-phone".into(),

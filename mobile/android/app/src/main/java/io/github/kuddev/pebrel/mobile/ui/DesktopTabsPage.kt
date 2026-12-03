@@ -1,12 +1,18 @@
 package io.github.kuddev.pebrel.mobile.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -101,29 +107,178 @@ fun DesktopTabsPage(desktop: DesktopWorkspace?, repository: SessionRepository, o
 @Composable
 internal fun DesktopTabRows(desktop: DesktopWorkspace, onTab: (DesktopTab) -> Unit,
                             onPane: (DesktopPane) -> Unit, onClose: ((DesktopTab) -> Unit)?) {
-    desktop.tabs.forEach { tab ->
-        key(tab.key) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 64.dp)
-                    .clickable(enabled = desktop.status == "ready" && (tab.readable || tab.panes.isNotEmpty())) { onTab(tab) }
-                    .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterStart) { DesktopTabSymbol(tab) }
-                    Column(Modifier.weight(1f)) {
-                        Text(tab.displayTitle, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(tabKindLabel(tab), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (tab.active) Glyph(R.drawable.ic_check, Modifier.padding(horizontal = 8.dp).size(16.dp), MaterialTheme.colorScheme.primary)
-                }
-                if (onClose != null && tab.id != null) GlyphButton(R.drawable.ic_close,
-                    stringResource(R.string.tab_close_named, tab.displayTitle), { onClose(tab) }, desktop.status == "ready" && desktop.allowInput)
+    if (desktop.groups.isEmpty()) {
+        desktop.tabs.forEach { tab -> DesktopTabRow(desktop, tab, onTab, onPane, onClose) }
+        return
+    }
+    val collapsedOverrides = remember(desktop.id) { mutableStateMapOf<String, Boolean>() }
+    val groupKeys = desktop.groups.mapTo(HashSet()) { it.key }
+    desktop.groups.forEachIndexed { index, group ->
+        val members = desktop.tabs.filter { it.window == group.window && it.groupId == group.id }
+        val accent = tabGroupAccent(group.color, index)
+        val collapsed = collapsedOverrides[group.key] ?: (group.collapsed && members.none { it.active })
+        key("group:${group.key}") {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable { collapsedOverrides[group.key] = !collapsed }
+                .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Glyph(if (collapsed) R.drawable.ic_chevron else R.drawable.ic_down, Modifier.size(14.dp), accent)
+                Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                Text(group.name, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(members.size.toString(), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (tab.panes.size > 1) tab.panes.forEach { pane ->
-                TextButton({ onPane(pane) }, Modifier.fillMaxWidth().padding(start = 36.dp), enabled = desktop.status == "ready") {
-                    Text("${pane.id} · ${pane.title.ifBlank { pane.displayTitle }}", Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!collapsed) {
+                members.forEach { tab ->
+                    DesktopTabRow(desktop, tab, onTab, onPane, onClose, groupAccent = accent)
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+    }
+    val ungrouped = desktop.tabs.filter { tab -> tab.groupId == null || "${tab.window}:${tab.groupId}" !in groupKeys }
+    if (ungrouped.isNotEmpty()) {
+        val ungroupedKey = "ungrouped"
+        val collapsed = collapsedOverrides[ungroupedKey] ?: false
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+            .clickable { collapsedOverrides[ungroupedKey] = !collapsed }
+            .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Glyph(if (collapsed) R.drawable.ic_chevron else R.drawable.ic_down, Modifier.size(14.dp),
+                MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(stringResource(R.string.tab_group_ungrouped), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            Text(ungrouped.size.toString(), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!collapsed) {
+            ungrouped.forEach { tab -> DesktopTabRow(desktop, tab, onTab, onPane, onClose) }
+        }
+    }
+}
+
+@Composable
+private fun DesktopTabRow(desktop: DesktopWorkspace, tab: DesktopTab, onTab: (DesktopTab) -> Unit,
+                          onPane: (DesktopPane) -> Unit, onClose: ((DesktopTab) -> Unit)?,
+                          groupAccent: Color? = null) {
+    key(tab.key) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp)
+            .then(if (groupAccent != null) Modifier.padding(start = 12.dp) else Modifier),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (groupAccent != null) {
+                Box(Modifier.padding(end = 10.dp).width(2.dp).height(34.dp)
+                    .clip(RoundedCornerShape(1.dp)).background(groupAccent.copy(alpha = 0.65f)))
+            }
+            Row(Modifier.weight(1f).heightIn(min = 60.dp)
+                .clickable(enabled = desktop.status == "ready" && (tab.readable || tab.panes.isNotEmpty())) { onTab(tab) }
+                .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterStart) { DesktopTabSymbol(tab) }
+                Column(Modifier.weight(1f)) {
+                    Text(tab.displayTitle, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(tabKindLabel(tab), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (tab.active) Glyph(R.drawable.ic_check, Modifier.padding(horizontal = 8.dp).size(16.dp), MaterialTheme.colorScheme.primary)
+            }
+            if (onClose != null && tab.id != null) GlyphButton(R.drawable.ic_close,
+                stringResource(R.string.tab_close_named, tab.displayTitle), { onClose(tab) }, desktop.status == "ready" && desktop.allowInput)
+        }
+        if (tab.panes.size > 1) tab.panes.forEach { pane ->
+            TextButton({ onPane(pane) }, Modifier.fillMaxWidth().padding(start = if (groupAccent != null) 48.dp else 36.dp),
+                enabled = desktop.status == "ready") {
+                Text("${pane.id} · ${pane.title.ifBlank { pane.displayTitle }}", Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+@Composable
+internal fun DesktopSessionSwitcherRows(desktop: DesktopWorkspace, onTab: (DesktopTab) -> Unit,
+                                        onPane: (DesktopPane) -> Unit, onDesktop: () -> Unit) {
+    val subtitle = "${desktop.host.name} · ${statusLabel(desktop.status)}"
+    if (desktop.tabs.isEmpty()) {
+        if (desktop.panes.isEmpty()) NavigationRow(R.drawable.ic_monitor, desktop.host.name, subtitle, onClick = onDesktop)
+        else desktop.panes.forEach { pane ->
+            NavigationRow(R.drawable.ic_terminal, pane.displayTitle, subtitle) { onPane(pane) }
+        }
+        return
+    }
+    if (desktop.groups.isEmpty()) {
+        desktop.tabs.forEach { tab ->
+            NavigationRow(tabIcon(tab), tab.displayTitle, subtitle) { onTab(tab) }
+        }
+        return
+    }
+    val collapsedOverrides = remember(desktop.id) { mutableStateMapOf<String, Boolean>() }
+    val groupKeys = desktop.groups.mapTo(HashSet()) { it.key }
+    desktop.groups.forEachIndexed { index, group ->
+        val members = desktop.tabs.filter { it.window == group.window && it.groupId == group.id }
+        val accent = tabGroupAccent(group.color, index)
+        val collapsed = collapsedOverrides[group.key] ?: (group.collapsed && members.none { it.active })
+        key("switcher-group:${desktop.id}:${group.key}") {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                .clickable { collapsedOverrides[group.key] = !collapsed }
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Glyph(if (collapsed) R.drawable.ic_chevron else R.drawable.ic_down, Modifier.size(14.dp), accent)
+                Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                Text(group.name, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Text(members.size.toString(), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (!collapsed) {
+                members.forEach { tab ->
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.padding(end = 8.dp).width(2.dp).height(28.dp)
+                            .clip(RoundedCornerShape(1.dp)).background(accent.copy(alpha = 0.65f)))
+                        Box(Modifier.weight(1f)) {
+                            NavigationRow(tabIcon(tab), tab.displayTitle, subtitle) { onTab(tab) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    val ungrouped = desktop.tabs.filter { tab -> tab.groupId == null || "${tab.window}:${tab.groupId}" !in groupKeys }
+    if (ungrouped.isNotEmpty()) {
+        val ungroupedKey = "ungrouped"
+        val collapsed = collapsedOverrides[ungroupedKey] ?: false
+        Row(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+            .clickable { collapsedOverrides[ungroupedKey] = !collapsed }
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Glyph(if (collapsed) R.drawable.ic_chevron else R.drawable.ic_down, Modifier.size(14.dp),
+                MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(stringResource(R.string.tab_group_ungrouped), fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            Text(ungrouped.size.toString(), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!collapsed) {
+            ungrouped.forEach { tab ->
+                NavigationRow(tabIcon(tab), tab.displayTitle, subtitle) { onTab(tab) }
+            }
+        }
+    }
+}
+
+internal fun tabGroupAccent(color: String?, index: Int): Color {
+    val palette = listOf(
+        Color(0xFF4A90E2), // blue
+        Color(0xFF9B6BFF), // purple
+        Color(0xFF2EC4B6), // teal
+        Color(0xFFF49D37), // orange
+        Color(0xFFE86A92), // pink
+        Color(0xFF7BC950), // green
+    )
+    return when (color) {
+        "blue" -> palette[0]
+        "purple" -> palette[1]
+        "teal" -> palette[2]
+        "orange" -> palette[3]
+        "pink" -> palette[4]
+        "green" -> palette[5]
+        else -> palette[index % palette.size]
     }
 }
 

@@ -40,6 +40,8 @@ class DesktopRuntimeClient(
     @Volatile private var screenUnsupported = false
     @Volatile private var screenDelta = false
     @Volatile private var screenStream = false
+    @Volatile private var screenHistoryStream = false
+    internal val canStreamPane: Boolean get() = screenStream && (!terminalHistorySupported || screenHistoryStream)
     @Volatile var terminalScrollSupported = false
         private set
     @Volatile var terminalHistorySupported = false
@@ -49,11 +51,9 @@ class DesktopRuntimeClient(
         scope.async(start = CoroutineStart.UNDISPATCHED) { finishRequest(call); Unit }
     })
     suspend fun streamPane(params: JSONObject, consume: suspend (DesktopPaneRead) -> Unit): Boolean {
-        // 现有固定网格订阅没有页锚点更新操作；历史分页复用可唤醒、单请求的读取器。
-        if (terminalHistorySupported) return false
-        if (!screenStream) return false
-        val query = JSONObject(params.toString())
-        if (terminalScrollSupported) query.put("screen_viewport", true)
+        if (!canStreamPane) return false
+        val query = JSONObject(params.toString()).put("screen", true)
+        if (terminalScrollSupported && !terminalHistorySupported) query.put("screen_viewport", true)
         streaming.run(query, consume)
         return true
     }
@@ -135,6 +135,7 @@ class DesktopRuntimeClient(
             screenStream = hello.optJSONObject("capabilities")?.optBoolean("terminal_grid_stream") == true
             terminalScrollSupported = hello.optJSONObject("capabilities")?.optBoolean("terminal_scroll") == true
             terminalHistorySupported = hello.optJSONObject("capabilities")?.optBoolean("terminal_history") == true
+            screenHistoryStream = hello.optJSONObject("capabilities")?.optBoolean("terminal_history_stream") == true
             try { request("events.subscribe") }
             catch (error: CancellationException) { throw error }
             catch (error: Exception) {
@@ -164,6 +165,17 @@ class DesktopRuntimeClient(
 
     suspend fun request(method: String, params: JSONObject = JSONObject()): JSONObject {
         return finishRequest(startRequest(method, params))
+    }
+
+    internal suspend fun measureRoundTripMillis(): Long? {
+        val started = System.nanoTime()
+        val call = startRequest("runtime.describe", JSONObject())
+        return try {
+            val response = withTimeoutOrNull(8000) { call.completion.await() }
+            if (response?.optBoolean("ok") == true) (System.nanoTime() - started) / 1_000_000 else null
+        } finally {
+            pending.remove(call.id)
+        }
     }
 
     private fun acceptSnapshot(snapshot: JSONObject) = synchronized(snapshotLock) {

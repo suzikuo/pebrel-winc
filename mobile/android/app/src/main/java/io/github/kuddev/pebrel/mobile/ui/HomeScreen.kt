@@ -112,7 +112,33 @@ private fun HomeContent(
     onPane: ((String, DesktopPane) -> Unit)?, onTab: ((String, DesktopTab) -> Unit)?, modifier: Modifier, top: Dp,
 ) {
     val motion = rememberPebrelMotion()
-    val cards = sessionCards(sessions, desktops)
+    val allCards = sessionCards(sessions, desktops)
+    val desktopGroups = desktops.filter { it.hasConnected }.flatMap { pc ->
+        pc.groups.mapIndexed { index, group -> Triple(pc.id, index, group) }
+    }
+    var selectedGroup by remember { mutableStateOf("all") }
+    val validGroupKeys = desktopGroups.mapTo(HashSet()) { "${it.first}:${it.third.key}" }
+    if (selectedGroup != "all" && selectedGroup != "ungrouped" && selectedGroup !in validGroupKeys) {
+        selectedGroup = "all"
+    }
+    val hasUngroupedDesktopTabs = desktops.filter { it.hasConnected }.any { pc ->
+        val pcKeys = pc.groups.mapTo(HashSet()) { it.key }
+        pc.tabs.any { tab -> tab.groupId == null || "${tab.window}:${tab.groupId}" !in pcKeys }
+    }
+    val cards = when {
+        desktopGroups.isEmpty() || selectedGroup == "all" -> allCards
+        selectedGroup == "ungrouped" -> allCards.filter { card ->
+            val pc = card.desktop
+            val tab = card.tab
+            if (pc == null || tab == null) true
+            else tab.groupId == null || pc.groups.none { it.window == tab.window && it.id == tab.groupId }
+        }
+        else -> allCards.filter { card ->
+            val pc = card.desktop
+            val tab = card.tab
+            pc != null && tab != null && tab.groupId != null && "${pc.id}:${tab.window}:${tab.groupId}" == selectedGroup
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val thumbnailWidth = ((maxWidth - 44.dp) * .45f).coerceAtLeast(133.dp)
         // 按 fontScale 留高；大字号 sp 的非线性换算会让卡片高度不随小标签一起放大。
@@ -120,6 +146,39 @@ private fun HomeContent(
         LazyColumn(modifier, contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = top + 8.dp, bottom = 105.dp)) {
             item {
                 GroupHeading(stringResource(R.string.sessions), cards.size, stringResource(R.string.all_sessions), onSessions)
+                if (desktopGroups.isNotEmpty()) {
+                    LazyRow(
+                        modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item(key = "filter:all") {
+                            FilterChip(
+                                selected = selectedGroup == "all",
+                                onClick = { selectedGroup = "all" },
+                                label = { Text(stringResource(R.string.all), fontSize = 12.sp) },
+                            )
+                        }
+                        items(desktopGroups, key = { "filter:${it.first}:${it.third.key}" }) { (pcId, idx, group) ->
+                            val filterKey = "$pcId:${group.key}"
+                            val accent = tabGroupAccent(group.color, idx)
+                            FilterChip(
+                                selected = selectedGroup == filterKey,
+                                onClick = { selectedGroup = filterKey },
+                                leadingIcon = { Box(Modifier.size(8.dp).background(accent, CircleShape)) },
+                                label = { Text(group.name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                        if (hasUngroupedDesktopTabs) {
+                            item(key = "filter:ungrouped") {
+                                FilterChip(
+                                    selected = selectedGroup == "ungrouped",
+                                    onClick = { selectedGroup = "ungrouped" },
+                                    label = { Text(stringResource(R.string.tab_group_ungrouped), fontSize = 12.sp) },
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 AnimatedContent(
                     targetState = cards,
@@ -207,6 +266,9 @@ internal fun sessionCards(sessions: List<LocalSession>, desktops: List<DesktopWo
 private fun DesktopSessionThumbnail(desktop: DesktopWorkspace, pane: DesktopPane?, modifier: Modifier, tab: DesktopTab? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val status = statusLabel(desktop.status)
+    val groupEntry = tab?.groupId?.let { gid ->
+        desktop.groups.withIndex().find { it.value.window == tab.window && it.value.id == gid }
+    }
     Column(modifier.pressFeedbackFrame(onClick)) {
         Column(Modifier.weight(1f).fillMaxWidth().background(colors.surfaceVariant.copy(alpha = .3f)).padding(10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -214,7 +276,16 @@ private fun DesktopSessionThumbnail(desktop: DesktopWorkspace, pane: DesktopPane
                 Text("${desktop.transport} · $status", fontSize = 12.sp, lineHeight = 18.sp, color = colors.onSurfaceVariant,
                     modifier = Modifier.weight(1f).padding(start = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Spacer(Modifier.height(10.dp))
+            if (groupEntry != null) {
+                val accent = tabGroupAccent(groupEntry.value.color, groupEntry.index)
+                Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(Modifier.size(7.dp).background(accent, CircleShape))
+                    Text(groupEntry.value.name, fontSize = 11.sp, lineHeight = 15.sp, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Spacer(Modifier.height(if (groupEntry != null) 6.dp else 10.dp))
             Text(desktop.host.name, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             pane?.task?.takeIf(String::isNotBlank)?.let {
                 Text(it, fontSize = 12.sp, lineHeight = 18.sp, fontFamily = LocalTerminalFont.current, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -308,8 +379,12 @@ fun ComputerRows(desktops: List<DesktopWorkspace>, relays: List<RelayProfile>, o
                     val relay = computer.relay
                     val profileId = desktops.find { it.id == computer.id }?.host?.id ?: computer.id
                     val saved = relays.find { it.id == profileId }
-                    val transport = if (saved?.alternate != null && computer.status !in setOf("ready", "connecting", "approval"))
-                        stringResource(R.string.computer_lan_relay) else computer.transport
+                    val routes = saved?.connectionRoutes().orEmpty()
+                    val transport = when {
+                        routes.size < 2 || computer.status in setOf("ready", "connecting", "approval") -> computer.transport
+                        routes.none { it.mode == "proxy" } -> stringResource(R.string.computer_lan_relay)
+                        else -> routes.joinToString(" / ") { it.transportName }
+                    }
                     ComputerRow(computer.title, computer.status, transport, computer.address, computer.icon,
                         onForget = if (saved != null && onForget != null) ({ removing = saved }) else null) {
                         if (relay == null) onDesktop(computer.id) else onRelay(relay)
@@ -350,7 +425,7 @@ private fun computerSummaries(desktops: List<DesktopWorkspace>, relays: List<Rel
         add(ComputerSummary(desktop.id, desktop.host.name, desktop.status, desktop.transport, desktop.host.address, retryProfile, desktop.host.icon))
     }
     relays.filter { profile -> desktops.none { it.host.id == profile.id } }.forEach { profile ->
-        add(ComputerSummary(profile.id, profile.name, "disconnected", if (profile.mode == "lan") "LAN" else "Relay", profile.url, profile, profile.hostOs))
+        add(ComputerSummary(profile.id, profile.name, "disconnected", profile.transportName, profile.url, profile, profile.hostOs))
     }
 }
 

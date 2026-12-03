@@ -30,13 +30,33 @@ data class DesktopAgent(val kind: String, val name: String, val session: String?
 data class DesktopFile(val path: String, val remote: Boolean, val dirty: Boolean,
                        val saving: Boolean, val ready: Boolean, val revision: Long?)
 
+data class DesktopTabGroup(val window: Long, val id: Long, val name: String,
+                           val color: String? = null, val collapsed: Boolean = false) {
+    val key: String get() = "$window:$id"
+}
+
 data class DesktopTab(val window: Long, val id: String?, val index: Int, val title: String,
                       val kind: String, val active: Boolean, val focusedPane: Long?,
-                      val panes: List<DesktopPane>, val file: DesktopFile?) {
+                      val panes: List<DesktopPane>, val file: DesktopFile?,
+                      val groupId: Long? = null) {
     val key: String get() = "$window:${id ?: "legacy:$index"}"
     val readable: Boolean get() = file != null && kind in setOf("document", "code", "image")
     val primaryPane: DesktopPane? get() = panes.find { it.id == focusedPane } ?: panes.firstOrNull()
     val displayTitle: String get() = title.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+}
+
+fun parseDesktopTabGroups(snapshot: JSONObject): List<DesktopTabGroup> = buildList {
+    val windows = snapshot.optJSONArray("windows") ?: return@buildList
+    for (w in 0 until windows.length()) {
+        val window = windows.getJSONObject(w)
+        val windowId = window.getLong("id")
+        val groups = window.optJSONArray("tab_groups") ?: continue
+        for (g in 0 until groups.length()) {
+            val group = groups.getJSONObject(g)
+            val color = group.optString("color").takeIf { !group.isNull("color") && it.isNotBlank() }
+            add(DesktopTabGroup(windowId, group.getLong("id"), group.optString("name"), color, group.optBoolean("collapsed")))
+        }
+    }
 }
 
 /** A projection of desktop authority; never infer task completion from terminal text. */
@@ -48,6 +68,7 @@ fun parseDesktopTabs(snapshot: JSONObject): List<DesktopTab> = buildList {
         for (t in 0 until tabs.length()) {
             val tab = tabs.getJSONObject(t)
             val id = tab.optString("tab_id").takeIf { !tab.isNull("tab_id") && it.isNotBlank() }
+            val groupId = if (tab.has("group_id") && !tab.isNull("group_id")) tab.getLong("group_id") else null
             val panes = tab.getJSONArray("panes")
             val children = (0 until panes.length()).map { p ->
                 val pane = panes.getJSONObject(p)
@@ -65,7 +86,7 @@ fun parseDesktopTabs(snapshot: JSONObject): List<DesktopTab> = buildList {
             }
             add(DesktopTab(window.getLong("id"), id, tab.optInt("index", t), tab.optString("label"),
                 tab.optString("kind", "shell"), tab.optBoolean("active"),
-                if (tab.isNull("focused_pane_id")) null else tab.getLong("focused_pane_id"), children, file))
+                if (tab.isNull("focused_pane_id")) null else tab.getLong("focused_pane_id"), children, file, groupId))
         }
     }
 }

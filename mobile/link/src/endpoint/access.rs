@@ -17,6 +17,60 @@ pub struct RelayAccess {
     pub mobile_token: String,
 }
 
+pub(super) enum InvitationEndpoint {
+    Pinned(RelayAccess),
+    Proxy(ProxyAccess),
+}
+
+impl From<RelayAccess> for InvitationEndpoint {
+    fn from(access: RelayAccess) -> Self {
+        Self::Pinned(access)
+    }
+}
+
+pub struct ProxyAccess {
+    pub(super) url: String,
+    pub(super) token: Secret,
+}
+
+impl ProxyAccess {
+    /// The public edge must use ordinary Web PKI on a named HTTPS endpoint.
+    pub fn new(url: &str, stored_token: Option<&str>) -> io::Result<Self> {
+        let uri: axum::http::Uri = url.parse().map_err(|_| invalid())?;
+        let authority = uri.authority().ok_or_else(invalid)?;
+        let host = authority.host();
+        if uri.scheme_str() != Some("wss")
+            || !matches!(uri.path_and_query().map(|part| part.as_str()), None | Some("/"))
+            || url.contains('#')
+            || !(authority.as_str() == host || authority.as_str() == format!("{host}:443"))
+            || !host.contains('.')
+            || !host
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.bytes().any(|b| b.is_ascii_alphabetic()))
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(invalid());
+        }
+        let token = match stored_token {
+            Some(token) => Secret::decode(token).map_err(|_| invalid())?,
+            None => Secret::generate().map_err(io::Error::other)?,
+        };
+        Ok(Self { url: format!("wss://{}", host.to_ascii_lowercase()), token })
+    }
+
+    pub fn saved_token(&self) -> zeroize::Zeroizing<String> {
+        self.token.expose_encoded()
+    }
+}
+
 impl RelayAccess {
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > 8192 {

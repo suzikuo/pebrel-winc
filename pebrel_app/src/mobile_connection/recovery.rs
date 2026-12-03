@@ -67,9 +67,9 @@ pub(super) fn start() {
                     .preferences
                     .clone();
                 if preferences.enabled {
-                    // 两条连接各自恢复，后启动的一条失败不回滚前一条已经提交的监听。
+                    // 各条连接各自恢复，后启动的一条失败不回滚前一条已经提交的监听。
                     let mut failure = None;
-                    for mode in [Mode::Lan, Mode::Relay] {
+                    for mode in [Mode::Lan, Mode::Relay, Mode::Proxy] {
                         if route_enabled(&preferences, mode) {
                             if let Err(error) =
                                 apply(generation, preferences.clone(), None, Some(mode))

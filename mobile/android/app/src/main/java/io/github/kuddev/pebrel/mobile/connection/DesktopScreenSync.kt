@@ -3,7 +3,11 @@ package io.github.kuddev.pebrel.mobile.connection
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class DesktopPaneRead(val response: JSONObject, val screenChanged: Boolean = true)
+data class DesktopPaneRead(
+    val response: JSONObject,
+    val screenChanged: Boolean = true,
+    val receivedAtNanos: Long = System.nanoTime(),
+)
 
 /** One bounded baseline per connection. Never apply a delta to another pane or revision. */
 internal class DesktopScreenSync {
@@ -14,7 +18,7 @@ internal class DesktopScreenSync {
     fun since(identity: String): Long = if (target == identity) sequence else 0
     fun reset() { target = ""; sequence = 0; screen = null }
 
-    fun apply(identity: String, response: JSONObject): DesktopPaneRead {
+    fun apply(identity: String, response: JSONObject, receivedAtNanos: Long = System.nanoTime()): DesktopPaneRead {
         val next = response.getLong("screen_seq")
         require(next > 0)
         val full = response.optJSONObject("screen")
@@ -55,6 +59,6 @@ internal class DesktopScreenSync {
         sequence = next
         response.put("screen", updated)
         response.remove("screen_delta")
-        return DesktopPaneRead(response, changed)
+        return DesktopPaneRead(response, changed, receivedAtNanos)
     }
 }

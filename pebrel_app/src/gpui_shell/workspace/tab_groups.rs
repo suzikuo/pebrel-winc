@@ -111,6 +111,7 @@ impl TabGroups {
                 .collapsed
                 .retain(|id| this.tab_groups.profile.groups.iter().any(|group| group.id == *id));
             this.clamp_tabs_scroll();
+            this.schedule_tab_group_runtime_snapshot(cx);
             cx.notify();
         });
         Self { profile, collapsed, _subscription: subscription }
@@ -125,6 +126,27 @@ impl TabGroups {
             .groups
             .iter()
             .map(|group| serde_json::json!({"id": group.id.to_string(), "name": group.name}))
+            .collect()
+    }
+
+    pub(super) fn runtime_snapshot(&self) -> Vec<crate::runtime_api::RuntimeTabGroup> {
+        self.profile
+            .groups
+            .iter()
+            .map(|group| crate::runtime_api::RuntimeTabGroup {
+                id: group.id,
+                name: group.name.clone(),
+                color: match group.color {
+                    GroupColor::Auto => None,
+                    GroupColor::Blue => Some("blue".into()),
+                    GroupColor::Purple => Some("purple".into()),
+                    GroupColor::Teal => Some("teal".into()),
+                    GroupColor::Orange => Some("orange".into()),
+                    GroupColor::Pink => Some("pink".into()),
+                    GroupColor::Green => Some("green".into()),
+                },
+                collapsed: self.collapsed.contains(&group.id),
+            })
             .collect()
     }
 
@@ -261,6 +283,7 @@ impl NebulaWorkspace {
             self.reveal_active_tab();
         }
         self.clamp_tabs_scroll();
+        self.schedule_tab_group_runtime_snapshot(cx);
         cx.notify();
     }
 
@@ -346,11 +369,18 @@ impl NebulaWorkspace {
         Ok(())
     }
 
+    fn schedule_tab_group_runtime_snapshot(&self, cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            crate::gpui_shell::workspace::windowing::publish_runtime_snapshot_if_registered(cx);
+        });
+    }
+
     fn set_tab_group(&mut self, ix: usize, id: Option<u64>, cx: &mut Context<Self>) {
         let Some(meta) = self.tab_meta.get_mut(ix) else { return };
         meta.group_id = id;
         self.reveal_active_tab();
         self.clamp_tabs_scroll();
+        self.schedule_tab_group_runtime_snapshot(cx);
         cx.notify();
     }
 
@@ -513,6 +543,7 @@ impl NebulaWorkspace {
                             this.tab_groups.collapsed.insert(id);
                         }
                         this.clamp_tabs_scroll();
+                        this.schedule_tab_group_runtime_snapshot(cx);
                         cx.notify();
                     })),
             )
@@ -693,6 +724,7 @@ impl NebulaWorkspace {
                 self.tab_groups.profile = profile.clone();
                 cx.set_global(profile);
                 self.clamp_tabs_scroll();
+                self.schedule_tab_group_runtime_snapshot(cx);
                 cx.notify();
                 true
             },

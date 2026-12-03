@@ -112,6 +112,12 @@ pub(super) fn handle_connection(
             write_response(&mut stream, &ApiResponse::success(request.id, runtime_description()))
         },
         "events.subscribe" => subscribe_connection(&mut stream, request, hub),
+        "pane.screen.subscribe" if cfg!(feature = "gpui-shell") => {
+            screen_stream::subscribe_connection(&mut stream, request, sink, hub)
+        },
+        "pane.screen.ack" | "pane.screen.unsubscribe" if cfg!(feature = "gpui-shell") => {
+            screen_stream::control_connection(&mut stream, request, hub)
+        },
         "agents.list" => agent_api::agents_connection(&mut stream, request, hub),
         "agent.get" => agent_api::agent_get_connection(&mut stream, request, hub),
         "agent.delegate" => agent_api::agent_delegate_connection(&mut stream, request, sink, hub),
@@ -250,9 +256,18 @@ pub(super) fn runtime_description() -> Value {
             .push(json!("tab.identity_and_read"));
     }
     if cfg!(feature = "gpui-shell") {
-        description["capabilities"].as_array_mut().unwrap().push(json!("pane.scroll"));
+        let capabilities = description["capabilities"].as_array_mut().unwrap();
+        for method in
+            ["pane.scroll", "pane.screen.subscribe", "pane.screen.ack", "pane.screen.unsubscribe"]
+        {
+            capabilities.push(json!(method));
+        }
         description["features"].as_array_mut().unwrap().push(json!("pane.read.screen.viewport.v1"));
         description["features"].as_array_mut().unwrap().push(json!("pane.read.screen.history.v1"));
+        description["features"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("pane.screen.stream.history.v1"));
     }
     description
 }

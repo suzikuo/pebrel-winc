@@ -16,9 +16,35 @@ import java.util.Base64
 class RelayRoutesTest {
     private fun key(value: Int) = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { value.toByte() })
     private fun profile(mode: String, room: String = mode, host: Int = 1, invitation: Boolean = false) = RelayProfile(
-        if (mode == "lan") "wss://192.0.2.1:4000" else "wss://relay.example.com", room, key(2), "Computer",
-        "sha256/${Base64.getEncoder().encodeToString(ByteArray(32) { 3 })}", mode,
+        if (mode == "lan") "wss://192.0.2.1:4000" else "wss://$mode.example.com", room, key(2), "Computer",
+        if (mode == "proxy") null else "sha256/${Base64.getEncoder().encodeToString(ByteArray(32) { 3 })}", mode,
         SecureRelayProfile(key(host), "grant-$room", key(4), invitation, if (invitation) 9999999999 else 0))
+
+    @Test fun proxyUsesSystemTlsOnlyForAnExplicitV2Invitation() {
+        fun invitation() = profile("proxy", invitation = true).toJson()
+        val parsed = RelayProfile.parse(invitation().toString())
+        assertEquals(2, parsed.version)
+        assertEquals("proxy", parsed.mode)
+        assertNull(parsed.tlsPin)
+        assertFalse(parsed.canRediscover)
+        for (invalid in listOf(
+            invitation().put("mode", "relay"),
+            invitation().put("mode", "lan"),
+            invitation().put("tlsPin", profile("relay").tlsPin),
+            invitation().put("url", "wss://192.0.2.2"),
+            invitation().put("url", "wss://proxy.example.com:444"),
+            invitation().put("version", 1).apply { remove("secure") },
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { RelayProfile.parse(invalid.toString()) }
+        }
+    }
+
+    @Test fun aProxyRouteKeepsBothExistingRoutesAcrossStorage() {
+        val saved = RelayProfile.latestByComputer(listOf(profile("lan"), profile("relay"), profile("proxy"))).single()
+        val restored = RelayProfile.parseStored(saved.toStoredJson().toString())
+        assertEquals(listOf("lan", "proxy", "relay"), restored.connectionRoutes().map { it.mode })
+        assertEquals(saved.toStoredJson().toString(), restored.toStoredJson().toString())
+    }
 
     @Test fun eitherPairingOrderKeepsOneComputerAndBothRoutesAcrossStorage() {
         for (order in listOf(listOf("lan", "relay"), listOf("relay", "lan"))) {

@@ -17,6 +17,28 @@ class DesktopScreenFrameTest {
         [["中",2,14251863,-258,0],["▛",1,-2,25,1],[" ",1,-257,-26,0]]
         ],"cursor":[3,0,1],"palette":[[1,16711680]]}""")
 
+    @Test fun deltaReusesUnchangedRowsAndPaletteChangeRebuildsThem() {
+        val sync = DesktopScreenSync()
+        val decoder = DesktopScreenDecoder()
+        val snapshot = screen()
+        snapshot.getJSONArray("rows").put(screen().getJSONArray("rows").getJSONArray(0))
+        val first = sync.apply("1:2", JSONObject().put("screen_seq", 1).put("screen", snapshot))
+        val initial = decoder.decode(first.response.getJSONObject("screen"), theme)
+        val delta = JSONObject("""{"screen_seq":2,"screen_delta":{"base":1,"rows":[[1,
+            [["a",1,-257,-258,0],["b",1,-257,-258,0],["c",1,-257,-258,0],["d",1,-257,-258,0]]]],
+            "cursor":[0,1,1],"palette":[[1,16711680]]}}""")
+        val next = sync.apply("1:2", delta)
+        val nextScreen = next.response.getJSONObject("screen")
+        val updated = decoder.decode(nextScreen, theme)
+        assertSame(initial.rows[0], updated.rows[0])
+        assertNotSame(initial.rows[1], updated.rows[1])
+        assertEquals("abcd", updated.rows[1]!!.text)
+        nextScreen.put("palette", JSONArray("[[1,255]]"))
+        val recolored = decoder.decode(nextScreen, theme)
+        assertNotSame(updated.rows[0], recolored.rows[0])
+        assertEquals(0xff0000ff.toInt(), recolored.rows[0]!!.cells[15])
+    }
+
     @Test fun historyCoordinatesAreValidatedBeforeRendering() {
         val history = JSONObject("""{"first":4,"oldest":2,"end":5,"live_start":3,"live_rows":2,"application_scroll":false}""")
         assertEquals(4L, decodeDesktopScreen(screen().put("history", history), theme).history!!.first)

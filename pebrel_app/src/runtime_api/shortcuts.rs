@@ -902,8 +902,10 @@ mod tests {
                 session_exempt: false,
                 active_tab: 0,
                 focused_pane_id: Some(pane_id),
+                tab_groups: Vec::new(),
                 tabs: vec![RuntimeTab {
                     tab_id: None,
+                    group_id: None,
                     file: None,
                     index: 0,
                     active: true,

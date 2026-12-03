@@ -226,41 +226,46 @@ impl SettingsPane {
         let language = crate::gpui_shell::config::ui_language(cx);
         let busy = self.mobile.operation;
         let mode = self.mobile.mode;
-        let choices = [(Mode::Lan, Message::MobileLan), (Mode::Relay, Message::MobileRelay)];
+        let choices = [
+            (Mode::Lan, Message::MobileLan, "mobile-mode-lan"),
+            (Mode::Relay, Message::MobileRelay, "mobile-mode-relay"),
+            (Mode::Proxy, Message::MobileProxy, "mobile-mode-proxy"),
+        ];
         let buttons = choices
             .into_iter()
-            .map(|(route, label)| {
+            .map(|(route, label, id)| {
                 let selected = mode == route;
-                Button::new(if route == Mode::Lan {
-                    "mobile-mode-lan"
-                } else {
-                    "mobile-mode-relay"
-                })
-                .small()
-                .h(px(28.0))
-                .rounded(px(6.0))
-                .custom(
-                    gpui_component::button::ButtonCustomVariant::new(cx)
-                        .foreground(if selected {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .hover(if selected {
-                            cx.theme().transparent
-                        } else {
-                            cx.theme().foreground.opacity(0.04)
-                        })
-                        .active(cx.theme().foreground.opacity(0.08)),
-                )
-                .toggled(selected)
-                .label(language.text(label))
-                .disabled(busy)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.mobile_mode(route, window, cx)),
-                )
+                Button::new(id)
+                    .small()
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .custom(
+                        gpui_component::button::ButtonCustomVariant::new(cx)
+                            .foreground(if selected {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .hover(if selected {
+                                cx.theme().transparent
+                            } else {
+                                cx.theme().foreground.opacity(0.04)
+                            })
+                            .active(cx.theme().foreground.opacity(0.08)),
+                    )
+                    .toggled(selected)
+                    .label(language.text(label))
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.mobile_mode(route, window, cx)),
+                    )
             })
             .collect::<Vec<_>>();
+        let selected_index = match mode {
+            Mode::Lan => 0,
+            Mode::Relay => 1,
+            Mode::Proxy => 2,
+        };
         let modes = h_flex()
             .id("mobile-pairing-modes")
             .debug_selector(|| "mobile-pairing-modes".into())
@@ -272,7 +277,7 @@ impl SettingsPane {
             .bg(cx.theme().secondary)
             .child(crate::gpui_shell::widgets::segmented::SegmentedRow::new(
                 "mobile-connection-mode",
-                usize::from(mode == Mode::Relay),
+                selected_index,
                 h_flex().h(px(28.0)).children(buttons),
                 div().rounded(px(6.0)).bg(crate::gpui_shell::theme::settings_panel_bg(cx)),
             ));
@@ -289,18 +294,19 @@ impl SettingsPane {
             Mode::Relay => {
                 [Message::MobileStepRelay, Message::MobileStepScan, Message::MobileStepApprove]
             },
+            Mode::Proxy => {
+                [Message::MobileStepProxy, Message::MobileStepScan, Message::MobileStepApprove]
+            },
+        };
+        let first_hint = match mode {
+            Mode::Lan => Message::MobileLanHint,
+            Mode::Relay => Message::MobileRelayOutbound,
+            Mode::Proxy => Message::MobileProxyHint,
         };
         for (index, message) in messages.into_iter().enumerate() {
             let mut body = v_flex().flex_1().min_w_0().child(language.text(message));
             if index == 0 {
-                body = body.child(description(
-                    language.text(if mode == Mode::Lan {
-                        Message::MobileLanHint
-                    } else {
-                        Message::MobileRelayOutbound
-                    }),
-                    cx,
-                ));
+                body = body.child(description(language.text(first_hint), cx));
             }
             steps = steps.child(
                 h_flex()
@@ -432,17 +438,18 @@ impl SettingsPane {
             })
             .child(steps);
         if let Some(connection) = self.mobile.snapshot.as_ref().and_then(|s| s.connection(mode)) {
-            left = left.child(
-                description(
-                    format!(
-                        "{} · {}",
-                        language.text(status_message(connection.status)),
-                        connection.address
-                    ),
-                    cx,
-                )
-                .mt(px(14.0)),
+            let mut detail = format!(
+                "{} · {}",
+                language.text(status_message(connection.status)),
+                connection.address
             );
+            if mode == Mode::Proxy {
+                detail.push_str(&format!(
+                    " (127.0.0.1:{})",
+                    connection::effective_proxy_port(&self.mobile.preferences())
+                ));
+            }
+            left = left.child(description(detail, cx).mt(px(14.0)));
         } else if mode == Mode::Relay {
             left = left.child(
                 Button::new("mobile-pair-configure")
@@ -450,6 +457,22 @@ impl SettingsPane {
                     .label(language.text(Message::MobileConfigureRelay))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.mobile_open_relay(window, cx)),
+                    ),
+            );
+        }
+        if mode == Mode::Proxy {
+            let configured = self.mobile.snapshot.as_ref().and_then(|s| s.proxy.as_ref()).is_some();
+            left = left.child(
+                Button::new("mobile-pair-configure-proxy")
+                    .ghost()
+                    .mt(px(8.0))
+                    .label(language.text(if configured {
+                        Message::MobileManageProxy
+                    } else {
+                        Message::MobileConfigureProxy
+                    }))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.mobile_open_proxy(window, cx)),
                     ),
             );
         }
@@ -476,10 +499,10 @@ impl SettingsPane {
         let approve_id = request.id.clone();
         let deny_id = request.id.clone();
         let busy = self.mobile.operation || request.approving;
-        let route = language.text(if request.route == Mode::Lan {
-            Message::MobileLan
-        } else {
-            Message::MobileRelay
+        let route = language.text(match request.route {
+            Mode::Lan => Message::MobileLan,
+            Mode::Relay => Message::MobileRelay,
+            Mode::Proxy => Message::MobileProxy,
         });
         let detail = language.format(
             Message::MobileRequestDescription,
@@ -651,10 +674,10 @@ impl SettingsPane {
             let detail = if let Some(route) = device.route.filter(|_| device.connected) {
                 format!(
                     "{status} · {}",
-                    language.text(if route == Mode::Lan {
-                        Message::MobileLan
-                    } else {
-                        Message::MobileRelay
+                    language.text(match route {
+                        Mode::Lan => Message::MobileLan,
+                        Mode::Relay => Message::MobileRelay,
+                        Mode::Proxy => Message::MobileProxy,
                     })
                 )
             } else {
@@ -820,16 +843,27 @@ impl SettingsPane {
             card = card.child(self.mobile_lan_options(false, cx));
         }
         let relay = self.mobile.snapshot.as_ref().and_then(|s| s.relay.as_ref());
-        let hint = relay
+        let relay_hint = relay
             .map(|relay| {
                 format!("{} · {}", language.text(status_message(relay.status)), relay.address)
             })
             .unwrap_or_else(|| language.text(Message::MobileRelayHint).to_owned());
+        let proxy = self.mobile.snapshot.as_ref().and_then(|s| s.proxy.as_ref());
+        let proxy_hint = proxy
+            .map(|proxy| {
+                format!(
+                    "{} · {} (127.0.0.1:{})",
+                    language.text(status_message(proxy.status)),
+                    proxy.address,
+                    connection::effective_proxy_port(&preferences)
+                )
+            })
+            .unwrap_or_else(|| language.text(Message::MobileProxyHint).to_owned());
         group.child(
             card.child(row(
                 "mobile-relay-row",
                 language.text(Message::MobileRelay),
-                hint,
+                relay_hint,
                 Button::new("mobile-configure-relay")
                     .debug_selector(|| "mobile-configure-relay".into())
                     .map(|button| crate::gpui_shell::widgets::settings_button(button, true, cx))
@@ -841,6 +875,24 @@ impl SettingsPane {
                     .disabled(busy)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.mobile_open_relay(window, cx)),
+                    ),
+                cx,
+            ))
+            .child(row(
+                "mobile-proxy-row",
+                language.text(Message::MobileProxy),
+                proxy_hint,
+                Button::new("mobile-configure-proxy")
+                    .debug_selector(|| "mobile-configure-proxy".into())
+                    .map(|button| crate::gpui_shell::widgets::settings_button(button, true, cx))
+                    .label(language.text(if preferences.proxy_enabled {
+                        Message::MobileManageProxy
+                    } else {
+                        Message::MobileConfigureProxy
+                    }))
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.mobile_open_proxy(window, cx)),
                     ),
                 cx,
             )),

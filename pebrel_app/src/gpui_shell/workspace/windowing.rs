@@ -1323,6 +1323,12 @@ fn focus_entry(entry: &WindowEntry, pane_id: Option<u64>, cx: &mut App) {
     });
 }
 
+pub(crate) fn publish_runtime_snapshot_if_registered(cx: &mut App) {
+    if cx.has_global::<WindowRegistry>() {
+        let _ = publish_runtime_snapshot(cx);
+    }
+}
+
 pub(crate) fn publish_runtime_snapshot(cx: &mut App) -> RuntimeSnapshot {
     let entries = entries_by_mru(cx);
     let mut hidden = 0usize;

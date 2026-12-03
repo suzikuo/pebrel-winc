@@ -359,25 +359,17 @@ class MainActivity : ComponentActivity() {
             NavigationRow(R.drawable.ic_terminal, stringResource(R.string.local_terminal),
                 stringResource(R.string.local_device)) { switcher = false; openLocal() }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            val cards = sessionCards(sessions, desktops)
-            if (cards.isEmpty()) HelperText(stringResource(R.string.no_sessions))
-            cards.forEach { card ->
-                val local = card.local
-                if (local != null) {
-                    NavigationRow(R.drawable.ic_terminal, local.title, statusLabel(local.status)) { openSession(local.id) }
-                    sftpTabs.filter { it.session == local.id }.forEach { file ->
-                        SftpTabRow(file, local.host?.name ?: local.title, page == "sftp_file" && sftpTabId == file.id,
-                            { openSftpTab(file) }, { closeSftpTab(file) })
-                    }
+            val connectedDesktops = desktops.filter { it.hasConnected }
+            if (sessions.isEmpty() && connectedDesktops.isEmpty()) HelperText(stringResource(R.string.no_sessions))
+            sessions.forEach { local ->
+                NavigationRow(R.drawable.ic_terminal, local.title, statusLabel(local.status)) { openSession(local.id) }
+                sftpTabs.filter { it.session == local.id }.forEach { file ->
+                    SftpTabRow(file, local.host?.name ?: local.title, page == "sftp_file" && sftpTabId == file.id,
+                        { openSftpTab(file) }, { closeSftpTab(file) })
                 }
-                else card.desktop?.let { computer ->
-                    NavigationRow(card.tab?.let(::tabIcon) ?: R.drawable.ic_monitor,
-                        card.tab?.displayTitle ?: card.pane?.displayTitle ?: computer.host.name,
-                        "${computer.host.name} · ${statusLabel(computer.status)}") {
-                        card.tab?.let { openTab(computer.id, it) }
-                            ?: card.pane?.let { openPane(computer.id, it) } ?: openDesktop(computer.id)
-                    }
-                }
+            }
+            connectedDesktops.forEach { computer ->
+                DesktopSessionSwitcherRows(computer, { openTab(computer.id, it) }, { openPane(computer.id, it) }, { openDesktop(computer.id) })
             }
             desktop?.let { computer ->
                 NavigationRow(R.drawable.ic_plus, stringResource(R.string.tab_manage), computer.host.name) { openDesktop(computer.id) }
