@@ -315,6 +315,7 @@ impl AgentKind {
             Self::OpenCode => Some("opencode".to_owned()),
             Self::Cursor => Some("agent".to_owned()),
             Self::Pi => Some("pi".to_owned()),
+            Self::Antigravity => Some("agy".to_owned()),
             Self::OhMyPi => Some("omp".to_owned()),
             Self::Kimi => Some("kimi".to_owned()),
             Self::CommandCode => Some("command-code".to_owned()),
@@ -1204,6 +1205,7 @@ mod tests {
         assert_eq!(AgentKind::OpenCode.start_command().as_deref(), Some("opencode"));
         assert_eq!(AgentKind::Cursor.start_command().as_deref(), Some("agent"));
         assert_eq!(AgentKind::Pi.start_command().as_deref(), Some("pi"));
+        assert_eq!(AgentKind::Antigravity.start_command().as_deref(), Some("agy"));
         assert_eq!(AgentKind::OhMyPi.start_command().as_deref(), Some("omp"));
         assert_eq!(AgentKind::Kimi.start_command().as_deref(), Some("kimi"));
         assert_eq!(AgentKind::Hermes.start_command().as_deref(), Some("hermes"));
@@ -1222,6 +1224,10 @@ mod tests {
             Some("agent --resume=abc-123")
         );
         assert_eq!(AgentKind::Pi.fork_command("abc-123").as_deref(), Some("pi --fork abc-123"));
+        assert_eq!(
+            AgentKind::Antigravity.resume_command("abc-123").as_deref(),
+            Some("agy --conversation abc-123")
+        );
         assert_eq!(
             AgentKind::OhMyPi.resume_command("abc-123").as_deref(),
             Some("omp --resume abc-123")

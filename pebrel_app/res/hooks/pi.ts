@@ -5,6 +5,29 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const SOURCE: string = "pi";
+const MAX_DONE_MESSAGE_CHARS = 4000;
+
+function extractAssistantText(message: any): string | undefined {
+  if (!message || message.role !== "assistant") return undefined;
+  let text = "";
+  if (typeof message.content === "string") {
+    text = message.content;
+  } else if (Array.isArray(message.content)) {
+    const parts: string[] = [];
+    for (const block of message.content) {
+      if (block && block.type === "text" && typeof block.text === "string") {
+        parts.push(block.text);
+      }
+    }
+    text = parts.join("\n");
+  }
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const chars = Array.from(trimmed);
+  return chars.length <= MAX_DONE_MESSAGE_CHARS
+    ? trimmed
+    : chars.slice(0, MAX_DONE_MESSAGE_CHARS).join("");
+}
 
 async function supportsSettled(): Promise<boolean> {
   // OMP 的版本号不对应 Pi 的事件合同，不能据此等待不存在的 settled。
@@ -61,12 +84,17 @@ function sessionFor(ctx: any): { session_id?: string; session_file?: string } {
 export default async function (pi: ExtensionAPI) {
   let active = false;
   let stopReason = "unknown";
+  let lastMessage: string | undefined;
   // agent_end ends one attempt; agent_settled (Pi 0.80.4+) includes retries.
   let hasSettled = await supportsSettled();
   let sequence = 0;
   const sequenceEpoch = BigInt(Date.now()) * 1000000n;
   const bridge_instance = randomUUID();
-  const send = (kind: "session-start" | "prompt" | "tool-complete" | "done" | "session-end", ctx?: any, result: { stop_reason?: string } = {}) => {
+  const send = (
+    kind: "session-start" | "prompt" | "tool-complete" | "done" | "session-end",
+    ctx?: any,
+    result: { stop_reason?: string; message?: string } = {},
+  ) => {
     const hook = process.env.PEBREL_HOOK_EXE ?? process.env.NEBULA_HOOK_EXE;
     if (!hook) return;
     try {
@@ -96,11 +124,15 @@ export default async function (pi: ExtensionAPI) {
   const finish = (ctx: any) => {
     if (!active) return;
     active = false;
-    send("done", ctx, { stop_reason: stopReason });
+    const result: { stop_reason?: string; message?: string } = { stop_reason: stopReason };
+    if (lastMessage) result.message = lastMessage;
+    lastMessage = undefined;
+    send("done", ctx, result);
   };
   pi.on("agent_start", async (_event, ctx) => {
     active = true;
     stopReason = "unknown";
+    lastMessage = undefined;
     send("prompt", ctx);
   });
   pi.on("agent_end", async (event, ctx) => {
@@ -108,6 +140,7 @@ export default async function (pi: ExtensionAPI) {
     const last = [...(event.messages ?? [])].reverse().find(message => message.role === "assistant");
     // Never forward provider errors: they may contain requests or credentials.
     stopReason = last?.role === "assistant" ? last.stopReason ?? "unknown" : "unknown";
+    lastMessage = stopReason === "error" || stopReason === "aborted" ? undefined : extractAssistantText(last);
     if (!hasSettled) finish(ctx);
   });
   if (hasSettled) {
@@ -117,11 +150,13 @@ export default async function (pi: ExtensionAPI) {
   try { pi.on("session_start", async (_event, ctx) => {
     active = false;
     stopReason = "unknown";
+    lastMessage = undefined;
     send("session-start", ctx);
   }); } catch (_) {}
   try { pi.on("tool_result", async (_event, ctx) => send("tool-complete", ctx)); } catch (_) {}
   try { pi.on("session_shutdown", async (_event, ctx) => {
     active = false;
+    lastMessage = undefined;
     send("session-end", ctx);
   }); } catch (_) {}
 }

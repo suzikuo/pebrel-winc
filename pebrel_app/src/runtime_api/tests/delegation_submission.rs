@@ -110,3 +110,51 @@ fn failed_delegation_input_releases_the_worker() {
     hub.complete_delegations_for_turn(&codex_turn_done("prior task"));
     assert!(hub.take_ready_delegation_callbacks().is_empty());
 }
+
+#[test]
+fn antigravity_delegation_to_pi_returns_pi_done_message() {
+    let hub = RuntimeHub::new();
+    let target = hub
+        .register_agent(
+            "worker-pi".into(),
+            crate::ai_agents::AgentKind::Pi,
+            7,
+            4,
+            Some("pi-session-1".into()),
+            None,
+        )
+        .unwrap();
+    let mut snapshot = delegation_snapshot(
+        RuntimeTaskState::Finished,
+        RuntimeTaskState::Finished,
+        Some("agy-conv-1"),
+    );
+    snapshot.windows[0].tabs[0].panes[0].agent =
+        Some(detected_agent("antigravity", Some("agy-conv-1")));
+    snapshot.windows[0].tabs[1].panes[0].agent = Some(detected_agent("pi", Some("pi-session-1")));
+    hub.publish(snapshot);
+
+    let receipt = submitted_delegation(&hub, 3, &target);
+    let raw = format!(
+        "nebula-hook/1 source=pi pane=4\n{}",
+        json!({
+            "kind": "done",
+            "session_id": "pi-session-1",
+            "stop_reason": "stop",
+            "message": "refactored foo.rs and verified tests"
+        })
+    );
+    let event = crate::ai_hook::parse_remote_envelope(raw.as_bytes(), Some(4)).unwrap();
+    hub.complete_delegations_for_turn(&event);
+
+    let callbacks = hub.take_ready_delegation_callbacks();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].task_id, receipt.task_id);
+    assert_eq!(callbacks[0].origin.pane_id, 3);
+    assert_eq!(callbacks[0].origin.kind, "antigravity");
+    let encoded = callbacks[0].prompt.split_once("worker_output=").unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<String>(encoded).unwrap(),
+        "refactored foo.rs and verified tests"
+    );
+}

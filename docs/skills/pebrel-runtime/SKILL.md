@@ -106,7 +106,7 @@ The step surface is intentionally closed and typed:
 - `split`: optional `window_id` or `target`, plus `direction: left_right|top_bottom`.
 - `prompt`: required `target` and one plain-text `text` line; `submit` defaults true.
 - `run`: required `target` and one command line; `wait` defaults true.
-- `agent_launch`: required `target`, unique `name`, verified `kind: claude|codex|opencode|cursor|pi|omp|kimi`, and one-line `initial_prompt`. Pebrel internally waits for the correct Agent generation to become ready before sending the prompt.
+- `agent_launch`: required `target`, unique `name`, verified `kind: claude|codex|opencode|cursor|pi|antigravity|omp|kimi`, and one-line `initial_prompt`. Pebrel internally waits for the correct Agent generation to become ready before sending the prompt.
 
 References must be structured and point backward:
 

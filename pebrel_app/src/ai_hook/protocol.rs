@@ -240,7 +240,16 @@ fn parse_envelope_with_transport(bytes: &[u8], local_transport: bool) -> Option<
             Some("session-start") => (AiHookKind::SessionStart, None),
             Some("prompt") => (AiHookKind::PromptSubmit, None),
             Some("tool-complete") => (AiHookKind::ToolComplete, None),
-            Some("done") => (AiHookKind::TurnDone, context_string(&payload, &["message"])),
+            Some("done") => (
+                AiHookKind::TurnDone,
+                payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .map(|message| truncate(message, TURN_RESULT_MAX_CHARS))
+                    .or_else(|| context_string(&payload, &["message"])),
+            ),
             Some("session-end") => (AiHookKind::SessionEnd, None),
             Some("attention") => (AiHookKind::NeedsAttention, attention_message(&payload)),
             _ => return None,

@@ -151,6 +151,23 @@ fn pi_extension_events_use_the_normalized_lifecycle_shape() {
         parse_remote_envelope(b"nebula-hook/1 source=pi pane=3\n{\"kind\":\"done\"}", Some(3))
             .unwrap();
     assert_eq!(done.kind, AiHookKind::TurnDone);
+    assert_eq!(done.message, None);
+
+    let long_answer = "答".repeat(2_000);
+    let done_with_message = format!(
+        "nebula-hook/1 source=pi pane=3\n{}",
+        serde_json::json!({"kind": "done", "stop_reason": "stop", "message": long_answer})
+    );
+    let parsed_done = parse_remote_envelope(done_with_message.as_bytes(), Some(3)).unwrap();
+    assert_eq!(parsed_done.kind, AiHookKind::TurnDone);
+    assert_eq!(parsed_done.message.as_deref(), Some(long_answer.as_str()));
+
+    let blank_message = parse_remote_envelope(
+        b"nebula-hook/1 source=pi pane=3\n{\"kind\":\"done\",\"stop_reason\":\"stop\",\"message\":\"   \"}",
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(blank_message.message, None);
 
     for (kind, expected) in
         [("tool-complete", AiHookKind::ToolComplete), ("session-end", AiHookKind::SessionEnd)]

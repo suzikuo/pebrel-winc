@@ -705,6 +705,8 @@ mod generated_hook_tests {
         assert!(OPENCODE_PLUGIN_JS.contains("\"permission.ask\": async (input)"));
         assert!(OPENCODE_PLUGIN_JS.contains("reportPermission(input)"));
         assert!(PI_EXTENSION_TS.contains("getSessionFile"));
+        assert!(PI_EXTENSION_TS.contains("extractAssistantText"));
+        assert!(PI_EXTENSION_TS.contains("stopReason === \"error\" || stopReason === \"aborted\""));
         assert!(PI_EXTENSION_TS.contains("const sequenceEpoch = BigInt(Date.now())"));
         assert!(PI_EXTENSION_TS.contains("event_id"));
         for source in [OPENCODE_PLUGIN_JS, PI_EXTENSION_TS] {
