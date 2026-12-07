@@ -16,6 +16,10 @@ pub struct TabLaunchOptions {
     #[clap(long, conflicts_with = "command")]
     pub shell: Option<String>,
 
+    /// Assign the new tab to a tab group by group id or name (created automatically if not found).
+    #[clap(long)]
+    pub group: Option<String>,
+
     /// Program and arguments to execute directly; must be the last option.
     #[clap(short = 'e', long, allow_hyphen_values = true, num_args = 1..)]
     pub command: Vec<String>,

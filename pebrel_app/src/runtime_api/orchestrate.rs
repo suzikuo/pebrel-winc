@@ -683,6 +683,7 @@ fn execute_step(
             host_cwd: None,
             shell_id: None,
             command: None,
+            group: None,
         },
         OrchestrateStep::Focus { id, target } => {
             let (window_id, pane_id) = resolve_target(id, target, actions)?;

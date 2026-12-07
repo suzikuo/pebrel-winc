@@ -318,6 +318,52 @@ impl NebulaWorkspace {
         }
     }
 
+    /// Resolve a runtime `--group <id|name>` specifier to an existing tab group id,
+    /// creating a new profile group when a non-numeric name does not yet exist.
+    pub(super) fn resolve_or_create_runtime_group(
+        &mut self,
+        spec: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, crate::runtime_api::ApiError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(crate::runtime_api::ApiError::invalid_params("group must not be empty"));
+        }
+        if let Ok(parsed_id) = trimmed.parse::<u64>() {
+            if let Some(id) = self.tab_groups.resolve(Some(parsed_id)) {
+                return Ok(id);
+            }
+        }
+        if let Some(group) = self
+            .tab_groups
+            .profile
+            .groups
+            .iter()
+            .find(|g| g.name == trimmed || g.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(group.id);
+        }
+        if !self.apply_tab_group_edit(GroupEdit::Create, trimmed, window, cx) {
+            return Err(crate::runtime_api::ApiError::new(
+                "invalid_state",
+                format!("failed to create tab group '{trimmed}'"),
+            ));
+        }
+        self.tab_groups
+            .profile
+            .groups
+            .iter()
+            .rfind(|g| g.name == trimmed)
+            .map(|g| g.id)
+            .ok_or_else(|| {
+                crate::runtime_api::ApiError::new(
+                    "invalid_state",
+                    format!("created tab group '{trimmed}' could not be resolved"),
+                )
+            })
+    }
+
     pub(super) fn active_sidebar_row(&self) -> usize {
         if self.tab_groups.profile.groups.is_empty() {
             return self.active;

@@ -37,6 +37,8 @@ pub enum RuntimeCommand {
         shell_id: Option<String>,
         /// Literal PTY command; mutually exclusive with an explicit shell id.
         command: Option<crate::config::ui_config::Program>,
+        /// Optional tab group id or name to assign the newly created tab to.
+        group: Option<String>,
     },
     CloseTab {
         window_id: Option<u64>,
@@ -220,6 +222,8 @@ struct NewTabParams {
     host_cwd: Option<PathBuf>,
     shell: Option<String>,
     argv: Option<Vec<String>>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -527,12 +531,26 @@ impl RuntimeCommand {
                         })
                     })
                     .transpose()?;
+                let group = params
+                    .group
+                    .map(|raw| {
+                        if raw.contains('\0') {
+                            return Err(ApiError::invalid_params("group must not contain NUL"));
+                        }
+                        let trimmed = raw.trim().to_owned();
+                        if trimmed.is_empty() {
+                            return Err(ApiError::invalid_params("group must not be empty"));
+                        }
+                        Ok(trimmed)
+                    })
+                    .transpose()?;
                 Ok(Self::NewTab {
                     window_id: params.window_id,
                     cwd: params.cwd,
                     host_cwd: params.host_cwd,
                     shell_id: params.shell,
                     command,
+                    group,
                 })
             },
             "tab.close" => {

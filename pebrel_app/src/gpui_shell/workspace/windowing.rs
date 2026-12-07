@@ -996,7 +996,7 @@ fn dispatch_runtime(dispatch: Arc<RuntimeDispatch>, cx: &mut App) {
             dispatch.respond(response);
             return;
         },
-        RuntimeCommand::NewTab { window_id: None, cwd, host_cwd, shell_id, command }
+        RuntimeCommand::NewTab { window_id: None, cwd, host_cwd, shell_id, command, .. }
             if pebrel_settings::RuntimeSettings::load().windowing_behavior
                 == pebrel_settings::WindowingBehaviorName::UseNew =>
         {
@@ -1667,6 +1667,7 @@ mod tests {
                 host_cwd: None,
                 shell_id: None,
                 command: None,
+                group: None,
             },
             RuntimeCommand::CloseTab { window_id: Some(1), tab_index: 0 },
             RuntimeCommand::RenameTab {

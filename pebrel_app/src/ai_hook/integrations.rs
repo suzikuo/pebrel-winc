@@ -106,6 +106,10 @@ fn executable_directories() -> Vec<PathBuf> {
             home.join(".opencode/bin"),
             home.join(".kimi-code/bin"),
             home.join(".pi/agent/bin"),
+            // Qoder 安装器只更新用户 PATH，已运行的进程继承不到；
+            // 与上面的 Agent 一样按固定安装目录兜底。
+            home.join(".qoder/entry"),
+            home.join(".qoder/bin/qodercli"),
         ]);
     }
     if cfg!(target_os = "macos") {

@@ -18,6 +18,28 @@ Every release entry is provided in English and Simplified Chinese.
 
 - 终端目录导入支持 Niu（niubash 的 `niu.exe`）。导入后的 Niu 配置会出现在默认 Shell 下拉中，以 `--login -i` 启动。
 
+## 2.6.1 - 2026-12-07 (Pebrel Winc)
+
+### English
+
+#### Added
+
+- Added `--group <id|name>` support to `pebrel tab new`, `pebrel ctl new-tab`, and the `tab.new` Runtime API command, resolving existing group IDs/names or creating a new profile tab group automatically.
+
+#### Fixed
+
+- Added default Qoder CLI installation directories (`~/.qoder/entry` and `~/.qoder/bin/qodercli`) to Windows executable discovery fallback paths.
+
+### 简体中文
+
+#### 新增
+
+- 为 `pebrel tab new`、`pebrel ctl new-tab` 与 Runtime API `tab.new` 新增 `--group <id|name>` 参数，支持按已有分组 ID/名称归组或自动创建新分组。
+
+#### 修复
+
+- Windows 可执行文件兜底搜索路径补齐 Qoder CLI 默认安装目录（`~/.qoder/entry` 与 `~/.qoder/bin/qodercli`）。
+
 ## 2.6.0 - 2026-12-03 (Pebrel Winc)
 
 ### English

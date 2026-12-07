@@ -622,6 +622,9 @@ pub(super) fn tab_launch_params(
     if let Some(shell) = launch.shell {
         params["shell"] = json!(shell);
     }
+    if let Some(group) = launch.group {
+        params["group"] = json!(group);
+    }
     if !launch.command.is_empty() {
         params["argv"] = json!(launch.command);
     }
@@ -757,6 +760,7 @@ mod output_tests {
             window: None,
             cwd: Some(cwd),
             shell: None,
+            group: None,
             command: Vec::new(),
         })
         .unwrap_err();
@@ -777,6 +781,7 @@ mod output_tests {
                 window: None,
                 cwd: Some(cwd.clone()),
                 shell,
+                group: None,
                 command,
             })
             .unwrap();
@@ -790,16 +795,19 @@ mod output_tests {
             window: Some(7),
             cwd: Some("project space".into()),
             shell: None,
+            group: Some("Sidebar".into()),
             command: vec!["program".into(), "two words".into(), "".into()],
         };
         let params = tab_launch_params(options).unwrap();
         assert_eq!(params["cwd"], json!(std::env::current_dir().unwrap().join("project space")));
         assert_eq!(params["argv"], json!(["program", "two words", ""]));
+        assert_eq!(params["group"], json!("Sidebar"));
         assert!(params.get("shell").is_none());
         let options = crate::cli::TabLaunchOptions {
             window: None,
             cwd: None,
             shell: None,
+            group: None,
             command: Vec::new(),
         };
         assert_eq!(tab_launch_params(options).unwrap(), json!({"window_id": null}));
@@ -811,6 +819,7 @@ mod output_tests {
                 window: None,
                 cwd: Some("/home/guest/project".into()),
                 shell,
+                group: None,
                 command,
             };
             assert_eq!(tab_launch_params(options).unwrap()["cwd"], "/home/guest/project");

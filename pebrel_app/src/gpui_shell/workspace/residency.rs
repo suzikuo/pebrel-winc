@@ -296,8 +296,12 @@ impl NebulaWorkspace {
                     cx,
                 )
             },
-            RuntimeCommand::NewTab { window_id, cwd, host_cwd, shell_id, command } => {
+            RuntimeCommand::NewTab { window_id, cwd, host_cwd, shell_id, command, group } => {
                 self.runtime_window_requested(*window_id)?;
+                let group_id = match group.as_deref() {
+                    Some(spec) => Some(self.resolve_or_create_runtime_group(spec, window, cx)?),
+                    None => None,
+                };
                 // 带 shell 的请求（右键「在 Pebrel 中打开（Ubuntu）」并入驻留实例）
                 // 必须走 add_terminal_with：add_terminal_at 只认目录，会把 shell
                 // 悄悄丢掉，用户拿到一个自己没要过的 PowerShell 标签。
@@ -309,11 +313,20 @@ impl NebulaWorkspace {
                     cx,
                 )?;
                 let pane_id = self.add_terminal_with(launch, directory, None, window, cx);
-                self.runtime_result(
-                    json!({ "window_id": self.runtime_window_id, "pane_id": pane_id }),
-                    window,
-                    cx,
-                )
+                if let Some(gid) = group_id {
+                    let tab_ix = self.active;
+                    self.drop_tab_in_group(
+                        tab_ix,
+                        super::tab_groups::SidebarGroupDrop(Some(gid)),
+                        window,
+                        cx,
+                    );
+                }
+                let mut action = json!({ "window_id": self.runtime_window_id, "pane_id": pane_id });
+                if let Some(gid) = group_id {
+                    action["group_id"] = json!(gid);
+                }
+                self.runtime_result(action, window, cx)
             },
             RuntimeCommand::CloseTab { window_id, tab_index } => {
                 self.runtime_window_requested(*window_id)?;
