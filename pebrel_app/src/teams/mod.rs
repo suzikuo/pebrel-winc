@@ -28,15 +28,6 @@ pub struct StartOptions {
     pub spawn_coordinator: bool,
 }
 
-/// A detached launch command captured before spawning, so tests can assert it
-/// without starting a real process.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SpawnCommand {
-    pub program: String,
-    pub args: Vec<String>,
-    pub cwd: Option<PathBuf>,
-}
-
 /// Read `~/.pebrel-orch/hub.json` and return its loopback endpoint.
 ///
 /// A missing file, malformed JSON, an empty URL or a non-loopback target all
@@ -190,6 +181,13 @@ impl HubClient {
         self.get_json(&format!("/api/projects/{}/snapshot", encode_path_segment(project_id)))
     }
 
+    /// Markdown reports under `<bus>/v2/runs/<run>/`, grouped by run.
+    pub fn list_reports(&self, project_id: &str) -> Result<Vec<ReportRun>, HubError> {
+        let response: ReportsResponse = self
+            .get_json(&format!("/api/projects/{}/reports", encode_path_segment(project_id)))?;
+        Ok(response.runs)
+    }
+
     pub fn decide(
         &self,
         project_id: &str,
@@ -256,10 +254,12 @@ impl HubClient {
         Ok(())
     }
 
-    /// Ask the hub to map one active-pane cwd to a registered project
-    /// (`POST /api/projects/resolve`). `Ok(None)` means the cwd has no
-    /// `.agent-bus` project above it.
-    pub fn resolve_project(&self, root: &Path) -> Result<Option<String>, HubError> {
+    /// Ask the hub to map one active-pane cwd to registered projects
+    /// (`POST /api/projects/resolve`). The hub answers with every repo whose
+    /// root contains the cwd, longest prefix first; hubs that predate the
+    /// multi-repo contract only send `project_id`, which degrades to a single
+    /// match so callers keep working.
+    pub fn resolve_project(&self, root: &Path) -> Result<ResolvedProject, HubError> {
         let payload = serde_json::json!({ "root": root.to_string_lossy() });
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
@@ -267,44 +267,58 @@ impl HubClient {
             self.execute("POST", &self.url("/api/projects/resolve"), Some(&body))?;
         let parsed: ResolveResponse = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;
-        Ok(parsed.project_id)
+        let mut matches = parsed.matches;
+        if matches.is_empty() {
+            if let Some(project_id) = parsed.project_id.clone() {
+                matches.push(ProjectMatch { project_id, ..ProjectMatch::default() });
+            }
+        }
+        let project_id =
+            parsed.project_id.or_else(|| matches.first().map(|matched| matched.project_id.clone()));
+        Ok(ResolvedProject { project_id, matches })
     }
 }
 
-/// Launch `orch hub start` detached so the app does not block on the hub
-/// process. Returns the spawn error as a string so the UI can surface it.
-pub fn spawn_hub(home: Option<&Path>) -> Result<(), String> {
-    spawn_hub_with(home, launch_detached)
-}
-
-pub(crate) fn spawn_hub_with<F>(home: Option<&Path>, launcher: F) -> Result<(), String>
-where
-    F: FnOnce(&SpawnCommand) -> Result<(), String>,
-{
-    let cwd = home.map(Path::to_path_buf);
+/// Launch identity for the in-app "orch-hub" terminal tab.
+///
+/// The pane runs `node --disable-warning=ExperimentalWarning <orch.mjs> hub start
+/// --foreground` directly through the PTY, so there is no external console and
+/// the gateway log stays visible inside Pebrel. A missing script is an error the
+/// panel surfaces instead of opening a dead tab.
+pub fn hub_tab_launch(home: Option<&Path>) -> Result<crate::session::LaunchSession, String> {
     #[cfg(windows)]
-    let (program, args) = hub_spawn_command_for(orch_script(home).as_deref(), &node_program());
+    {
+        let script = orch_script(home).ok_or_else(|| {
+            "orch.mjs not found; install the skill or set PEBREL_ORCH_SCRIPT".to_owned()
+        })?;
+        let (name, program, args) = hub_tab_command_for(&script, &node_program());
+        Ok(crate::session::LaunchSession::Command { name, program, args })
+    }
     #[cfg(not(windows))]
-    let (program, args) = hub_spawn_command_for(None, Path::new(""));
-    launcher(&SpawnCommand { program, args, cwd })
+    {
+        let _ = home;
+        Ok(crate::session::LaunchSession::Command {
+            name: "orch".to_owned(),
+            program: "orch".to_owned(),
+            args: ["hub", "start", "--foreground"].map(str::to_owned).to_vec(),
+        })
+    }
 }
 
-/// Running node.exe directly keeps `cmd /C start` out of the chain: that
-/// combination flashes a fresh console for every launch even under a GUI parent.
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn hub_spawn_command_for(script: Option<&Path>, node: &Path) -> (String, Vec<String>) {
-    #[cfg(windows)]
-    if let Some(script) = script {
-        return (
-            node.to_string_lossy().into_owned(),
-            vec![script.to_string_lossy().into_owned(), "hub".to_owned(), "start".to_owned()],
-        );
-    }
-    if cfg!(windows) {
-        ("cmd".to_owned(), ["/C", "orch", "hub", "start"].map(str::to_owned).to_vec())
-    } else {
-        ("orch".to_owned(), ["hub", "start"].map(str::to_owned).to_vec())
-    }
+/// Visible argv for the hub tab, split out so tests can assert the exact command
+/// without spawning a process.
+pub(crate) fn hub_tab_command_for(script: &Path, node: &Path) -> (String, String, Vec<String>) {
+    (
+        "orch".to_owned(),
+        node.to_string_lossy().into_owned(),
+        vec![
+            "--disable-warning=ExperimentalWarning".to_owned(),
+            script.to_string_lossy().into_owned(),
+            "hub".to_owned(),
+            "start".to_owned(),
+            "--foreground".to_owned(),
+        ],
+    )
 }
 
 /// `~/.agents/skills/pebrel-multi-agent/v2/orch.mjs`; `PEBREL_ORCH_SCRIPT`
@@ -356,30 +370,6 @@ fn node_program() -> PathBuf {
     PathBuf::from("node.exe")
 }
 
-fn launch_detached(command: &SpawnCommand) -> Result<(), String> {
-    let mut process = std::process::Command::new(&command.program);
-    process.args(&command.args);
-    if let Some(dir) = &command.cwd {
-        process.current_dir(dir);
-    }
-    process
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        // Single definition of CREATE_NO_WINDOW plus the detached flags: the GUI
-        // parent has no console to lend, and `cmd /C start` used to allocate one.
-        crate::platform::process::hidden_command_with(
-            &mut process,
-            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-        );
-    }
-    process.spawn().map(|_child| ()).map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 impl HubClient {
     fn with_transport(endpoint: HubEndpoint, transport: Arc<dyn Transport>) -> Self {
@@ -418,12 +408,65 @@ struct ApprovalsResponse {
 }
 
 #[derive(serde::Deserialize)]
+struct ReportsResponse {
+    #[serde(default)]
+    runs: Vec<ReportRun>,
+}
+
+/// One run folder under `<bus>/v2/runs`; reports are the markdown files inside.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ReportRun {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub reports: Vec<ReportFile>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ReportFile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime: Option<String>,
+    /// Absolute local path; opening it locally avoids re-downloading a report.
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(serde::Deserialize)]
 struct ResolveResponse {
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    matches: Vec<ProjectMatch>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+/// One repo matched by `POST /api/projects/resolve`. `matched_root` is the
+/// registry root that contained the queried cwd and is `None` when the match
+/// came from a group fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ProjectMatch {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub matched_root: Option<String>,
+}
+
+/// Result of resolving one cwd. `project_id` mirrors `matches[0].project_id`
+/// for the legacy single-repo contract.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedProject {
+    pub project_id: Option<String>,
+    pub matches: Vec<ProjectMatch>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct ProjectSummary {
     #[serde(default)]
     pub id: String,
@@ -431,12 +474,19 @@ pub struct ProjectSummary {
     pub name: String,
     #[serde(default)]
     pub root: String,
+    /// Absolute `.agent-bus` directory; `team.json` lives here.
+    #[serde(default)]
+    pub bus: String,
+    #[serde(default)]
+    pub group: Option<String>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub members_total: u32,
     #[serde(default)]
     pub members_active: u32,
+    #[serde(default)]
+    pub members_online: u32,
     #[serde(default)]
     pub pending_approvals: u32,
     #[serde(default)]
@@ -509,7 +559,7 @@ pub struct Member {
     pub is_coordinator: bool,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Job {
     #[serde(default)]
     pub id: String,
@@ -525,6 +575,12 @@ pub struct Job {
     pub priority: i64,
     #[serde(default)]
     pub assigned_to: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub brief_path: Option<String>,
+    #[serde(default)]
+    pub report_path: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]

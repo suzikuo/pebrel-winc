@@ -36,6 +36,8 @@ pub(super) struct DetailsPanelState {
     pub(super) teams_open: bool,
     pub(super) teams: Option<Entity<super::teams_panel::TeamsPanel>>,
     teams_subscription: Option<Subscription>,
+    teams_tab_subscription: Option<Subscription>,
+    teams_document_subscription: Option<Subscription>,
 }
 
 impl Default for DetailsPanelState {
@@ -52,6 +54,8 @@ impl Default for DetailsPanelState {
             teams_open: false,
             teams: None,
             teams_subscription: None,
+            teams_tab_subscription: None,
+            teams_document_subscription: None,
         }
     }
 }
@@ -231,6 +235,39 @@ impl NebulaWorkspace {
              window,
              cx| {
                 this.focus_team_member(event.pane_id, event.window_id, window, cx);
+            },
+        ));
+        // "Start Hub" no longer spawns a process: the workspace opens a
+        // background terminal tab that owns the hub and shows its log.
+        self.details_panel.teams_tab_subscription = Some(cx.subscribe_in(
+            &panel,
+            window,
+            |this,
+             panel: &Entity<super::teams_panel::TeamsPanel>,
+             _: &super::teams_panel::OpenHubTabRequested,
+             window,
+             cx| {
+                if let Err(message) = this.open_hub_terminal_tab(window, cx) {
+                    // Deferred: the panel is mid-update while it emits, so a
+                    // direct update here would re-borrow it.
+                    let panel = panel.clone();
+                    cx.defer(move |cx| {
+                        panel.update(cx, |panel, cx| panel.hub_tab_failed(message, cx));
+                    });
+                }
+            },
+        ));
+        // Briefs, reports and team.json open in native document tabs; the
+        // workspace owns the routing, the panel only names the path.
+        self.details_panel.teams_document_subscription = Some(cx.subscribe_in(
+            &panel,
+            window,
+            |this,
+             _: &Entity<super::teams_panel::TeamsPanel>,
+             event: &super::teams_panel::OpenDocumentRequested,
+             window,
+             cx| {
+                this.open_document_path(event.path.clone(), window, cx);
             },
         ));
         self.details_panel.teams = Some(panel.clone());

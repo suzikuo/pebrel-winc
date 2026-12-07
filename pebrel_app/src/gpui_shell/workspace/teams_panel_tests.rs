@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::teams::{
-    Approval, ApprovalDecision, HubEndpoint, Job, Member, Message as TeamMessage, ProjectSummary,
+    Approval, ApprovalDecision, HubEndpoint, Job, Member, Message as TeamMessage, ProjectMatch,
+    ProjectSummary, ReportFile, ReportRun,
 };
 use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
 use std::cell::RefCell;
@@ -20,12 +21,12 @@ fn project(id: &str, root: &str) -> ProjectSummary {
         id: id.to_owned(),
         name: id.to_owned(),
         root: root.to_owned(),
+        bus: format!("{root}/.agent-bus"),
         state: "running".to_owned(),
         members_total: 1,
         members_active: 1,
-        pending_approvals: 0,
-        last_activity_at: None,
-        daemon: None,
+        members_online: 1,
+        ..ProjectSummary::default()
     }
 }
 
@@ -37,11 +38,7 @@ fn job(id: &str, title: &str, state: &str) -> Job {
         run_id: "run1".to_owned(),
         role: "be".to_owned(),
         priority: 50,
-        assigned_to: None,
-        created_at: None,
-        updated_at: None,
-        assigned_at: None,
-        depends_on: Vec::new(),
+        ..Job::default()
     }
 }
 
@@ -89,42 +86,107 @@ fn snapshot() -> TeamsSnapshot {
 }
 
 fn offline_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _| {
+    Arc::new(move |_query: TeamsFetchQuery| {
         calls.fetch_add(1, Ordering::SeqCst);
         TeamsFetchResult {
             endpoint: Some(endpoint()),
             online: false,
             snapshot: Ok(TeamsSnapshot::default()),
+            matches: Vec::new(),
         }
     })
 }
 
 fn online_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _| {
+    Arc::new(move |_query: TeamsFetchQuery| {
         calls.fetch_add(1, Ordering::SeqCst);
-        TeamsFetchResult { endpoint: Some(endpoint()), online: true, snapshot: Ok(snapshot()) }
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok(snapshot()),
+            matches: Vec::new(),
+        }
     })
 }
 
 fn snapshot_fetch(snapshot: TeamsSnapshot) -> TeamsFetch {
     let snapshot = Arc::new(snapshot);
-    Arc::new(move |_, _| TeamsFetchResult {
+    Arc::new(move |_query: TeamsFetchQuery| TeamsFetchResult {
         endpoint: Some(endpoint()),
         online: true,
         snapshot: Ok((*snapshot).clone()),
+        matches: Vec::new(),
     })
 }
 
 fn counting_fetch(snapshot: TeamsSnapshot, calls: Arc<AtomicUsize>) -> TeamsFetch {
     let snapshot = Arc::new(snapshot);
-    Arc::new(move |_, _| {
+    Arc::new(move |_query: TeamsFetchQuery| {
         calls.fetch_add(1, Ordering::SeqCst);
         TeamsFetchResult {
             endpoint: Some(endpoint()),
             online: true,
             snapshot: Ok((*snapshot).clone()),
+            matches: Vec::new(),
         }
     })
+}
+
+fn matched(project_id: &str, name: &str, root: &str) -> ProjectMatch {
+    ProjectMatch {
+        project_id: project_id.to_owned(),
+        name: name.to_owned(),
+        root: root.to_owned(),
+        matched_root: Some(root.to_owned()),
+    }
+}
+
+/// Snapshot for one repo; the fetcher below picks it by `project_id` (or the
+/// first match when no capsule was selected) so tests observe the real flow.
+fn project_snapshot(project_id: &str, root: &str) -> TeamsSnapshot {
+    let mut value = TeamsSnapshot::default();
+    value.project = Some(project(project_id, root));
+    value
+}
+
+fn capsule_fetch(
+    matches: Vec<ProjectMatch>,
+    calls: Arc<std::sync::Mutex<Vec<TeamsFetchQuery>>>,
+) -> TeamsFetch {
+    let matches = Arc::new(matches);
+    Arc::new(move |query: TeamsFetchQuery| {
+        let target = query
+            .project_id
+            .clone()
+            .or_else(|| matches.first().map(|matched| matched.project_id.clone()));
+        let snapshot = target
+            .and_then(|id| matches.iter().find(|matched| matched.project_id == id))
+            .map(|matched| project_snapshot(&matched.project_id, &matched.root))
+            .unwrap_or_default();
+        calls.lock().unwrap().push(query);
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok(snapshot),
+            matches: (*matches).clone(),
+        }
+    })
+}
+
+fn reports_seam(runs: Vec<ReportRun>, calls: Arc<AtomicUsize>) -> TeamsReports {
+    Arc::new(move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(runs.clone())
+    })
+}
+
+fn report_file(name: &str, path: &str) -> ReportFile {
+    ReportFile {
+        name: name.to_owned(),
+        size: 2048,
+        mtime: Some("2026-12-07T14:34:12.248Z".to_owned()),
+        path: path.to_owned(),
+    }
 }
 
 fn offline_snapshot() -> TeamsSnapshot {
@@ -199,7 +261,7 @@ fn job_zones_classify_every_state() {
 }
 
 #[gpui::test]
-fn offline_hub_offers_spawn_hub_and_the_copy_hint(cx: &mut TestAppContext) {
+fn offline_hub_offers_start_hub_and_the_copy_hint(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(AtomicUsize::new(0));
     panel.update(window, |panel, _| panel.fetch = offline_fetch(calls.clone()));
@@ -211,6 +273,25 @@ fn offline_hub_offers_spawn_hub_and_the_copy_hint(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-copy-start").is_some());
     assert!(window.debug_bounds("teams-members-empty").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn start_hub_emits_an_open_tab_request_instead_of_spawning(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = offline_fetch(Arc::new(AtomicUsize::new(0))));
+    let requests = Rc::new(RefCell::new(0));
+    let sink = requests.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&panel, move |_, _: &OpenHubTabRequested, _| {
+            *sink.borrow_mut() += 1;
+        })
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let button = window.debug_bounds("teams-start-hub").expect("start hub button");
+    window.simulate_click(button.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(*requests.borrow(), 1, "the click must request a workspace tab");
 }
 
 #[gpui::test]
@@ -243,8 +324,20 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     assert!(window.debug_bounds("teams-deny-ap1").is_some());
     assert!(window.debug_bounds("teams-member-m1").is_some());
     assert!(window.debug_bounds("teams-members-empty").is_none());
+    assert!(window.debug_bounds("teams-job-job1").is_none());
+    assert!(window.debug_bounds("teams-message-msg1").is_none());
+
+    let jobs = window.debug_bounds("teams-segment-jobs").unwrap();
+    window.simulate_click(jobs.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-job-job1").is_some());
+    let messages = window.debug_bounds("teams-segment-messages").unwrap();
+    window.simulate_click(messages.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-message-msg1").is_some());
+    let overview = window.debug_bounds("teams-segment-overview").unwrap();
+    window.simulate_click(overview.center(), Modifiers::default());
+    draw(window);
 
     let member = window.debug_bounds("teams-member-m1").unwrap();
     window.simulate_click(member.center(), Modifiers::default());
@@ -490,6 +583,9 @@ fn history_zone_is_collapsed_until_the_toggle_is_clicked(cx: &mut TestAppContext
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot));
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
+    let jobs = window.debug_bounds("teams-segment-jobs").unwrap();
+    window.simulate_click(jobs.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-zone-history-header").is_some());
     assert!(window.debug_bounds("teams-job-done1").is_none());
 
@@ -505,14 +601,15 @@ fn cwd_changes_resolve_the_hub_project_only_once(cx: &mut TestAppContext) {
     let resolves = Arc::new(AtomicUsize::new(0));
     let counter = resolves.clone();
     panel.update(window, |panel, _| {
-        panel.fetch = Arc::new(move |_cwd, resolve| {
-            if resolve {
+        panel.fetch = Arc::new(move |query: TeamsFetchQuery| {
+            if query.resolve {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
             TeamsFetchResult {
                 endpoint: Some(endpoint()),
                 online: true,
                 snapshot: Ok(TeamsSnapshot::default()),
+                matches: Vec::new(),
             }
         });
     });
@@ -537,4 +634,220 @@ fn cwd_changes_resolve_the_hub_project_only_once(cx: &mut TestAppContext) {
         2,
         "a cwd change resolves the new directory once"
     );
+}
+
+#[gpui::test]
+fn segments_switch_between_four_views(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, _| {
+        panel.reports_fn = reports_seam(Vec::new(), Arc::new(AtomicUsize::new(0)))
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-view-overview").is_some());
+    assert!(window.debug_bounds("teams-view-jobs").is_none());
+    for (button, view) in [
+        ("teams-segment-jobs", "teams-view-jobs"),
+        ("teams-segment-messages", "teams-view-messages"),
+        ("teams-segment-reports", "teams-view-reports"),
+        ("teams-segment-overview", "teams-view-overview"),
+    ] {
+        let target = window.debug_bounds(button).unwrap();
+        window.simulate_click(target.center(), Modifiers::default());
+        draw(window);
+        assert!(window.debug_bounds(view).is_some(), "{view} must render for {button}");
+    }
+}
+
+#[gpui::test]
+fn reports_segment_fetches_on_open_and_opens_the_local_path(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.reports_fn = reports_seam(Vec::new(), calls.clone())
+    });
+    let paths = Rc::new(RefCell::new(Vec::new()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    let sink = paths.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&panel, move |_, event: &OpenDocumentRequested, _| {
+            sink.borrow_mut().push(event.path.clone());
+        })
+    });
+    draw(window);
+    let reports = window.debug_bounds("teams-segment-reports").unwrap();
+    window.simulate_click(reports.center(), Modifiers::default());
+    draw(window);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "opening the segment fetches reports");
+    assert!(window.debug_bounds("teams-reports-empty").is_some());
+
+    let runs = vec![ReportRun {
+        run_id: "run1".to_owned(),
+        reports: vec![report_file("fe.md", "/bus/runs/run1/fe.md")],
+    }];
+    let next_calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.reports_fn = reports_seam(runs, next_calls.clone())
+    });
+    let refresh = window.debug_bounds("teams-reports-refresh").unwrap();
+    window.simulate_click(refresh.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-report-0-0").is_some());
+    let open = window.debug_bounds("teams-report-open-0-0").unwrap();
+    window.simulate_click(open.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/fe.md")]);
+}
+
+#[gpui::test]
+fn expanded_job_detail_opens_brief_and_report_paths(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = snapshot();
+    data.jobs[0].summary = "Implement the panel".to_owned();
+    data.jobs[0].brief_path = Some("/bus/brief.md".to_owned());
+    data.jobs[0].report_path = Some("/bus/report.md".to_owned());
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    let paths = Rc::new(RefCell::new(Vec::new()));
+    let sink = paths.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&panel, move |_, event: &OpenDocumentRequested, _| {
+            sink.borrow_mut().push(event.path.clone());
+        })
+    });
+    draw(window);
+    let jobs = window.debug_bounds("teams-segment-jobs").unwrap();
+    window.simulate_click(jobs.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-job-detail-job1").is_none());
+
+    let row = window.debug_bounds("teams-job-job1").unwrap();
+    window.simulate_click(row.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-job-detail-job1").is_some());
+    let brief = window.debug_bounds("teams-open-brief-job1").unwrap();
+    window.simulate_click(brief.center(), Modifiers::default());
+    window.run_until_parked();
+    let report = window.debug_bounds("teams-open-report-job1").unwrap();
+    window.simulate_click(report.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(
+        *paths.borrow(),
+        vec![PathBuf::from("/bus/brief.md"), PathBuf::from("/bus/report.md")]
+    );
+}
+
+#[gpui::test]
+fn team_json_buttons_emit_the_bus_path_and_disable_without_one(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    let paths = Rc::new(RefCell::new(Vec::new()));
+    let sink = paths.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(&panel, move |_, event: &OpenDocumentRequested, _| {
+            sink.borrow_mut().push(event.path.clone());
+        })
+    });
+    draw(window);
+    let expected = Path::new("/work/orch/.agent-bus").join("team.json");
+    let open = window.debug_bounds("teams-open-team-json").unwrap();
+    window.simulate_click(open.center(), Modifiers::default());
+    window.run_until_parked();
+    let edit = window.debug_bounds("teams-edit-team-json").unwrap();
+    window.simulate_click(edit.center(), Modifiers::default());
+    window.run_until_parked();
+    assert_eq!(*paths.borrow(), vec![expected.clone(), expected]);
+    assert!(window.debug_bounds("teams-team-json-hint").is_none());
+
+    let mut unbound = snapshot();
+    unbound.project.as_mut().unwrap().bus.clear();
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(unbound));
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-team-json-hint").is_some());
+    assert!(window.debug_bounds("teams-edit-team-json").is_none());
+}
+
+#[gpui::test]
+fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let matches = vec![
+        matched("narrow", "Narrow", "/work/orch"),
+        matched("wide", "Wide", "/work"),
+    ];
+    panel.update(window, |panel, _| panel.fetch = capsule_fetch(matches, calls.clone()));
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/orch/src")), cx)
+    });
+    draw(window);
+
+    assert!(window.debug_bounds("teams-project-capsules").is_some());
+    assert!(window.debug_bounds("teams-project-capsule-narrow").is_some());
+    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
+    assert!(window.debug_bounds("teams-multi-repo-hint").is_some());
+    let (selected, shown) = panel.read_with(window, |panel, _| {
+        let shown = panel.data.project.as_ref().map(|project| project.id.clone());
+        (panel.selected_project.clone(), shown)
+    });
+    assert_eq!(
+        selected.as_deref(),
+        Some("narrow"),
+        "the hub orders matches longest-prefix first and that one is selected"
+    );
+    assert_eq!(shown.as_deref(), Some("narrow"));
+}
+
+#[gpui::test]
+fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let matches = vec![
+        matched("narrow", "Narrow", "/work/orch"),
+        matched("wide", "Wide", "/work"),
+    ];
+    panel.update(window, |panel, _| panel.fetch = capsule_fetch(matches, calls.clone()));
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/orch/src")), cx)
+    });
+    draw(window);
+    assert_eq!(calls.lock().unwrap().len(), 1, "opening the picker fetches once");
+
+    let wide = window.debug_bounds("teams-project-capsule-wide").expect("second capsule");
+    window.simulate_click(wide.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "the click fetches exactly one more snapshot");
+    assert_eq!(recorded[1].project_id.as_deref(), Some("wide"));
+    assert!(!recorded[1].resolve, "switching capsules must not re-resolve the cwd");
+    drop(recorded);
+    let shown =
+        panel.read_with(window, |panel, _| panel.data.project.as_ref().map(|p| p.id.clone()));
+    assert_eq!(shown.as_deref(), Some("wide"));
+    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
+    assert!(window.debug_bounds("teams-control-error").is_none());
+}
+
+#[gpui::test]
+fn a_single_match_renders_no_capsule_row(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let matches = vec![matched("only", "Only", "/work/orch")];
+    panel.update(window, |panel, _| panel.fetch = capsule_fetch(matches, calls.clone()));
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/orch")), cx)
+    });
+    draw(window);
+
+    assert!(window.debug_bounds("teams-project-capsule-only").is_none());
+    assert!(window.debug_bounds("teams-project-capsules").is_none());
+    assert!(window.debug_bounds("teams-multi-repo-hint").is_none());
+    let shown =
+        panel.read_with(window, |panel, _| panel.data.project.as_ref().map(|p| p.id.clone()));
+    assert_eq!(shown.as_deref(), Some("only"), "the single match still binds the panel");
 }

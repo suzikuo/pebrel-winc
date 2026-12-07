@@ -58,6 +58,7 @@ mod details_panel;
 mod documents;
 mod export;
 mod file_tree;
+mod hub_tab;
 mod key_actions;
 mod launcher_menu;
 mod logos;

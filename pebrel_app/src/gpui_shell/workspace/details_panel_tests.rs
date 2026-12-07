@@ -423,7 +423,7 @@ fn left_sidebar_close_and_escape_share_the_right_sidebar_detent(cx: &mut TestApp
 
 #[gpui::test]
 fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext) {
-    use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
+    use super::super::teams_panel::{TeamsFetchQuery, TeamsFetchResult, TeamsSnapshot};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -445,7 +445,7 @@ fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext
             let panel = view.ensure_teams_panel(window, cx);
             panel.update(cx, |panel, _| {
                 // Never touch the real hub from this test.
-                panel.fetch = Arc::new(move |_, _| {
+                panel.fetch = Arc::new(move |_query: TeamsFetchQuery| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     TeamsFetchResult {
                         endpoint: Some(crate::teams::HubEndpoint {
@@ -453,6 +453,7 @@ fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext
                         }),
                         online: false,
                         snapshot: Ok(TeamsSnapshot::default()),
+                        matches: Vec::new(),
                     }
                 });
             });
@@ -491,6 +492,57 @@ fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(cx.debug_bounds("teams-empty").is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
+fn hub_tab_opens_in_the_background_with_the_foreground_command(cx: &mut TestAppContext) {
+    use crate::session::LaunchSession;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hub.md");
+    std::fs::write(&path, "# Heading").unwrap();
+    let (workspace, mut cx) = open(path, cx);
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let before = workspace.read_with(&cx, |view, _| (view.tabs.len(), view.active));
+    // A missing program exercises the tab identity without launching a real hub.
+    let launch = LaunchSession::Command {
+        name: "orch".to_owned(),
+        program: "pebrel-test-missing-node".to_owned(),
+        args: [
+            "--disable-warning=ExperimentalWarning",
+            "orch.mjs",
+            "hub",
+            "start",
+            "--foreground",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    };
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| view.insert_hub_tab(launch, window, cx));
+    });
+
+    workspace.read_with(&cx, |view, _| {
+        assert_eq!(view.tabs.len(), before.0 + 1, "exactly one background tab is added");
+        assert_eq!(view.active, before.1, "the hub tab must not steal focus");
+        let ix = (0..view.tabs.len())
+            .find(|ix| view.meta(*ix).custom_name.as_deref() == Some("orch-hub"))
+            .expect("a tab named orch-hub");
+        assert_ne!(ix, view.active, "the hub tab opens in the background");
+        let Some(LaunchSession::Command { program, args, .. }) = view.meta(ix).launch else {
+            panic!("the hub tab must freeze a command launch");
+        };
+        assert!(
+            !program.to_ascii_lowercase().contains("cmd"),
+            "no console launcher wraps the hub: {program}"
+        );
+        assert!(args.windows(2).any(|pair| pair == ["hub", "start"]), "{args:?}");
+        assert!(args.contains(&"--foreground".to_owned()), "{args:?}");
+        assert!(args.iter().any(|arg| arg.ends_with("orch.mjs")), "{args:?}");
+    });
 }
 
 #[gpui::test]

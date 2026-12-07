@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    ApprovalDecision, HubClient, HubEndpoint, HubError, HttpResponse, ProjectSummary, SpawnCommand,
-    StartOptions, Transport, discover_hub, spawn_hub_with,
+    ApprovalDecision, HubClient, HubEndpoint, HubError, HttpResponse, ProjectSummary,
+    StartOptions, Transport, discover_hub, hub_tab_command_for,
 };
 
 #[derive(Clone, Default)]
@@ -353,10 +353,13 @@ fn resolve_project_posts_absolute_root_and_returns_id() {
     let (client, recorded) = client_with(ok_json(
         r#"{"ok":true,"project_id":"pebrel-winc","root":"F:/MyProjects/Pebrel-winc","registered":true}"#,
     ));
-    let id = client
+    let resolved = client
         .resolve_project(std::path::Path::new(r"F:\MyProjects\Pebrel-winc"))
         .expect("resolve");
-    assert_eq!(id.as_deref(), Some("pebrel-winc"));
+    assert_eq!(resolved.project_id.as_deref(), Some("pebrel-winc"));
+    assert_eq!(resolved.matches.len(), 1, "an old-style hub degrades to one match");
+    assert_eq!(resolved.matches[0].project_id, "pebrel-winc");
+    assert!(resolved.matches[0].name.is_empty());
     let (method, url, body) = recorded.requests().remove(0);
     assert_eq!(method, "POST");
     assert_eq!(url, "http://127.0.0.1:4318/api/projects/resolve");
@@ -366,19 +369,37 @@ fn resolve_project_posts_absolute_root_and_returns_id() {
 }
 
 #[test]
+fn resolve_project_parses_the_matches_array_in_hub_order() {
+    let (client, _) = client_with(ok_json(
+        r#"{"ok":true,"project_id":"repo-b","root":"F:/x/sub","registered":true,
+            "matches":[
+              {"project_id":"repo-b","name":"Repo B","root":"F:/x/sub","matched_root":"F:/x/sub"},
+              {"project_id":"repo-a","name":"Repo A","root":"F:/x","matched_root":"F:/x"},
+              {"project_id":"repo-c","name":"Repo C","root":"C:/y","matched_root":null}
+            ]}"#,
+    ));
+    let resolved =
+        client.resolve_project(std::path::Path::new("F:/x/sub")).expect("matches");
+    assert_eq!(resolved.project_id.as_deref(), Some("repo-b"));
+    let ids: Vec<&str> =
+        resolved.matches.iter().map(|matched| matched.project_id.as_str()).collect();
+    assert_eq!(ids, vec!["repo-b", "repo-a", "repo-c"]);
+    assert_eq!(resolved.matches[0].matched_root.as_deref(), Some("F:/x/sub"));
+    assert_eq!(resolved.matches[2].matched_root, None);
+}
+
+#[test]
 fn resolve_project_returns_none_for_null_or_missing_id() {
     let (client, _) =
         client_with(ok_json(r#"{"ok":true,"project_id":null,"root":null,"registered":false}"#));
-    assert_eq!(
-        client.resolve_project(std::path::Path::new("C:/tmp")).expect("null id"),
-        None
-    );
+    let resolved = client.resolve_project(std::path::Path::new("C:/tmp")).expect("null id");
+    assert_eq!(resolved.project_id, None);
+    assert!(resolved.matches.is_empty());
 
     let (client, _) = client_with(ok_json(r#"{"ok":true,"registered":false}"#));
-    assert_eq!(
-        client.resolve_project(std::path::Path::new("C:/tmp")).expect("missing id"),
-        None
-    );
+    let resolved = client.resolve_project(std::path::Path::new("C:/tmp")).expect("missing id");
+    assert_eq!(resolved.project_id, None);
+    assert!(resolved.matches.is_empty());
 }
 
 #[test]
@@ -392,49 +413,23 @@ fn resolve_project_maps_http_errors() {
 }
 
 #[test]
-fn spawn_hub_builds_detached_command_and_propagates_errors() {
-    let home = tempfile::tempdir().expect("home");
-    let mut captured: Option<SpawnCommand> = None;
-    spawn_hub_with(Some(home.path()), |command| {
-        captured = Some(command.clone());
-        Ok(())
-    })
-    .expect("spawn seam");
-    let command = captured.expect("captured command");
-    if cfg!(windows) {
-        assert_eq!(command.program, "cmd");
-        assert_eq!(command.args, ["/C", "orch", "hub", "start"]);
-    } else {
-        assert_eq!(command.program, "orch");
-        assert_eq!(command.args, ["hub", "start"]);
-    }
-    assert_eq!(command.cwd.as_deref(), Some(home.path()));
-
-    let error = spawn_hub_with(Some(home.path()), |_| Err("orch not found".to_owned()))
-        .expect_err("error");
-    assert!(error.contains("not found"));
-}
-
-#[test]
-fn spawn_hub_prefers_node_with_the_skill_script_over_a_console_launcher() {
+fn hub_tab_runs_the_skill_script_in_the_foreground_without_a_console_launcher() {
     let node = Path::new("C:/fake/node.exe");
     let script = Path::new("C:/fake/orch.mjs");
-    let (program, args) = super::hub_spawn_command_for(Some(script), node);
-    if cfg!(windows) {
-        assert_eq!(program, "C:/fake/node.exe");
-        assert_eq!(args, ["C:/fake/orch.mjs", "hub", "start"]);
-        assert_ne!(program, "cmd", "the console launcher must not wrap the hub");
-    } else {
-        assert_eq!(program, "orch");
-        assert_eq!(args, ["hub", "start"]);
-    }
-
-    let (fallback_program, fallback_args) = super::hub_spawn_command_for(None, node);
-    if cfg!(windows) {
-        assert_eq!(fallback_program, "cmd");
-        assert_eq!(fallback_args, ["/C", "orch", "hub", "start"]);
-    } else {
-        assert_eq!(fallback_program, "orch");
-        assert_eq!(fallback_args, ["hub", "start"]);
-    }
+    let (_, program, args) = hub_tab_command_for(script, node);
+    assert_eq!(program, "C:/fake/node.exe");
+    assert!(
+        args.iter().any(|arg| arg.ends_with("orch.mjs")),
+        "the tab must run the actual orch script, got {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|pair| pair == ["hub", "start"]),
+        "the tab must start the hub, got {args:?}"
+    );
+    assert!(args.contains(&"--foreground".to_owned()), "foreground keeps the tab alive");
+    assert_ne!(program, "cmd", "the console launcher must not wrap the hub");
+    assert!(
+        !args.iter().any(|arg| arg.eq_ignore_ascii_case("cmd")),
+        "no cmd.exe in the launch argv, got {args:?}"
+    );
 }

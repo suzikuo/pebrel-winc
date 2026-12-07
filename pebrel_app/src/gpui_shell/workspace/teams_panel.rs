@@ -10,8 +10,8 @@
 use super::*;
 use crate::i18n::Message;
 use crate::teams::{
-    discover_hub, spawn_hub, Approval, ApprovalDecision, HubClient, HubEndpoint, Job, Member,
-    Message as TeamMessage, ProjectSummary, StartOptions, TeamSnapshot,
+    discover_hub, Approval, ApprovalDecision, HubClient, HubEndpoint, Job, Member,
+    Message as TeamMessage, ProjectMatch, ProjectSummary, ReportRun, StartOptions, TeamSnapshot,
 };
 use gpui::Task;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ use std::time::Duration;
 #[cfg(all(test, feature = "gpui-test-support"))]
 #[path = "teams_panel_tests.rs"]
 mod tests;
+#[path = "teams_views.rs"]
+mod views;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
@@ -44,17 +46,33 @@ pub(super) struct TeamsFetchResult {
     pub endpoint: Option<HubEndpoint>,
     pub online: bool,
     pub snapshot: Result<TeamsSnapshot, String>,
+    /// Every repo matched by the last resolve (multi-repo capsules). Empty on
+    /// the offline/unresolved path.
+    pub matches: Vec<ProjectMatch>,
 }
 
 impl Default for TeamsFetchResult {
     fn default() -> Self {
-        Self { endpoint: None, online: false, snapshot: Ok(TeamsSnapshot::default()) }
+        Self {
+            endpoint: None,
+            online: false,
+            snapshot: Ok(TeamsSnapshot::default()),
+            matches: Vec::new(),
+        }
     }
 }
 
-/// `resolve` asks the default fetch to map the cwd to a project once (after a
-/// cwd change) instead of on every poll.
-pub(super) type TeamsFetch = Arc<dyn Fn(Option<PathBuf>, bool) -> TeamsFetchResult + Send + Sync>;
+/// One poll request. `resolve` asks the default fetch to map the cwd to a
+/// project once (after a cwd change); `project_id` pins the snapshot to a
+/// capsule the user picked without re-resolving.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TeamsFetchQuery {
+    pub cwd: Option<PathBuf>,
+    pub resolve: bool,
+    pub project_id: Option<String>,
+}
+
+pub(super) type TeamsFetch = Arc<dyn Fn(TeamsFetchQuery) -> TeamsFetchResult + Send + Sync>;
 pub(super) type TeamsDecide =
     Arc<dyn Fn(&HubEndpoint, &str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync>;
 pub(super) type TeamsStart = Arc<
@@ -65,12 +83,35 @@ pub(super) type TeamsStop =
 /// One offline-member restart; the hub endpoint is discovered by the default
 /// implementation, so the seam only takes the project and member ids.
 pub(super) type TeamsRestartMember = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
-pub(super) type TeamsSpawnHub = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Reports live under `GET /api/projects/:id/reports`; the endpoint is
+/// discovered by the default implementation, so the seam takes the project id.
+pub(super) type TeamsReports = Arc<dyn Fn(&str) -> Result<Vec<ReportRun>, String> + Send + Sync>;
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
 pub(super) struct FocusPaneRequested {
     pub pane_id: i64,
     pub window_id: Option<i64>,
+}
+
+/// Emitted by "start Hub": the workspace opens the background hub terminal tab.
+/// The panel does not spawn a process itself, so the hub is owned by Pebrel.
+pub(super) struct OpenHubTabRequested;
+
+/// Emitted when the user opens a brief/report/team.json; the workspace routes
+/// the path through its native document tabs.
+pub(super) struct OpenDocumentRequested {
+    pub path: PathBuf,
+}
+
+/// Top-level sections of the panel. The data source (one snapshot poll plus a
+/// separate reports fetch) is shared; the segment only changes rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Segment {
+    #[default]
+    Overview,
+    Jobs,
+    Messages,
+    Reports,
 }
 
 pub(super) struct TeamsPanel {
@@ -96,6 +137,10 @@ pub(super) struct TeamsPanel {
     pub(super) active_group: Option<String>,
     /// Set while the cwd changed; the next fetch resolves it once.
     pub(super) resolve_pending: bool,
+    /// Repos the active cwd resolves to; more than one renders the capsule row.
+    pub(super) matches: Vec<ProjectMatch>,
+    /// Project the panel currently shows or is fetching (capsule selection).
+    pub(super) selected_project: Option<String>,
     /// Project id whose start/stop request is in flight (re-entry guard).
     pub(super) controlling: Option<String>,
     pub(super) control_starting: bool,
@@ -104,15 +149,24 @@ pub(super) struct TeamsPanel {
     pub(super) restart_error: Option<String>,
     pub(super) control_notice: Option<Message>,
     pub(super) history_expanded: bool,
+    pub(super) segment: Segment,
+    /// Job id whose detail block is expanded in the Jobs segment.
+    pub(super) expanded_job: Option<String>,
+    pub(super) reports: Vec<ReportRun>,
+    pub(super) reports_loading: bool,
+    pub(super) reports_error: Option<String>,
+    pub(super) reports_task: Option<Task<()>>,
     pub(super) fetch: TeamsFetch,
     pub(super) decide_fn: TeamsDecide,
     pub(super) start_fn: TeamsStart,
     pub(super) stop_fn: TeamsStop,
     pub(super) restart_member_fn: TeamsRestartMember,
-    pub(super) spawn_hub_fn: TeamsSpawnHub,
+    pub(super) reports_fn: TeamsReports,
 }
 
 impl gpui::EventEmitter<FocusPaneRequested> for TeamsPanel {}
+impl gpui::EventEmitter<OpenHubTabRequested> for TeamsPanel {}
+impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
 
 impl TeamsPanel {
     pub(super) fn new(_cx: &mut Context<Self>) -> Self {
@@ -135,6 +189,8 @@ impl TeamsPanel {
             active_pane_id: None,
             active_group: None,
             resolve_pending: false,
+            matches: Vec::new(),
+            selected_project: None,
             controlling: None,
             control_starting: false,
             hub_starting: false,
@@ -142,12 +198,18 @@ impl TeamsPanel {
             restart_error: None,
             control_notice: None,
             history_expanded: false,
+            segment: Segment::Overview,
+            expanded_job: None,
+            reports: Vec::new(),
+            reports_loading: false,
+            reports_error: None,
+            reports_task: None,
             fetch: Arc::new(default_fetch),
             decide_fn: Arc::new(default_decide),
             start_fn: Arc::new(default_start),
             stop_fn: Arc::new(default_stop),
             restart_member_fn: Arc::new(default_restart_member),
-            spawn_hub_fn: Arc::new(default_spawn_hub),
+            reports_fn: Arc::new(default_reports),
         }
     }
 
@@ -170,6 +232,9 @@ impl TeamsPanel {
             if cwd_changed {
                 self.cwd = cwd;
                 self.resolve_pending = true;
+                // Capsules and an explicit pick belong to the previous cwd.
+                self.matches.clear();
+                self.selected_project = None;
             }
             if !self.active {
                 self.active = true;
@@ -183,6 +248,8 @@ impl TeamsPanel {
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
+            self.reports_task = None;
+            self.reports_loading = false;
             self.loading = false;
         }
     }
@@ -209,17 +276,23 @@ impl TeamsPanel {
 
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.start_fetch(cx);
+        if self.segment == Segment::Reports {
+            self.load_reports(cx);
+        }
     }
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
         let fetch = self.fetch.clone();
-        let cwd = self.cwd.clone();
-        let resolve = std::mem::take(&mut self.resolve_pending);
+        let query = TeamsFetchQuery {
+            cwd: self.cwd.clone(),
+            resolve: std::mem::take(&mut self.resolve_pending),
+            project_id: self.selected_project.clone(),
+        };
         let generation = self.generation;
         self.loading = true;
         let task = cx
             .background_executor()
-            .spawn(async move { (fetch)(cwd, resolve) });
+            .spawn(async move { (fetch)(query) });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -240,8 +313,35 @@ impl TeamsPanel {
         self.online = outcome.online;
         match outcome.snapshot {
             Ok(snapshot) => {
+                let previous = self.data.project.as_ref().map(|project| project.id.clone());
                 self.data = snapshot;
                 self.error = None;
+                // A resolve result is authoritative; polls between resolves keep
+                // the cached list (the hub may match by group, which a local
+                // prefix scan cannot reproduce).
+                if !outcome.matches.is_empty() {
+                    self.matches = outcome.matches;
+                } else if self.matches.is_empty() {
+                    if let Some(project) = &self.data.project {
+                        self.matches.push(ProjectMatch {
+                            project_id: project.id.clone(),
+                            name: project.name.clone(),
+                            root: project.root.clone(),
+                            matched_root: None,
+                        });
+                    }
+                }
+                self.selected_project =
+                    self.data.project.as_ref().map(|project| project.id.clone());
+                // Reports and expanded details belong to one project; drop them
+                // when the bound team changes so no stale report is shown.
+                if self.data.project.as_ref().map(|project| project.id.clone()) != previous {
+                    self.reports.clear();
+                    self.reports_error = None;
+                    self.reports_loading = false;
+                    self.reports_task = None;
+                    self.expanded_job = None;
+                }
             },
             Err(message) => {
                 // Keep the previous lists so a transient outage does not erase
@@ -431,29 +531,26 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn start_hub(&mut self, cx: &mut Context<Self>) {
+    /// Ask the workspace to open the background hub terminal tab. The tab — not
+    /// a detached child of this process — owns the hub, so no external console
+    /// window is ever created and the log stays visible inside Pebrel.
+    pub(super) fn start_hub(&mut self, cx: &mut Context<Self>) {
         if self.hub_starting {
             return;
         }
         self.hub_starting = true;
         self.control_error = None;
         self.control_notice = None;
-        let spawn = self.spawn_hub_fn.clone();
+        cx.emit(OpenHubTabRequested);
+        // Recover the button and refetch after the hub has had time to boot,
+        // even if no workspace handled the event (e.g. a standalone panel).
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { (spawn)() });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            if result.is_ok() {
-                cx.background_executor().timer(HUB_START_GRACE).await;
-            }
+            cx.background_executor().timer(HUB_START_GRACE).await;
             let _ = this.update(cx, |panel, cx| {
                 panel.hub_starting = false;
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => panel.start_fetch(cx),
-                    Err(message) => panel.control_error = Some(message),
+                if panel.generation == generation {
+                    panel.start_fetch(cx);
                 }
                 cx.notify();
             });
@@ -462,9 +559,104 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    /// The workspace could not open the hub tab (e.g. orch.mjs is missing).
+    pub(super) fn hub_tab_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.hub_starting = false;
+        self.control_error = Some(message);
+        cx.notify();
+    }
+
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.history_expanded = !self.history_expanded;
         cx.notify();
+    }
+
+    pub(super) fn set_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
+        if self.segment == segment {
+            return;
+        }
+        self.segment = segment;
+        if segment == Segment::Reports {
+            self.load_reports(cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_job(&mut self, job_id: String, cx: &mut Context<Self>) {
+        self.expanded_job = if self.expanded_job.as_deref() == Some(job_id.as_str()) {
+            None
+        } else {
+            Some(job_id)
+        };
+        cx.notify();
+    }
+
+    /// Switch to another repo matched by the current cwd. Only that project's
+    /// snapshot is fetched (no second resolve); the previous project's data is
+    /// dropped first so it never leaks into the new view while loading.
+    fn switch_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if self.selected_project.as_deref() == Some(project_id.as_str()) {
+            return;
+        }
+        if !self.matches.iter().any(|matched| matched.project_id == project_id) {
+            return;
+        }
+        self.selected_project = Some(project_id);
+        self.data = TeamsSnapshot::default();
+        self.reports.clear();
+        self.reports_error = None;
+        self.reports_loading = false;
+        self.reports_task = None;
+        self.expanded_job = None;
+        self.decision_error = None;
+        self.start_fetch(cx);
+    }
+
+    /// Reports live outside the snapshot poll: fetch them on demand when the
+    /// Reports segment is opened or explicitly refreshed.
+    pub(super) fn load_reports(&mut self, cx: &mut Context<Self>) {
+        if self.reports_loading {
+            return;
+        }
+        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
+            return;
+        };
+        self.reports_loading = true;
+        self.reports_error = None;
+        let reports = self.reports_fn.clone();
+        let generation = self.generation;
+        let task = cx.background_executor().spawn(async move { (reports)(&project_id) });
+        self.reports_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.reports_loading = false;
+                if panel.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(runs) => {
+                        panel.reports = runs;
+                        panel.reports_error = None;
+                    },
+                    Err(message) => panel.reports_error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn open_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.emit(OpenDocumentRequested { path });
+    }
+
+    /// `project.bus/team.json`; `None` (buttons disabled) without a bus path.
+    pub(super) fn team_json_path(&self) -> Option<PathBuf> {
+        let project = self.data.project.as_ref()?;
+        if project.bus.is_empty() {
+            return None;
+        }
+        Some(Path::new(&project.bus).join("team.json"))
     }
 
     fn copy_start_command(&mut self, cx: &mut Context<Self>) {
@@ -486,7 +678,7 @@ impl TeamsPanel {
     }
 }
 
-fn default_fetch(cwd: Option<PathBuf>, resolve: bool) -> TeamsFetchResult {
+fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     let client = HubClient::new(endpoint.clone());
@@ -495,19 +687,50 @@ fn default_fetch(cwd: Option<PathBuf>, resolve: bool) -> TeamsFetchResult {
             endpoint: Some(endpoint),
             online: false,
             snapshot: Ok(TeamsSnapshot::default()),
+            matches: Vec::new(),
         };
     }
-    // Resolve the active cwd once per change (zero polling); a failure just
-    // means the registry does not know this directory yet.
-    if resolve {
-        if let Some(root) = cwd.as_deref() {
-            let _ = client.resolve_project(root);
+    // Resolve the active cwd once per change; the hub answer also lists every
+    // matching repo. Polls reuse the list computed from the registry instead.
+    let mut matches = Vec::new();
+    if query.resolve {
+        if let Some(root) = query.cwd.as_deref() {
+            matches = client
+                .resolve_project(root)
+                .map(|resolved| resolved.matches)
+                .unwrap_or_default();
         }
     }
     let snapshot = (|| {
         let projects = client.list_projects().map_err(|error| error.to_string())?;
-        let project =
-            select_project(cwd.as_deref(), &projects).map(|index| projects[index].clone());
+        if matches.is_empty() {
+            matches = prefix_matches(query.cwd.as_deref(), &projects);
+        }
+        // Without an explicit pick, follow the hub's first match: it sorts by
+        // the specific matched root, which can differ from `project.root` in a
+        // multi-root workspace.
+        let project = match query.project_id.as_deref() {
+            Some(id) => projects.iter().find(|project| project.id == id).cloned(),
+            None => matches
+                .first()
+                .and_then(|matched| {
+                    projects.iter().find(|project| project.id == matched.project_id).cloned()
+                })
+                .or_else(|| {
+                    select_project(query.cwd.as_deref(), &projects)
+                        .map(|index| projects[index].clone())
+                }),
+        };
+        if matches.is_empty() {
+            if let Some(project) = &project {
+                matches.push(ProjectMatch {
+                    project_id: project.id.clone(),
+                    name: project.name.clone(),
+                    root: project.root.clone(),
+                    matched_root: None,
+                });
+            }
+        }
         let mut approvals = client.list_pending_approvals().unwrap_or_default();
         approvals.retain(|approval| {
             let current = project.as_ref().map(|project| project.id.as_str());
@@ -524,7 +747,37 @@ fn default_fetch(cwd: Option<PathBuf>, resolve: bool) -> TeamsFetchResult {
         };
         Ok(TeamsSnapshot { project, approvals, members, jobs, recent_messages })
     })();
-    TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot }
+    TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
+}
+
+/// Registry-side mirror of the hub's prefix matching (longest root first, then
+/// name) so polls between resolves still know every repo above the cwd.
+fn prefix_matches(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Vec<ProjectMatch> {
+    let Some(cwd) = cwd else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(usize, ProjectMatch)> = projects
+        .iter()
+        .filter(|project| !project.root.is_empty())
+        .filter_map(|project| {
+            let root = Path::new(&project.root);
+            cwd.starts_with(root).then(|| {
+                (
+                    root.as_os_str().len(),
+                    ProjectMatch {
+                        project_id: project.id.clone(),
+                        name: project.name.clone(),
+                        root: project.root.clone(),
+                        matched_root: Some(project.root.clone()),
+                    },
+                )
+            })
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        right.0.cmp(&left.0).then_with(|| left.1.name.cmp(&right.1.name))
+    });
+    matches.into_iter().map(|(_, matched)| matched).collect()
 }
 
 fn default_decide(
@@ -562,8 +815,10 @@ fn default_restart_member(project_id: &str, member_id: &str) -> Result<(), Strin
         .map_err(|error| error.to_string())
 }
 
-fn default_spawn_hub() -> Result<(), String> {
-    spawn_hub(crate::teams::default_home().as_deref())
+fn default_reports(project_id: &str) -> Result<Vec<ReportRun>, String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint).list_reports(project_id).map_err(|error| error.to_string())
 }
 
 /// Longest root prefix wins. No project means the cwd is unbound: the panel then
@@ -615,6 +870,9 @@ fn short_time(stamp: &str) -> &str {
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        // Built before `cx.theme()` so the theme borrow does not overlap the
+        // mutable context the click listeners need.
+        let capsules = self.render_project_capsules(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mut root = v_flex()
@@ -748,15 +1006,25 @@ impl Render for TeamsPanel {
                 .into_any_element();
         }
 
+        // Several repos above one cwd: let the user pick which team to inspect.
+        if let Some(capsules) = capsules {
+            root = root.child(capsules);
+        }
+
         // No registered project above this cwd: say so instead of guessing.
         let Some(project) = self.data.project.clone() else {
-            root = root.child(
+            let hint = if self.loading {
+                div()
+                    .debug_selector(|| "teams-loading".to_owned())
+                    .text_color(muted)
+                    .child(language.text(Message::CommonLoading))
+            } else {
                 div()
                     .debug_selector(|| "teams-empty".to_owned())
                     .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsNotConfigured)),
-            );
-            return root.into_any_element();
+                    .child(language.text(Message::WorkspaceTeamsNotConfigured))
+            };
+            return root.child(hint).into_any_element();
         };
 
         // The panel is bound to one team: show which one, like Files/Git show
@@ -789,51 +1057,7 @@ impl Render for TeamsPanel {
                 }),
         );
 
-        // Approvals are filtered to this project by the fetcher; filter again so
-        // an injected fetcher cannot leak another team's queue into the panel.
-        let approvals: Vec<Approval> = self
-            .data
-            .approvals
-            .iter()
-            .filter(|approval| approval.project_id == project.id)
-            .cloned()
-            .collect();
-        if !approvals.is_empty() {
-            root = root.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsPendingApprovals)),
-            );
-            for approval in approvals {
-                root = root.child(self.render_approval(approval, cx));
-            }
-        }
-
-        root = root.child(self.render_toolbar(&project, cx));
-
-        root = root.child(
-            div()
-                .pt_1()
-                .text_xs()
-                .text_color(muted)
-                .child(language.text(Message::WorkspaceTeamsMembers)),
-        );
-        if self.data.members.is_empty() {
-            root = root.child(
-                div()
-                    .debug_selector(|| "teams-members-empty".to_owned())
-                    .text_xs()
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsNoMembers)),
-            );
-        }
-        for member in self.data.members.iter() {
-            root = root.child(self.render_member(member.clone(), cx));
-        }
-
-        root = root.child(self.render_job_zones(cx));
-        root = root.child(self.render_recent_messages(cx));
+        root = root.child(self.render_segmented(&project, cx));
         root.into_any_element()
     }
 }
@@ -1217,11 +1441,17 @@ impl TeamsPanel {
 
     fn render_job_row(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        h_flex()
+        let expanded = self.expanded_job.as_deref() == Some(job.id.as_str());
+        let row = h_flex()
+            .id(SharedString::from(format!("teams-job-row-{}", job.id)))
             .items_center()
             .gap_2()
             .px_2()
             .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.secondary))
+            .when(expanded, |row| row.bg(theme.secondary))
             .debug_selector({
                 let id = job.id.clone();
                 move || format!("teams-job-{}", id)
@@ -1247,6 +1477,14 @@ impl TeamsPanel {
             .when_some(job.assigned_to.clone(), |row, who| {
                 row.child(div().text_xs().text_color(theme.muted_foreground).child(who))
             })
+            .on_click(cx.listener({
+                let id = job.id.clone();
+                move |panel, _, _, cx| panel.toggle_job(id.clone(), cx)
+            }));
+        v_flex()
+            .gap_1()
+            .child(row)
+            .when(expanded, |column| column.child(self.render_job_detail(job, cx)))
             .into_any_element()
     }
 
