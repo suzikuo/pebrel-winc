@@ -386,6 +386,17 @@ impl NebulaWorkspace {
         self.tab_groups.resolve(self.tab_meta.get(ix).and_then(|meta| meta.group_id))
     }
 
+    /// Name of the tab group containing the active tab, if it belongs to one.
+    pub(super) fn active_tab_group_name(&self) -> Option<String> {
+        let group = self.tab_group_at(self.active)?;
+        self.tab_groups
+            .profile
+            .groups
+            .iter()
+            .find(|entry| entry.id == group)
+            .map(|entry| entry.name.clone())
+    }
+
     pub(super) fn sidebar_drag_peers(&self, source: usize) -> impl Iterator<Item = usize> + '_ {
         let group = self.tab_group_at(source);
         self.tab_meta.iter().enumerate().filter_map(move |(ix, meta)| {

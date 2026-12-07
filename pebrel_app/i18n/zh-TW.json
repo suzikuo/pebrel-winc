@@ -1053,6 +1053,29 @@
     "settings_shortcut": "設定（Ctrl+,）"
   },
   "workspace": {
+    "teams": {
+      "start_team": "啟動團隊",
+      "stop_team": "停止團隊",
+      "start_hub": "啟動 Hub",
+      "starting": "啟動中…",
+      "stopping": "停止中…",
+      "hub_starting": "正在啟動 Hub…",
+      "control_failed": "操作失敗：{error}",
+      "started": "團隊已啟動",
+      "stopped": "團隊已停止",
+      "open_big_screen": "彈出副螢幕大屏",
+      "big_screen_opened": "已開啟大屏視窗",
+      "refresh": "重新整理",
+      "approve": "放行",
+      "reject": "拒絕",
+      "zone_active": "執行中",
+      "zone_backlog": "待辦池",
+      "zone_history": "已完成歷史",
+      "expand": "展開",
+      "collapse": "收合",
+      "recent_messages": "最近訊息",
+      "pending_ack": "{count} 待簽收"
+    },
     "pane": {
       "stop_broadcast_input": "停止廣播輸入",
       "broadcast_input_tooltip": "將輸入廣播至目前分頁的所有窗格",

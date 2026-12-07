@@ -211,5 +211,30 @@
   },
   "startup": {
     "handover_unconfirmed": "Die laufende Pebrel-Instanz hat die Öffnungsanfrage nicht bestätigt. Der Tab oder das Fenster wurde möglicherweise bereits geöffnet. Prüfen Sie das vorhandene Fenster, bevor Sie es erneut versuchen. Dieser Start wiederholt die Anfrage nicht."
+  },
+  "workspace": {
+    "teams": {
+      "start_team": "Team starten",
+      "stop_team": "Team stoppen",
+      "start_hub": "Hub starten",
+      "starting": "Wird gestartet…",
+      "stopping": "Wird gestoppt…",
+      "hub_starting": "Hub wird gestartet…",
+      "control_failed": "Aktion fehlgeschlagen: {error}",
+      "started": "Team gestartet",
+      "stopped": "Team gestoppt",
+      "open_big_screen": "Großbild öffnen",
+      "big_screen_opened": "Großbild geöffnet",
+      "refresh": "Aktualisieren",
+      "approve": "Genehmigen",
+      "reject": "Ablehnen",
+      "zone_active": "Aktiv",
+      "zone_backlog": "Warteschlange",
+      "zone_history": "Verlauf",
+      "expand": "Ausklappen",
+      "collapse": "Einklappen",
+      "recent_messages": "Letzte Nachrichten",
+      "pending_ack": "{count} warten auf Bestätigung"
+    }
   }
 }

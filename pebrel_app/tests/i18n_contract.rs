@@ -104,7 +104,9 @@ fn translation_lookup_fits_a_small_stack() {
 
 #[test]
 fn embedded_translations_stay_within_the_initial_payload_budget() {
-    assert!(i18n::TRANSLATED_BYTES < 256 * 1024);
+    // 2026-12: the Teams panel parity work added 21 messages across 11 locales
+    // (~3.4 KiB), leaving the previous 256 KiB ceiling with no headroom.
+    assert!(i18n::TRANSLATED_BYTES < 272 * 1024);
     assert!(i18n::MESSAGE_COUNT >= 200);
 }
 

@@ -1,14 +1,15 @@
 //! Teams panel: injected hub snapshots, member focus events and poll lifetime.
 
 use super::*;
-use crate::teams::{Approval, ApprovalDecision, HubEndpoint, Job, Member, ProjectSummary};
+use crate::teams::{
+    Approval, ApprovalDecision, HubEndpoint, Job, Member, Message as TeamMessage, ProjectSummary,
+};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 fn endpoint() -> HubEndpoint {
     HubEndpoint { url: "http://127.0.0.1:4318".to_owned() }
@@ -25,6 +26,35 @@ fn project(id: &str, root: &str) -> ProjectSummary {
         pending_approvals: 0,
         last_activity_at: None,
         daemon: None,
+    }
+}
+
+fn job(id: &str, title: &str, state: &str) -> Job {
+    Job {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        state: state.to_owned(),
+        run_id: "run1".to_owned(),
+        role: "be".to_owned(),
+        priority: 50,
+        assigned_to: None,
+        created_at: None,
+        updated_at: None,
+        assigned_at: None,
+        depends_on: Vec::new(),
+    }
+}
+
+fn message() -> TeamMessage {
+    TeamMessage {
+        id: "msg1".to_owned(),
+        thread_id: "run:run1".to_owned(),
+        from_id: "pm".to_owned(),
+        to_id: "fe".to_owned(),
+        kind: "dispatch".to_owned(),
+        body: "Assigned job job1".to_owned(),
+        status: "delivered".to_owned(),
+        created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
     }
 }
 
@@ -54,21 +84,35 @@ fn snapshot() -> TeamsSnapshot {
             current_job_id: Some("job1".to_owned()),
             is_coordinator: false,
         }],
-        jobs: vec![Job { id: "job1".to_owned(), title: "Ship it".to_owned(), state: "running".to_owned() }],
+        jobs: vec![job("job1", "Ship it", "running")],
+        recent_messages: vec![message()],
     }
 }
 
 fn offline_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _| {
+    Arc::new(move |_, _, _| {
         calls.fetch_add(1, Ordering::SeqCst);
-        TeamsFetchResult { endpoint: Some(endpoint()), online: false, snapshot: Ok(TeamsSnapshot::default()) }
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: false,
+            snapshot: Ok(TeamsSnapshot::default()),
+        }
     })
 }
 
 fn online_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _| {
+    Arc::new(move |_, _, _| {
         calls.fetch_add(1, Ordering::SeqCst);
         TeamsFetchResult { endpoint: Some(endpoint()), online: true, snapshot: Ok(snapshot()) }
+    })
+}
+
+fn snapshot_fetch(snapshot: TeamsSnapshot) -> TeamsFetch {
+    let snapshot = Arc::new(snapshot);
+    Arc::new(move |_, _, _| TeamsFetchResult {
+        endpoint: Some(endpoint()),
+        online: true,
+        snapshot: Ok((*snapshot).clone()),
     })
 }
 
@@ -118,8 +162,22 @@ fn risk_colors_only_treat_high_severity_as_danger() {
     assert_eq!(risk_state("low"), "running");
 }
 
+#[test]
+fn job_zones_classify_every_state() {
+    assert!(is_active_state("assigned"));
+    assert!(is_active_state("running"));
+    assert!(!is_active_state("queued"));
+    assert!(!is_active_state("done"));
+    assert!(is_terminal_state("done"));
+    assert!(is_terminal_state("failed"));
+    assert!(!is_terminal_state("queued"));
+    assert!(!is_terminal_state("running"));
+    assert_eq!(short_time("2026-12-07T14:34:12.248Z"), "14:34");
+    assert_eq!(short_time("no-timestamp"), "no-ti");
+}
+
 #[gpui::test]
-fn offline_hub_renders_the_start_hint_without_members(cx: &mut TestAppContext) {
+fn offline_hub_offers_spawn_hub_and_the_copy_hint(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(AtomicUsize::new(0));
     panel.update(window, |panel, _| panel.fetch = offline_fetch(calls.clone()));
@@ -127,6 +185,7 @@ fn offline_hub_renders_the_start_hint_without_members(cx: &mut TestAppContext) {
     draw(window);
     assert!(window.debug_bounds("teams-panel-content").is_some());
     assert!(window.debug_bounds("teams-empty").is_some());
+    assert!(window.debug_bounds("teams-start-hub").is_some());
     assert!(window.debug_bounds("teams-copy-start").is_some());
     assert!(window.debug_bounds("teams-members-empty").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -162,6 +221,8 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     assert!(window.debug_bounds("teams-deny-ap1").is_some());
     assert!(window.debug_bounds("teams-member-m1").is_some());
     assert!(window.debug_bounds("teams-members-empty").is_none());
+    assert!(window.debug_bounds("teams-job-job1").is_some());
+    assert!(window.debug_bounds("teams-message-msg1").is_some());
 
     let member = window.debug_bounds("teams-member-m1").unwrap();
     window.simulate_click(member.center(), Modifiers::default());
@@ -200,4 +261,128 @@ fn closing_the_tab_stops_polling_until_the_panel_is_reactivated(cx: &mut TestApp
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[gpui::test]
+fn running_project_offers_stop_and_idle_project_offers_start(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-stop-team").is_some());
+    assert!(window.debug_bounds("teams-start-team").is_none());
+    assert!(window.debug_bounds("teams-open-big-screen").is_some());
+    assert!(window.debug_bounds("teams-refresh").is_some());
+
+    let mut idle = snapshot();
+    idle.projects[0].state = "idle".to_owned();
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(idle));
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-start-team").is_some());
+    assert!(window.debug_bounds("teams-stop-team").is_none());
+}
+
+#[gpui::test]
+fn start_team_passes_the_active_pane_and_group_to_the_control_seam(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut idle = snapshot();
+    idle.projects[0].state = "idle".to_owned();
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(idle));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.start_fn = Arc::new(move |_, project_id, options| {
+            sink.lock().unwrap().push((
+                project_id.to_owned(),
+                options.coordinator_pane_id,
+                options.group.clone(),
+                options.spawn_coordinator,
+            ));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| {
+        panel.set_context(Some(42), Some("Team A".to_owned()));
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    let start = window.debug_bounds("teams-start-team").unwrap();
+    window.simulate_click(start.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("proj".to_owned(), Some(42), Some("Team A".to_owned()), false)]
+    );
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+}
+
+#[gpui::test]
+fn offline_member_shows_the_red_offline_label(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut offline = snapshot();
+    offline.members[0].state = "offline".to_owned();
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(offline));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-member-m1").is_some());
+    assert!(window.debug_bounds("teams-member-offline-m1").is_some());
+}
+
+#[gpui::test]
+fn history_zone_is_collapsed_until_the_toggle_is_clicked(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut snapshot = snapshot();
+    snapshot.jobs.push(job("done1", "Finished job", "done"));
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-zone-history-header").is_some());
+    assert!(window.debug_bounds("teams-job-done1").is_none());
+
+    let toggle = window.debug_bounds("teams-history-toggle").unwrap();
+    window.simulate_click(toggle.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-job-done1").is_some());
+}
+
+#[gpui::test]
+fn cwd_changes_resolve_the_hub_project_only_once(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let resolves = Arc::new(AtomicUsize::new(0));
+    let counter = resolves.clone();
+    panel.update(window, |panel, _| {
+        panel.fetch = Arc::new(move |_cwd, _manual, resolve| {
+            if resolve {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(TeamsSnapshot::default()),
+            }
+        });
+    });
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/orch")), cx)
+    });
+    draw(window);
+    assert_eq!(resolves.load(Ordering::SeqCst), 1);
+    window.executor().advance_clock(POLL_INTERVAL * 2);
+    window.run_until_parked();
+    assert_eq!(
+        resolves.load(Ordering::SeqCst),
+        1,
+        "polling the same cwd must not re-resolve every tick"
+    );
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/other")), cx)
+    });
+    window.run_until_parked();
+    assert_eq!(
+        resolves.load(Ordering::SeqCst),
+        2,
+        "a cwd change resolves the new directory once"
+    );
 }

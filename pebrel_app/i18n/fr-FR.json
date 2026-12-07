@@ -282,5 +282,30 @@
   },
   "startup": {
     "handover_unconfirmed": "L’instance Pebrel en cours n’a pas confirmé la demande d’ouverture. L’onglet ou la fenêtre existe peut-être déjà. Vérifiez la fenêtre existante avant de réessayer ; cette ouverture ne sera pas répétée automatiquement."
+  },
+  "workspace": {
+    "teams": {
+      "start_team": "Démarrer l'équipe",
+      "stop_team": "Arrêter l'équipe",
+      "start_hub": "Démarrer le Hub",
+      "starting": "Démarrage…",
+      "stopping": "Arrêt…",
+      "hub_starting": "Démarrage du Hub…",
+      "control_failed": "Échec de l'action : {error}",
+      "started": "Équipe démarrée",
+      "stopped": "Équipe arrêtée",
+      "open_big_screen": "Ouvrir le grand écran",
+      "big_screen_opened": "Grand écran ouvert",
+      "refresh": "Actualiser",
+      "approve": "Approuver",
+      "reject": "Refuser",
+      "zone_active": "En cours",
+      "zone_backlog": "En attente",
+      "zone_history": "Historique",
+      "expand": "Développer",
+      "collapse": "Réduire",
+      "recent_messages": "Messages récents",
+      "pending_ack": "{count} en attente d'accusé"
+    }
   }
 }

@@ -211,5 +211,30 @@
   },
   "startup": {
     "handover_unconfirmed": "L’istanza di Pebrel in esecuzione non ha confermato la richiesta di apertura. La scheda o la finestra potrebbe essere già stata aperta. Controlla la finestra esistente prima di riprovare; questo avvio non ripeterà la richiesta."
+  },
+  "workspace": {
+    "teams": {
+      "start_team": "Avvia team",
+      "stop_team": "Ferma team",
+      "start_hub": "Avvia Hub",
+      "starting": "Avvio…",
+      "stopping": "Arresto…",
+      "hub_starting": "Avvio Hub…",
+      "control_failed": "Azione non riuscita: {error}",
+      "started": "Team avviato",
+      "stopped": "Team fermato",
+      "open_big_screen": "Apri grande schermo",
+      "big_screen_opened": "Grande schermo aperto",
+      "refresh": "Aggiorna",
+      "approve": "Approva",
+      "reject": "Rifiuta",
+      "zone_active": "In corso",
+      "zone_backlog": "In coda",
+      "zone_history": "Cronologia",
+      "expand": "Espandi",
+      "collapse": "Comprimi",
+      "recent_messages": "Messaggi recenti",
+      "pending_ack": "{count} in attesa di conferma"
+    }
   }
 }

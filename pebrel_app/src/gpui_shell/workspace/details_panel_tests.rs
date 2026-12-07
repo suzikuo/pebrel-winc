@@ -445,7 +445,7 @@ fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext
             let panel = view.ensure_teams_panel(window, cx);
             panel.update(cx, |panel, _| {
                 // Never touch the real hub from this test.
-                panel.fetch = Arc::new(move |_, _| {
+                panel.fetch = Arc::new(move |_, _, _| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     TeamsFetchResult {
                         endpoint: Some(crate::teams::HubEndpoint {

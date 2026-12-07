@@ -250,8 +250,13 @@ impl NebulaWorkspace {
             return;
         }
         let cwd = self.active_local_cwd(cx);
+        let pane_id = self.active_pane_id();
+        let group = self.active_tab_group_name();
         let panel = self.ensure_teams_panel(window, cx);
-        panel.update(cx, |panel, cx| panel.set_active(true, cwd, cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_context(pane_id, group);
+            panel.set_active(true, cwd, cx);
+        });
     }
 
     fn details_tab(&self, cx: &App) -> u8 {

@@ -211,5 +211,30 @@
   },
   "startup": {
     "handover_unconfirmed": "A instância do Pebrel em execução não confirmou a solicitação de abertura. A aba ou janela pode já ter sido aberta. Verifique a janela existente antes de tentar novamente; esta inicialização não repetirá a solicitação."
+  },
+  "workspace": {
+    "teams": {
+      "start_team": "Iniciar equipe",
+      "stop_team": "Parar equipe",
+      "start_hub": "Iniciar Hub",
+      "starting": "Iniciando…",
+      "stopping": "Parando…",
+      "hub_starting": "Iniciando Hub…",
+      "control_failed": "Falha na ação: {error}",
+      "started": "Equipe iniciada",
+      "stopped": "Equipe parada",
+      "open_big_screen": "Abrir tela grande",
+      "big_screen_opened": "Tela grande aberta",
+      "refresh": "Atualizar",
+      "approve": "Aprovar",
+      "reject": "Rejeitar",
+      "zone_active": "Em execução",
+      "zone_backlog": "Pendentes",
+      "zone_history": "Histórico",
+      "expand": "Expandir",
+      "collapse": "Recolher",
+      "recent_messages": "Mensagens recentes",
+      "pending_ack": "{count} aguardando confirmação"
+    }
   }
 }

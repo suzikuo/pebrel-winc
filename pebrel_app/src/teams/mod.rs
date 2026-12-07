@@ -20,6 +20,23 @@ pub struct HubEndpoint {
     pub url: String,
 }
 
+/// Options for `POST /api/projects/:id/start` (contract §4.2).
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub coordinator_pane_id: Option<i64>,
+    pub group: Option<String>,
+    pub spawn_coordinator: bool,
+}
+
+/// A detached launch command captured before spawning, so tests can assert it
+/// without starting a real process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpawnCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
 /// Read `~/.pebrel-orch/hub.json` and return its loopback endpoint.
 ///
 /// A missing file, malformed JSON, an empty URL or a non-loopback target all
@@ -199,6 +216,164 @@ impl HubClient {
         self.execute("POST", &url, Some(&body))?;
         Ok(())
     }
+
+    /// Start (or resume) a project's team; reuses the current pane as CEO unless
+    /// `spawn_coordinator` is set (contract §3/§4.2).
+    pub fn start_project(&self, project_id: &str, opts: StartOptions) -> Result<(), HubError> {
+        let mut payload = serde_json::json!({ "spawn_coordinator": opts.spawn_coordinator });
+        if let Some(map) = payload.as_object_mut() {
+            if let Some(pane_id) = opts.coordinator_pane_id {
+                map.insert("coordinator_pane_id".to_owned(), serde_json::json!(pane_id));
+            }
+            if let Some(group) = opts.group {
+                map.insert("group".to_owned(), serde_json::json!(group));
+            }
+        }
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url =
+            self.url(&format!("/api/projects/{}/start", encode_path_segment(project_id)));
+        self.execute("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Stop a project's daemon (`POST /api/projects/:id/stop`).
+    pub fn stop_project(&self, project_id: &str) -> Result<(), HubError> {
+        let url =
+            self.url(&format!("/api/projects/{}/stop", encode_path_segment(project_id)));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Ask the hub to map one active-pane cwd to a registered project
+    /// (`POST /api/projects/resolve`). `Ok(None)` means the cwd has no
+    /// `.agent-bus` project above it.
+    pub fn resolve_project(&self, root: &Path) -> Result<Option<String>, HubError> {
+        let payload = serde_json::json!({ "root": root.to_string_lossy() });
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let response =
+            self.execute("POST", &self.url("/api/projects/resolve"), Some(&body))?;
+        let parsed: ResolveResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        Ok(parsed.project_id)
+    }
+}
+
+/// Launch `orch hub start` detached so the app does not block on the hub
+/// process. Returns the spawn error as a string so the UI can surface it.
+pub fn spawn_hub(home: Option<&Path>) -> Result<(), String> {
+    spawn_hub_with(home, launch_detached)
+}
+
+pub(crate) fn spawn_hub_with<F>(home: Option<&Path>, launcher: F) -> Result<(), String>
+where
+    F: FnOnce(&SpawnCommand) -> Result<(), String>,
+{
+    let cwd = home.map(Path::to_path_buf);
+    let (program, args) = if cfg!(windows) {
+        ("cmd".to_owned(), ["/C", "start", "", "orch", "hub", "start"].map(str::to_owned).to_vec())
+    } else {
+        ("orch".to_owned(), ["hub", "start"].map(str::to_owned).to_vec())
+    };
+    launcher(&SpawnCommand { program, args, cwd })
+}
+
+/// Open the hub UI as a detached browser app window (`--app=`), so it behaves
+/// like a standalone second-screen window on the same origin as the side panel.
+pub fn spawn_app_window(url: &str) -> Result<(), String> {
+    spawn_app_window_with(url, detect_browser, launch_detached)
+}
+
+pub(crate) fn spawn_app_window_with<B, F>(url: &str, browser_finder: B, launcher: F) -> Result<(), String>
+where
+    B: FnOnce() -> Option<PathBuf>,
+    F: FnOnce(&SpawnCommand) -> Result<(), String>,
+{
+    if !is_loopback_http_url(url) {
+        return Err("invalid_url".to_owned());
+    }
+    let command = app_window_command(url, browser_finder())?;
+    launcher(&command)
+}
+
+fn app_window_command(url: &str, browser: Option<PathBuf>) -> Result<SpawnCommand, String> {
+    if cfg!(windows) {
+        let program = browser.ok_or_else(|| "no_browser".to_owned())?;
+        Ok(SpawnCommand {
+            program: program.to_string_lossy().into_owned(),
+            args: vec![format!("--app={url}"), "--new-window".to_owned()],
+            cwd: None,
+        })
+    } else {
+        Ok(SpawnCommand {
+            program: "xdg-open".to_owned(),
+            args: vec![url.to_owned()],
+            cwd: None,
+        })
+    }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return false;
+    }
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn detect_browser() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("MSEDGE_PATH") {
+        candidates.push(PathBuf::from(path));
+    }
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let edge = ["Microsoft", "Edge", "Application", "msedge.exe"];
+    let chrome = ["Google", "Chrome", "Application", "chrome.exe"];
+    if let Some(base) = &program_files_x86 {
+        candidates.push(edge.iter().fold(base.clone(), |path, part| path.join(part)));
+    }
+    if let Some(base) = &program_files {
+        candidates.push(edge.iter().fold(base.clone(), |path, part| path.join(part)));
+    }
+    if let Some(base) = &program_files {
+        candidates.push(chrome.iter().fold(base.clone(), |path, part| path.join(part)));
+    }
+    if let Some(base) = &program_files_x86 {
+        candidates.push(chrome.iter().fold(base.clone(), |path, part| path.join(part)));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn launch_detached(command: &SpawnCommand) -> Result<(), String> {    let mut process = std::process::Command::new(&command.program);
+    process.args(&command.args);
+    if let Some(dir) = &command.cwd {
+        process.current_dir(dir);
+    }
+    process
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    process.spawn().map(|_child| ()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -236,6 +411,12 @@ struct ProjectsResponse {
 struct ApprovalsResponse {
     #[serde(default)]
     approvals: Vec<Approval>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResolveResponse {
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -300,6 +481,10 @@ pub struct TeamSnapshot {
     pub members: Vec<Member>,
     #[serde(default)]
     pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub runs: Vec<Run>,
+    #[serde(default)]
+    pub recent_messages: Vec<Message>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -328,6 +513,52 @@ pub struct Job {
     pub title: String,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub assigned_to: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub assigned_at: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Run {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub from_id: String,
+    #[serde(default)]
+    pub to_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

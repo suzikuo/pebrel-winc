@@ -1565,6 +1565,15 @@ impl NebulaWorkspace {
         view.read(cx).local_cwd()
     }
 
+    /// Id of the focused terminal pane in the active tab (the pane a team start
+    /// request should reuse as CEO).
+    fn active_pane_id(&self) -> Option<i64> {
+        match self.tabs.get(self.active) {
+            Some(WorkspaceTab::Terminal { focused, .. }) => i64::try_from(*focused).ok(),
+            _ => None,
+        }
+    }
+
     /// 聚焦 pane 的 WSL 发行版（spawn 快照）+ 来宾目录；不是 WSL 时为 `None`。
     /// Git 视图拿它在来宾里直接跑 git，不经
     /// 任何 UNC 映射，所以宿主看不见 WSL 文件系统时依然有效。
