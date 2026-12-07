@@ -7,6 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod official;
+
+pub use official::{SyncReport, ensure_official_skills};
+
 const SKILL_FILE: &str = "SKILL.md";
 const MARKER_FILE: &str = ".pebrel-managed";
 const BACKUP_DIR: &str = ".pebrel-backups";
@@ -411,5 +415,7 @@ fn io_error(path: &Path, error: std::io::Error) -> SkillError {
     SkillError::Io(format!("{}: {error}", path.display()))
 }
 
+#[cfg(test)]
+mod official_tests;
 #[cfg(test)]
 mod tests;

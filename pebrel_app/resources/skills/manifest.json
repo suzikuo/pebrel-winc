@@ -1,0 +1,29 @@
+{
+  "version": "2.7.1",
+  "skills": [
+    {
+      "name": "pebrel-runtime",
+      "version": "2.7.1",
+      "files": {
+        "SKILL.md": {
+          "sha256": "86388c1757d1ea9a50f25c8115a94f3f2b4c141339500cd916973456590649d4",
+          "len": 15407
+        },
+        "agents/openai.yaml": {
+          "sha256": "2f5f804ca5e75e02059aefd5df0617b4a58b969aa8471c9c9b2daac7cf5aa227",
+          "len": 297
+        }
+      }
+    },
+    {
+      "name": "pebrel-multi-agent",
+      "version": "2.7.1",
+      "files": {
+        "SKILL.md": {
+          "sha256": "003b18b3523df5ecd14fd63207b2345c3b50599fd1045dfcc233d4f38d00965f",
+          "len": 80965
+        }
+      }
+    }
+  ]
+}
