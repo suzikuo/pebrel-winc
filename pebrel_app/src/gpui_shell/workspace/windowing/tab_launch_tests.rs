@@ -287,6 +287,7 @@ fn cli_directory_is_interpreted_by_the_residents_default_or_imported_program(
                             window: if route == "existing" { first_window } else { None },
                             cwd: Some(raw_directory.clone()),
                             shell: explicit.then_some(id.clone()),
+                            group: None,
                             command: Vec::new(),
                         });
                     std::env::set_current_dir(&resident_directory).unwrap();

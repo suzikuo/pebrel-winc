@@ -422,6 +422,78 @@ fn left_sidebar_close_and_escape_share_the_right_sidebar_detent(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext) {
+    use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("teams.md");
+    std::fs::write(&path, "# Heading").unwrap();
+    let (workspace, mut cx) = open(path, cx);
+    // Instant reveal keeps a closed drawer out of the next frame's hit map.
+    cx.update(|_, cx| {
+        let mut settings =
+            crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
+        settings.tab_reveal = pebrel_settings::TabRevealName::Instant;
+        cx.set_global(settings);
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let panel = view.ensure_teams_panel(window, cx);
+            panel.update(cx, |panel, _| {
+                // Never touch the real hub from this test.
+                panel.fetch = Arc::new(move |_, _| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    TeamsFetchResult {
+                        endpoint: Some(crate::teams::HubEndpoint {
+                            url: "http://127.0.0.1:4318".to_owned(),
+                        }),
+                        online: false,
+                        snapshot: Ok(TeamsSnapshot::default()),
+                    }
+                });
+            });
+        });
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("side-panel-teams").is_some(), "the header owns a Teams tab");
+    assert!(workspace.read_with(&cx, |view, _| !view.details_panel.teams_open));
+
+    let tab = cx.debug_bounds("side-panel-teams").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    workspace.read_with(&cx, |view, _| assert!(view.details_panel.teams_open));
+    assert!(cx.debug_bounds("teams-empty").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let tab = cx.debug_bounds("side-panel-teams").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    workspace.read_with(&cx, |view, cx| {
+        assert!(!view.side_panel.open, "a second click on the active tab closes the drawer");
+        assert!(!view.details_panel.teams.as_ref().unwrap().read(cx).active);
+    });
+    assert!(cx.debug_bounds("teams-empty").is_none());
+
+    // Reopening the drawer remembers Teams instead of resetting to Files.
+    workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("teams-empty").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
 fn document_outline_and_files_share_one_slot_and_one_width(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tabs.md");

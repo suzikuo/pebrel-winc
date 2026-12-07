@@ -17,6 +17,13 @@ const MAX_WIDTH: f32 = 560.0;
 const RESIZE_HIT_WIDTH: f32 = 8.0;
 const HEADER_CONTROL_SIZE: f32 = 32.0;
 
+/// Header tab indexes; Info/Outline only exist while a document is open.
+const TAB_INFO: u8 = 0;
+const TAB_OUTLINE: u8 = 1;
+const TAB_FILES: u8 = 2;
+const TAB_GIT: u8 = 3;
+const TAB_TEAMS: u8 = 4;
+
 pub(super) struct DetailsPanelState {
     pub(super) section: Option<DocumentSection>,
     width: f32,
@@ -26,6 +33,9 @@ pub(super) struct DetailsPanelState {
     tab: Option<u8>,
     previous_tab: Option<u8>,
     transition: u64,
+    pub(super) teams_open: bool,
+    pub(super) teams: Option<Entity<super::teams_panel::TeamsPanel>>,
+    teams_subscription: Option<Subscription>,
 }
 
 impl Default for DetailsPanelState {
@@ -39,6 +49,9 @@ impl Default for DetailsPanelState {
             tab: None,
             previous_tab: None,
             transition: 0,
+            teams_open: false,
+            teams: None,
+            teams_subscription: None,
         }
     }
 }
@@ -60,6 +73,7 @@ impl NebulaWorkspace {
         self.side_panel.toggle(view);
         self.file_tree_menu = None;
         if !self.side_panel.open {
+            self.deactivate_teams_panel(cx);
             cx.notify();
             return;
         }
@@ -178,16 +192,77 @@ impl NebulaWorkspace {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
         self.details_panel.section = Some(section);
+        self.details_panel.teams_open = false;
         self.file_tree_menu = None;
         cx.notify();
     }
 
+    fn select_teams_section(&mut self, cx: &mut Context<Self>) {
+        if !self.side_panel.open {
+            self.toggle_side_panel(self.side_panel.view, cx);
+        }
+        self.details_panel.section = None;
+        self.details_panel.teams_open = true;
+        self.file_tree_menu = None;
+        cx.notify();
+    }
+
+    fn deactivate_teams_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.details_panel.teams {
+            panel.update(cx, |panel, cx| panel.set_active(false, None, cx));
+        }
+    }
+
+    fn ensure_teams_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<super::teams_panel::TeamsPanel> {
+        if let Some(panel) = &self.details_panel.teams {
+            return panel.clone();
+        }
+        let panel = cx.new(super::teams_panel::TeamsPanel::new);
+        self.details_panel.teams_subscription = Some(cx.subscribe_in(
+            &panel,
+            window,
+            |this,
+             _: &Entity<super::teams_panel::TeamsPanel>,
+             event: &super::teams_panel::FocusPaneRequested,
+             window,
+             cx| {
+                this.focus_team_member(event.pane_id, event.window_id, window, cx);
+            },
+        ));
+        self.details_panel.teams = Some(panel.clone());
+        panel
+    }
+
+    /// Teams polling only runs while the drawer is open on the Teams tab.
+    fn sync_teams_activity(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = open && self.details_panel.teams_open;
+        if !active {
+            self.deactivate_teams_panel(cx);
+            return;
+        }
+        let cwd = self.active_local_cwd(cx);
+        let panel = self.ensure_teams_panel(window, cx);
+        panel.update(cx, |panel, cx| panel.set_active(true, cwd, cx));
+    }
+
     fn details_tab(&self, cx: &App) -> u8 {
+        if self.details_panel.teams_open {
+            return TAB_TEAMS;
+        }
         match self.active_document_section(cx) {
-            Some(DocumentSection::Info) => 0,
-            Some(DocumentSection::Outline) => 1,
-            None if self.side_panel.view == PanelView::Files => 2,
-            None => 3,
+            Some(DocumentSection::Info) => TAB_INFO,
+            Some(DocumentSection::Outline) => TAB_OUTLINE,
+            None if self.side_panel.view == PanelView::Files => TAB_FILES,
+            None => TAB_GIT,
         }
     }
 
@@ -206,10 +281,15 @@ impl NebulaWorkspace {
         };
         let mut tabs = Vec::new();
         if let Some(document) = &document {
-            tabs.push((0, "details-info", language.text(Message::EditorInfo), IconName::Info));
+            tabs.push((
+                TAB_INFO,
+                "details-info",
+                language.text(Message::EditorInfo),
+                IconName::Info,
+            ));
             if document.read(cx).has_outline() {
                 tabs.push((
-                    1,
+                    TAB_OUTLINE,
                     "details-outline",
                     language.text(Message::EditorOutline),
                     IconName::Menu,
@@ -217,12 +297,18 @@ impl NebulaWorkspace {
             }
         }
         tabs.push((
-            2,
+            TAB_FILES,
             "side-panel-files",
             language.text(Message::CommonFiles),
             IconName::FolderClosed,
         ));
-        tabs.push((3, "side-panel-git", vcs_name, IconName::Github));
+        tabs.push((TAB_GIT, "side-panel-git", vcs_name, IconName::Github));
+        tabs.push((
+            TAB_TEAMS,
+            "side-panel-teams",
+            language.text(Message::WorkspaceTeamsTab),
+            IconName::Bot,
+        ));
         let label_limit =
             (width - 16.0 - tabs.len() as f32 * HEADER_CONTROL_SIZE - tabs.len() as f32 * 2.0)
                 .max(0.0);
@@ -294,12 +380,14 @@ impl NebulaWorkspace {
                         return;
                     }
                     match index {
-                        0 => view.select_document_section(DocumentSection::Info, cx),
-                        1 => view.select_document_section(DocumentSection::Outline, cx),
+                        TAB_INFO => view.select_document_section(DocumentSection::Info, cx),
+                        TAB_OUTLINE => view.select_document_section(DocumentSection::Outline, cx),
+                        TAB_TEAMS => view.select_teams_section(cx),
                         _ => {
                             view.details_panel.section = None;
+                            view.details_panel.teams_open = false;
                             view.select_side_panel_view(
-                                if index == 2 { PanelView::Files } else { PanelView::Git },
+                                if index == TAB_FILES { PanelView::Files } else { PanelView::Git },
                                 cx,
                             );
                         },
@@ -340,6 +428,7 @@ impl NebulaWorkspace {
             self.details_panel.transition = self.details_panel.transition.wrapping_add(1);
         }
         let open = self.side_panel.open;
+        self.sync_teams_activity(open, window, cx);
         if open {
             self.details_panel.closing_width = None;
         }
@@ -352,7 +441,14 @@ impl NebulaWorkspace {
         };
         let section = self.active_document_section(cx);
         let remote = open && section.is_none() && self.route_remote_browser(window, cx);
-        let panel = if section.is_some() {
+        let teams_open = self.details_panel.teams_open;
+        let panel = if teams_open && section.is_none() {
+            self.details_panel
+                .teams
+                .as_ref()
+                .map(|panel| panel.clone().into_any_element())
+                .unwrap_or_else(|| div().into_any_element())
+        } else if section.is_some() {
             self.details_panel.document.as_ref().unwrap().1.clone().into_any_element()
         } else {
             match self.side_panel.view {

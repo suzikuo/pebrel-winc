@@ -75,6 +75,10 @@ mod plugins_view;
 mod shell_picker;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod shell_picker_tests;
+mod skills;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod skills_tests;
+mod skills_view;
 mod sponsor;
 mod status;
 mod theme_advanced;
@@ -110,6 +114,8 @@ pub enum SettingsPaneEvent {
     /// 设置页"连接"按钮：宿主开 SSH tab（连接语义在业务层）。
     LaunchSsh(String),
     InstallAgent(crate::ai_agents::AgentKind),
+    /// 打开设置页里引用的本地文件（例如某个 Skill 的 SKILL.md）。
+    OpenDocument(std::path::PathBuf),
 }
 
 pub(super) type SharedSelect = Entity<SelectState<Vec<SharedString>>>;
@@ -127,6 +133,7 @@ pub struct SettingsPane {
     agents: agents::AgentSettingsState,
     mobile: mobile::MobileState,
     plugins: plugins::PluginsState,
+    skills: skills::SkillsState,
     appearance_picker: Option<appearance_picker::AppearancePicker>,
     appearance_picker_seq: u64,
     shader_picker: Option<Task<()>>,
@@ -1630,6 +1637,7 @@ impl SettingsPane {
             10 => self.section_agents(window, cx),
             MOBILE_SECTION => self.section_mobile(window, cx),
             PLUGINS_SECTION => self.section_plugins(cx),
+            SKILLS_SECTION => self.section_skills(window, cx),
             _ => self.section_backup(window, cx),
         }
         .into_any_element()

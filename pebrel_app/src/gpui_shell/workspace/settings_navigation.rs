@@ -90,6 +90,10 @@ impl NebulaWorkspace {
                     );
                 }
             },
+            SettingsPaneEvent::OpenDocument(path) => {
+                self.close_settings(window, cx);
+                self.open_document_path(path.clone(), window, cx);
+            },
         }
     }
 

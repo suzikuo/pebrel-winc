@@ -261,8 +261,8 @@
     "search": {
       "terms": {
         "application": "application app update version github support",
-        "appearance": "appearance sidebar tab group gap spacing ligatures theme custom template import export font opacity background blur language shader wgsl glsl terminal effects effect video gif cursor smooth motion icon dim inactive panes scrollback scrolling speed history ctrl wheel zoom",
-        "profiles": "profiles shell terminal completion command history clear startup environment refresh path ai message notifications toast alerts bell duration timeout persistent auto-dismiss automatic command output views render structured",
+        "appearance": "appearance sidebar tab gap spacing theme custom template font opacity background blur language shader wgsl glsl terminal effects video gif cursor motion zoom ctrl wheel",
+        "profiles": "profiles shell terminal completion command history startup environment refresh notifications toast duration output views ai",
         "providers": "providers provider ai api prediction prompt suggestions",
         "ssh": "ssh host remote connection",
         "network": "network proxy connectivity",
@@ -272,7 +272,8 @@
         "backup": "backup cloud sync export restore webdav s3 sftp 123 nextcloud synology nas r2 minio snapshots",
         "agents": "agents agent hook hooks claude codex opencode cursor kimi pi omp copilot grok",
         "mobile": "mobile phone android ios remote pairing qr lan relay",
-        "plugins": "plugins plugin extension extensions luau install grant generate"
+        "plugins": "plugins plugin extension extensions luau install grant generate",
+        "skills": "skills skill claude codex"
       }
     },
     "opacity": {
@@ -339,12 +340,31 @@
       "advanced": "Advanced",
       "backup": "Backup",
       "agents": "Agents",
-      "plugins": "Plugins"
+      "plugins": "Plugins",
+      "skills": "Skills"
+    },
+    "skills": {
+      "hub_url": "URL",
+      "hub_open_console": "Console",
+      "hub_hint": "Start orch-hub for the console.",
+      "loading": "Loading…",
+      "empty": "No skills found.",
+      "failed": "Could not load skills.",
+      "official": "Official",
+      "open_skill_md": "Open SKILL.md",
+      "open_folder": "Open folder",
+      "sync": "Sync to CLI",
+      "sync_copied": "Copied to {target}.",
+      "sync_unchanged": "{target} is already up to date.",
+      "sync_backed_up": "Copied to {target}. Backup: {backup}.",
+      "sync_failed": "Sync failed: {error}",
+      "source_claude": "Claude",
+      "source_codex": "Codex"
     },
     "notifications": {
       "duration": "Notification duration",
       "duration_description": "Choose when in-app notifications close, or keep them until dismissed.",
-      "duration_details": "Applies to new or refreshed in-app cards. Defaults: short toasts 5 seconds, banners 90 seconds, update notices until dismissed. Only the latest three cards are kept, including in persistent mode. Closing or replacing a card never answers a confirmation or changes task state. System notifications are unchanged.",
+      "duration_details": "Applies to new in-app cards. Toasts last 5 seconds, banners 90 seconds, updates until dismissed; only the latest three cards are kept. System notifications are unchanged.",
       "duration_default": "Use defaults",
       "duration_five": "5 seconds",
       "duration_ten": "10 seconds",
@@ -1752,6 +1772,19 @@
     "new_terminal_ctrl_k": "New terminal (Ctrl+K)"
   },
   "workspace": {
+    "teams": {
+      "tab": "Teams",
+      "empty": "No projects",
+      "empty_hint": "Start orch-hub to see teams.",
+      "copy_command": "Copy command",
+      "deny": "Deny",
+      "approval_failed": "Decision failed: {error}",
+      "members": "Members",
+      "no_members": "No members",
+      "current_job": "Current job",
+      "pending_approvals": "Approvals",
+      "risk": "Risk"
+    },
     "pane": {
       "drag_hint": "Drag to move · Double-click to rename · Right-click for pane actions",
       "rename_hint": "Double-click to rename; Enter or click outside to save, Esc to cancel. Clear for an automatic title. Reopen to undo a saved name.",
@@ -2188,7 +2221,7 @@
     "cover_title": "Extend the background image behind window controls?",
     "cover_body": "The image will extend behind the title bar, window buttons, tabs and SSH sidebar. Low-contrast images can make controls harder to see; a minimum opacity is retained for readability.",
     "resize_title": "Enable dragging to resize sidebars?",
-    "resize_body": "Terminal contents reflow as you resize the sidebar or drawer. Large scrollback buffers or slower devices may reduce frame rates. Resize updates are throttled by frame rate and column width. Drag the left sidebar fully left to collapse it. Widths are saved, and you can turn this off at any time.",
+    "resize_body": "Terminal contents reflow while resizing the sidebar or drawer. Large scrollback or slow devices may drop frames. Drag the left sidebar fully left to collapse it. Widths are saved, and this can be turned off at any time.",
     "font_title": "A terminal font is recommended",
     "font_body": "Maple Mono Nerd Font was not found. If icons are missing, install the font and restart Pebrel.",
     "paste_body": "The shell may execute a multiline paste one line at a time. Only continue if you trust the source.",

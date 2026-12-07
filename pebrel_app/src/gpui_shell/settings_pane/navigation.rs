@@ -9,7 +9,8 @@ pub(super) const BUG_REPORT_TEMPLATE: &str = "bug_report.yml";
 /// 稳定路由只追加；视觉顺序独立放在 NAV_GROUPS，避免旧入口指向另一页。
 pub(super) const MOBILE_SECTION: usize = 11;
 pub(super) const PLUGINS_SECTION: usize = 12;
-pub(super) const SECTION_IDS: [&str; 13] = [
+pub(super) const SKILLS_SECTION: usize = 13;
+pub(super) const SECTION_IDS: [&str; 14] = [
     "application",
     "appearance",
     "profiles",
@@ -23,11 +24,12 @@ pub(super) const SECTION_IDS: [&str; 13] = [
     "agents",
     "mobile",
     "plugins",
+    "skills",
 ];
 
 /// Catalog search aliases for each stable section route. English and Chinese
 /// remain searchable in every locale alongside the current language.
-pub(super) const SECTION_SEARCH_TERMS: [crate::i18n::Message; 13] = [
+pub(super) const SECTION_SEARCH_TERMS: [crate::i18n::Message; 14] = [
     crate::i18n::Message::SettingsSearchTermsApplication,
     crate::i18n::Message::SettingsSearchTermsAppearance,
     crate::i18n::Message::SettingsSearchTermsProfiles,
@@ -41,12 +43,13 @@ pub(super) const SECTION_SEARCH_TERMS: [crate::i18n::Message; 13] = [
     crate::i18n::Message::SettingsSearchTermsAgents,
     crate::i18n::Message::SettingsSearchTermsMobile,
     crate::i18n::Message::SettingsSearchTermsPlugins,
+    crate::i18n::Message::SettingsSearchTermsSkills,
 ];
 
 /// 保留原来的分组展开顺序，组名不再渲染；数组里仍保存稳定的 [`SECTION_IDS`]
 /// 下标，不复制设置状态或路由。
 pub(super) const NAV_GROUPS: [(&str, &[usize]); 3] = [
-    ("workspace", &[0, 1, 2, 10, PLUGINS_SECTION, 6, 7]),
+    ("workspace", &[0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7]),
     ("connections", &[3, 4, 5, MOBILE_SECTION]),
     ("system", &[8, 9]),
 ];
@@ -66,6 +69,7 @@ pub(super) fn section_label(index: usize, language: crate::display::UiLanguage) 
         Some("agents") => language.text(crate::i18n::Message::SettingsSidebarAgents),
         Some("mobile") => language.text(crate::i18n::Message::MobileTitle),
         Some("plugins") => language.text(crate::i18n::Message::SettingsSidebarPlugins),
+        Some("skills") => language.text(crate::i18n::Message::SettingsSidebarSkills),
         _ => "",
     }
 }
@@ -246,6 +250,7 @@ pub(super) fn section_icon(index: usize) -> SharedString {
         10 => IconName::Bot.path(),
         MOBILE_SECTION => crate::gpui_shell::assets::nav::PHONE.into(),
         PLUGINS_SECTION => crate::gpui_shell::assets::nav::PUZZLE.into(),
+        SKILLS_SECTION => IconName::BookOpen.path(),
         _ => IconName::Inbox.path(),
     }
 }

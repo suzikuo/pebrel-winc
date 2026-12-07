@@ -18,6 +18,32 @@ Every release entry is provided in English and Simplified Chinese.
 
 - 终端目录导入支持 Niu（niubash 的 `niu.exe`）。导入后的 Niu 配置会出现在默认 Shell 下拉中，以 `--login -i` 启动。
 
+## 2.7.0 - 2026-12-07 (Pebrel Winc)
+
+### English
+
+#### Added
+
+- Added a native Teams panel to the right sidebar that talks directly to a local `orch-hub`: it discovers `~/.pebrel-orch/hub.json` (loopback only), lists projects with pending approvals, members and current jobs, approves or denies requests in place, and focuses the matching terminal pane when a member is clicked. Polling runs only while the Teams tab is open, every request is bounded by a 2 s timeout, and failures keep the last good snapshot.
+- Added a built-in Skills management page to Settings: it scans `~/.agents/skills` plus `.claude/skills` and `.codex/skills` when present, reads each `SKILL.md` frontmatter, opens the `SKILL.md` or its folder in the editor, and syncs a skill into another CLI's root with a sha2 marker and an unmanaged-target backup under `<root>/.pebrel-backups`.
+
+#### Improved
+
+- Kept the release free of new crates; the Teams client and Skills scanner reuse existing `pebrel_app` dependencies.
+- Split right-sidebar panel state so Files/Git toggles and the Teams tab share one `toggle_tree` path, keeping the tab highlight and drawer state in sync.
+
+### 简体中文
+
+#### 新增
+
+- 右侧栏新增原生 Teams 面板，直连本地 `orch-hub`：读取 `~/.pebrel-orch/hub.json`（仅回环地址），列出项目及其待审批项、成员与当前任务，可就地允许/拒绝审批，点击成员即聚焦对应终端窗格。轮询仅在 Teams 标签打开时运行，每次请求限时 2 秒，出错时保留上一次成功快照。
+- 设置页新增内置 Skills 管理页：扫描 `~/.agents/skills`，并在存在对应 CLI 时纳入 `.claude/skills` 与 `.codex/skills`，解析 `SKILL.md` frontmatter，可直接打开 `SKILL.md` 或其目录，并将技能同步到另一个 CLI 根目录，写入 sha2 标记覆盖非托管目录前先备份到 `<root>/.pebrel-backups`。
+
+#### 改进
+
+- 本次发布零新增 crate，Teams 客户端与 Skills 扫描器复用 `pebrel_app` 既有依赖。
+- 拆分右侧栏面板状态，Files/Git 切换与 Teams 标签统一走 `toggle_tree`，标签高亮与抽屉状态保持同步。
+
 ## 2.6.1 - 2026-12-07 (Pebrel Winc)
 
 ### English

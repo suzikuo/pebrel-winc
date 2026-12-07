@@ -102,6 +102,8 @@ mod terminal_activity;
 use tab_presentation::TabMeta;
 use tab_presentation::TabPresentation;
 mod tab_scroll;
+mod teams_focus;
+mod teams_panel;
 mod top_tabs;
 mod update_dialog;
 mod vcs_panel;
@@ -1615,23 +1617,11 @@ impl NebulaWorkspace {
     }
 
     fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() {
-            self.details_panel.section = None;
-            self.select_side_panel_view(crate::display::side_panel::PanelView::Files, cx);
-            return;
-        }
-        self.details_panel.section = None;
-        self.toggle_side_panel(crate::display::side_panel::PanelView::Files, cx);
+        self.toggle_tree(crate::display::side_panel::PanelView::Files, cx);
     }
 
     fn toggle_git_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() {
-            self.details_panel.section = None;
-            self.select_side_panel_view(crate::display::side_panel::PanelView::Git, cx);
-            return;
-        }
-        self.details_panel.section = None;
-        self.toggle_side_panel(crate::display::side_panel::PanelView::Git, cx);
+        self.toggle_tree(crate::display::side_panel::PanelView::Git, cx);
     }
 
     fn reset_palette_query(
@@ -1883,6 +1873,7 @@ impl NebulaWorkspace {
         view: crate::display::side_panel::PanelView,
         cx: &mut Context<Self>,
     ) {
+        self.details_panel.teams_open = false;
         if !self.side_panel.open {
             self.toggle_side_panel(view, cx);
             return;

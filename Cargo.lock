@@ -6342,7 +6342,7 @@ dependencies = [
 
 [[package]]
 name = "pebrel"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "aes-gcm",

@@ -261,8 +261,8 @@
     "search": {
       "terms": {
         "application": "应用 更新 版本 支持",
-        "appearance": "连字 外观 侧栏 标签 分组 组间距 标签间隔 主题 自定义 模板 导入 导出 字体 透明度 背景 背景模糊 模糊 语言 显示语言 终端效果 着色器 视频 动图 光标 平滑 动画 图标 调暗非活动窗格 分屏变暗 回滚 滚动 速度 历史 滚轮 缩放",
-        "profiles": "配置文件 终端 补全 命令历史 清除历史 启动 环境变量 刷新 提醒 通知 弹窗 消息 右下角 ai消息通知 ai 消息通知 ai消息弹窗 ai 消息弹窗 铃声 时长 秒 常驻 自动关闭 命令输出 命令输出视图 命令输出自动渲染 自动结果视图 结构化视图 原始颜色",
+        "appearance": "连字 外观 侧栏 标签 分组 主题 自定义 模板 字体 透明度 背景 模糊 语言 终端效果 着色器 视频 动图 光标 动画 滚轮 缩放",
+        "profiles": "配置文件 终端 补全 命令历史 启动 环境变量 刷新 通知 弹窗 铃声 时长 常驻 自动关闭 命令输出 视图 右下角 ai消息通知 ai 消息通知 ai消息弹窗 ai 消息弹窗 命令输出自动渲染",
         "providers": "供应商 服务商 模型 补齐 预测",
         "ssh": "主机 远程 连接",
         "network": "网络 代理 连接",
@@ -272,7 +272,8 @@
         "backup": "云备份 云同步 云存储 备份 导出 恢复 坚果云 123云盘 群晖 快照",
         "agents": "智能体 钩子 接入",
         "mobile": "手机 远程 配对 二维码 局域网 中转 网卡 只看 手机通知",
-        "plugins": "插件 扩展 安装 授权 生成 plugins plugin luau"
+        "plugins": "插件 扩展 安装 授权 生成 plugins plugin luau",
+        "skills": "技能 skill claude codex"
       }
     },
     "opacity": {
@@ -339,12 +340,31 @@
       "advanced": "高级",
       "backup": "备份",
       "agents": "Agents",
-      "plugins": "插件"
+      "plugins": "插件",
+      "skills": "技能"
+    },
+    "skills": {
+      "hub_url": "地址",
+      "hub_open_console": "控制台",
+      "hub_hint": "启动 orch-hub 打开控制台。",
+      "loading": "加载中…",
+      "empty": "未找到技能。",
+      "failed": "无法加载技能。",
+      "official": "官方",
+      "open_skill_md": "打开 SKILL.md",
+      "open_folder": "打开目录",
+      "sync": "同步 CLI",
+      "sync_copied": "已复制到 {target}。",
+      "sync_unchanged": "{target} 已是最新。",
+      "sync_backed_up": "已复制到 {target}，备份：{backup}。",
+      "sync_failed": "同步失败：{error}",
+      "source_claude": "Claude",
+      "source_codex": "Codex"
     },
     "notifications": {
       "duration": "通知显示时长",
       "duration_description": "选择应用内通知自动关闭的时间，或保持常驻。",
-      "duration_details": "对新显示或刷新的应用内卡片生效。默认保留原有时长：短提示 5 秒，消息提醒 90 秒，更新通知常驻。包括常驻模式在内，仅保留最新三条卡片。关闭或替换卡片不会同意或拒绝确认，也不会改变任务状态；系统通知不受影响。",
+      "duration_details": "适用于新的应用内卡片：提示 5 秒、横幅 90 秒、更新通知驻留至关闭；最多保留三张卡片；系统通知不受影响。",
       "duration_default": "保留原有时长",
       "duration_five": "5 秒",
       "duration_ten": "10 秒",
@@ -1752,6 +1772,19 @@
     "new_terminal_ctrl_k": "新建终端 (Ctrl+K)"
   },
   "workspace": {
+    "teams": {
+      "tab": "团队",
+      "empty": "无项目",
+      "empty_hint": "启动 orch-hub 查看团队。",
+      "copy_command": "复制命令",
+      "deny": "拒绝",
+      "approval_failed": "提交失败：{error}",
+      "members": "成员",
+      "no_members": "无在线成员",
+      "current_job": "当前任务",
+      "pending_approvals": "待审批",
+      "risk": "风险"
+    },
     "pane": {
       "drag_hint": "拖动移动 · 双击重命名 · 右键打开分屏菜单",
       "rename_hint": "双击重命名；Enter 或点击外部保存，Esc 取消。清空恢复自动标题，重新编辑可撤销已保存的名称。",
@@ -2188,7 +2221,7 @@
     "cover_title": "让背景图覆盖窗口控件区域？",
     "cover_body": "背景图会延伸到标题栏、窗口按钮、Tab 与 SSH 侧栏下方，低对比度图片可能影响操作可见性；界面仍会保留最低不透明度保护。",
     "resize_title": "开启侧栏拖拽调节？",
-    "resize_body": "拖动左侧栏或右侧抽屉的宽度时，终端内容会跟随实时重排；在低性能设备或超大回滚缓冲下可能出现掉帧。拖动已按帧率与列宽双重节流，把左侧栏一路拖到最左即可收起。宽度会保存，此功能可随时关闭。",
+    "resize_body": "拖动侧栏或抽屉宽度时，终端内容实时重排；超大回滚或低性能设备可能掉帧。左侧栏拖到最左即可收起。宽度会保存，此功能可随时关闭。",
     "font_title": "建议安装终端字体",
     "font_body": "未检测到 Maple Mono Nerd Font；缺少图标时可安装后重启 Pebrel。",
     "paste_body": "多行粘贴会被 shell 逐行执行，请确认来源可信。",
