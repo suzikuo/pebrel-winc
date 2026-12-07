@@ -1,4 +1,5 @@
-//! Teams side panel: local orch-hub projects, pending approvals and members.
+//! Teams side panel: the team bound to the active pane cwd, its pending
+//! approvals and members.
 //!
 //! The panel owns its polling loop and only runs while the drawer is open on the
 //! Teams tab. Network calls always execute on the background executor; GPUI
@@ -9,8 +10,8 @@
 use super::*;
 use crate::i18n::Message;
 use crate::teams::{
-    discover_hub, spawn_app_window, spawn_hub, Approval, ApprovalDecision, HubClient, HubEndpoint,
-    Job, Member, Message as TeamMessage, ProjectSummary, StartOptions, TeamSnapshot,
+    discover_hub, spawn_hub, Approval, ApprovalDecision, HubClient, HubEndpoint, Job, Member,
+    Message as TeamMessage, ProjectSummary, StartOptions, TeamSnapshot,
 };
 use gpui::Task;
 use std::path::{Path, PathBuf};
@@ -27,11 +28,11 @@ const START_COMMAND: &str = "orch hub start";
 const HUB_START_GRACE: Duration = Duration::from_millis(700);
 const RECENT_MESSAGE_LIMIT: usize = 6;
 
-/// Snapshot returned by one hub poll.
+/// Snapshot returned by one hub poll. `project` is the single team bound to the
+/// active pane cwd; `None` means the cwd has no registered project.
 #[derive(Clone, Default)]
 pub(super) struct TeamsSnapshot {
-    pub projects: Vec<ProjectSummary>,
-    pub selected: Option<usize>,
+    pub project: Option<ProjectSummary>,
     pub approvals: Vec<Approval>,
     pub members: Vec<Member>,
     pub jobs: Vec<Job>,
@@ -53,8 +54,7 @@ impl Default for TeamsFetchResult {
 
 /// `resolve` asks the default fetch to map the cwd to a project once (after a
 /// cwd change) instead of on every poll.
-pub(super) type TeamsFetch =
-    Arc<dyn Fn(Option<PathBuf>, Option<String>, bool) -> TeamsFetchResult + Send + Sync>;
+pub(super) type TeamsFetch = Arc<dyn Fn(Option<PathBuf>, bool) -> TeamsFetchResult + Send + Sync>;
 pub(super) type TeamsDecide =
     Arc<dyn Fn(&HubEndpoint, &str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync>;
 pub(super) type TeamsStart = Arc<
@@ -63,8 +63,6 @@ pub(super) type TeamsStart = Arc<
 pub(super) type TeamsStop =
     Arc<dyn Fn(&HubEndpoint, &str) -> Result<(), String> + Send + Sync>;
 pub(super) type TeamsSpawnHub = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-pub(super) type TeamsAppWindow =
-    Arc<dyn Fn(&HubEndpoint) -> Result<(), String> + Send + Sync>;
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
 pub(super) struct FocusPaneRequested {
@@ -81,7 +79,6 @@ pub(super) struct TeamsPanel {
     pub(super) active: bool,
     pub(super) generation: u64,
     pub(super) cwd: Option<PathBuf>,
-    pub(super) manual_project: Option<String>,
     pub(super) poll_task: Option<Task<()>>,
     pub(super) fetch_task: Option<Task<()>>,
     pub(super) deciding: std::collections::HashSet<String>,
@@ -98,7 +95,6 @@ pub(super) struct TeamsPanel {
     pub(super) controlling: Option<String>,
     pub(super) control_starting: bool,
     pub(super) hub_starting: bool,
-    pub(super) opening_window: bool,
     pub(super) control_error: Option<String>,
     pub(super) control_notice: Option<Message>,
     pub(super) history_expanded: bool,
@@ -107,7 +103,6 @@ pub(super) struct TeamsPanel {
     pub(super) start_fn: TeamsStart,
     pub(super) stop_fn: TeamsStop,
     pub(super) spawn_hub_fn: TeamsSpawnHub,
-    pub(super) app_window_fn: TeamsAppWindow,
 }
 
 impl gpui::EventEmitter<FocusPaneRequested> for TeamsPanel {}
@@ -123,7 +118,6 @@ impl TeamsPanel {
             active: false,
             generation: 0,
             cwd: None,
-            manual_project: None,
             poll_task: None,
             fetch_task: None,
             deciding: std::collections::HashSet::new(),
@@ -136,7 +130,6 @@ impl TeamsPanel {
             controlling: None,
             control_starting: false,
             hub_starting: false,
-            opening_window: false,
             control_error: None,
             control_notice: None,
             history_expanded: false,
@@ -145,7 +138,6 @@ impl TeamsPanel {
             start_fn: Arc::new(default_start),
             stop_fn: Arc::new(default_stop),
             spawn_hub_fn: Arc::new(default_spawn_hub),
-            app_window_fn: Arc::new(default_app_window),
         }
     }
 
@@ -167,7 +159,6 @@ impl TeamsPanel {
             let cwd_changed = cwd != self.cwd;
             if cwd_changed {
                 self.cwd = cwd;
-                self.manual_project = None;
                 self.resolve_pending = true;
             }
             if !self.active {
@@ -213,13 +204,12 @@ impl TeamsPanel {
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
         let fetch = self.fetch.clone();
         let cwd = self.cwd.clone();
-        let manual = self.manual_project.clone();
         let resolve = std::mem::take(&mut self.resolve_pending);
         let generation = self.generation;
         self.loading = true;
         let task = cx
             .background_executor()
-            .spawn(async move { (fetch)(cwd, manual, resolve) });
+            .spawn(async move { (fetch)(cwd, resolve) });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -240,22 +230,7 @@ impl TeamsPanel {
         self.online = outcome.online;
         match outcome.snapshot {
             Ok(snapshot) => {
-                let previous_id = self
-                    .data
-                    .selected
-                    .and_then(|index| self.data.projects.get(index))
-                    .map(|project| project.id.clone());
-                let mut selected = snapshot.selected;
-                if selected.is_none() {
-                    selected = previous_id.and_then(|id| {
-                        snapshot.projects.iter().position(|project| project.id == id)
-                    });
-                }
-                if selected.is_none() {
-                    selected = (!snapshot.projects.is_empty()).then_some(0);
-                }
                 self.data = snapshot;
-                self.data.selected = selected;
                 self.error = None;
             },
             Err(message) => {
@@ -268,15 +243,6 @@ impl TeamsPanel {
                 }
             },
         }
-    }
-
-    pub(super) fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.manual_project.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        self.manual_project = Some(id);
-        self.start_fetch(cx);
-        cx.notify();
     }
 
     fn request_focus(&mut self, pane_id: i64, window_id: Option<i64>, cx: &mut Context<Self>) {
@@ -322,10 +288,14 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn start_team(&mut self, project_id: String, cx: &mut Context<Self>) {
+    fn start_team(&mut self, cx: &mut Context<Self>) {
         if self.controlling.is_some() || self.hub_starting {
             return;
         }
+        let project_id = match self.data.project.as_ref() {
+            Some(project) => project.id.clone(),
+            None => return,
+        };
         let Some(endpoint) = self.endpoint.clone() else {
             self.control_error = Some("hub endpoint unknown".to_owned());
             cx.notify();
@@ -369,10 +339,14 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn stop_team(&mut self, project_id: String, cx: &mut Context<Self>) {
+    fn stop_team(&mut self, cx: &mut Context<Self>) {
         if self.controlling.is_some() {
             return;
         }
+        let project_id = match self.data.project.as_ref() {
+            Some(project) => project.id.clone(),
+            None => return,
+        };
         let Some(endpoint) = self.endpoint.clone() else {
             self.control_error = Some("hub endpoint unknown".to_owned());
             cx.notify();
@@ -442,39 +416,6 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn open_app_window(&mut self, cx: &mut Context<Self>) {
-        if self.opening_window {
-            return;
-        }
-        let Some(endpoint) = self.endpoint.clone() else {
-            return;
-        };
-        self.opening_window = true;
-        self.control_error = None;
-        self.control_notice = None;
-        let open = self.app_window_fn.clone();
-        let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { (open)(&endpoint) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.opening_window = false;
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.control_notice = Some(Message::WorkspaceTeamsBigScreenOpened)
-                    },
-                    Err(message) => panel.control_error = Some(message),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.history_expanded = !self.history_expanded;
         cx.notify();
@@ -499,7 +440,7 @@ impl TeamsPanel {
     }
 }
 
-fn default_fetch(cwd: Option<PathBuf>, manual: Option<String>, resolve: bool) -> TeamsFetchResult {
+fn default_fetch(cwd: Option<PathBuf>, resolve: bool) -> TeamsFetchResult {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     let client = HubClient::new(endpoint.clone());
@@ -510,19 +451,24 @@ fn default_fetch(cwd: Option<PathBuf>, manual: Option<String>, resolve: bool) ->
             snapshot: Ok(TeamsSnapshot::default()),
         };
     }
-    // Resolve the active cwd once per change (zero polling); failures keep the
-    // panel usable with whatever the registry already lists.
-    if resolve && manual.is_none() {
+    // Resolve the active cwd once per change (zero polling); a failure just
+    // means the registry does not know this directory yet.
+    if resolve {
         if let Some(root) = cwd.as_deref() {
             let _ = client.resolve_project(root);
         }
     }
     let snapshot = (|| {
         let projects = client.list_projects().map_err(|error| error.to_string())?;
-        let selected = select_project(cwd.as_deref(), manual.as_deref(), &projects);
-        let approvals = client.list_pending_approvals().unwrap_or_default();
-        let (members, jobs, recent_messages) = match selected {
-            Some(index) => match client.snapshot(&projects[index].id) {
+        let project =
+            select_project(cwd.as_deref(), &projects).map(|index| projects[index].clone());
+        let mut approvals = client.list_pending_approvals().unwrap_or_default();
+        approvals.retain(|approval| {
+            let current = project.as_ref().map(|project| project.id.as_str());
+            Some(approval.project_id.as_str()) == current
+        });
+        let (members, jobs, recent_messages) = match &project {
+            Some(project) => match client.snapshot(&project.id) {
                 Ok(TeamSnapshot { members, jobs, recent_messages, .. }) => {
                     (members, jobs, recent_messages)
                 },
@@ -530,7 +476,7 @@ fn default_fetch(cwd: Option<PathBuf>, manual: Option<String>, resolve: bool) ->
             },
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
-        Ok(TeamsSnapshot { projects, selected, approvals, members, jobs, recent_messages })
+        Ok(TeamsSnapshot { project, approvals, members, jobs, recent_messages })
     })();
     TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot }
 }
@@ -566,40 +512,27 @@ fn default_spawn_hub() -> Result<(), String> {
     spawn_hub(crate::teams::default_home().as_deref())
 }
 
-fn default_app_window(endpoint: &HubEndpoint) -> Result<(), String> {
-    spawn_app_window(&endpoint.url)
-}
-
-/// Longest root prefix wins; an explicit picker choice overrides the cwd.
+/// Longest root prefix wins. No project means the cwd is unbound: the panel then
+/// shows an empty state instead of picking an arbitrary registry entry.
 pub(super) fn select_project(
     cwd: Option<&Path>,
-    manual: Option<&str>,
     projects: &[ProjectSummary],
 ) -> Option<usize> {
-    if let Some(id) = manual {
-        if let Some(index) = projects.iter().position(|project| project.id == id) {
-            return Some(index);
+    let cwd = cwd?;
+    let mut best: Option<(usize, usize)> = None;
+    for (index, project) in projects.iter().enumerate() {
+        if project.root.is_empty() {
+            continue;
         }
-    }
-    if let Some(cwd) = cwd {
-        let mut best: Option<(usize, usize)> = None;
-        for (index, project) in projects.iter().enumerate() {
-            if project.root.is_empty() {
-                continue;
-            }
-            let root = Path::new(&project.root);
-            if cwd.starts_with(root) {
-                let length = root.as_os_str().len();
-                if best.is_none_or(|(_, longest)| length > longest) {
-                    best = Some((index, length));
-                }
+        let root = Path::new(&project.root);
+        if cwd.starts_with(root) {
+            let length = root.as_os_str().len();
+            if best.is_none_or(|(_, longest)| length > longest) {
+                best = Some((index, length));
             }
         }
-        if let Some((index, _)) = best {
-            return Some(index);
-        }
     }
-    (!projects.is_empty()).then_some(0)
+    best.map(|(index, _)| index)
 }
 
 fn state_color(theme: &gpui_component::Theme, state: &str) -> gpui::Hsla {
@@ -749,57 +682,69 @@ impl Render for TeamsPanel {
                 .into_any_element();
         }
 
-        // Pending approvals are global and pinned above everything else.
-        if !self.data.approvals.is_empty() {
+        // No registered project above this cwd: say so instead of guessing.
+        let Some(project) = self.data.project.clone() else {
+            root = root.child(
+                div()
+                    .debug_selector(|| "teams-empty".to_owned())
+                    .text_color(muted)
+                    .child(language.text(Message::WorkspaceTeamsNotConfigured)),
+            );
+            return root.into_any_element();
+        };
+
+        // The panel is bound to one team: show which one, like Files/Git show
+        // the current directory instead of a picker.
+        let project_label =
+            if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
+        let project_color = state_color(theme, &project.state);
+        root = root.child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .debug_selector(|| "teams-current-project".to_owned())
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(project_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(project_label),
+                )
+                .when(!project.state.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(project_color)
+                            .child(project.state.clone()),
+                    )
+                }),
+        );
+
+        // Approvals are filtered to this project by the fetcher; filter again so
+        // an injected fetcher cannot leak another team's queue into the panel.
+        let approvals: Vec<Approval> = self
+            .data
+            .approvals
+            .iter()
+            .filter(|approval| approval.project_id == project.id)
+            .cloned()
+            .collect();
+        if !approvals.is_empty() {
             root = root.child(
                 div()
                     .text_xs()
                     .text_color(muted)
                     .child(language.text(Message::WorkspaceTeamsPendingApprovals)),
             );
-            for approval in self.data.approvals.clone() {
+            for approval in approvals {
                 root = root.child(self.render_approval(approval, cx));
             }
         }
 
-        if self.data.projects.is_empty() {
-            root = root.child(
-                div()
-                    .debug_selector(|| "teams-empty".to_owned())
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsEmpty)),
-            );
-            return root.into_any_element();
-        }
-
-        let mut picker = h_flex().flex_wrap().gap_1();
-        for (index, project) in self.data.projects.iter().enumerate() {
-            let selected = self.data.selected == Some(index);
-            let id = project.id.clone();
-            picker = picker.child(
-                Button::new(("teams-project", index))
-                    .small()
-                    .ghost()
-                    .selected(selected)
-                    .debug_selector({
-                        let id = id.clone();
-                        move || format!("teams-project-{id}")
-                    })
-                    .label(if project.name.is_empty() {
-                        project.id.clone()
-                    } else {
-                        project.name.clone()
-                    })
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.select_project(id.clone(), cx)
-                    })),
-            );
-        }
-        root = root.child(picker);
-
-        if let Some(project) = self.data.selected.and_then(|index| self.data.projects.get(index)) {
-            root = root.child(self.render_toolbar(project, cx));
-        }
+        root = root.child(self.render_toolbar(&project, cx));
 
         root = root.child(
             div()
@@ -862,20 +807,11 @@ impl TeamsPanel {
                     .disabled(self.controlling.is_some() || self.hub_starting)
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         if running {
-                            panel.stop_team(project_id.clone(), cx);
+                            panel.stop_team(cx);
                         } else {
-                            panel.start_team(project_id.clone(), cx);
+                            panel.start_team(cx);
                         }
                     })),
-            )
-            .child(
-                Button::new("teams-open-big-screen")
-                    .small()
-                    .ghost()
-                    .debug_selector(|| "teams-open-big-screen".to_owned())
-                    .label(language.text(Message::WorkspaceTeamsOpenBigScreen))
-                    .disabled(self.opening_window)
-                    .on_click(cx.listener(|panel, _, _, cx| panel.open_app_window(cx))),
             )
             .child(
                 Button::new("teams-refresh")

@@ -507,4 +507,86 @@ mod cold_start_tests {
         window.run_until_parked();
         assert!(submitted_text(&receivers[2]).is_empty());
     }
+
+    /// 「启动时恢复标签」关掉后，更新交接票据同样不得回放旧标签：首个标签
+    /// 必须是干净的冷启动终端，而不是快照里带着 agent 的那条。
+    #[cfg(feature = "gpui-test-support")]
+    #[gpui::test]
+    fn update_restore_respects_disabled_restore_session(cx: &mut gpui::TestAppContext) {
+        use super::{NebulaWorkspace, windowing};
+        use crate::gpui_shell::settings_fixture::{SettingsBytesGuard, lock_theme_studio};
+        use crate::session::{AgentSession, LaunchSession, LayoutSession, Session, TabSession};
+        use gpui::AppContext as _;
+        use gpui_component::Root;
+
+        let _lock = lock_theme_studio();
+        let _settings = SettingsBytesGuard::capture();
+        pebrel_settings::persist_keys(&[("restore_session", "0".into())])
+            .expect("persist the disabled restore setting");
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::gpui_shell::init(cx, Default::default());
+            windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
+        });
+
+        let launch = LaunchSession::Shell {
+            name: "missing".into(),
+            program: "pebrel-test-missing-shell-executable".into(),
+            args: vec![],
+        };
+        let session = Session::new(
+            1,
+            vec![TabSession {
+                cwd: String::new(),
+                custom_name: Some("must-not-return".into()),
+                color: None,
+                group_id: None,
+                launch: Some(launch.clone()),
+                layout: Some(LayoutSession::Pane {
+                    custom_name: None,
+                    cwd: String::new(),
+                    agent: Some(AgentSession {
+                        launch_options: None,
+                        codex_profile: None,
+                        permission_mode: None,
+                        source: "codex".into(),
+                        session_id: Some("must-not-return".into()),
+                        session_file: None,
+                    }),
+                    launch: Some(launch),
+                }),
+                active_pane: 0,
+            }],
+        );
+
+        let mut workspace = None;
+        cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                NebulaWorkspace::new(
+                    window,
+                    None,
+                    None,
+                    1,
+                    crate::runtime_api::RuntimeHub::new(),
+                    windowing::WorkspaceStartup::RestoreUpdate(session),
+                    windowing::WindowRole::Regular,
+                    cx,
+                )
+            });
+            workspace = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        let snapshot = cx.update(|cx| workspace.read(cx).snapshot_session(cx));
+        assert_eq!(snapshot.tabs.len(), 1);
+        assert!(
+            !snapshot.tabs.iter().any(|tab| matches!(
+                &tab.layout,
+                Some(LayoutSession::Pane { agent: Some(agent), .. })
+                    if agent.session_id.as_deref() == Some("must-not-return")
+            )),
+            "disabled restore_session must not replay the update ticket"
+        );
+    }
 }

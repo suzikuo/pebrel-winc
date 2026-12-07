@@ -60,8 +60,7 @@ fn message() -> TeamMessage {
 
 fn snapshot() -> TeamsSnapshot {
     TeamsSnapshot {
-        projects: vec![project("proj", "/work/orch")],
-        selected: Some(0),
+        project: Some(project("proj", "/work/orch")),
         approvals: vec![Approval {
             id: "ap1".to_owned(),
             project_id: "proj".to_owned(),
@@ -90,7 +89,7 @@ fn snapshot() -> TeamsSnapshot {
 }
 
 fn offline_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _, _| {
+    Arc::new(move |_, _| {
         calls.fetch_add(1, Ordering::SeqCst);
         TeamsFetchResult {
             endpoint: Some(endpoint()),
@@ -101,7 +100,7 @@ fn offline_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
 }
 
 fn online_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
-    Arc::new(move |_, _, _| {
+    Arc::new(move |_, _| {
         calls.fetch_add(1, Ordering::SeqCst);
         TeamsFetchResult { endpoint: Some(endpoint()), online: true, snapshot: Ok(snapshot()) }
     })
@@ -109,7 +108,7 @@ fn online_fetch(calls: Arc<AtomicUsize>) -> TeamsFetch {
 
 fn snapshot_fetch(snapshot: TeamsSnapshot) -> TeamsFetch {
     let snapshot = Arc::new(snapshot);
-    Arc::new(move |_, _, _| TeamsFetchResult {
+    Arc::new(move |_, _| TeamsFetchResult {
         endpoint: Some(endpoint()),
         online: true,
         snapshot: Ok((*snapshot).clone()),
@@ -141,17 +140,22 @@ fn draw(window: &mut VisualTestContext) {
 }
 
 #[test]
-fn project_selection_prefers_manual_choice_then_longest_root_prefix() {
+fn project_selection_uses_the_longest_root_prefix_and_never_falls_back() {
     let projects = vec![project("wide", "/work"), project("narrow", "/work/orch")];
-    assert_eq!(select_project(Some(Path::new("/work/orch/src")), None, &projects), Some(1));
-    assert_eq!(select_project(Some(Path::new("/work/other")), None, &projects), Some(0));
+    assert_eq!(select_project(Some(Path::new("/work/orch/src")), &projects), Some(1));
+    assert_eq!(select_project(Some(Path::new("/work")), &projects), Some(0));
     assert_eq!(
-        select_project(Some(Path::new("/work/orch/src")), Some("wide"), &projects),
+        select_project(Some(Path::new("/work/other")), &projects),
         Some(0),
-        "an explicit picker choice overrides the cwd"
+        "a cwd under the wide root still belongs to it"
     );
-    assert_eq!(select_project(None, None, &projects), Some(0));
-    assert_eq!(select_project(None, None, &[]), None);
+    assert_eq!(
+        select_project(Some(Path::new("/srv/other")), &projects),
+        None,
+        "an unrelated cwd must not borrow another team"
+    );
+    assert_eq!(select_project(None, &projects), None);
+    assert_eq!(select_project(Some(Path::new("/work/orch")), &[]), None);
 }
 
 #[test]
@@ -215,7 +219,7 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
-    assert!(window.debug_bounds("teams-project-proj").is_some());
+    assert!(window.debug_bounds("teams-current-project").is_some());
     assert!(window.debug_bounds("teams-approval-ap1").is_some());
     assert!(window.debug_bounds("teams-approve-ap1").is_some());
     assert!(window.debug_bounds("teams-deny-ap1").is_some());
@@ -271,11 +275,14 @@ fn running_project_offers_stop_and_idle_project_offers_start(cx: &mut TestAppCon
     draw(window);
     assert!(window.debug_bounds("teams-stop-team").is_some());
     assert!(window.debug_bounds("teams-start-team").is_none());
-    assert!(window.debug_bounds("teams-open-big-screen").is_some());
     assert!(window.debug_bounds("teams-refresh").is_some());
+    assert!(
+        window.debug_bounds("teams-open-big-screen").is_none(),
+        "the big-screen entry point is gone"
+    );
 
     let mut idle = snapshot();
-    idle.projects[0].state = "idle".to_owned();
+    idle.project.as_mut().unwrap().state = "idle".to_owned();
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(idle));
     panel.update(window, |panel, cx| panel.refresh(cx));
     draw(window);
@@ -287,7 +294,7 @@ fn running_project_offers_stop_and_idle_project_offers_start(cx: &mut TestAppCon
 fn start_team_passes_the_active_pane_and_group_to_the_control_seam(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut idle = snapshot();
-    idle.projects[0].state = "idle".to_owned();
+    idle.project.as_mut().unwrap().state = "idle".to_owned();
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(idle));
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = recorded.clone();
@@ -331,6 +338,47 @@ fn offline_member_shows_the_red_offline_label(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn approvals_are_limited_to_the_current_team(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut two_teams = snapshot();
+    two_teams.approvals.push(Approval {
+        id: "ap2".to_owned(),
+        project_id: "other".to_owned(),
+        project_name: "Other".to_owned(),
+        ..two_teams.approvals[0].clone()
+    });
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(two_teams));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-ap1").is_some());
+    assert!(
+        window.debug_bounds("teams-approval-ap2").is_none(),
+        "another team's approval must never render in this panel"
+    );
+}
+
+#[gpui::test]
+fn unbound_cwd_shows_the_empty_state_instead_of_a_team(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(TeamsSnapshot::default()));
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/elsewhere")), cx)
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-panel-content").is_some());
+    assert!(window.debug_bounds("teams-empty").is_some());
+    assert!(
+        window.debug_bounds("teams-members-empty").is_none(),
+        "the unbound state replaces the member list entirely"
+    );
+    assert!(
+        window.debug_bounds("teams-current-project").is_none(),
+        "no project may be presented for an unbound cwd"
+    );
+    assert!(window.debug_bounds("teams-toolbar").is_none());
+}
+
+#[gpui::test]
 fn history_zone_is_collapsed_until_the_toggle_is_clicked(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut snapshot = snapshot();
@@ -353,7 +401,7 @@ fn cwd_changes_resolve_the_hub_project_only_once(cx: &mut TestAppContext) {
     let resolves = Arc::new(AtomicUsize::new(0));
     let counter = resolves.clone();
     panel.update(window, |panel, _| {
-        panel.fetch = Arc::new(move |_cwd, _manual, resolve| {
+        panel.fetch = Arc::new(move |_cwd, resolve| {
             if resolve {
                 counter.fetch_add(1, Ordering::SeqCst);
             }

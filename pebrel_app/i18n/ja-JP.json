@@ -1338,8 +1338,6 @@
       "control_failed": "操作に失敗しました：{error}",
       "started": "チームを起動しました",
       "stopped": "チームを停止しました",
-      "open_big_screen": "大画面を開く",
-      "big_screen_opened": "大画面を開きました",
       "refresh": "更新",
       "approve": "許可",
       "reject": "拒否",

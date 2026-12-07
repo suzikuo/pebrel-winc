@@ -223,8 +223,6 @@
       "control_failed": "Azione non riuscita: {error}",
       "started": "Team avviato",
       "stopped": "Team fermato",
-      "open_big_screen": "Apri grande schermo",
-      "big_screen_opened": "Grande schermo aperto",
       "refresh": "Aggiorna",
       "approve": "Approva",
       "reject": "Rifiuta",

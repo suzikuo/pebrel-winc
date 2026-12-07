@@ -294,8 +294,6 @@
       "control_failed": "Échec de l'action : {error}",
       "started": "Équipe démarrée",
       "stopped": "Équipe arrêtée",
-      "open_big_screen": "Ouvrir le grand écran",
-      "big_screen_opened": "Grand écran ouvert",
       "refresh": "Actualiser",
       "approve": "Approuver",
       "reject": "Refuser",

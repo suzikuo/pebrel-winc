@@ -12,9 +12,20 @@ pub(crate) fn open_initial_window(
     launched_at_login: bool,
     hold: bool,
 ) {
+    // 更新交接票据也与「启动时恢复标签」同一开关：设置关掉时票据不能把
+    // 更新前的标签带回来，并且要就地作废，避免之后重新打开开关时复活旧快照。
+    let restore_session = pebrel_settings::RuntimeSettings::load().restore_session;
     if crate::platform::distribution::UPDATES_ENABLED
         && !hold
         && !crate::platform::startup::instance::explicitly_requested()
+        && !restore_session
+    {
+        crate::update_download::handoff::discard_restore_ticket();
+    }
+    if crate::platform::distribution::UPDATES_ENABLED
+        && !hold
+        && !crate::platform::startup::instance::explicitly_requested()
+        && restore_session
         && let Some(sessions) = crate::update_download::handoff::restore_ticket()
     {
         if let Err(error) = open_update_windows(sessions, Some(ai_events), Some(shell_events), cx) {

@@ -223,8 +223,6 @@
       "control_failed": "Error en la acción: {error}",
       "started": "Equipo iniciado",
       "stopped": "Equipo detenido",
-      "open_big_screen": "Abrir pantalla grande",
-      "big_screen_opened": "Pantalla grande abierta",
       "refresh": "Actualizar",
       "approve": "Aprobar",
       "reject": "Rechazar",

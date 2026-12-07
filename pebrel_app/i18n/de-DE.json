@@ -223,8 +223,6 @@
       "control_failed": "Aktion fehlgeschlagen: {error}",
       "started": "Team gestartet",
       "stopped": "Team gestoppt",
-      "open_big_screen": "Großbild öffnen",
-      "big_screen_opened": "Großbild geöffnet",
       "refresh": "Aktualisieren",
       "approve": "Genehmigen",
       "reject": "Ablehnen",

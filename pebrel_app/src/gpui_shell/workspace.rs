@@ -1042,7 +1042,11 @@ impl NebulaWorkspace {
         }
         match startup {
             windowing::WorkspaceStartup::RestoreUpdate(session) => {
-                if !this.restore_update_session(&session, runtime.resume_ai, window, cx) {
+                // 更新交接的票据恢复同样服从「启动时恢复标签」：关掉就不能借
+                // 更新后的首次启动把旧标签带回来。
+                if !runtime.restore_session
+                    || !this.restore_update_session(&session, runtime.resume_ai, window, cx)
+                {
                     this.add_terminal_at(Self::cold_start_cwd(), None, window, cx);
                 }
             },

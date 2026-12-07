@@ -230,8 +230,6 @@
       "control_failed": "작업 실패: {error}",
       "started": "팀이 시작되었습니다",
       "stopped": "팀이 중지되었습니다",
-      "open_big_screen": "큰 화면 열기",
-      "big_screen_opened": "큰 화면이 열렸습니다",
       "refresh": "새로 고침",
       "approve": "승인",
       "reject": "거부",

@@ -271,93 +271,82 @@ where
     F: FnOnce(&SpawnCommand) -> Result<(), String>,
 {
     let cwd = home.map(Path::to_path_buf);
-    let (program, args) = if cfg!(windows) {
-        ("cmd".to_owned(), ["/C", "start", "", "orch", "hub", "start"].map(str::to_owned).to_vec())
-    } else {
-        ("orch".to_owned(), ["hub", "start"].map(str::to_owned).to_vec())
-    };
+    #[cfg(windows)]
+    let (program, args) = hub_spawn_command_for(orch_script(home).as_deref(), &node_program());
+    #[cfg(not(windows))]
+    let (program, args) = hub_spawn_command_for(None, Path::new(""));
     launcher(&SpawnCommand { program, args, cwd })
 }
 
-/// Open the hub UI as a detached browser app window (`--app=`), so it behaves
-/// like a standalone second-screen window on the same origin as the side panel.
-pub fn spawn_app_window(url: &str) -> Result<(), String> {
-    spawn_app_window_with(url, detect_browser, launch_detached)
-}
-
-pub(crate) fn spawn_app_window_with<B, F>(url: &str, browser_finder: B, launcher: F) -> Result<(), String>
-where
-    B: FnOnce() -> Option<PathBuf>,
-    F: FnOnce(&SpawnCommand) -> Result<(), String>,
-{
-    if !is_loopback_http_url(url) {
-        return Err("invalid_url".to_owned());
+/// Running node.exe directly keeps `cmd /C start` out of the chain: that
+/// combination flashes a fresh console for every launch even under a GUI parent.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn hub_spawn_command_for(script: Option<&Path>, node: &Path) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if let Some(script) = script {
+        return (
+            node.to_string_lossy().into_owned(),
+            vec![script.to_string_lossy().into_owned(), "hub".to_owned(), "start".to_owned()],
+        );
     }
-    let command = app_window_command(url, browser_finder())?;
-    launcher(&command)
-}
-
-fn app_window_command(url: &str, browser: Option<PathBuf>) -> Result<SpawnCommand, String> {
     if cfg!(windows) {
-        let program = browser.ok_or_else(|| "no_browser".to_owned())?;
-        Ok(SpawnCommand {
-            program: program.to_string_lossy().into_owned(),
-            args: vec![format!("--app={url}"), "--new-window".to_owned()],
-            cwd: None,
-        })
+        ("cmd".to_owned(), ["/C", "orch", "hub", "start"].map(str::to_owned).to_vec())
     } else {
-        Ok(SpawnCommand {
-            program: "xdg-open".to_owned(),
-            args: vec![url.to_owned()],
-            cwd: None,
-        })
+        ("orch".to_owned(), ["hub", "start"].map(str::to_owned).to_vec())
     }
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    if !matches!(host, "127.0.0.1" | "localhost") {
-        return false;
+/// `~/.agents/skills/pebrel-multi-agent/v2/orch.mjs`; `PEBREL_ORCH_SCRIPT`
+/// injects a replacement for tests and packaged layouts.
+#[cfg(windows)]
+fn orch_script(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PEBREL_ORCH_SCRIPT") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
     }
-    !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port > 0)
+    let home = home.map(Path::to_path_buf).or_else(default_home)?;
+    let script = home
+        .join(".agents")
+        .join("skills")
+        .join("pebrel-multi-agent")
+        .join("v2")
+        .join("orch.mjs");
+    script.is_file().then_some(script)
 }
 
-fn detect_browser() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
+/// PATH lookup first: Explorer-started GUI processes only inherit the user
+/// PATH, which is where the Node installer registers `node.exe`.
+#[cfg(windows)]
+fn node_program() -> PathBuf {
+    if let Some(path) = std::env::var_os("PEBREL_NODE").map(PathBuf::from) {
+        if path.is_file() {
+            return path;
+        }
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(path) = std::env::var_os("MSEDGE_PATH") {
-        candidates.push(PathBuf::from(path));
+    if let Some(search) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&search) {
+            let candidate = directory.join("node.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
     }
-    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
-    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let edge = ["Microsoft", "Edge", "Application", "msedge.exe"];
-    let chrome = ["Google", "Chrome", "Application", "chrome.exe"];
-    if let Some(base) = &program_files_x86 {
-        candidates.push(edge.iter().fold(base.clone(), |path, part| path.join(part)));
+    for root in ["LOCALAPPDATA", "ProgramFiles"] {
+        let Some(base) = std::env::var_os(root).map(PathBuf::from) else { continue };
+        let candidate = base.join("Programs").join("nodejs").join("node.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+        let candidate = base.join("nodejs").join("node.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
     }
-    if let Some(base) = &program_files {
-        candidates.push(edge.iter().fold(base.clone(), |path, part| path.join(part)));
-    }
-    if let Some(base) = &program_files {
-        candidates.push(chrome.iter().fold(base.clone(), |path, part| path.join(part)));
-    }
-    if let Some(base) = &program_files_x86 {
-        candidates.push(chrome.iter().fold(base.clone(), |path, part| path.join(part)));
-    }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    PathBuf::from("node.exe")
 }
 
-fn launch_detached(command: &SpawnCommand) -> Result<(), String> {    let mut process = std::process::Command::new(&command.program);
+fn launch_detached(command: &SpawnCommand) -> Result<(), String> {
+    let mut process = std::process::Command::new(&command.program);
     process.args(&command.args);
     if let Some(dir) = &command.cwd {
         process.current_dir(dir);
@@ -368,10 +357,14 @@ fn launch_detached(command: &SpawnCommand) -> Result<(), String> {    let mut pr
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        process.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // Single definition of CREATE_NO_WINDOW plus the detached flags: the GUI
+        // parent has no console to lend, and `cmd /C start` used to allocate one.
+        crate::platform::process::hidden_command_with(
+            &mut process,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        );
     }
     process.spawn().map(|_child| ()).map_err(|error| error.to_string())
 }

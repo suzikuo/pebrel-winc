@@ -1063,8 +1063,6 @@
       "control_failed": "操作失敗：{error}",
       "started": "團隊已啟動",
       "stopped": "團隊已停止",
-      "open_big_screen": "彈出副螢幕大屏",
-      "big_screen_opened": "已開啟大屏視窗",
       "refresh": "重新整理",
       "approve": "放行",
       "reject": "拒絕",

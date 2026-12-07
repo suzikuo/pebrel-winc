@@ -1,8 +1,9 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::{
     ApprovalDecision, HubClient, HubEndpoint, HubError, HttpResponse, ProjectSummary, SpawnCommand,
-    StartOptions, Transport, discover_hub, spawn_app_window_with, spawn_hub_with,
+    StartOptions, Transport, discover_hub, spawn_hub_with,
 };
 
 #[derive(Clone, Default)]
@@ -361,8 +362,9 @@ fn resolve_project_maps_http_errors() {
 
 #[test]
 fn spawn_hub_builds_detached_command_and_propagates_errors() {
+    let home = tempfile::tempdir().expect("home");
     let mut captured: Option<SpawnCommand> = None;
-    spawn_hub_with(None, |command| {
+    spawn_hub_with(Some(home.path()), |command| {
         captured = Some(command.clone());
         Ok(())
     })
@@ -370,128 +372,38 @@ fn spawn_hub_builds_detached_command_and_propagates_errors() {
     let command = captured.expect("captured command");
     if cfg!(windows) {
         assert_eq!(command.program, "cmd");
-        assert_eq!(command.args, ["/C", "start", "", "orch", "hub", "start"]);
+        assert_eq!(command.args, ["/C", "orch", "hub", "start"]);
     } else {
         assert_eq!(command.program, "orch");
         assert_eq!(command.args, ["hub", "start"]);
     }
-    assert!(command.cwd.is_none());
+    assert_eq!(command.cwd.as_deref(), Some(home.path()));
 
-    let home = tempfile::tempdir().expect("home");
-    let mut with_home: Option<SpawnCommand> = None;
-    spawn_hub_with(Some(home.path()), |command| {
-        with_home = Some(command.clone());
-        Ok(())
-    })
-    .expect("spawn seam");
-    assert_eq!(with_home.expect("captured").cwd.as_deref(), Some(home.path()));
-
-    let error = spawn_hub_with(None, |_| Err("orch not found".to_owned())).expect_err("error");
+    let error = spawn_hub_with(Some(home.path()), |_| Err("orch not found".to_owned()))
+        .expect_err("error");
     assert!(error.contains("not found"));
 }
 
 #[test]
-fn app_window_rejects_non_loopback_or_malformed_urls() {
-    for url in [
-        "https://example.com",
-        "http://192.168.1.2:1",
-        "https://127.0.0.1:4318",
-        "http://example.com:4318",
-        "http://127.0.0.1",
-        "http://127.0.0.1:",
-        "http://127.0.0.1:abc",
-        "http://127.0.0.1:0",
-        "ftp://127.0.0.1:4318",
-        "http://[::1]:4318",
-    ] {
-        let mut called = false;
-        let error = spawn_app_window_with(url, || None, |_| {
-            called = true;
-            Ok(())
-        })
-        .expect_err(url);
-        assert_eq!(error, "invalid_url", "url: {url}");
-        assert!(!called, "invalid url must never spawn: {url}");
-    }
-}
-
-#[test]
-fn app_window_builds_browser_command_without_spawning() {
-    let url = "http://127.0.0.1:4318";
-    let mut captured: Option<SpawnCommand> = None;
-    let result = spawn_app_window_with(
-        url,
-        || Some(std::path::PathBuf::from("C:/fake/msedge.exe")),
-        |command| {
-            captured = Some(command.clone());
-            Ok(())
-        },
-    );
+fn spawn_hub_prefers_node_with_the_skill_script_over_a_console_launcher() {
+    let node = Path::new("C:/fake/node.exe");
+    let script = Path::new("C:/fake/orch.mjs");
+    let (program, args) = super::hub_spawn_command_for(Some(script), node);
     if cfg!(windows) {
-        result.expect("windows command");
-        let command = captured.expect("captured command");
-        assert_eq!(command.program, "C:/fake/msedge.exe");
-        assert_eq!(command.args, ["--app=http://127.0.0.1:4318", "--new-window"]);
-        assert!(command.cwd.is_none());
-
-        let error = spawn_app_window_with(url, || None, |_| panic!("must not launch"))
-            .expect_err("missing browser");
-        assert_eq!(error, "no_browser");
+        assert_eq!(program, "C:/fake/node.exe");
+        assert_eq!(args, ["C:/fake/orch.mjs", "hub", "start"]);
+        assert_ne!(program, "cmd", "the console launcher must not wrap the hub");
     } else {
-        result.expect("xdg-open command");
-        let command = captured.expect("captured command");
-        assert_eq!(command.program, "xdg-open");
-        assert_eq!(command.args, [url]);
-        assert!(command.cwd.is_none());
+        assert_eq!(program, "orch");
+        assert_eq!(args, ["hub", "start"]);
     }
 
-    let mut localhost: Option<SpawnCommand> = None;
-    spawn_app_window_with(
-        "http://localhost:4318/",
-        || Some(std::path::PathBuf::from("C:/fake/msedge.exe")),
-        |command| {
-            localhost = Some(command.clone());
-            Ok(())
-        },
-    )
-    .expect("localhost command");
+    let (fallback_program, fallback_args) = super::hub_spawn_command_for(None, node);
     if cfg!(windows) {
-        assert_eq!(
-            localhost.expect("captured").args,
-            ["--app=http://localhost:4318/", "--new-window"]
-        );
+        assert_eq!(fallback_program, "cmd");
+        assert_eq!(fallback_args, ["/C", "orch", "hub", "start"]);
     } else {
-        assert_eq!(localhost.expect("captured").args, ["http://localhost:4318/"]);
+        assert_eq!(fallback_program, "orch");
+        assert_eq!(fallback_args, ["hub", "start"]);
     }
-
-    // A loopback URL may carry a path/query; only the authority is validated.
-    let mut with_path: Option<SpawnCommand> = None;
-    spawn_app_window_with(
-        "http://127.0.0.1:4318/#/board?p=1",
-        || Some(std::path::PathBuf::from("C:/fake/msedge.exe")),
-        |command| {
-            with_path = Some(command.clone());
-            Ok(())
-        },
-    )
-    .expect("path command");
-    if cfg!(windows) {
-        assert_eq!(
-            with_path.expect("captured").args[0],
-            "--app=http://127.0.0.1:4318/#/board?p=1"
-        );
-    } else {
-        assert_eq!(
-            with_path.expect("captured").args,
-            ["http://127.0.0.1:4318/#/board?p=1"]
-        );
-    }
-
-    let error = spawn_app_window_with(
-        url,
-        || Some(std::path::PathBuf::from("C:/fake/msedge.exe")),
-        |_| Err("launch denied".to_owned()),
-    )
-    .expect_err("launcher error");
-    assert_eq!(error, "launch denied");
 }

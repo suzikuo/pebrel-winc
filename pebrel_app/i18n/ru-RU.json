@@ -223,8 +223,6 @@
       "control_failed": "Ошибка действия: {error}",
       "started": "Команда запущена",
       "stopped": "Команда остановлена",
-      "open_big_screen": "Открыть большой экран",
-      "big_screen_opened": "Большой экран открыт",
       "refresh": "Обновить",
       "approve": "Разрешить",
       "reject": "Отклонить",

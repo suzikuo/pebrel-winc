@@ -222,6 +222,16 @@ pub(crate) fn restore_ticket() -> Option<Vec<Session>> {
     restore_ticket_from(&pending_restore_path()?)
 }
 
+/// 用户关掉了「启动时恢复标签」：把尚未消费的更新交接票据就地作废。
+///
+/// 只写 `restored.json`（与 [`acknowledge_restore`] 同一消费标记），不删快照
+/// 目录，诊断材料仍在；之后重新打开开关也不会复活这份旧工作区。
+pub(crate) fn discard_restore_ticket() -> bool {
+    let Some(path) = pending_restore_path() else { return false };
+    let Some(directory) = path.parent() else { return false };
+    crate::atomic_file::write(&directory.join("restored.json"), b"{}").is_ok()
+}
+
 /// A validated path can travel through the authenticated elevated launch handover.
 /// Discovery does not consume the ticket or increment its recovery attempt count.
 pub(crate) fn pending_restore_path() -> Option<PathBuf> {
