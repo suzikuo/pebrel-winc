@@ -115,6 +115,24 @@ fn snapshot_fetch(snapshot: TeamsSnapshot) -> TeamsFetch {
     })
 }
 
+fn counting_fetch(snapshot: TeamsSnapshot, calls: Arc<AtomicUsize>) -> TeamsFetch {
+    let snapshot = Arc::new(snapshot);
+    Arc::new(move |_, _| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok((*snapshot).clone()),
+        }
+    })
+}
+
+fn offline_snapshot() -> TeamsSnapshot {
+    let mut snapshot = snapshot();
+    snapshot.members[0].state = "offline".to_owned();
+    snapshot
+}
+
 fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
@@ -328,13 +346,99 @@ fn start_team_passes_the_active_pane_and_group_to_the_control_seam(cx: &mut Test
 #[gpui::test]
 fn offline_member_shows_the_red_offline_label(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
-    let mut offline = snapshot();
-    offline.members[0].state = "offline".to_owned();
-    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(offline));
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(offline_snapshot()));
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
     assert!(window.debug_bounds("teams-member-m1").is_some());
     assert!(window.debug_bounds("teams-member-offline-m1").is_some());
+}
+
+#[gpui::test]
+fn online_member_renders_no_restart_button(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-member-m1").is_some());
+    assert!(window.debug_bounds("teams-member-offline-m1").is_none());
+    assert!(
+        window.debug_bounds("teams-restart-member-m1").is_none(),
+        "only offline members can be restarted"
+    );
+}
+
+#[gpui::test]
+fn offline_member_restart_calls_the_seam_with_both_ids_and_refetches(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(offline_snapshot(), calls.clone())
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.restart_member_fn = Arc::new(move |project_id, member_id| {
+            sink.lock().unwrap().push((project_id.to_owned(), member_id.to_owned()));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-member-offline-m1").is_some());
+    let restart = window.debug_bounds("teams-restart-member-m1").expect("restart button");
+    window.simulate_click(restart.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(*recorded.lock().unwrap(), vec![("proj".to_owned(), "m1".to_owned())]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a restart refetches the snapshot");
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert!(window.debug_bounds("teams-restart-error").is_none());
+}
+
+#[gpui::test]
+fn a_second_restart_while_the_first_is_in_flight_is_ignored(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(offline_snapshot()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    panel.update(window, |panel, _| {
+        panel.restart_member_fn = Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    // Two clicks inside one update: the background task cannot finish between
+    // them, so the second call must hit the in-flight guard.
+    panel.update(window, |panel, cx| {
+        panel.restart_member("proj".to_owned(), "m1".to_owned(), cx);
+        panel.restart_member("proj".to_owned(), "m1".to_owned(), cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        window.debug_bounds("teams-restart-member-m1").is_some(),
+        "the guard clears on success"
+    );
+}
+
+#[gpui::test]
+fn failed_restart_shows_the_restart_failed_notice(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(offline_snapshot()));
+    panel.update(window, |panel, _| {
+        panel.restart_member_fn = Arc::new(|_, _| Err("member is online".to_owned()));
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let restart = window.debug_bounds("teams-restart-member-m1").expect("restart button");
+    window.simulate_click(restart.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-restart-error").is_some());
+    assert!(window.debug_bounds("teams-control-notice").is_none());
 }
 
 #[gpui::test]

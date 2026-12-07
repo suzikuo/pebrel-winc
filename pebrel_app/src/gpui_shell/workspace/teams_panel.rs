@@ -62,6 +62,9 @@ pub(super) type TeamsStart = Arc<
 >;
 pub(super) type TeamsStop =
     Arc<dyn Fn(&HubEndpoint, &str) -> Result<(), String> + Send + Sync>;
+/// One offline-member restart; the hub endpoint is discovered by the default
+/// implementation, so the seam only takes the project and member ids.
+pub(super) type TeamsRestartMember = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 pub(super) type TeamsSpawnHub = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
@@ -82,6 +85,8 @@ pub(super) struct TeamsPanel {
     pub(super) poll_task: Option<Task<()>>,
     pub(super) fetch_task: Option<Task<()>>,
     pub(super) deciding: std::collections::HashSet<String>,
+    /// Member ids whose restart request is in flight (re-entry guard).
+    pub(super) restarting: std::collections::HashSet<String>,
     pub(super) decision_error: Option<(String, String)>,
     pub(super) copied: bool,
     copy_reset: Option<Task<()>>,
@@ -96,12 +101,14 @@ pub(super) struct TeamsPanel {
     pub(super) control_starting: bool,
     pub(super) hub_starting: bool,
     pub(super) control_error: Option<String>,
+    pub(super) restart_error: Option<String>,
     pub(super) control_notice: Option<Message>,
     pub(super) history_expanded: bool,
     pub(super) fetch: TeamsFetch,
     pub(super) decide_fn: TeamsDecide,
     pub(super) start_fn: TeamsStart,
     pub(super) stop_fn: TeamsStop,
+    pub(super) restart_member_fn: TeamsRestartMember,
     pub(super) spawn_hub_fn: TeamsSpawnHub,
 }
 
@@ -121,6 +128,7 @@ impl TeamsPanel {
             poll_task: None,
             fetch_task: None,
             deciding: std::collections::HashSet::new(),
+            restarting: std::collections::HashSet::new(),
             decision_error: None,
             copied: false,
             copy_reset: None,
@@ -131,12 +139,14 @@ impl TeamsPanel {
             control_starting: false,
             hub_starting: false,
             control_error: None,
+            restart_error: None,
             control_notice: None,
             history_expanded: false,
             fetch: Arc::new(default_fetch),
             decide_fn: Arc::new(default_decide),
             start_fn: Arc::new(default_start),
             stop_fn: Arc::new(default_stop),
+            restart_member_fn: Arc::new(default_restart_member),
             spawn_hub_fn: Arc::new(default_spawn_hub),
         }
     }
@@ -385,6 +395,42 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    /// Restart one offline member. The id stays in `restarting` until the hub
+    /// answers, so a second click while a restart is in flight is a no-op.
+    fn restart_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
+        if !self.restarting.insert(member_id.clone()) {
+            return;
+        }
+        self.restart_error = None;
+        self.control_error = None;
+        self.control_notice = None;
+        let restart = self.restart_member_fn.clone();
+        let generation = self.generation;
+        let lookup = member_id.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { (restart)(&project_id, &member_id) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.restarting.remove(&lookup);
+                if panel.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        panel.control_notice = Some(Message::WorkspaceTeamsRestartDone);
+                        panel.start_fetch(cx);
+                    },
+                    Err(detail) => panel.restart_error = Some(detail),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn start_hub(&mut self, cx: &mut Context<Self>) {
         if self.hub_starting {
             return;
@@ -508,6 +554,14 @@ fn default_stop(endpoint: &HubEndpoint, project_id: &str) -> Result<(), String> 
         .map_err(|error| error.to_string())
 }
 
+fn default_restart_member(project_id: &str, member_id: &str) -> Result<(), String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .restart_member(project_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
 fn default_spawn_hub() -> Result<(), String> {
     spawn_hub(crate::teams::default_home().as_deref())
 }
@@ -618,6 +672,18 @@ impl Render for TeamsPanel {
                     .child(
                         language.format(Message::WorkspaceTeamsControlFailed, &[("error", error)]),
                     ),
+            );
+        }
+        if let Some(detail) = &self.restart_error {
+            root = root.child(
+                div()
+                    .debug_selector(|| "teams-restart-error".to_owned())
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(language.format(
+                        Message::WorkspaceTeamsRestartFailed,
+                        &[("detail", detail)],
+                    )),
             );
         }
         if let Some(notice) = self.control_notice {
@@ -925,6 +991,8 @@ impl TeamsPanel {
         let pane_id = member.pane_id;
         let window_id = member.window_id;
         let offline = member.state == "offline";
+        let restarting = self.restarting.contains(&member.id);
+        let project_id = self.data.project.as_ref().map(|project| project.id.clone());
         let row = h_flex()
             .id(SharedString::from(format!("teams-member-row-{}", member.id)))
             .debug_selector({
@@ -973,6 +1041,31 @@ impl TeamsPanel {
                         .text_color(theme.danger)
                         .child(language.text(Message::MobileOffline)),
                 )
+                .when_some(project_id.clone(), |row, project_id| {
+                    let member_id = member.id.clone();
+                    let label = if restarting {
+                        Message::WorkspaceTeamsRestarting
+                    } else {
+                        Message::WorkspaceTeamsRestartMember
+                    };
+                    row.child(
+                        Button::new(SharedString::from(format!(
+                            "teams-restart-button-{}",
+                            member.id
+                        )))
+                        .small()
+                        .ghost()
+                        .debug_selector({
+                            let id = member.id.clone();
+                            move || format!("teams-restart-member-{}", id)
+                        })
+                        .label(language.text(label))
+                        .disabled(restarting)
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.restart_member(project_id.clone(), member_id.clone(), cx);
+                        })),
+                    )
+                })
             });
         row.when_some(pane_id, |row, pane_id| {
             row.on_click(cx.listener(move |panel, _, _, cx| {

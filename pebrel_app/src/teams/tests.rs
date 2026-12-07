@@ -318,6 +318,37 @@ fn stop_project_posts_empty_stop_body() {
 }
 
 #[test]
+fn restart_member_posts_empty_body_and_encodes_both_segments() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"restarted":true}"#));
+    client.restart_member("proj 3", "m/1").expect("restart");
+    let (method, url, body) = recorded.requests().remove(0);
+    assert_eq!(method, "POST");
+    assert_eq!(
+        url,
+        "http://127.0.0.1:4318/api/projects/proj%203/members/m%2F1/restart"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert_eq!(body, serde_json::json!({}));
+}
+
+#[test]
+fn restart_member_maps_http_and_transport_errors() {
+    let (client, _) =
+        client_with(Ok(HttpResponse { status: 409, body: b"member is online".to_vec() }));
+    assert!(matches!(
+        client.restart_member("p", "m"),
+        Err(HubError::Http(409))
+    ));
+
+    let (client, _) = client_with(Err("connection refused".to_owned()));
+    match client.restart_member("p", "m") {
+        Err(HubError::Unavailable(message)) => assert!(message.contains("connection refused")),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
 fn resolve_project_posts_absolute_root_and_returns_id() {
     let (client, recorded) = client_with(ok_json(
         r#"{"ok":true,"project_id":"pebrel-winc","root":"F:/MyProjects/Pebrel-winc","registered":true}"#,

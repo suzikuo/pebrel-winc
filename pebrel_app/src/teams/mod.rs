@@ -245,6 +245,17 @@ impl HubClient {
         Ok(())
     }
 
+    /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
+    pub fn restart_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/restart",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
     /// Ask the hub to map one active-pane cwd to a registered project
     /// (`POST /api/projects/resolve`). `Ok(None)` means the cwd has no
     /// `.agent-bus` project above it.
