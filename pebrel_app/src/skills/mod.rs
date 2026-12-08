@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 mod official;
+pub(crate) mod wsl_sync;
 
 pub use official::{SyncReport, ensure_official_skills};
 

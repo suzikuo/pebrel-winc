@@ -119,6 +119,7 @@ fn validate_pair(name: &str, value: &str, insensitive: bool) -> Result<(), Inval
         "NEBULA_PROCESS_ID",
         "PEBREL_CLI",
         "NEBULA_CLI",
+        "PEBREL_ORCH_HUB_DIR",
         "PEBREL_BIN_DIR",
         "NEBULA_BIN_DIR",
         "PEBREL_HOOK_EXE",

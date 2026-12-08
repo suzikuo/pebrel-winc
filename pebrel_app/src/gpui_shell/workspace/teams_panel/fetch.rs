@@ -1,0 +1,585 @@
+//! Hub plumbing for the Teams panel: the default poll implementation plus the
+//! action seams (decide/start/stop/restart/reports) that tests replace.
+//!
+//! Kept out of `mod.rs` so the state machine and the skeleton layout stay
+//! readable; the panel only ever calls through the `Arc<dyn Fn>` seam types.
+
+use super::*;
+use crate::teams::{
+    discover_hub, HubClient, RecoverySummary, ScriptsSummary, TeamSnapshot,
+};
+
+const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
+
+/// Snapshot returned by one hub poll. `project` is the single team bound to the
+/// active pane cwd; `None` means the cwd has no registered project.
+#[derive(Clone, Default)]
+pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
+    pub project: Option<ProjectSummary>,
+    pub approvals: Vec<Approval>,
+    pub members: Vec<Member>,
+    pub jobs: Vec<Job>,
+    pub runs: Vec<Run>,
+    pub recent_messages: Vec<TeamMessage>,
+    /// Self-healing counters carried by the same `/snapshot` poll.
+    pub recovery_summary: RecoverySummary,
+    /// Managed-script counters carried by the same `/snapshot` poll.
+    pub scripts_summary: ScriptsSummary,
+}
+
+/// One background poll result. `snapshot` keeps the last good data on error.
+pub(in crate::gpui_shell::workspace) struct TeamsFetchResult {
+    pub endpoint: Option<HubEndpoint>,
+    pub online: bool,
+    pub snapshot: Result<TeamsSnapshot, String>,
+    /// Every repo matched by the last resolve (multi-repo capsules). Empty on
+    /// the offline/unresolved path.
+    pub matches: Vec<ProjectMatch>,
+}
+
+impl Default for TeamsFetchResult {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            online: false,
+            snapshot: Ok(TeamsSnapshot::default()),
+            matches: Vec::new(),
+        }
+    }
+}
+
+/// One poll request. `resolve` asks the default fetch to map the cwd to a
+/// project once (after a cwd change); `project_id` pins the snapshot to a
+/// capsule the user picked without re-resolving.
+#[derive(Clone, Debug, Default)]
+pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
+    pub cwd: Option<PathBuf>,
+    pub resolve: bool,
+    pub project_id: Option<String>,
+}
+
+pub(in crate::gpui_shell::workspace) type TeamsFetch =
+    Arc<dyn Fn(TeamsFetchQuery) -> TeamsFetchResult + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsDecide =
+    Arc<dyn Fn(&HubEndpoint, &str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsStart =
+    Arc<dyn Fn(&HubEndpoint, &str, StartOptions) -> Result<(), String> + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsStop =
+    Arc<dyn Fn(&HubEndpoint, &str) -> Result<(), String> + Send + Sync>;
+/// One offline-member restart; the hub endpoint is discovered by the default
+/// implementation, so the seam only takes the project and member ids.
+pub(in crate::gpui_shell::workspace) type TeamsRestartMember =
+    Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+/// One member stop (close its pane and requeue its jobs); the hub endpoint is
+/// discovered by the default implementation, so the seam only takes ids.
+pub(in crate::gpui_shell::workspace) type TeamsStopMember =
+    Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+/// Bind one member (typically the offline coordinator) to an existing pane; the
+/// hub endpoint is discovered by the default implementation, so the seam only
+/// takes the ids plus the target pane.
+pub(in crate::gpui_shell::workspace) type TeamsBindMember =
+    Arc<dyn Fn(&str, &str, i64, Option<i64>) -> Result<(), String> + Send + Sync>;
+/// Reports live under `GET /api/projects/:id/reports`; the endpoint is
+/// discovered by the default implementation, so the seam takes the project id.
+pub(in crate::gpui_shell::workspace) type TeamsReports =
+    Arc<dyn Fn(&str) -> Result<Vec<ReportRun>, String> + Send + Sync>;
+/// One report body read through the hub
+/// (`GET /api/projects/:id/reports/:run_id/:name`). Used when the report's host
+/// path is a WSL UNC that 9P cannot reach; tests replace it to stay offline.
+pub(in crate::gpui_shell::workspace) type TeamsReportContent =
+    Arc<dyn Fn(&str, &str, &str) -> Result<String, String> + Send + Sync>;
+
+/// What one script toggle click asks for. A circuit-open script must be reset
+/// before it can be started again, so that path is one atomic action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_shell::workspace) enum ScriptAction {
+    Start,
+    Stop,
+    ResetThenStart,
+}
+
+/// One managed-script lifecycle call; the hub endpoint is discovered by the
+/// default implementation, so the seam takes the ids plus the action.
+pub(in crate::gpui_shell::workspace) type TeamsToggleScript =
+    Arc<dyn Fn(&str, &str, ScriptAction) -> Result<(), String> + Send + Sync>;
+/// Toggle the project-wide self-healing switch.
+pub(in crate::gpui_shell::workspace) type TeamsToggleRecovery =
+    Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
+/// Clear every open recovery circuit.
+pub(in crate::gpui_shell::workspace) type TeamsResetRecovery =
+    Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    let client = HubClient::new(endpoint.clone());
+    if !client.probe() {
+        return TeamsFetchResult {
+            endpoint: Some(endpoint),
+            online: false,
+            snapshot: Ok(TeamsSnapshot::default()),
+            matches: Vec::new(),
+        };
+    }
+    // Resolve the active cwd once per change; the hub answer also lists every
+    // matching repo. Polls reuse the list computed from the registry instead.
+    let mut matches = Vec::new();
+    if query.resolve {
+        if let Some(root) = query.cwd.as_deref() {
+            matches = client
+                .resolve_project(root)
+                .map(|resolved| resolved.matches)
+                .unwrap_or_default();
+        }
+    }
+    let snapshot = (|| {
+        let projects = client.list_projects().map_err(|error| error.to_string())?;
+        if matches.is_empty() {
+            matches = prefix_matches(query.cwd.as_deref(), &projects);
+        }
+        // Without an explicit pick, follow the hub's first match: it sorts by
+        // the specific matched root, which can differ from `project.root` in a
+        // multi-root workspace.
+        let project = match query.project_id.as_deref() {
+            Some(id) => projects.iter().find(|project| project.id == id).cloned(),
+            None => matches
+                .first()
+                .and_then(|matched| {
+                    projects.iter().find(|project| project.id == matched.project_id).cloned()
+                })
+                .or_else(|| {
+                    select_project(query.cwd.as_deref(), &projects)
+                        .map(|index| projects[index].clone())
+                }),
+        };
+        if matches.is_empty() {
+            if let Some(project) = &project {
+                matches.push(ProjectMatch {
+                    project_id: project.id.clone(),
+                    name: project.name.clone(),
+                    root: project.root.clone(),
+                    matched_root: None,
+                });
+            }
+        }
+        let mut approvals = client.list_pending_approvals().unwrap_or_default();
+        approvals.retain(|approval| {
+            let current = project.as_ref().map(|project| project.id.as_str());
+            Some(approval.project_id.as_str()) == current
+        });
+        let (members, jobs, runs, recent_messages, recovery_summary, scripts_summary) =
+            match &project {
+                Some(project) => match client.snapshot(&project.id) {
+                    Ok(TeamSnapshot {
+                        members,
+                        jobs,
+                        runs,
+                        recent_messages,
+                        recovery_summary,
+                        scripts_summary,
+                        ..
+                    }) => (members, jobs, runs, recent_messages, recovery_summary, scripts_summary),
+                    Err(_) => (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        RecoverySummary::default(),
+                        ScriptsSummary::default(),
+                    ),
+                },
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    RecoverySummary::default(),
+                    ScriptsSummary::default(),
+                ),
+            };
+        Ok(TeamsSnapshot {
+            project,
+            approvals,
+            members,
+            jobs,
+            runs,
+            recent_messages,
+            recovery_summary,
+            scripts_summary,
+        })
+    })();
+    TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
+}
+
+/// Registry-side mirror of the hub's prefix matching (longest root first, then
+/// name) so polls between resolves still know every repo above the cwd.
+fn prefix_matches(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Vec<ProjectMatch> {
+    let Some(cwd) = cwd else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(usize, ProjectMatch)> = projects
+        .iter()
+        .filter_map(|project| {
+            match_project_roots(cwd, project).map(|(root, length)| {
+                (
+                    length,
+                    ProjectMatch {
+                        project_id: project.id.clone(),
+                        name: project.name.clone(),
+                        root: project.root.clone(),
+                        matched_root: Some(root),
+                    },
+                )
+            })
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        right.0.cmp(&left.0).then_with(|| left.1.name.cmp(&right.1.name))
+    });
+    matches.into_iter().map(|(_, matched)| matched).collect()
+}
+
+/// One cwd/root decomposed the same way `orch-hub`'s `wslPathKey` does, so the
+/// panel and the hub agree on what "same repo" means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PathKind {
+    Windows,
+    Wsl,
+    Posix,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PathSignature {
+    pub(super) kind: PathKind,
+    /// Lower-cased WSL distro; `None` for Windows and distro-less POSIX paths.
+    pub(super) distro: Option<String>,
+    /// Windows paths are lower-cased (NTFS is case-insensitive); WSL/POSIX keep
+    /// their case because the Linux filesystem does not fold it.
+    pub(super) canonical: String,
+}
+
+impl PathSignature {
+    fn with_canonical(&self, canonical: String) -> Self {
+        Self { kind: self.kind.clone(), distro: self.distro.clone(), canonical }
+    }
+}
+
+/// `true` for `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…`.
+pub(super) fn is_wsl_unc(raw: &str) -> bool {
+    let slashed = raw.trim().replace('\\', "/");
+    let Some(rest) = slashed.strip_prefix("//") else { return false };
+    let host = rest.split('/').next().unwrap_or_default().to_ascii_lowercase();
+    host == "wsl.localhost" || host == "wsl$"
+}
+
+/// Decompose one raw path into its signature (spec §3.5 forms 1–5). Pure string
+/// work: the whole point is that matching never touches the 9P redirect, which
+/// is unreachable on some Win11 machines.
+pub(super) fn path_signature(raw: &str) -> Option<PathSignature> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let slashed = text.replace('\\', "/");
+    if let Some(rest) = slashed.strip_prefix("//") {
+        let mut parts = rest.splitn(2, '/');
+        let host = parts.next().unwrap_or_default().to_ascii_lowercase();
+        if host != "wsl.localhost" && host != "wsl$" {
+            // `\\server\share\…` is not a registry root we can match.
+            return None;
+        }
+        let mut tail = parts.next().unwrap_or_default().splitn(2, '/');
+        let distro = tail.next().unwrap_or_default();
+        if distro.is_empty() {
+            return None;
+        }
+        let guest = tail.next().unwrap_or_default();
+        return Some(PathSignature {
+            kind: PathKind::Wsl,
+            distro: Some(distro.to_ascii_lowercase()),
+            canonical: canonical_posix(&format!("/{guest}")),
+        });
+    }
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &slashed[2..];
+        // `F:relative` is drive-relative, not a root we can compare.
+        if rest.is_empty() || rest.starts_with('/') {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            return Some(PathSignature {
+                kind: PathKind::Windows,
+                distro: None,
+                canonical: canonical_windows(drive, rest),
+            });
+        }
+        return None;
+    }
+    if !slashed.starts_with('/') {
+        return None;
+    }
+    // `/mnt/<盘>/…` is the Windows drive it automounts (spec §3.5 form 3).
+    if let Some((drive, rest)) = wsl_mount_split(&slashed) {
+        return Some(PathSignature {
+            kind: PathKind::Windows,
+            distro: None,
+            canonical: canonical_windows(drive, rest),
+        });
+    }
+    Some(PathSignature {
+        kind: PathKind::Posix,
+        distro: None,
+        canonical: canonical_posix(&slashed),
+    })
+}
+
+fn wsl_mount_split(slashed: &str) -> Option<(char, &str)> {
+    let suffix = slashed.strip_prefix("/mnt/")?;
+    let bytes = suffix.as_bytes();
+    let drive = *bytes.first()?;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let rest = &suffix[1..];
+    if rest.is_empty() || rest.starts_with('/') {
+        Some(((drive as char).to_ascii_lowercase(), rest))
+    } else {
+        None
+    }
+}
+
+fn canonical_windows(drive: char, rest: &str) -> String {
+    format!("{drive}:{}", canonical_posix(rest).to_ascii_lowercase())
+}
+
+/// Collapse repeated separators and trailing slashes; the root stays `/`.
+fn canonical_posix(path: &str) -> String {
+    let mut canonical = String::with_capacity(path.len());
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        canonical.push('/');
+        canonical.push_str(segment);
+    }
+    if canonical.is_empty() {
+        canonical.push('/');
+    }
+    canonical
+}
+
+/// `parent` contains `child`. Windows never matches WSL or POSIX (spec §3.5.2):
+/// the two runtimes must never share a team.
+pub(super) fn signature_contains(parent: &PathSignature, child: &PathSignature) -> bool {
+    match (&parent.kind, &child.kind) {
+        (PathKind::Windows, PathKind::Windows) => canonical_contains(&parent.canonical, &child.canonical),
+        (PathKind::Wsl, PathKind::Wsl) => {
+            parent.distro == child.distro
+                && canonical_contains(&parent.canonical, &child.canonical)
+        },
+        // A distro-less POSIX path is the only ambiguous pairing; the hub keeps
+        // `distro` on both sides in the normal chain, so this stays a fallback.
+        (PathKind::Posix, PathKind::Posix) => canonical_contains(&parent.canonical, &child.canonical),
+        (PathKind::Wsl, PathKind::Posix) | (PathKind::Posix, PathKind::Wsl) => {
+            canonical_contains(&parent.canonical, &child.canonical)
+        },
+        _ => false,
+    }
+}
+
+fn canonical_contains(parent: &str, child: &str) -> bool {
+    if parent == "/" {
+        return child.starts_with('/');
+    }
+    if parent.ends_with('/') {
+        return child.starts_with(parent);
+    }
+    child == parent
+        || child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/')
+}
+
+/// `…/app-worktrees/dev` (or `…/app-wt/dev`) → the main repo's canonical path.
+/// Worker tabs live in sibling worktrees, so without this the panel would lose
+/// the team the moment a worker tab is focused (spec §3.5.3, R9).
+fn worktree_main_canonical(canonical: &str) -> Option<String> {
+    let parts: Vec<&str> = canonical.split('/').collect();
+    for index in 1..parts.len() {
+        let part = parts[index];
+        let marker = part.strip_suffix("-worktrees").or_else(|| part.strip_suffix("-wt"));
+        let Some(base) = marker.filter(|base| !base.is_empty()) else { continue };
+        let mut rebuilt: Vec<&str> = parts[..index].to_vec();
+        rebuilt.push(base);
+        // Drop the worktree name that follows the marker component.
+        if index + 1 < parts.len() {
+            rebuilt.extend(parts.iter().skip(index + 2));
+        }
+        return Some(rebuilt.join("/"));
+    }
+    None
+}
+
+/// `[project.root]` when the hub sends no `roots` (older hubs, single-root
+/// workspace).
+fn project_root_signatures(project: &ProjectSummary) -> Vec<(String, PathSignature)> {
+    let roots: Vec<&String> = if project.roots.is_empty() {
+        vec![&project.root]
+    } else {
+        project.roots.iter().collect()
+    };
+    roots
+        .into_iter()
+        .filter(|root| !root.trim().is_empty())
+        .filter_map(|root| path_signature(root).map(|signature| (root.clone(), signature)))
+        .collect()
+}
+
+/// Longest registry root of `project` containing `cwd`, plus that root's
+/// canonical length for the longest-prefix ordering.
+pub(super) fn match_project_roots(
+    cwd: &Path,
+    project: &ProjectSummary,
+) -> Option<(String, usize)> {
+    let child = path_signature(&cwd.to_string_lossy())?;
+    let roots = project_root_signatures(project);
+    if roots.is_empty() {
+        return None;
+    }
+    let mut candidates = vec![child.clone()];
+    if let Some(main) = worktree_main_canonical(&child.canonical) {
+        candidates.push(child.with_canonical(main));
+    }
+    let mut best: Option<(String, usize)> = None;
+    for candidate in &candidates {
+        for (root, signature) in &roots {
+            if signature_contains(signature, candidate) {
+                let length = signature.canonical.len();
+                if best.as_ref().is_none_or(|(_, longest)| length > *longest) {
+                    best = Some((root.clone(), length));
+                }
+            }
+        }
+    }
+    best
+}
+
+pub(super) fn default_decide(
+    endpoint: &HubEndpoint,
+    project_id: &str,
+    approval_id: &str,
+    decision: ApprovalDecision,
+) -> Result<(), String> {
+    HubClient::new(endpoint.clone())
+        .decide(project_id, approval_id, decision, "")
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_start(
+    endpoint: &HubEndpoint,
+    project_id: &str,
+    options: StartOptions,
+) -> Result<(), String> {
+    HubClient::new(endpoint.clone())
+        .start_project(project_id, options)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_stop(endpoint: &HubEndpoint, project_id: &str) -> Result<(), String> {
+    HubClient::new(endpoint.clone())
+        .stop_project(project_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_restart_member(project_id: &str, member_id: &str) -> Result<(), String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .restart_member(project_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_stop_member(project_id: &str, member_id: &str) -> Result<(), String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .stop_member(project_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_bind_member(
+    project_id: &str,
+    member_id: &str,
+    pane_id: i64,
+    window_id: Option<i64>,
+) -> Result<(), String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .bind_member(project_id, member_id, pane_id, window_id)
+        .map_err(|error| error.to_string())
+}
+
+fn default_hub_client() -> HubClient {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+}
+
+pub(super) fn default_toggle_script(
+    project_id: &str,
+    script_id: &str,
+    action: ScriptAction,
+) -> Result<(), String> {
+    let client = default_hub_client();
+    match action {
+        ScriptAction::Start => client.start_script(project_id, script_id),
+        ScriptAction::Stop => client.stop_script(project_id, script_id),
+        ScriptAction::ResetThenStart => client
+            .reset_script(project_id, script_id)
+            .and_then(|()| client.start_script(project_id, script_id)),
+    }
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_toggle_recovery(
+    project_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    default_hub_client().toggle_recovery(project_id, enabled).map_err(|error| error.to_string())
+}
+
+pub(super) fn default_reset_recovery(project_id: &str) -> Result<(), String> {
+    default_hub_client().reset_recovery(project_id).map_err(|error| error.to_string())
+}
+
+pub(super) fn default_reports(project_id: &str) -> Result<Vec<ReportRun>, String> {    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint).list_reports(project_id).map_err(|error| error.to_string())
+}
+
+pub(super) fn default_report_content(
+    project_id: &str,
+    run_id: &str,
+    name: &str,
+) -> Result<String, String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .read_report(project_id, run_id, name)
+        .map_err(|error| error.to_string())
+}
+
+/// Longest root prefix wins. No project means the cwd is unbound: the panel then
+/// shows an empty state instead of picking an arbitrary registry entry.
+pub(super) fn select_project(
+    cwd: Option<&Path>,
+    projects: &[ProjectSummary],
+) -> Option<usize> {
+    let cwd = cwd?;
+    let mut best: Option<(usize, usize)> = None;
+    for (index, project) in projects.iter().enumerate() {
+        let Some((_, length)) = match_project_roots(cwd, project) else { continue };
+        if best.is_none_or(|(_, longest)| length > longest) {
+            best = Some((index, length));
+        }
+    }
+    best.map(|(index, _)| index)
+}

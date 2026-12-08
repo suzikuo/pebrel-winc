@@ -1,9 +1,9 @@
 use std::fs;
 
-use super::official::{ensure_from, sha256_hex};
+use super::official::{EMBEDDED, MANIFEST_JSON, ensure_from, sha256_hex};
 use super::{SkillError, ensure_official_skills};
 
-type Embedded<'a> = &'a [(&'a str, &'a str, &'a str)];
+type Embedded<'a> = &'a [(&'a str, &'a str, &'a [u8])];
 
 fn manifest(version: &str, name: &str, files: &[(&str, &str)]) -> String {
     let entries = files
@@ -45,6 +45,45 @@ fn embedded_manifest_installs_both_official_skills() {
             .expect("marker json");
     assert!(marker["version"].as_str().is_some_and(|v| v.split('.').count() == 3));
     assert!(marker["files"]["SKILL.md"].as_str().is_some());
+
+    // The runtime half must be executable as-is on Linux: real shebangs, LF,
+    // scripts and web assets present (a lone SKILL.md causes ERR_MODULE_NOT_FOUND).
+    let daemon = fs::read(root.join("pebrel-multi-agent").join("v2").join("orch-daemon.mjs"))
+        .expect("orch-daemon");
+    assert!(daemon.starts_with(b"#!/usr/bin/env node\n"));
+    assert!(!daemon.contains(&b'\r'));
+    let team = fs::read(root.join("pebrel-multi-agent").join("scripts").join("team.mjs"))
+        .expect("team.mjs");
+    assert!(team.starts_with(b"#!/usr/bin/env node\n"));
+    assert!(root.join("pebrel-multi-agent").join("v2/web/index.html").is_file());
+    assert!(root.join("pebrel-multi-agent").join("team-templates.json").is_file());
+}
+
+#[test]
+fn embedded_runtime_is_lf_and_matches_manifest() {
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST_JSON).expect("manifest");
+    let mut checked = 0usize;
+    for skill in manifest["skills"].as_array().expect("skills") {
+        let name = skill["name"].as_str().expect("name");
+        for (relative, meta) in skill["files"].as_object().expect("files") {
+            let content = EMBEDDED
+                .iter()
+                .find(|(skill, path, _)| *skill == name && *path == relative)
+                .map(|(_, _, content)| *content)
+                .unwrap_or_else(|| panic!("{name}/{relative} is missing from EMBEDDED"));
+            assert!(!content.contains(&b'\r'), "{name}/{relative} must be LF-normalized");
+            assert_eq!(sha256_hex(content), meta["sha256"].as_str().expect("sha256"));
+            assert_eq!(content.len() as u64, meta["len"].as_u64().expect("len"));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, EMBEDDED.len(), "EMBEDDED must not carry files the manifest omits");
+    assert!(EMBEDDED.iter().any(|(skill, path, _)| {
+        *skill == "pebrel-multi-agent" && *path == "v2/orch-daemon.mjs"
+    }));
+    assert!(EMBEDDED.iter().any(|(skill, path, _)| {
+        *skill == "pebrel-multi-agent" && *path == "scripts/team.mjs"
+    }));
 }
 
 #[test]
@@ -52,7 +91,7 @@ fn same_version_is_up_to_date_and_does_not_touch_disk() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("skills");
     let source = manifest("1.0.0", "demo-skill", &[("SKILL.md", "v1")]);
-    let embedded: Embedded = &[("demo-skill", "SKILL.md", "v1")];
+    let embedded: Embedded = &[("demo-skill", "SKILL.md", b"v1")];
     assert_eq!(ensure_from(&source, embedded, &root, false).expect("install").installed, vec!["demo-skill"]);
 
     let file = root.join("demo-skill").join("SKILL.md");
@@ -68,10 +107,10 @@ fn newer_embedded_version_replaces_untouched_files_without_backup() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("skills");
     let v1 = manifest("1.0.0", "demo-skill", &[("SKILL.md", "one")]);
-    ensure_from(&v1, &[("demo-skill", "SKILL.md", "one")], &root, false).expect("install");
+    ensure_from(&v1, &[("demo-skill", "SKILL.md", b"one")], &root, false).expect("install");
 
     let v2 = manifest("1.1.0", "demo-skill", &[("SKILL.md", "two")]);
-    let report = ensure_from(&v2, &[("demo-skill", "SKILL.md", "two")], &root, false).expect("upgrade");
+    let report = ensure_from(&v2, &[("demo-skill", "SKILL.md", b"two")], &root, false).expect("upgrade");
     assert_eq!(report.updated, vec!["demo-skill"]);
     assert!(report.installed.is_empty());
     assert!(report.backups.is_empty(), "untouched file must not be backed up");
@@ -83,13 +122,13 @@ fn user_modified_file_is_backed_up_before_upgrade() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("skills");
     let v1 = manifest("1.0.0", "demo-skill", &[("SKILL.md", "official one")]);
-    ensure_from(&v1, &[("demo-skill", "SKILL.md", "official one")], &root, false).expect("install");
+    ensure_from(&v1, &[("demo-skill", "SKILL.md", b"official one")], &root, false).expect("install");
 
     let file = root.join("demo-skill").join("SKILL.md");
     fs::write(&file, "my local edit").expect("user edit");
 
     let v2 = manifest("1.2.0", "demo-skill", &[("SKILL.md", "official two")]);
-    let report = ensure_from(&v2, &[("demo-skill", "SKILL.md", "official two")], &root, false).expect("upgrade");
+    let report = ensure_from(&v2, &[("demo-skill", "SKILL.md", b"official two")], &root, false).expect("upgrade");
     assert_eq!(report.backups.len(), 1);
     let backup = &report.backups[0];
     assert_eq!(fs::read_to_string(backup).expect("backup"), "my local edit");
@@ -108,7 +147,7 @@ fn unmanaged_existing_skill_is_backed_up_and_updated() {
 
     let report = ensure_from(
         &manifest("0.1.0", "demo-skill", &[("SKILL.md", "official")]),
-        &[("demo-skill", "SKILL.md", "official")],
+        &[("demo-skill", "SKILL.md", b"official")],
         &root,
         false,
     )
@@ -125,7 +164,7 @@ fn force_rewrites_same_version_but_skips_backup_when_unchanged() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("skills");
     let source = manifest("2.0.0", "demo-skill", &[("SKILL.md", "same")]);
-    let embedded: Embedded = &[("demo-skill", "SKILL.md", "same")];
+    let embedded: Embedded = &[("demo-skill", "SKILL.md", b"same")];
     ensure_from(&source, embedded, &root, false).expect("install");
 
     let report = ensure_from(&source, embedded, &root, true).expect("force");
@@ -159,7 +198,7 @@ fn rejects_manifest_checksum_mismatch() {
     let root = temp.path().join("skills");
     let tampered = "{\"version\":\"1.0.0\",\"skills\":[{\"name\":\"demo-skill\",\"version\":\"1.0.0\",\"files\":{\"SKILL.md\":{\"sha256\":\"00\",\"len\":1}}}]}";
     assert!(matches!(
-        ensure_from(tampered, &[("demo-skill", "SKILL.md", "x")], &root, false),
+        ensure_from(tampered, &[("demo-skill", "SKILL.md", b"x")], &root, false),
         Err(SkillError::InvalidSource(_))
     ));
 }

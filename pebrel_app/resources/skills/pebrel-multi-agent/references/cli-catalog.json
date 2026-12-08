@@ -1,0 +1,870 @@
+{
+  "schema_version": 1,
+  "description": "Single source of truth for agent CLI capabilities used by pebrel-multi-agent scripts and SKILL.md. Edit here first, then run `node scripts/cli-catalog.mjs validate`. Refresh model lists with `node scripts/cli-catalog.mjs refresh`.",
+  "verified_at": "2026-12-08",
+  "platform": "win32",
+  "defaults": {
+    "guard_spec": "qodercli:dfmodel:low",
+    "guard_spec_win32": "agy:gemini-4-hydrogen-low:low",
+    "approver_model": {
+      "qodercli": "dfmodel",
+      "agy": "gemini-4-hydrogen-low",
+      "pi": "magpie/muyuan/gpt-6.2-sol"
+    }
+  },
+  "clis": {
+    "qodercli": {
+      "aliases": [
+        "qoder",
+        "qoderclicn"
+      ],
+      "version": "1.1.105",
+      "models_cmd": [
+        "qodercli",
+        "--list-models"
+      ],
+      "models": {
+        "checked_at": "2026-12-04",
+        "items": [
+          {
+            "id": "DeepSeek-Flash",
+            "aliases": [
+              "dfmodel"
+            ],
+            "full": "DeepSeek-V4.1-Flash-1017",
+            "cost": 0.1,
+            "tags": [
+              "guard",
+              "cheap",
+              "fast"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "DeepSeek-V4-Pro",
+            "tags": [
+              "code"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Qwen4-Max",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Qwen3.8-Max",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Qwen3.8-Flash",
+            "tags": [
+              "cheap"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "GLM-5.4",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "GLM-5.3",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "GLM-5.3-Flash",
+            "tags": [
+              "cheap"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "MiniMax-M4",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "MiniMax-M3.1-Flash",
+            "tags": [
+              "cheap"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Kimi-K3.1-Pro",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Kimi-K2.8-Preview",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Step-5",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Sonus",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Cantus",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Auto",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Ultimate",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Fast",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "Efficient",
+            "last_seen": "2026-12-04"
+          }
+        ]
+      },
+      "flags": {
+        "model": "--model",
+        "model_short": "-m",
+        "effort": "--reasoning-effort",
+        "thinking_mode": "--thinking",
+        "prompt_interactive": "-i",
+        "print": "-p",
+        "add_dir": "--add-dir",
+        "cwd": "-w",
+        "list_models": "--list-models",
+        "no_session": "--no-session-persistence",
+        "settings": "--settings"
+      },
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "thinking_modes": [
+        "auto",
+        "adaptive",
+        "enabled",
+        "disabled"
+      ],
+      "permissions": {
+        "flag": "--permission-mode",
+        "yolo_flag": "--dangerously-skip-permissions",
+        "modes": {
+          "default": {
+            "value": "default",
+            "prompts": "normal"
+          },
+          "accept_edits": {
+            "value": "accept_edits",
+            "aliases": [
+              "acceptEdits",
+              "accept-edits"
+            ],
+            "prompts": "fewer"
+          },
+          "auto": {
+            "value": "auto",
+            "prompts": "few"
+          },
+          "dont_ask": {
+            "value": "dont_ask",
+            "prompts": "fewest-safe"
+          },
+          "bypass": {
+            "value": "bypass_permissions",
+            "aliases": [
+              "bypassPermissions",
+              "yolo"
+            ],
+            "yolo": true,
+            "prompts": "none"
+          }
+        },
+        "recommended": {
+          "worktree": "auto",
+          "shared": "auto",
+          "readonly": "default"
+        },
+        "shift_tab_cycle": [
+          "默认 (default)",
+          "接受编辑 (accept_edits)",
+          "YOLO (bypass_permissions)",
+          "自动模式 (auto)",
+          "不再询问 (dont_ask)"
+        ],
+        "notes": [
+          "accept_edits uses an underscore; acceptEdits is a Claude value and is NOT accepted by qodercli.",
+          "accept_edits only auto-accepts file edits and still prompts on EVERY Bash command; use auto (--permission-mode auto) for both worktree workers and pm so routine inspection/orchestration commands do not flood the approver.",
+          "bypass_permissions (YOLO) is only for throwaway worktrees; never use bypass_permissions on a shared main repo."
+        ]
+      },
+      "tui": {
+        "exit": "/quit",
+        "exit_verified": false
+      },
+      "windows": {
+        "direct_spawn": true,
+        "needs_powershell_shim": false,
+        "use_shell_for_spawn": false,
+        "console_flash_on_print": true
+      },
+      "guard": {
+        "supported": true,
+        "model_flag": "--model",
+        "effort_flag": "--reasoning-effort",
+        "extra_args": [
+          "--no-session-persistence",
+          "--settings",
+          "{\"hooks\":{}}"
+        ],
+        "print_flag": "-p",
+        "use_shell_on_windows": false,
+        "default_spec": "qodercli:dfmodel:low",
+        "notes": [
+          "-p spawns 8+ child consoles that flash black windows on Windows; prefer agy for high-frequency guard calls."
+        ]
+      }
+    },
+    "agy": {
+      "aliases": [
+        "antigravity"
+      ],
+      "version": "1.5.24",
+      "models_cmd": [
+        "agy",
+        "models"
+      ],
+      "models": {
+        "checked_at": "2026-12-04",
+        "items": [
+          {
+            "id": "gemini-4-hydrogen-low",
+            "label": "Gemini 4 Hydrogen (Low)",
+            "tags": [
+              "guard",
+              "cheap",
+              "fast"
+            ],
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-hydrogen-medium",
+            "label": "Gemini 4 Hydrogen (Medium)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-hydrogen-high",
+            "label": "Gemini 4 Hydrogen (High)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-hydrogen-xhigh",
+            "label": "Gemini 4 Hydrogen (XHigh)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-neon-low",
+            "label": "Gemini 4 Neon (Low)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-neon-medium",
+            "label": "Gemini 4 Neon (Medium)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-neon-high",
+            "label": "Gemini 4 Neon (High)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-neon-xhigh",
+            "label": "Gemini 4 Neon (XHigh)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-carbon-low",
+            "label": "Gemini 4 Carbon (Low)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-carbon-medium",
+            "label": "Gemini 4 Carbon (Medium)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-4-carbon-high",
+            "label": "Gemini 4 Carbon (High)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-pro-orchestrator",
+            "label": "Orchestrator (Carbon)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-pro-orchestrator-neon",
+            "label": "Orchestrator (Neon)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "gemini-pro-orchestrator-argon",
+            "label": "Orchestrator (Argon)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-opus-5-5-low",
+            "label": "Claude Opus 5.5 (Low)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-opus-5-5-medium",
+            "label": "Claude Opus 5.5 (Medium)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-opus-5-5-high",
+            "label": "Claude Opus 5.5 (High)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-sonnet-5-5-low",
+            "label": "Claude Sonnet 5.5 (Low)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-sonnet-5-5-medium",
+            "label": "Claude Sonnet 5.5 (Medium)",
+            "last_seen": "2026-12-04"
+          },
+          {
+            "id": "claude-sonnet-5-5-high",
+            "label": "Claude Sonnet 5.5 (High)",
+            "last_seen": "2026-12-04"
+          }
+        ]
+      },
+      "flags": {
+        "model": "--model",
+        "effort": "--effort",
+        "prompt_interactive": "-i",
+        "print": "-p",
+        "add_dir": "--add-dir",
+        "list_models": "models",
+        "mode": "--mode",
+        "dangerously_skip": "--dangerously-skip-permissions",
+        "disable_slash": "--disable-slash-commands",
+        "print_timeout": "--print-timeout"
+      },
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "permissions": {
+        "flag": "--mode",
+        "yolo_flag": "--dangerously-skip-permissions",
+        "modes": {
+          "accept_edits": {
+            "value": "accept-edits",
+            "aliases": [
+              "acceptEdits",
+              "accept_edit"
+            ],
+            "prompts": "fewer"
+          },
+          "auto": {
+            "value": "auto",
+            "prompts": "few"
+          },
+          "plan": {
+            "value": "plan",
+            "prompts": "normal",
+            "readonly": true
+          },
+          "yolo": {
+            "value": null,
+            "yolo": true,
+            "prompts": "none"
+          }
+        },
+        "platforms": {
+          "win32": {
+            "available": [
+              "accept-edits",
+              "plan"
+            ],
+            "recommended_worktree": "accept-edits"
+          },
+          "wsl": {
+            "available": [
+              "accept-edits",
+              "auto",
+              "plan"
+            ],
+            "recommended_worktree": "auto"
+          },
+          "linux": {
+            "available": [
+              "accept-edits",
+              "auto",
+              "plan"
+            ],
+            "recommended_worktree": "auto"
+          },
+          "darwin": {
+            "available": [
+              "accept-edits",
+              "auto",
+              "plan"
+            ],
+            "recommended_worktree": "auto"
+          }
+        },
+        "recommended": {
+          "worktree": "auto",
+          "shared": "accept-edits",
+          "readonly": "plan"
+        },
+        "notes": [
+          "On Windows only accept-edits is observed to work; auto is rejected there. On WSL/Linux auto is available.",
+          "scripts downgrade auto -> accept-edits automatically on win32.",
+          "plan avoids edits; do not use it when the worker must write report.md / done."
+        ]
+      },
+      "tui": {
+        "exit": "/quit",
+        "exit_verified": false
+      },
+      "windows": {
+        "direct_spawn": true,
+        "needs_powershell_shim": false,
+        "use_shell_for_spawn": false,
+        "console_flash_on_print": false
+      },
+      "guard": {
+        "supported": true,
+        "model_flag": "--model",
+        "effort_flag": "--effort",
+        "extra_args": [
+          "--disable-slash-commands",
+          "--print-timeout",
+          "{timeoutSec}s"
+        ],
+        "print_flag": "-p",
+        "use_shell_on_windows": false,
+        "default_spec": "agy:gemini-4-hydrogen-low:low",
+        "notes": [
+          "Preferred headless guard on Windows: no console flashing observed."
+        ]
+      }
+    },
+    "pi": {
+      "aliases": [],
+      "version": "1.5.2",
+      "models_cmd": [
+        "pi",
+        "--list-models"
+      ],
+      "models": {
+        "checked_at": "2026-12-08",
+        "items": [
+          {
+            "id": "magpie/muyuan/gpt-6-astra",
+            "provider": "magpie",
+            "model": "muyuan/gpt-6-astra",
+            "context": "256K",
+            "thinking": true,
+            "missing_since": "2026-12-08"
+          },
+          {
+            "id": "magpie/muyuan/gpt-6-sol",
+            "provider": "magpie",
+            "model": "muyuan/gpt-6-sol",
+            "context": "256K",
+            "thinking": true,
+            "missing_since": "2026-12-08"
+          },
+          {
+            "id": "magpie/muyuan/gpt-6.1-sol",
+            "provider": "magpie",
+            "model": "muyuan/gpt-6.1-sol",
+            "context": "256K",
+            "thinking": true,
+            "missing_since": "2026-12-08"
+          },
+          {
+            "id": "magpie/muyuan/gpt-6.2-astra",
+            "provider": "magpie",
+            "model": "muyuan/gpt-6.2-astra",
+            "context": "256K",
+            "thinking": true,
+            "missing_since": "2026-12-08"
+          },
+          {
+            "id": "magpie/muyuan/gpt-6.2-sol",
+            "provider": "magpie",
+            "model": "muyuan/gpt-6.2-sol",
+            "context": "256K",
+            "thinking": true,
+            "tags": [
+              "guard",
+              "balanced"
+            ],
+            "missing_since": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-5.6",
+            "provider": "magpie",
+            "model": "vanix/gpt-5.6",
+            "context": "372K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-6-astra",
+            "provider": "magpie",
+            "model": "vanix/gpt-6-astra",
+            "context": "922K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-6-sol",
+            "provider": "magpie",
+            "model": "vanix/gpt-6-sol",
+            "context": "922K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-6.1-sol",
+            "provider": "magpie",
+            "model": "vanix/gpt-6.1-sol",
+            "context": "922K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-6.2-astra",
+            "provider": "magpie",
+            "model": "vanix/gpt-6.2-astra",
+            "context": "922K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/vanix/gpt-6.2-sol",
+            "provider": "magpie",
+            "model": "vanix/gpt-6.2-sol",
+            "context": "922K",
+            "thinking": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/auto",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/auto",
+            "context": "128K",
+            "thinking": false,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/decision-model",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/decision-model",
+            "context": "128K",
+            "thinking": false,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-flash-0731",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-flash-0731",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro-0813",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro-0813",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash",
+            "context": "1.0M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash-1017",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash-1017",
+            "context": "1.0M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.2",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/glm-5.2",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.3",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/glm-5.3",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.4",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/glm-5.4",
+            "context": "1.0M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/happywan",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/happywan",
+            "context": "128K",
+            "thinking": false,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.6-flash",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen3.6-flash",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-max",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-max",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-plus",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-plus",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-flash",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-flash",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-max",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-max",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen4-max",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/qwen4-max",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          },
+          {
+            "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/wan3.0-video",
+            "provider": "magpie",
+            "model": "token-plan-ap-southeast-1-maas-aliyuncs/wan3.0-video",
+            "context": "128K",
+            "thinking": false,
+            "discovered": true,
+            "last_seen": "2026-12-08"
+          }
+        ]
+      },
+      "flags": {
+        "model": "--model",
+        "effort": "--thinking",
+        "prompt_interactive": "--",
+        "print": "-p",
+        "add_dir": null,
+        "list_models": "--list-models",
+        "approve": "--approve",
+        "no_approve": "--no-approve",
+        "auto_approve": "--auto-approve",
+        "tools": "--tools",
+        "permission_model": "--permission-model"
+      },
+      "effort_levels": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "permissions": {
+        "flag": null,
+        "modes": {
+          "accept_edits": {
+            "args": [
+              "--approve"
+            ],
+            "prompts": "fewer"
+          },
+          "auto": {
+            "args": [
+              "--auto-approve",
+              "--approve"
+            ],
+            "prompts": "few"
+          },
+          "readonly": {
+            "args": [
+              "--tools",
+              "read,grep,find,ls"
+            ],
+            "prompts": "fewest",
+            "readonly": true
+          },
+          "yolo": {
+            "args": [
+              "--auto-approve"
+            ],
+            "yolo": true,
+            "prompts": "none"
+          }
+        },
+        "recommended": {
+          "worktree": "auto",
+          "shared": "accept_edits",
+          "readonly": "readonly"
+        },
+        "notes": [
+          "--auto-approve approves asks deferred by the authorizer chain; explicit deny still denies.",
+          "--permission-model can offload the judge itself: quick:<provider>/<id>, llm:<provider>/<id>, mode:<llm|quick|quick-then-llm>.",
+          "Read-only inspection: --tools read,grep,find,ls."
+        ]
+      },
+      "tui": {
+        "exit": "/quit",
+        "exit_verified": true,
+        "notes": [
+          "/exit is rewritten by Git Bash path conversion and is sent as a prompt; use /quit."
+        ]
+      },
+      "windows": {
+        "direct_spawn": false,
+        "needs_powershell_shim": true,
+        "use_shell_for_spawn": true,
+        "console_flash_on_print": false
+      },
+      "guard": {
+        "supported": true,
+        "model_flag": "--model",
+        "effort_flag": "--thinking",
+        "extra_args": [],
+        "print_flag": "-p",
+        "use_shell_on_windows": true,
+        "default_spec": "pi:magpie/muyuan/gpt-6.2-sol:low",
+        "notes": [
+          "On Windows the pi npm shim needs shell:true."
+        ]
+      }
+    }
+  },
+  "lessons": [
+    {
+      "id": "permission-modes-reduce-approver-load",
+      "date": "2026-12-04",
+      "summary": "Native permission modes must be chosen per CLI and per platform before relying on Layer 2/3 approval; otherwise every edit/read becomes an approver prompt.",
+      "rules": [
+        "Isolated worktree: qodercli --permission-mode auto; agy --mode accept-edits on Windows (auto on WSL); pi --auto-approve --approve.",
+        "Shared repo / PM: never bypass; keep default mode and add --add-dir <repo>/.agent-bus so mailbox reads do not prompt.",
+        "YOLO (qodercli bypass_permissions / agy --dangerously-skip-permissions) only in throwaway worktrees.",
+        "agy auto is unavailable on Windows: cli-catalog.mjs downgrades auto -> accept-edits there.",
+        "pi read-only review: --tools read,grep,find,ls."
+      ]
+    },
+    {
+      "id": "qodercli-headless-flash",
+      "date": "2026-12-04",
+      "summary": "qodercli -p launches 8+ child consoles; windowsHide cannot stop conhost flashes. Prefer agy for frequent headless guard calls.",
+      "rules": [
+        "Approver/guard on Windows: prefer agy:gemini-4-hydrogen-low:low.",
+        "Keep approval-LLM calls low-frequency: deterministic readonly chain + allow cache."
+      ]
+    },
+    {
+      "id": "readonly-chain-and-cache",
+      "date": "2026-12-04",
+      "summary": "preauth.mjs allows deterministic read-only chains in 0ms; approver-daemon caches LLM allows for 10 minutes.",
+      "rules": [
+        "Do not weaken hard red lines (rm, push, reset --hard, secrets, out-of-scope).",
+        "Cache key is policy|worktree|command; dangerous commands still re-checked."
+      ]
+    },
+    {
+      "id": "windows-shell-quirks",
+      "date": "2026-12-04",
+      "summary": "Git Bash and CLI shims have Windows-specific behaviors that break naive scripting.",
+      "rules": [
+        "pi needs a powershell shim for direct spawn (team.mjs handles it).",
+        "MSYS_NO_PATHCONV=1 is required when sending /exit; prefer /quit.",
+        "pebrel pane close refuses while an agent is running; exit the TUI first."
+      ]
+    }
+  ]
+}

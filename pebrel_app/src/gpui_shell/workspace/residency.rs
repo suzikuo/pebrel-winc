@@ -430,7 +430,7 @@ impl NebulaWorkspace {
                     cx,
                 )
             },
-            RuntimeCommand::ClosePane { window_id, pane_id } => {
+            RuntimeCommand::ClosePane { window_id, pane_id, force } => {
                 self.runtime_window_requested(*window_id)?;
                 let Some(tab_ix) = self.tab_of_pane(*pane_id) else {
                     return Err(ApiError::new(
@@ -438,15 +438,17 @@ impl NebulaWorkspace {
                         format!("pane {pane_id} does not exist"),
                     ));
                 };
-                if let Some(process) = self.busy_process_in_tab(tab_ix, Some(*pane_id), cx) {
-                    return Err(runtime_close_confirmation(
-                        process,
-                        json!({
-                            "target": "pane",
-                            "window_id": self.runtime_window_id,
-                            "pane_id": pane_id
-                        }),
-                    ));
+                if !*force {
+                    if let Some(process) = self.busy_process_in_tab(tab_ix, Some(*pane_id), cx) {
+                        return Err(runtime_close_confirmation(
+                            process,
+                            json!({
+                                "target": "pane",
+                                "window_id": self.runtime_window_id,
+                                "pane_id": pane_id
+                            }),
+                        ));
+                    }
                 }
                 self.close_pane(tab_ix, *pane_id, window, cx);
                 let action = json!({

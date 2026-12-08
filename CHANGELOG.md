@@ -4,6 +4,42 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.9.0 - 2026-12-08
+
+### English
+
+#### Added
+- **Teams Sidebar & 4-State Member Lifecycle**: Overhauled the right-sidebar Teams panel with full task-pool progress (`done/total` + Done/Running/Queued/Failed breakdown), 4-state member actions (Start/Work, Off-Duty, Put on Leave with `on_leave` persistence, Dismiss from team), one-click **Open Task Board** (TUI board in a new tab), and **Disband Team**.
+- **WSL Native Multi-Agent Support**: Automatic dual-end official skill sync to WSL, `WSLENV` propagation for `PEBREL_PANE_ID`/`PEBREL_CLI`, and Windows `orch-hub` federation of WSL daemons.
+- **V2 Orchestration Upgrades (Bundled `pebrel-multi-agent` Skill)**:
+  - **P16 Approval Engine**: 0ms local `auto-safe` mode (zero LLM/tab required), session command allowlist, `attention` fast-path trigger, and overnight unattended timeout auto-deny.
+  - **P22 Parallel Isolation**: Persistent member Git worktrees, shared `CARGO_TARGET_DIR`, serial `merge_queue` rebase/fast-forward worker, and safe worktree reclamation.
+  - **P26 Self-Healing & Watchers**: Built-in daemon auto-recovery for `output token limit` / `429` / quota circuit-breaker, managed `.agent-bus/scripts/` sidecars, and sidebar/Web observability.
+  - **Team Self-Learning Memory & GC**: `MEMORY.md` skeleton + SQLite `memories` curation + `orch gc`.
+  - **Web Console Redesign (P0 + P1)**: Obsidian Dark tokens, Memory tab, `Cmd/Ctrl+K` command palette, native SVG DAG view, **Run Archiving**, and **Pending Wake Clear**.
+- **Runtime CLI**: Added `pebrel pane close --force` for cleanly closing busy interactive CLI panes.
+
+#### Fixed
+- Eliminated periodic Windows console flashes from `pebrel` CLI subcommands and `orch-daemon` spawns (`CREATE_NO_WINDOW` / `windowsHide: true`).
+- Fixed UTF-8 BOM parsing in `team.json` / `approver.json` and silent member restarts without replaying stale inbox wakes.
+
+### 简体中文
+
+#### 新增
+- **Teams 右侧栏重构与四态成员管理**：全量任务池总进度（完成/进行/排队/失败）、成员四态生命周期（**上班 / 下班 / 放假 / 开除**）、菜单一键**打开任务看板**（新 Tab 运行 TUI 看板）、以及**解散团队**。
+- **WSL 原生独立团队支持**：升级自动双端同步官方 Skill 到 WSL、`WSLENV` 透传 `PEBREL_PANE_ID`/`PEBREL_CLI`、Windows `orch-hub` 聚合展示 WSL 侧守护进程。
+- **V2 编排引擎大升级（内置 `pebrel-multi-agent` Skill 同步更新）**：
+  - **P16 审批引擎升级**：纯本地 0ms `auto-safe` 壳子模式（免模型/免审批员 Tab）、本会话放行同类白名单、`attention` 即时触发与夜间无人值守防卡死自动驳回。
+  - **P22 同仓多人防撞**：自动 Git Worktree 隔离、Rust 共享 `CARGO_TARGET_DIR`、`merge_queue` 串行变基/快进合入与安全回收。
+  - **P26 原生异常自愈与脚本模块**：daemon 心跳自动识别 `output token limit` / `429` 续跑与欠费熔断、托管 `.agent-bus/scripts/` 伴生脚本、侧栏与 Web 统一可观测。
+  - **团队自学习记忆与历史瘦身**：`MEMORY.md` 骨架 + SQLite `memories` 蒸馏闭环 + `orch gc`。
+  - **Web 控制台 P0+P1 重构**：Obsidian Dark 视觉体系、团队记忆 Tab、`Cmd/Ctrl+K` 命令面板、原生 SVG DAG 拓扑、**已完成任务一键归档**、**待签收唤醒消息一键清空**。
+- **Runtime CLI**：新增 `pebrel pane close --force`，彻底解决 `qoder`/`agy` 等交互式 CLI 下班/开除时无法关闭窗格的问题。
+
+#### 修复
+- 消除 Windows 下 `pebrel` CLI 子命令与 `orch-daemon` 触发的黑窗口闪烁问题。
+- 修复 `team.json` UTF-8 BOM 解析与单成员重启时重推旧唤醒消息的问题。
+
 ## Unreleased
 
 ### English

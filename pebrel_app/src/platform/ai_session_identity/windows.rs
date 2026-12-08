@@ -62,6 +62,7 @@ pub(super) fn probe_antigravity(shell_pid: u32) -> Option<AntigravityPresence> {
 
 fn helper_command(shell_pid: u32, created: u64) -> Option<Command> {
     let mut command = Command::new(std::env::current_exe().ok()?);
+    crate::platform::process::hidden_command(&mut command);
     #[cfg(not(test))]
     command.args([HELPER_ARG, &shell_pid.to_string(), &created.to_string()]);
     #[cfg(test)]

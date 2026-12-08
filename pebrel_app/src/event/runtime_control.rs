@@ -236,7 +236,7 @@ impl Processor {
                     "source_pane_id": source_pane_id, "pane_id": pane_id
                 }))
             },
-            RuntimeCommand::ClosePane { window_id, pane_id } => {
+            RuntimeCommand::ClosePane { window_id, pane_id, .. } => {
                 let id = self.runtime_target_window(*window_id, Some(*pane_id))?;
                 let close_window = self
                     .windows

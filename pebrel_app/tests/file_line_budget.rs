@@ -22,6 +22,14 @@ fn collect_sources(root: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.path();
         assert!(!path.is_symlink(), "source must not be a symlink: {}", path.display());
         if path.is_dir() {
+            // Vendored runtime snapshots (`resources/skills/**`) are packaged
+            // assets kept byte-identical to their upstream repo; they are not
+            // maintained source here and must not be split.
+            if path.file_name().is_some_and(|name| name == "skills")
+                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "resources")
+            {
+                continue;
+            }
             collect_sources(&path, files);
         } else if path.extension().and_then(|value| value.to_str()).is_some_and(|value| {
             matches!(value, "rs" | "py" | "ps1" | "mjs" | "js" | "sh" | "lua" | "luau")

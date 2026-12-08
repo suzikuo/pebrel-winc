@@ -295,6 +295,16 @@ pub(super) fn local_options(
     // 保住上面那段的 cwd 上报条目。见 [`crate::agent_env`]。
     crate::agent_env::apply(&mut options.env, pane_id);
     crate::platform::wsl_hooks::prepare(&mut options);
+    if let Some(shell) = options
+        .shell
+        .as_ref()
+        .filter(|shell| crate::shell_detect::is_wsl_launcher(shell.program()))
+        && let Some(distro) = crate::shell_detect::wsl_spawn_distro(shell.program(), shell.args())
+    {
+        let user =
+            crate::shell_detect::wsl_launch_user(shell.program(), shell.args()).map(str::to_owned);
+        crate::skills::wsl_sync::notify_wsl_tab_opened(distro, user);
+    }
     options
 }
 

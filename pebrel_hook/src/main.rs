@@ -42,6 +42,15 @@
 //! opencode plugin dir) that subscribes to opencode's event bus and shells out
 //! here with a normalized `{"kind":...}` payload — same wire shape as codex.
 
+// Constraint 1 (INVISIBLE) is structural, not a promise: every agent CLI calls
+// this helper on its own turn events, and a console-subsystem helper started by
+// a runner with no console of its own gets a brand-new conhost/Windows Terminal
+// window — the periodic black flash users see while agents work. A GUI-subsystem
+// helper never allocates a console; stdout contracts (cursor/antigravity) ride
+// the pipe handles the runner already provides. `not(test)` keeps the libtest
+// harness able to print.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use std::io::{Read, Write};
 
 const MAX_PAYLOAD_BYTES: usize = 1 << 20;

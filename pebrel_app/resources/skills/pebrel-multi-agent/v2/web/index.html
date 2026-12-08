@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b0f">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Pebrel Orch Hub — 多项目多智能体控制台">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Orch Hub · 控制台</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar glass">
+    <div class="topbar-left">
+      <a class="brand" href="#/" aria-label="Orch Hub 总览">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="16" cy="7" r="3.1"/>
+            <circle cx="7" cy="23.5" r="3.1"/>
+            <circle cx="25" cy="23.5" r="3.1"/>
+            <path d="M14.4 9.9L8.6 20.5M17.6 9.9l5.8 10.6M10.1 23.5h11.8"/>
+          </svg>
+        </span>
+        <span class="brand-text">Orch <b>Hub</b></span>
+      </a>
+      <a class="btn btn-ghost icon-btn topbar-back" href="#/" data-role="topbar-back" aria-label="返回总览" title="返回总览">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 6l-6 6 6 6"/></svg>
+      </a>
+      <div class="topbar-switch">
+        <select id="quick-switch" data-role="quick-switch" aria-label="快速切换项目或工作区"></select>
+        <button type="button" class="kbd switch-hint" data-action="open-cmdk" aria-label="打开命令面板" title="命令面板（Cmd/Ctrl+K）">⌘K</button>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-ghost approval-entry" data-action="open-approvals" aria-label="全局待审批" title="全局待审批">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2a5 5 0 0 0-5 5v3.2l-1.6 3.1a1 1 0 0 0 .9 1.5h11.4a1 1 0 0 0 .9-1.5L17 11.4V8.2a5 5 0 0 0-5-5z"/><path d="M9.6 19.4a2.4 2.4 0 0 0 4.8 0"/></svg>
+        <span class="approval-entry-label">待审批</span>
+        <span id="approval-badge" class="count-badge hot" hidden>0</span>
+      </button>
+      <button type="button" id="conn-pill" class="pill conn" data-state="connecting" data-action="retry-connect" title="实时事件连接状态，点击重连">
+        <span class="dot" aria-hidden="true"></span><span id="conn-text">连接中</span>
+      </button>
+      <button type="button" class="btn btn-ghost icon-btn" data-action="open-settings" title="设置：远程配对 / 推送 / 刷新" aria-label="设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a7.7 7.7 0 0 0 0-3l2-1.5-2-3.4-2.3.9a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.5 2.5a7.6 7.6 0 0 0-2.6 1.5l-2.3-.9-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3l-2 1.5 2 3.4 2.3-.9a7.6 7.6 0 0 0 2.6 1.5l.5 2.5h4l.5-2.5a7.6 7.6 0 0 0 2.6-1.5l2.3.9 2-3.4z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="view" class="view" aria-live="polite">
+    <div class="boot-skeleton">
+      <div class="skeleton card-skeleton"></div>
+      <div class="skeleton card-skeleton"></div>
+      <div class="skeleton card-skeleton"></div>
+    </div>
+  </main>
+
+  <nav class="bottom-nav glass" aria-label="场景导航">
+    <div class="bnav-group" data-scene="overview">
+      <a href="#/" class="bottom-item" data-nav="projects" data-action="overview-view" data-view="projects">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/></svg>
+        <span>项目</span>
+      </a>
+      <a href="#/" class="bottom-item" data-nav="workspaces" data-action="overview-view" data-view="workspaces">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h3.4l1.8 2h7.8a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 10.5h17"/></svg>
+        <span>工作区</span>
+      </a>
+      <button class="bottom-item" data-action="open-approvals" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2a5 5 0 0 0-5 5v3.2l-1.6 3.1a1 1 0 0 0 .9 1.5h11.4a1 1 0 0 0 .9-1.5L17 11.4V8.2a5 5 0 0 0-5-5z"/><path d="M9.6 19.4a2.4 2.4 0 0 0 4.8 0"/></svg>
+        <span>审批<span id="bottom-approval-badge" class="bnav-badge" hidden>0</span></span>
+      </button>
+      <button class="bottom-item" data-action="refresh" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.7"/><path d="M20 5v6h-6"/></svg>
+        <span>刷新</span>
+      </button>
+      <button class="bottom-item" data-action="open-settings" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a7.7 7.7 0 0 0 0-3l2-1.5-2-3.4-2.3.9a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.5 2.5a7.6 7.6 0 0 0-2.6 1.5l-2.3-.9-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3l-2 1.5 2 3.4 2.3-.9a7.6 7.6 0 0 0 2.6 1.5l.5 2.5h4l.5-2.5a7.6 7.6 0 0 0 2.6-1.5l2.3.9 2-3.4z"/></svg>
+        <span>设置</span>
+      </button>
+    </div>
+    <div class="bnav-group" data-scene="detail">
+      <a href="#/" class="bottom-item" data-nav="detail-overview" data-action="detail-tab" data-tab="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3.4 2.8-5 5.5-5s4.9 1.6 5.5 5"/><circle cx="17" cy="9" r="2.4"/><path d="M15.5 13.6c2.6.2 4.4 1.7 5 5.4"/></svg>
+        <span>成员</span>
+      </a>
+      <a href="#/" class="bottom-item" data-nav="detail-jobs" data-action="detail-tab" data-tab="jobs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
+        <span>任务</span>
+      </a>
+      <a href="#/" class="bottom-item" data-nav="detail-messages" data-action="detail-tab" data-tab="messages">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 4z"/></svg>
+        <span>消息</span>
+      </a>
+      <a href="#/" class="bottom-item" data-nav="detail-team" data-action="detail-tab" data-tab="team">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="18.5" cy="17" r="2.5"/></svg>
+        <span>配置</span>
+      </a>
+      <button class="bottom-item" data-action="bottom-more" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>
+        <span>更多</span>
+      </button>
+    </div>
+  </nav>
+
+  <div id="bottom-more" class="bottom-sheet-backdrop" hidden>
+    <div class="bottom-sheet glass" role="dialog" aria-modal="true" aria-label="更多操作">
+      <div class="sheet-grip" aria-hidden="true"></div>
+      <button type="button" class="menu-item" data-action="detail-tab" data-tab="reports">报告库</button>
+      <button type="button" class="menu-item" data-action="detail-tab" data-tab="watchers">脚本与自愈</button>
+      <button type="button" class="menu-item" data-action="detail-tab" data-tab="memory">团队记忆</button>
+      <button type="button" class="menu-item" data-action="open-settings">设置</button>
+      <button type="button" class="menu-item sheet-cancel" data-action="close-bottom-more">取消</button>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="assertive" aria-atomic="false"></div>
+  <div id="cmdk-root"></div>
+  <div id="drawer-root"></div>
+
+  <div id="add-modal" class="modal-backdrop" hidden>
+    <div class="modal glass" role="dialog" aria-modal="true" aria-labelledby="add-title">
+      <header class="modal-head">
+        <h2 id="add-title">添加托管项目</h2>
+        <button type="button" class="btn btn-ghost icon-btn" data-action="close-modal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <form id="add-project-form">
+        <label class="field">
+          <span>项目目录（绝对路径）</span>
+          <input name="root" placeholder="C:/path/to/project" autocomplete="off" required>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>显示名称（可选）</span>
+            <input name="name" placeholder="默认取目录名" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>分组（可选）</span>
+            <input name="group" placeholder="留空自动探测当前 Tab 分组" autocomplete="off">
+          </label>
+        </div>
+        <p class="muted small">若目录下 <code>.agent-bus/team.json</code> 不存在，将自动初始化含单个 lead 协调员的团队模板。</p>
+        <div id="add-error" class="form-error" hidden></div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-action="close-modal">取消</button>
+          <button type="submit" class="btn btn-primary">添加</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <div id="workspace-modal" class="modal-backdrop" hidden>
+    <div class="modal glass" role="dialog" aria-modal="true" aria-labelledby="workspace-title">
+      <header class="modal-head">
+        <h2 id="workspace-title">新建工作区</h2>
+        <button type="button" class="btn btn-ghost icon-btn" data-action="close-workspace-modal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <form id="workspace-form">
+        <input type="hidden" name="id" value="">
+        <div class="field-row">
+          <label class="field">
+            <span>工作区名称</span>
+            <input name="name" placeholder="例如 Pebrel 多仓" autocomplete="off" required>
+          </label>
+          <label class="field">
+            <span>分组（可选）</span>
+            <input name="group" placeholder="留空沿用名字" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>仓库根目录（每行一个，1–16 个）</span>
+          <textarea name="roots" rows="4" placeholder="C:/path/to/repo-a&#10;C:/path/to/repo-b" spellcheck="false" required></textarea>
+        </label>
+        <p class="muted small">cwd 位于任一 root 下时会按最长前缀解析到对应项目；成员固定在第一个 root 下工作。</p>
+        <div id="workspace-error" class="form-error" hidden></div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-action="close-workspace-modal">取消</button>
+          <button type="submit" class="btn btn-primary">保存</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <div id="disband-modal" class="modal-backdrop" hidden>
+    <div class="modal glass" role="dialog" aria-modal="true" aria-labelledby="disband-title">
+      <header class="modal-head">
+        <h2 id="disband-title">解散团队</h2>
+        <button type="button" class="btn btn-ghost icon-btn" data-action="close-disband-modal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <form id="disband-form">
+        <div id="disband-hint" class="disband-hint" hidden></div>
+        <p class="muted small">会停止 daemon、关闭成员 Pane、归档团队并从 Hub 移除登记；不会删除项目文件。请输入项目 ID <code id="disband-target-id"></code> 以确认。</p>
+        <label class="field">
+          <span>项目 ID（原文）</span>
+          <input name="confirm" autocomplete="off" spellcheck="false" autocapitalize="off">
+        </label>
+        <label class="check">
+          <input type="checkbox" name="delete_bus">
+          <span>删除整个 .agent-bus 目录（不可恢复）</span>
+        </label>
+        <div id="disband-error" class="form-error" hidden></div>
+        <div id="disband-steps" class="disband-steps" hidden></div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-action="close-disband-modal">取消</button>
+          <button type="submit" class="btn btn-danger" disabled>确认解散</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <div id="auth-gate" class="modal-backdrop gate-backdrop" hidden>
+    <div class="modal glass gate" role="dialog" aria-modal="true" aria-labelledby="gate-title">
+      <header class="modal-head">
+        <h2 id="gate-title">远程配对</h2>
+        <span class="pill pill-warn">需要鉴权</span>
+      </header>
+      <p>当前设备尚未获得 Hub 访问权限。请在 <b>运行 Hub 的主机</b> 上执行：</p>
+      <pre class="code-hint">orch hub pair</pre>
+      <p class="muted small">把输出的配对码填入下方，或直接在主机上打开带 <code>?pair=</code> 的配对链接（本页会自动兑换并清理参数）。</p>
+      <form id="pair-form">
+        <label class="field">
+          <span>配对码</span>
+          <input name="code" autocomplete="one-time-code" inputmode="text" placeholder="例如 4f9c2a" required>
+        </label>
+        <div id="auth-msg" class="form-error" hidden></div>
+        <footer class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-action="check-auth">重新检测</button>
+          <button type="submit" class="btn btn-primary">解锁</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

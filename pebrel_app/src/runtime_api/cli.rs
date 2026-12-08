@@ -441,10 +441,10 @@ fn run_cli_inner(options: ControlOptions) -> Result<(), Box<dyn Error>> {
             )?;
             print_response(&response, options.pretty)
         },
-        CliCommand::ClosePane { window, pane } => {
+        CliCommand::ClosePane { window, pane, force } => {
             let response = request_once(
                 "pane.close",
-                json!({ "window_id": window, "pane_id": pane }),
+                json!({ "window_id": window, "pane_id": pane, "force": force }),
                 timeout,
             )?;
             print_response(&response, options.pretty)

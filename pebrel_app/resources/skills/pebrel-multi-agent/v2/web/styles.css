@@ -1,0 +1,10 @@
+@layer tokens, base, components, views, overrides;
+
+@import "./css/tokens.css" layer(tokens);
+@import "./css/base.css" layer(base);
+@import "./css/components.css" layer(components);
+@import "./css/views.css" layer(views);
+
+/* overrides — 仅承接拆分迁移期必要的兼容覆盖（新增视觉一律进各自分片） */
+@layer overrides {
+}

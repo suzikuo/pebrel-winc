@@ -1,9 +1,10 @@
-//! "Start Hub" opens a background terminal tab that runs the orch gateway.
+//! Team-owned terminal tabs: the background "orch-hub" gateway tab and the
+//! foreground task-board tab.
 //!
-//! The hub is owned by Pebrel's PTY instead of a detached child process: no
-//! external console appears, the log is readable in the tab, and closing the
-//! tab (or Pebrel) ends the hub. The tab is inserted without touching
-//! `active`/focus so the user keeps working in the current tab.
+//! Both are owned by Pebrel's PTYs instead of detached child processes: no
+//! external console appears and the output stays readable inside a tab. The hub
+//! is inserted without stealing focus; the board opens active because the user
+//! asked to look at it.
 
 use super::*;
 
@@ -30,6 +31,31 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.insert_command_tab(launch_session, HUB_TAB_NAME.to_owned(), false, window, cx)
+    }
+
+    /// Open the project's TUI task board in a foreground tab.
+    pub(super) fn open_board_terminal_tab(
+        &mut self,
+        launch: crate::session::LaunchSession,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.insert_command_tab(launch, name, true, window, cx)
+    }
+
+    /// Insert `launch_session` as one terminal tab with `custom_name`. When
+    /// `activate` is set the new tab is selected and revealed; otherwise it
+    /// stays in the background so the user keeps their current tab.
+    fn insert_command_tab(
+        &mut self,
+        launch_session: crate::session::LaunchSession,
+        custom_name: String,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let shell_tag = Self::launch_shell_tag(&launch_session);
         let grid = self.inherited_grid(cx);
         let launch = Self::terminal_launch_from_session(&launch_session, None);
@@ -48,12 +74,16 @@ impl NebulaWorkspace {
             at,
             tab,
             TabMeta {
-                custom_name: Some(HUB_TAB_NAME.to_owned()),
+                custom_name: Some(custom_name),
                 shell_tag,
                 launch: Some(launch_session),
                 ..TabMeta::default()
             },
         );
+        if activate {
+            self.active = at;
+            self.reveal_active_tab();
+        }
         cx.notify();
         focused
     }

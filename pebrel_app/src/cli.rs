@@ -633,6 +633,10 @@ pub struct PaneCloseOptions {
     #[clap(long)]
     pub window: Option<u64>,
 
+    /// Close the pane even if a foreground process is still running.
+    #[clap(long)]
+    pub force: bool,
+
     #[clap(flatten)]
     pub output: ShortOutput,
 
@@ -1083,12 +1087,14 @@ pub enum ControlCommand {
         #[clap(long, value_enum, default_value = "right")]
         direction: ControlSplitDirection,
     },
-    /// Close an idle pane.
+    /// Close an idle pane (or any pane with --force).
     ClosePane {
         #[clap(long)]
         window: Option<u64>,
         #[clap(long)]
         pane: u64,
+        #[clap(long)]
+        force: bool,
     },
     /// Notify the user about a pane with the built-in bell flash/sound and a toast.
     NotifyPane {

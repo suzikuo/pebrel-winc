@@ -786,7 +786,7 @@ fn route_entry(command: &RuntimeCommand, cx: &mut App) -> Result<WindowEntry, Ap
         | RuntimeCommand::MoveTab { window_id, .. } => (*window_id, None),
         RuntimeCommand::Prompt { window_id, pane_id, .. }
         | RuntimeCommand::Paste { window_id, pane_id, .. }
-        | RuntimeCommand::ClosePane { window_id, pane_id }
+        | RuntimeCommand::ClosePane { window_id, pane_id, .. }
         | RuntimeCommand::ZoomPane { window_id, pane_id, .. }
         | RuntimeCommand::ResizePane { window_id, pane_id, .. }
         | RuntimeCommand::Notify { window_id, pane_id, .. }
@@ -1681,7 +1681,7 @@ mod tests {
                 pane_id: Some(2),
                 direction: RuntimeSplitDirection::LeftRight,
             },
-            RuntimeCommand::ClosePane { window_id: Some(1), pane_id: 2 },
+            RuntimeCommand::ClosePane { window_id: Some(1), pane_id: 2, force: false },
             RuntimeCommand::ZoomPane { window_id: Some(1), pane_id: 2, zoomed: true },
             RuntimeCommand::ResizePane { window_id: Some(1), pane_id: 2, ratio: 0.5 },
             RuntimeCommand::Prompt {

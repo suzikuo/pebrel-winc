@@ -8,6 +8,29 @@ use windows_sys::Win32::System::Console::{
     AllocConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
 };
 
+/// The attach gate in `main.rs` hinges on telling pipe redirection apart from a
+/// genuine console launch (GUI binaries get NULL handles there, not console
+/// handles). A pipe must be recognized so CLI subcommands driven by the
+/// orchestrator never reach `AttachConsole`.
+#[test]
+fn redirected_streams_are_recognized_as_pipes() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let mut read = std::ptr::null_mut();
+    let mut write = std::ptr::null_mut();
+    // SAFETY: fresh handles owned by this test; no inheritance requested.
+    assert_ne!(unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) }, 0);
+    assert!(super::console::handle_is_pipe(read));
+    assert!(super::console::handle_is_pipe(write));
+    assert!(!super::console::handle_is_pipe(std::ptr::null_mut()));
+    assert!(!super::console::handle_is_pipe(INVALID_HANDLE_VALUE));
+    unsafe {
+        CloseHandle(read);
+        CloseHandle(write);
+    }
+}
+
 const TEST: &str = "console_tests::gui_startup_restores_child_ctrl_c";
 
 struct TestChild(Child);

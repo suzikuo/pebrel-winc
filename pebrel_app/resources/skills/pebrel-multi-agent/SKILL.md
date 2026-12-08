@@ -13,7 +13,7 @@ Coordinate any combination of terminal AI agents (`agy`/`antigravity`, `pi`, `co
   - `agy` approver (default `agy:gemini-4-hydrogen-low:low`): auto-launched with `--mode plan --project _pebrel-approver` so approval turns stay isolated from business project session history.
   - `qodercli` approver (e.g. `--approver-spec qodercli:dfmodel:low`): auto-launched with `--no-session-persistence` so approval turns leave zero local session history on disk.
   - Plus native `/hook/pre-tool-use` endpoint; `lead`/CEO coordinator panes are strictly excluded from approval queues and job assignment.
-- **Thin SSE Board (`v2/board.mjs`)**: Pure view client subscribing to `/events` SSE with 4 separated views (`1:团队协作`, `2:任务池`, `3:待审批`, `4:合并队列`).
+- **Thin SSE Board (`v2/board.mjs`)**: Pure view client subscribing to `/events` SSE with 4 separated views (`1:团队协作`, `2:任务池`, `3:待审批`, `4:合并队列`). Pool view groups jobs by status (`执行中`/`待处理`/`已完成`, DONE collapsed by default); `f` cycles the status filter, `z` toggles DONE collapse (all view only).
 - **Multi-Project Hub Console (`v2/orch-hub.mjs` + `v2/web/`)**: Zero-dependency gateway aggregating many project daemons into one zero-build responsive PWA (`orch hub start|status|stop|pair|open`), with one-time QR pairing for LAN phones, an IM push engine (Feishu/WeCom/Telegram/Bark/generic) and daemon-side limited-window cache keepalive.
 
 ### V2 Quick Start (Default Workflow)
@@ -31,7 +31,7 @@ node <skill-dir>/scripts/team.mjs spawn --root <repo_root> --role qa  --slug <sl
 node <skill-dir>/scripts/team.mjs spawn --root <repo_root> --role pm  --slug <slug> --cwd <repo_root> --window <w> --prompt "..."
 ```
 
-*(Legacy V1 scripts under `scripts/approver-daemon.mjs`, `scripts/agent-board.mjs`, `scripts/mailbox.mjs` remain intact as fallback.)*
+*(Legacy V1 scripts under `scripts/approver-daemon.mjs`, `scripts/agent-board.mjs`, `scripts/mailbox.mjs` remain intact as fallback. 新会话接管先跑 `node <skill-dir>/v2/orch.mjs snapshot --summary` 极速定位，再按需 `whoami` / `status` / `job-list`。)*
 
 ### V2 Hub Multi-Project Console (LAN remote + IM push)
 
@@ -47,6 +47,42 @@ node <skill-dir>/v2/orch.mjs hub pair [--qr]   # stdout JSON {code,pair_url,expi
 - **Web console**: overview (global approvals on top, project cards), project detail (members/focus, DAG job pool, live messages, `team.json` editor, report tree with safe Markdown), start/stop, SSE with exponential backoff, 401 pairing gate, `?pair=` auto-exchange.
 - **「远程 & 推送」settings drawer** (top-bar bell): scan-to-pair (QR rendered only as `<img src="data:image/svg+xml;base64,...">` — never raw `innerHTML`; copy code/link, expiry countdown, revoke-all) and IM push channels `feishu | wecom | telegram | bark | generic` stored in `<registry-dir>/notifications.json` (0600 atomic). `GET/PUT /api/notifications` (secrets masked; blank secret keeps old value), `POST /api/notifications/test` (per-channel `ok/status/ms/error`). Events `approval.pending` / `run.completed` / `daemon.offline` are delivered async fire-and-forget with dedupe (failures only warn).
 - **Limited-window cache keepalive** (daemon): keeps idle `pm`/产研主管 warm while jobs run. Env: `ORCH_KEEPALIVE=0` (off), `ORCH_KEEPALIVE_INTERVAL_MS` (default 240000), `ORCH_KEEPALIVE_MAX_COUNT` (default 3). Three rails: only while ≥1 running job (counters cleared otherwise), only idle pane-bound non-coordinator PM-type members, hard cap per idle wait; sends `[状态同步/缓存保活 n/max] …`, updates `last_active_at` and writes `audit_log` (`cache_keepalive`).
+
+### V2 Team Memory (Static Skeleton + Triggered Experience)
+
+Two complementary layers, both scoped to one project's `.agent-bus`:
+
+- **Static skeleton** `<bus>/memory/MEMORY.md` (≤80 lines / ≤6KB, no secrets): repo map, verified commands, hard red lines, cross-cutting conventions. Read once at session start; never inlined into every `team_inbox` payload.
+- **Dynamic experience DB** `state.sqlite` → `memories` (+ FTS5): structured `triggers` (`path:<glob>` / `kw:<term>` / `cmd:<cmd>`), always created as `candidate`, activated only by `pm`/`lead`, injected on demand (Top3, ≤200 chars) into `team_inbox` / `job_claim` when a job matches. `hits` are deduped per job.
+
+```text
+node <skill-dir>/v2/orch.mjs whoami [--member <id>]     # memory.skeleton_path / lines / active & candidate counts
+node <skill-dir>/v2/orch.mjs memory init --member pm    # write the 4-section template (never overwrites)
+node <skill-dir>/v2/orch.mjs memory show                # content + line/byte budget
+node <skill-dir>/v2/orch.mjs memory list --status candidate --member pm
+node <skill-dir>/v2/orch.mjs memory match --role dev --title "修复 db.mjs 迁移" --q db.mjs   # dry-run, no hits
+```
+
+**New-session convention**: run `orch whoami` (or `orch snapshot --summary` which prints one `记忆库:` line), then `read_file` the reported `memory.skeleton_path` once before dispatching work. `MEMORY.md` is curator-owned: workers propose via `memory propose` / `memory_propose`; only `pm`/`lead` run `memory curate` or `memory_skeleton_update`.
+
+**PM distillation SOP**:
+
+1. `job_rework(reason=…)` auto-captures a `candidate` (same reason dedupes by fingerprint), or a report's `## Memory Candidates` section is ingested via `memory extract --run <run_id> --member pm`.
+2. When a run finishes with candidates/rework, PM receives a `[记忆蒸馏提醒]` message; review with `memory list --status candidate`.
+3. `memory curate --id <id> --action approve|update|supersede|reject --member pm` (supersede is atomic — never two active copies). Promote durable, project-wide facts into `MEMORY.md` via `memory_skeleton_update`.
+4. `run-distill --id <run_id> --member pm` marks `distilled_at`, unlocking GC for that run.
+
+**`orch gc` operations** (curator only; whitelist-protected files — `memory/`, `team.json`, `state.sqlite*`, `daemon.json`, `INCIDENT-*.md` — are never deleted):
+
+```text
+node <skill-dir>/v2/orch.mjs gc --dry-run --member pm     # preview only, zero writes
+node <skill-dir>/v2/orch.mjs gc --member pm               # execute (default policy: keep 8 runs / 24h / prune DB)
+node <skill-dir>/v2/orch.mjs gc --offline --member pm     # no daemon: local runGc; refuses if daemon is alive
+```
+
+`--offline` is fail-closed: it validates `daemon.json` health/PID and aborts with `daemon_running`. Run it only after the daemon is stopped; it opens the SQLite store as the single writer, GCs, then closes.
+
+**7 new MCP tools** (Streamable HTTP and stdio dual-end aligned): `memory_skeleton_read` (all), `memory_skeleton_update` (pm/lead), `memory_propose` (all, candidate-only), `memory_list` (all), `memory_curate` (pm/lead; 403 `curation_forbidden` otherwise), `run_distill` (pm/lead), `bus_gc` (pm/lead; defaults to `dry_run: true`). `team_inbox` / `job_claim` now also return `memories` + `memory_hint`; `job_rework` accepts `auto_memory: false`.
 
 ---
 
@@ -176,6 +212,15 @@ Stop and tell the user instead of improvising when:
 ---
 
 ## 1. Orient First
+
+**新会话首步协议（接管/接力会话 HARD RULE）**：任何新开会话第一步必须执行 `orch snapshot --summary`（按需再 `orch whoami` / `orch status` / `orch job-list`），**禁止**直接全量读 `snapshot` JSON。
+
+```text
+node <skill-dir>/v2/orch.mjs snapshot --summary
+node <skill-dir>/v2/orch.mjs whoami --member <id>   # 或 ORCH_MEMBER_ID
+```
+
+Then read the team skeleton once at `whoami.memory.skeleton_path` (`<bus>/memory/MEMORY.md`); if `skeleton_exists === false`, note it and let PM initialize/distill before relying on project conventions. Never dump the full `snapshot` JSON just to read memory stats — `whoami` and `snapshot --summary` already expose them.
 
 Verify you are inside a local Pebrel pane and inspect existing tabs/agents:
 

@@ -1,9 +1,9 @@
 {
-  "version": "2.7.1",
+  "version": "2.8.0",
   "skills": [
     {
       "name": "pebrel-runtime",
-      "version": "2.7.1",
+      "version": "2.8.0",
       "files": {
         "SKILL.md": {
           "sha256": "86388c1757d1ea9a50f25c8115a94f3f2b4c141339500cd916973456590649d4",
@@ -17,11 +17,195 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.7.1",
+      "version": "2.8.1",
       "files": {
         "SKILL.md": {
-          "sha256": "003b18b3523df5ecd14fd63207b2345c3b50599fd1045dfcc233d4f38d00965f",
-          "len": 80965
+          "sha256": "6b100482aa194f2f3203a7432de458c53358282d25c23b9d852c4c40d58688c6",
+          "len": 85323
+        },
+        "references/cli-catalog.json": {
+          "sha256": "d4b140ad97db8e716a6261fedb34939626f6527ee356a7c0e5ec98983992ddcc",
+          "len": 26796
+        },
+        "scripts/agent-board.mjs": {
+          "sha256": "304a1a71ba12b29a8e387119e8bd836476ce5c0e123279cc59f0e504ba62380f",
+          "len": 162745
+        },
+        "scripts/approvals-store.mjs": {
+          "sha256": "abf3012096c69e64cf3ea364cee57ad352866afcb750b817228c2466d6a62d56",
+          "len": 13174
+        },
+        "scripts/approver-daemon.mjs": {
+          "sha256": "02678fb1ea8bc9cd0b2dbad8fb9f4e1fdbf325a51f07008e15db1c57387d1e47",
+          "len": 38351
+        },
+        "scripts/build-lock.mjs": {
+          "sha256": "7ca1298b7e34b0af42f4baa879f91aff83686d44675329b8c02f80955fad15c5",
+          "len": 5690
+        },
+        "scripts/cli-catalog.mjs": {
+          "sha256": "08dba8590db8c57177a900a81b6aa79c6fe539a5d91f7f673f5d32d338ece8d6",
+          "len": 13056
+        },
+        "scripts/coord-wait.mjs": {
+          "sha256": "1fb62efbfe690af737b5553d6bef038fb525f2492ead3b99ba6f1ce1aa0ba638",
+          "len": 33112
+        },
+        "scripts/inbox-intake.mjs": {
+          "sha256": "465831206ef061f42bc22f13bb8bbf566f12e44d2a8211f838a0685d0b9bb19d",
+          "len": 6683
+        },
+        "scripts/mailbox.mjs": {
+          "sha256": "7da13074b2dcaa12469ce7afb1dd2cefd32222da8a6fab1839f03bc441914ebe",
+          "len": 13189
+        },
+        "scripts/preauth.mjs": {
+          "sha256": "c73a64cf5bc35408faa68ee12d50a13e03fde3ec572e3230aaacc72a2d0d201f",
+          "len": 21852
+        },
+        "scripts/team.mjs": {
+          "sha256": "9704974af428398ea15bd446dfefbc843b419b7942ee557e335c7cb013eba966",
+          "len": 32482
+        },
+        "team-templates.json": {
+          "sha256": "5bd4a3923559fc9141a2f8795c9e520a8e0b66bb5434c3e8cb18cd9721c2ec0e",
+          "len": 6424
+        },
+        "v2/allowlist.mjs": {
+          "sha256": "044fdf211c894d5eba6688d16f383edc325ff25ec3babf46694db6f7a8450225",
+          "len": 20567
+        },
+        "v2/approver.mjs": {
+          "sha256": "52d116c792f83afb8df0c9d8274c15ae31045db58d477019039a3111a373cffa",
+          "len": 18564
+        },
+        "v2/board.mjs": {
+          "sha256": "83be2e1e5a7a7df02867c1c0220b5e646491c01d8b4cd182bf44e8102b80f462",
+          "len": 26097
+        },
+        "v2/db.mjs": {
+          "sha256": "35b91c1f52e54d9f8d6066eb0202c6b7444a9a422876b595b45df66747d64481",
+          "len": 77140
+        },
+        "v2/gc.mjs": {
+          "sha256": "fc27a1a782041cd3f94d6ee9c75fb030dc2a4abb9ea64c927c0fd56da6b2fabe",
+          "len": 22831
+        },
+        "v2/memory.mjs": {
+          "sha256": "af290e18496a8c0df17f9c32788ef8bb50a63aca9c1cb5a054978ecb1370246e",
+          "len": 17320
+        },
+        "v2/notifier.mjs": {
+          "sha256": "81cf92b4241c9b8adde9cd3b4c851ddc9941387fe97f430bff4cd838f831db7a",
+          "len": 10231
+        },
+        "v2/orch-daemon.mjs": {
+          "sha256": "f668d3c1871043762bf2931d591311346b1a837a3898ea5e4613db69806444a5",
+          "len": 112512
+        },
+        "v2/orch-hub.mjs": {
+          "sha256": "a2d29309b0e1f7529ae9f7128da2fa7d5daf0c32f17473e4be65cdaa0aaacf1d",
+          "len": 160637
+        },
+        "v2/orch-mcp.mjs": {
+          "sha256": "7d362807fbd142b1d060218bed33ec35de8a36f6b2d295385fc6c729cd3fb2bc",
+          "len": 19297
+        },
+        "v2/orch.mjs": {
+          "sha256": "998d5f6c98f80a4f7f3c1fca0719ee23763991f400e6d854c99deb7a8d9ce6ed",
+          "len": 34491
+        },
+        "v2/qr.mjs": {
+          "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
+          "len": 14137
+        },
+        "v2/web/app.js": {
+          "sha256": "8a7e312112131c8e1c8bc12595b19ce5e7233d9c22bc69a9dfe3a1b25cb11df3",
+          "len": 113197
+        },
+        "v2/web/css/base.css": {
+          "sha256": "5e7ca10c9f876df668fa6063d4aa17c0b866fa531669113662fe5b5ec7b3a70f",
+          "len": 2551
+        },
+        "v2/web/css/components.css": {
+          "sha256": "a69bbe3b6b1f91e12982a7036a173258bb32eba059feb3b3748cc433eb0c4ecb",
+          "len": 17230
+        },
+        "v2/web/css/tokens.css": {
+          "sha256": "0b4a9b0a0e64d1f91c158a57f7cd133486a58c22f1ba03e6eb2dc037869503d3",
+          "len": 3376
+        },
+        "v2/web/css/views.css": {
+          "sha256": "6265f54247e2d52236734e1eec86f391e375d366b3cb7b8faf3dfb0a7a7bca47",
+          "len": 71093
+        },
+        "v2/web/icons/icon.svg": {
+          "sha256": "c6bfa525bfaf8d1308b7211ddc06387fcddadcbb6e6023a9afe34a6afb83ef13",
+          "len": 1167
+        },
+        "v2/web/icons/maskable.svg": {
+          "sha256": "2d37ee86b800574c027629f4da5badc72b552514a0328c80e3a3483fb1cfd92e",
+          "len": 1033
+        },
+        "v2/web/index.html": {
+          "sha256": "8ffbbf9eb510b39ec933a7b8b6f40c04e5187b6bdb7c0e3a7b9733c47cad1c3f",
+          "len": 15250
+        },
+        "v2/web/manifest.json": {
+          "sha256": "01e6ef74f885bd6137f1214ddb23abeab6bf418d4c14989384e3e1f6ef3c77e1",
+          "len": 627
+        },
+        "v2/web/render/active-run.js": {
+          "sha256": "d93f5e41b4902a91639fa7c0488ef20bac3d4d4a991fa29446e0ce76768795f0",
+          "len": 3154
+        },
+        "v2/web/render/dialog.js": {
+          "sha256": "f5458cb9b121adf5ba1fe1f689dd2f011e3313b2d34cb2d59ae0ae74118da9b1",
+          "len": 7353
+        },
+        "v2/web/render/dom.js": {
+          "sha256": "907a02aa0a19482eb0ec03a2105568a8eac584dbf6f1896a2f6c52edd9e2f4ab",
+          "len": 5036
+        },
+        "v2/web/render/jobs.js": {
+          "sha256": "31ec97654805de05264cfad87bf8f8a44540b65c5019dfcd14d100abbf3664a3",
+          "len": 16570
+        },
+        "v2/web/render/markdown.js": {
+          "sha256": "63fe597c95c5fd516e46e7d11e4814d6fa7405ef399d3475fc5a7dd3d96e432d",
+          "len": 4278
+        },
+        "v2/web/render/members.js": {
+          "sha256": "d6201a0b7bbcf1f0ecaf04e420166332ed8d3c54e9fa14ead2a0ebc786986d9f",
+          "len": 5606
+        },
+        "v2/web/render/overview.js": {
+          "sha256": "34fa56680a25a89964befd09e2011a1da148b9958aa81f5796e4b98ed22dc16f",
+          "len": 16522
+        },
+        "v2/web/render/project.js": {
+          "sha256": "b729a9347ea4a1bc8b530dcc2e7eae8d0da20cc59edbbd7c3d3fb8d63a60564e",
+          "len": 30897
+        },
+        "v2/web/render/run.js": {
+          "sha256": "065629ba6262c2cf62b490d2e67580907ecff5b526355a184db6274ea535cd92",
+          "len": 5896
+        },
+        "v2/web/render/settings.js": {
+          "sha256": "42e15037810d3a84279efe2ff74adafcc278f8061d35f00b346240067f606e93",
+          "len": 10654
+        },
+        "v2/web/render/workspaces.js": {
+          "sha256": "3d882b46b801545f539b36662aee4f14da1626718bfd35571eaa8d0379a85a55",
+          "len": 5649
+        },
+        "v2/web/styles.css": {
+          "sha256": "8c41f246c02b3df916ae75d7ed552b1263b83f593c192b463c4bca76a99a9167",
+          "len": 349
+        },
+        "v2/wsl-env.mjs": {
+          "sha256": "505aed4ec07c4474cb041c3a0992c85f4af3f20e90e68f833e1b8a4084d7ec95",
+          "len": 9100
         }
       }
     }

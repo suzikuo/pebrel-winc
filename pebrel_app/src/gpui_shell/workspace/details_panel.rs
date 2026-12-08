@@ -37,7 +37,12 @@ pub(super) struct DetailsPanelState {
     pub(super) teams: Option<Entity<super::teams_panel::TeamsPanel>>,
     teams_subscription: Option<Subscription>,
     teams_tab_subscription: Option<Subscription>,
+    teams_board_subscription: Option<Subscription>,
     teams_document_subscription: Option<Subscription>,
+    /// Last terminal pane the user had focused. The Teams drawer keeps polling
+    /// while a document tab is active, and starting a team must still bind the
+    /// coordinator to that terminal instead of guessing or spawning a Tab.
+    pub(super) last_terminal_pane: Option<i64>,
 }
 
 impl Default for DetailsPanelState {
@@ -55,7 +60,9 @@ impl Default for DetailsPanelState {
             teams: None,
             teams_subscription: None,
             teams_tab_subscription: None,
+            teams_board_subscription: None,
             teams_document_subscription: None,
+            last_terminal_pane: None,
         }
     }
 }
@@ -257,6 +264,23 @@ impl NebulaWorkspace {
                 }
             },
         ));
+        // "Open task board" opens a foreground terminal tab running the board.
+        self.details_panel.teams_board_subscription = Some(cx.subscribe_in(
+            &panel,
+            window,
+            |this,
+             _: &Entity<super::teams_panel::TeamsPanel>,
+             event: &super::teams_panel::OpenBoardTabRequested,
+             window,
+             cx| {
+                let _ = this.open_board_terminal_tab(
+                    event.launch.clone(),
+                    event.name.clone(),
+                    window,
+                    cx,
+                );
+            },
+        ));
         // Briefs, reports and team.json open in native document tabs; the
         // workspace owns the routing, the panel only names the path.
         self.details_panel.teams_document_subscription = Some(cx.subscribe_in(
@@ -286,8 +310,16 @@ impl NebulaWorkspace {
             self.deactivate_teams_panel(cx);
             return;
         }
-        let cwd = self.active_local_cwd(cx);
-        let pane_id = self.active_pane_id();
+        // Teams 跟随时不能沿用 `active_local_cwd`：它在 9P 不可达时直接
+        // `None`，右侧栏就失明了。`active_teams_cwd` 纯字符串拼 UNC，见其文档。
+        let cwd = self.active_teams_cwd(cx);
+        let active_pane = self.active_pane_id();
+        if active_pane.is_some() {
+            self.details_panel.last_terminal_pane = active_pane;
+        }
+        // A document/image tab can be active while the Teams drawer stays open;
+        // fall back to the last focused terminal so start/bind keep working.
+        let pane_id = active_pane.or(self.details_panel.last_terminal_pane);
         let group = self.active_tab_group_name();
         let panel = self.ensure_teams_panel(window, cx);
         panel.update(cx, |panel, cx| {
@@ -526,13 +558,27 @@ impl NebulaWorkspace {
             )
             .into_any_element()
         };
+        // L0: with a wallpaper behind the shell, keep the drawer readable with a
+        // 0.82 background scrim painted under the content.
+        let wallpaper_scrim = (crate::gpui_shell::wallpaper::card_surface_opacity(cx) < 0.999)
+            .then(|| cx.theme().background.opacity(0.82));
         let slot = div()
             .id("workspace-details-slot")
             .debug_selector(|| "workspace-details-slot".to_owned())
             .relative()
             .h_full()
             .flex_shrink_0()
-            .child(div().size_full().overflow_hidden().bg(cx.theme().background).child(band));
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .bg(cx.theme().background)
+                    .when_some(wallpaper_scrim, |slot, scrim| {
+                        slot.child(div().absolute().top_0().left_0().size_full().bg(scrim))
+                    })
+                    .child(band),
+            );
         if instant {
             slot.w(px(width)).into_any_element()
         } else {

@@ -1,0 +1,217 @@
+{
+  "schema_version": 2,
+  "description": "Reusable team presets for Pebrel Multi-Agent Orchestration. Copy/customize per project via `team.mjs init --root <project> --template <name>`.",
+  "templates": {
+    "full-dev": {
+      "team_name": "完整研发团队",
+      "llm_guard": "agy:gemini-4-hydrogen-low:low",
+      "approval_mode": "auto-safe",
+      "approval_policy": {
+        "protected_branches": ["main", "master", "release/*", "prod", "production"],
+        "block_all_git_push": true,
+        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
+        "allow_session_rules_in_manual": true,
+        "audit_file_mirror": true,
+        "escalation_timeout_sec": 0,
+        "unattended_mode": false,
+        "timeout_action": "deny",
+        "max_consecutive_denies_per_job": 3,
+        "optional_http_review": false
+      },
+      "members": [
+        {
+          "id": "lead",
+          "role": "主控",
+          "is_coordinator": true,
+          "cli": "agy",
+          "model": "default",
+          "effort": "high",
+          "persona": "只负责接收用户指令、发起与调度任务、随时响应用户控制各成员；保持非阻塞，不亲自做细粒度调研拆分，不手工审批权限",
+          "isolation": "none",
+          "approve": "mailbox"
+        },
+        {
+          "id": "pm",
+          "role": "产品经理",
+          "cli": "agy",
+          "model": "default",
+          "effort": "medium",
+          "mode": "auto",
+          "persona": "负责需求调研、架构分析、任务拆解与分工规划，直接编写各研发/测试工位的 brief.md 与 manifest.json 计划，只读源码不修改业务代码",
+          "isolation": "none",
+          "approve": "mailbox",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "Qwen4-Max", "mode": "default" }
+          ]
+        },
+        {
+          "id": "dev",
+          "role": "研发",
+          "cli": "qodercli",
+          "model": "DeepSeek-V4-Pro",
+          "mode": "auto",
+          "persona": "在独立 worktree 中按产品经理拆分的 brief.md 完成高质量代码实现、架构遵循与单元测试",
+          "isolation": "worktree",
+          "approve": "worktree",
+          "fallbacks": [
+            { "cli": "pi", "model": "magpie/vanix/gpt-6.2-sol", "effort": "high" },
+            { "cli": "agy", "model": "default", "mode": "auto" }
+          ]
+        },
+        {
+          "id": "qa",
+          "role": "测试",
+          "cli": "qodercli",
+          "model": "DeepSeek-Flash",
+          "mode": "auto",
+          "persona": "设计边界与负例测试、审查需求覆盖度、执行回归验证并精确定位缺陷",
+          "isolation": "worktree",
+          "approve": "worktree",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "GLM-5.4", "mode": "auto" },
+            { "cli": "agy", "model": "default", "mode": "auto" }
+          ]
+        },
+        {
+          "id": "approver",
+          "role": "审批员",
+          "is_approver": true,
+          "cli": "agy",
+          "model": "gemini-4-hydrogen-low",
+          "effort": "low",
+          "persona": "最高自治权限审批员：在独立守护进程中自动审批全体成员的常规与灰区权限请求并写入 audit.log，仅在触发毁灭性硬红线或小模型无法把控时上报；同时同步成员完成状态与任务池派发",
+          "isolation": "none",
+          "approve": "off",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "DeepSeek-Flash" }
+          ]
+        }
+      ]
+    },
+    "lean": {
+      "team_name": "轻量协作组",
+      "llm_guard": "agy:gemini-4-hydrogen-low:low",
+      "approval_mode": "auto-safe",
+      "approval_policy": {
+        "protected_branches": ["main", "master", "release/*", "prod", "production"],
+        "block_all_git_push": true,
+        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
+        "allow_session_rules_in_manual": true,
+        "audit_file_mirror": true,
+        "escalation_timeout_sec": 0,
+        "unattended_mode": false,
+        "timeout_action": "deny",
+        "max_consecutive_denies_per_job": 3,
+        "optional_http_review": false
+      },
+      "members": [
+        {
+          "id": "lead",
+          "role": "主控",
+          "is_coordinator": true,
+          "cli": "agy",
+          "model": "default",
+          "persona": "只负责发起任务、响应用户指令与控制成员；保持非阻塞，不手工审批权限",
+          "isolation": "none",
+          "approve": "mailbox"
+        },
+        {
+          "id": "helper",
+          "role": "杂工",
+          "cli": "qodercli",
+          "model": "GLM-5.4",
+          "mode": "auto",
+          "persona": "处理分析、杂项脚本、查日志、文档整理与小范围修补",
+          "isolation": "worktree",
+          "approve": "worktree",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "DeepSeek-Flash", "mode": "auto" }
+          ]
+        },
+        {
+          "id": "approver",
+          "role": "审批员",
+          "is_approver": true,
+          "cli": "agy",
+          "model": "gemini-4-hydrogen-low",
+          "effort": "low",
+          "persona": "最高自治权限审批员：自动审批团队成员的权限请求并记入 audit.log，仅在毁灭性操作或无法把控时上报",
+          "isolation": "none",
+          "approve": "off",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "DeepSeek-Flash" }
+          ]
+        }
+      ]
+    },
+    "review-pair": {
+      "team_name": "异构实现与审查组",
+      "llm_guard": "agy:gemini-4-hydrogen-low:low",
+      "approval_mode": "auto-safe",
+      "approval_policy": {
+        "protected_branches": ["main", "master", "release/*", "prod", "production"],
+        "block_all_git_push": true,
+        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
+        "allow_session_rules_in_manual": true,
+        "audit_file_mirror": true,
+        "escalation_timeout_sec": 0,
+        "unattended_mode": false,
+        "timeout_action": "deny",
+        "max_consecutive_denies_per_job": 3,
+        "optional_http_review": false
+      },
+      "members": [
+        {
+          "id": "lead",
+          "role": "主控",
+          "is_coordinator": true,
+          "cli": "agy",
+          "model": "default",
+          "persona": "只负责发起实现/审查任务与控制成员，保持非阻塞，不手工审批权限",
+          "isolation": "none",
+          "approve": "mailbox"
+        },
+        {
+          "id": "impl",
+          "role": "实现",
+          "cli": "qodercli",
+          "model": "DeepSeek-V4-Pro",
+          "mode": "auto",
+          "persona": "在独立 worktree 中按 brief 完成实现与自测",
+          "isolation": "worktree",
+          "approve": "worktree",
+          "fallbacks": [
+            { "cli": "pi", "model": "magpie/vanix/gpt-6.2-sol", "effort": "high" }
+          ]
+        },
+        {
+          "id": "review",
+          "role": "审查",
+          "cli": "pi",
+          "model": "magpie/vanix/gpt-6.2-sol",
+          "effort": "high",
+          "persona": "以异构模型独立审查 diff、安全边界、并发竞态与测试覆盖，只读不改源码",
+          "isolation": "none",
+          "approve": "mailbox",
+          "fallbacks": [
+            { "cli": "agy", "model": "default", "effort": "high" }
+          ]
+        },
+        {
+          "id": "approver",
+          "role": "审批员",
+          "is_approver": true,
+          "cli": "agy",
+          "model": "gemini-4-hydrogen-low",
+          "effort": "low",
+          "persona": "最高自治权限审批员：自动审批团队成员的权限请求并记入 audit.log，仅在毁灭性操作或无法把控时上报",
+          "isolation": "none",
+          "approve": "off",
+          "fallbacks": [
+            { "cli": "qodercli", "model": "DeepSeek-Flash" }
+          ]
+        }
+      ]
+    }
+  }
+}

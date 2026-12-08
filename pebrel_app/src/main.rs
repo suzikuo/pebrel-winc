@@ -210,9 +210,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // When linked with the windows subsystem windows won't automatically attach
     // to the console of the parent process, so we do it explicitly. This fails
     // silently if the parent has no console.
+    //
+    // Pipe redirection never needs the console API: the orchestrator daemon and
+    // hook callers spawn CLI subcommands with `execFile`/pipes, and attaching
+    // there can surface an ancestor console — on Windows 11 (Windows Terminal as
+    // the default terminal) that is the periodic black window. Redirected
+    // streams keep working on their inherited pipe handles either way.
     #[cfg(windows)]
-    unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+    if !platform::startup::console::stdio_is_redirected() {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 
     // Load command line options.

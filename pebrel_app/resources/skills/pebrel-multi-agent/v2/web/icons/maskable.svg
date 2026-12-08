@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Orch Hub">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1622"/>
+      <stop offset="1" stop-color="#131f30"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6cb6ff"/>
+      <stop offset="1" stop-color="#b78cff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <g stroke="url(#line)" stroke-width="16" stroke-linecap="round" fill="none">
+    <path d="M256 176 L186 336"/>
+    <path d="M256 176 L326 336"/>
+    <path d="M200 336 L312 336"/>
+  </g>
+  <g fill="#0d1622" stroke="url(#line)" stroke-width="14">
+    <circle cx="256" cy="176" r="36"/>
+    <circle cx="186" cy="336" r="36"/>
+    <circle cx="326" cy="336" r="36"/>
+  </g>
+  <g fill="#6cb6ff">
+    <circle cx="256" cy="176" r="12"/>
+    <circle cx="186" cy="336" r="12"/>
+    <circle cx="326" cy="336" r="12"/>
+  </g>
+</svg>

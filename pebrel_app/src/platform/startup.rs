@@ -28,7 +28,7 @@ pub(crate) fn resident_launch_directory(
 }
 
 #[cfg(windows)]
-mod console;
+pub(crate) mod console;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod first_frame;
 #[cfg(any(unix, test))]

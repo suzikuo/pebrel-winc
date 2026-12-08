@@ -1570,6 +1570,25 @@ impl NebulaWorkspace {
         view.read(cx).local_cwd()
     }
 
+    /// Teams 侧栏该跟随的位置：与 [`Self::active_local_cwd`] 的区别只在来宾自有
+    /// 路径（`/home/…`）。一是 `/mnt/<盘>/…` 依旧落回宿主盘（命中 Windows 原生
+    /// 团队），二是 UNC 用**纯字符串**拼接、绝不做 `is_dir()` 的 9P 门控：
+    /// 9P 重定向不可达的 Win11 机器上右侧栏依旧能秒级拿到
+    /// `\\wsl.localhost\<发行版>\home\…` 去 `POST /api/projects/resolve`。
+    ///
+    /// 其他调用方（git 视图、目录抽屉、复制路径）仍用 `active_local_cwd`，语义不变：
+    /// 那里“不可达就不要”是对的。
+    fn active_teams_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
+        if let Some(located) = self.active_wsl_cwd(cx) {
+            if let Some(mounted) = crate::shell_detect::wsl_mounted_host_cwd(&located) {
+                return Some(mounted);
+            }
+            return Some(crate::shell_detect::wsl_unc_path(&located.distro, &located.guest));
+        }
+        let view = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view)?;
+        view.read(cx).local_cwd()
+    }
+
     /// Id of the focused terminal pane in the active tab (the pane a team start
     /// request should reuse as CEO).
     fn active_pane_id(&self) -> Option<i64> {

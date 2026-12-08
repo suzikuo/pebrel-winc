@@ -217,7 +217,7 @@ fn pane_close(options: PaneCloseOptions) -> Result<(), Box<dyn Error>> {
     let timeout = validated_timeout(options.timeout_ms)?;
     let response = request_once(
         "pane.close",
-        json!({ "window_id": options.window, "pane_id": options.pane }),
+        json!({ "window_id": options.window, "pane_id": options.pane, "force": options.force }),
         timeout,
     )?;
     print_response(&response, options.output.pretty)

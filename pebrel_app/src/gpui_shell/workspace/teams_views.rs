@@ -1,227 +1,59 @@
-//! Segmented rendering for the Teams panel: overview, jobs, messages, reports.
+//! Scrollable body of the Teams panel: overview, jobs, messages, reports.
 //!
-//! Data and actions live in `teams_panel`; this module only decides what the
-//! selected segment shows and emits document-open requests for briefs, reports
-//! and `team.json`. The split keeps both files under the line budget.
+//! The fixed chrome (status bar, hero card, approvals strip, segment row) lives
+//! in `teams_panel::header`; this module only decides what the selected segment
+//! shows and emits document-open requests for briefs, reports and `team.json`.
 
 use super::*;
 
+/// Top-level sections of the panel. The data source (one snapshot poll plus a
+/// separate reports fetch) is shared; the segment only changes rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpui_shell::workspace) enum Segment {
+    #[default]
+    Overview,
+    Jobs,
+    Messages,
+    Reports,
+}
+
+impl Segment {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Segment::Overview => 0,
+            Segment::Jobs => 1,
+            Segment::Messages => 2,
+            Segment::Reports => 3,
+        }
+    }
+}
+
 impl TeamsPanel {
-    pub(super) fn render_segmented(
-        &self,
-        project: &ProjectSummary,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        v_flex()
-            .gap_1()
-            .child(self.render_segment_bar(cx))
-            .child(match self.segment {
-                Segment::Overview => self.render_overview(project, cx),
-                Segment::Jobs => self.render_jobs_view(cx),
-                Segment::Messages => self.render_messages_view(cx),
-                Segment::Reports => self.render_reports_view(cx),
-            })
-            .into_any_element()
+    pub(super) fn render_active_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.segment {
+            Segment::Overview => self.render_overview(cx),
+            Segment::Jobs => self.render_jobs_view(cx),
+            Segment::Messages => self.render_messages_view(cx),
+            Segment::Reports => self.render_reports_view(cx),
+        }
     }
 
-    fn render_segment_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let segments = [
-            (Segment::Overview, "teams-segment-overview", Message::WorkspaceTeamsSegmentOverview),
-            (Segment::Jobs, "teams-segment-jobs", Message::WorkspaceTeamsSegmentJobs),
-            (
-                Segment::Messages,
-                "teams-segment-messages",
-                Message::WorkspaceTeamsSegmentMessages,
-            ),
-            (Segment::Reports, "teams-segment-reports", Message::WorkspaceTeamsSegmentReports),
-        ];
-        let mut bar = h_flex()
-            .id("teams-segments")
-            .flex_wrap()
-            .gap_1()
-            .pt_1()
-            .debug_selector(|| "teams-segments".to_owned());
-        for (segment, id, label) in segments {
-            let selected = self.segment == segment;
-            bar = bar.child(
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .selected(selected)
-                    .debug_selector(move || id.to_owned())
-                    .label(language.text(label))
-                    .on_click(cx.listener(move |panel, _, _, cx| panel.set_segment(segment, cx))),
-            );
-        }
-        bar.into_any_element()
-    }
-
-    /// Capsule row shown only when one cwd matches several repos. The current
-    /// project stays highlighted; clicking another capsule swaps the snapshot
-    /// without re-running resolve.
-    pub(super) fn render_project_capsules(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        if self.matches.len() < 2 {
-            return None;
-        }
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let muted = cx.theme().muted_foreground;
-        let mut row = h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .pt_1()
-            .debug_selector(|| "teams-project-capsules".to_owned());
-        for matched in &self.matches {
-            let label = if matched.name.is_empty() {
-                matched.project_id.clone()
-            } else {
-                matched.name.clone()
-            };
-            let project_id = matched.project_id.clone();
-            let selected = self.selected_project.as_deref() == Some(project_id.as_str());
-            let debug = format!("teams-project-capsule-{}", project_id);
-            row = row.child(
-                Button::new(SharedString::from(debug.clone()))
-                    .small()
-                    .ghost()
-                    .selected(selected)
-                    .debug_selector(move || debug)
-                    .label(label)
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.switch_project(project_id.clone(), cx)
-                    })),
-            );
-        }
-        Some(
-            v_flex()
-                .gap_1()
-                .child(row)
-                .child(
-                    div()
-                        .debug_selector(|| "teams-multi-repo-hint".to_owned())
-                        .text_xs()
-                        .text_color(muted)
-                        .child(language.text(Message::WorkspaceTeamsMultiRepoHint)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_overview(
-        &self,
-        project: &ProjectSummary,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    /// View A: current-run progress, then the member roster. Team identity,
+    /// health and approvals moved to the pinned chrome, so the body starts with
+    /// the run the team is working through.
+    fn render_overview(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let mut column = v_flex()
             .gap_1()
+            .pt_1()
             .debug_selector(|| "teams-view-overview".to_owned());
-
-        let mut meta = h_flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .text_color(muted)
-            .debug_selector(|| "teams-overview-meta".to_owned());
-        if let Some(group) = project.group.clone().filter(|group| !group.is_empty()) {
-            meta = meta.child(format!(
-                "{}: {}",
-                language.text(Message::WorkspaceTeamsGroup),
-                group
-            ));
+        if let Some(alert) = self.render_watcher_alert_banner(cx) {
+            column = column.child(alert);
         }
-        if let Some(endpoint) = self.endpoint.clone() {
-            meta = meta.child(
-                Button::new("teams-open-hub")
-                    .small()
-                    .ghost()
-                    .debug_selector(|| "teams-open-hub".to_owned())
-                    .label(language.text(Message::WorkspaceTeamsOpenHub))
-                    .on_click(move |_, _, cx| cx.open_url(&endpoint.url)),
-            );
+        if let Some(progress) = self.render_run_progress(cx) {
+            column = column.child(progress);
         }
-        column = column.child(meta);
-        column = column.child(self.render_team_json(cx));
-
-        // Approvals are filtered to this project by the fetcher; filter again so
-        // an injected fetcher cannot leak another team's queue into the panel.
-        let approvals: Vec<Approval> = self
-            .data
-            .approvals
-            .iter()
-            .filter(|approval| approval.project_id == project.id)
-            .cloned()
-            .collect();
-        if !approvals.is_empty() {
-            column = column.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsPendingApprovals)),
-            );
-            for approval in approvals {
-                column = column.child(self.render_approval(approval, cx));
-            }
-        }
-
-        column = column.child(self.render_toolbar(project, cx));
-
-        let busy = self.data.members.iter().filter(|member| is_active_state(&member.state)).count();
-        column = column.child(
-            div()
-                .debug_selector(|| "teams-member-summary".to_owned())
-                .text_xs()
-                .text_color(muted)
-                .child(language.format(
-                    Message::WorkspaceTeamsMemberSummary,
-                    &[
-                        ("online", &project.members_online.to_string()),
-                        ("total", &project.members_total.to_string()),
-                        ("busy", &busy.to_string()),
-                    ],
-                )),
-        );
-
-        column = column.child(
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .debug_selector(|| "teams-overview-links".to_owned())
-                .child(
-                    Button::new("teams-overview-jobs")
-                        .small()
-                        .ghost()
-                        .debug_selector(|| "teams-overview-jobs".to_owned())
-                        .label(format!(
-                            "{} ({})",
-                            language.text(Message::WorkspaceTeamsSegmentJobs),
-                            self.data.jobs.len()
-                        ))
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_segment(Segment::Jobs, cx)
-                        })),
-                )
-                .child(
-                    Button::new("teams-overview-reports")
-                        .small()
-                        .ghost()
-                        .debug_selector(|| "teams-overview-reports".to_owned())
-                        .label(format!(
-                            "{} ({})",
-                            language.text(Message::WorkspaceTeamsSegmentReports),
-                            self.reports.iter().map(|run| run.reports.len()).sum::<usize>()
-                        ))
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_segment(Segment::Reports, cx)
-                        })),
-                ),
-        );
-
         column = column.child(
             div()
                 .pt_1()
@@ -238,64 +70,441 @@ impl TeamsPanel {
                     .child(language.text(Message::WorkspaceTeamsNoMembers)),
             );
         }
-        for member in self.data.members.iter() {
-            column = column.child(self.render_member(member.clone(), cx));
+        // Coordinator first, then busy, online, offline; the sort is stable so
+        // the hub order is kept inside each bucket.
+        let mut members: Vec<&Member> = self.data.members.iter().collect();
+        members.sort_by_key(|member| member_rank(member));
+        for member in members {
+            column = column.child(self.render_member(member, cx));
         }
+        column = column.child(self.render_watchers_section(cx));
         column.into_any_element()
     }
 
-    fn render_team_json(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn has_watcher_alert(&self) -> bool {
+        self.data.recovery_summary.circuit_open_count > 0
+            || self.data.scripts_summary.circuit_open > 0
+    }
+
+    /// One-row danger strip, only painted while a recovery or script circuit is
+    /// open. It sits above the run progress so a tripped team reads first.
+    fn render_watcher_alert_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.has_watcher_alert() {
+            return None;
+        }
         let language = crate::gpui_shell::config::ui_language(cx);
-        let danger = cx.theme().danger;
+        let theme = cx.theme();
+        let danger = theme.danger;
+        let recovery = self.data.recovery_summary.circuit_open_count;
+        let scripts = self.data.scripts_summary.circuit_open;
+        let label = language.format(
+            Message::WorkspaceTeamsWatchersAlert,
+            &[("recovery", &recovery.to_string()), ("scripts", &scripts.to_string())],
+        );
+        let url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(|(endpoint, project)| {
+            watchers_deep_link(&endpoint.url, &project.id)
+        });
         let mut row = h_flex()
-            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(danger)
+            .bg(danger.opacity(0.12))
+            .debug_selector(|| "teams-watcher-alert".to_owned())
+            .child(
+                div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(danger),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(danger)
+                    .child(label),
+            );
+        if let Some(url) = url {
+            row = row.child(
+                Button::new("teams-watcher-alert-open")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpen))
+                    .debug_selector(|| "teams-watcher-alert-open".to_owned())
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Compact "scripts & self-healing" strip under the roster. Collapsed to a
+    /// single line when there is nothing to manage; one click flips the default
+    /// expansion, exactly like the report run headers.
+    fn render_watchers_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let recovery = &self.data.recovery_summary;
+        let scripts = &self.data.scripts_summary;
+        let has_script_items = !scripts.items.is_empty();
+        let expanded = watchers_expanded(has_script_items, self.has_watcher_alert(), self.watchers_toggled);
+        let url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(|(endpoint, project)| {
+            watchers_deep_link(&endpoint.url, &project.id)
+        });
+        let state_label =
+            if recovery.enabled { Message::WorkspaceTeamsWatchersOn } else { Message::WorkspaceTeamsWatchersOff };
+        let counts = language.format(
+            Message::WorkspaceTeamsWatchersScriptsRunning,
+            &[("running", &scripts.running.to_string()), ("total", &scripts.total.to_string())],
+        );
+        let title = format!(
+            "{} {} · {} · {}",
+            if expanded { "▾" } else { "▸" },
+            language.text(Message::WorkspaceTeamsWatchersSection),
+            language.text(state_label),
+            counts,
+        );
+        let section_id = "teams-watchers-header";
+        let mut header = h_flex()
+            .id("teams-watchers-header")
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .cursor_pointer()
+            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_watchers_section(cx)))
+            .debug_selector(move || section_id.to_owned())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(title),
+            );
+        if let Some(url) = url {
+            header = header.child(
+                Button::new("teams-watchers-open")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpen))
+                    .debug_selector(|| "teams-watchers-open".to_owned())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    })),
+            );
+        }
+
+        let mut section = v_flex()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(card_divider_color(cx))
             .gap_1()
-            .debug_selector(|| "teams-team-json".to_owned());
-        match self.team_json_path() {
-            Some(path) => {
-                let open_path = path.clone();
-                row = row
-                    .child(
-                        Button::new("teams-open-team-json")
-                            .small()
-                            .ghost()
-                            .debug_selector(|| "teams-open-team-json".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsOpenTeamJson))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                panel.open_document(open_path.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("teams-edit-team-json")
-                            .small()
-                            .ghost()
-                            .debug_selector(|| "teams-edit-team-json".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsEditTeamJson))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                panel.open_document(path.clone(), cx)
-                            })),
-                    );
-            },
-            None => {
-                row = row
-                    .child(
-                        Button::new("teams-open-team-json")
-                            .small()
-                            .ghost()
-                            .disabled(true)
-                            .debug_selector(|| "teams-open-team-json".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsOpenTeamJson)),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "teams-team-json-hint".to_owned())
-                            .text_xs()
-                            .text_color(danger)
-                            .child(language.text(Message::WorkspaceTeamsTeamJsonUnavailable)),
-                    );
-            },
+            .debug_selector(|| "teams-watchers-section".to_owned())
+            .child(header);
+        if !expanded {
+            return section.into_any_element();
+        }
+        section = section.child(self.render_recovery_row(cx));
+        if scripts.items.is_empty() {
+            section = section.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .debug_selector(|| "teams-watchers-empty".to_owned())
+                    .child(language.text(Message::WorkspaceTeamsWatchersNoScripts)),
+            );
+        } else {
+            for script in &scripts.items {
+                section = section.child(self.render_script_row(script, cx));
+            }
+        }
+        section.into_any_element()
+    }
+
+    fn render_recovery_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let recovery = &self.data.recovery_summary;
+        let project_id = self.data.project.as_ref().map(|project| project.id.clone());
+        let tripped = recovery.circuit_open_count;
+        let dot = if tripped > 0 {
+            theme.danger
+        } else if recovery.enabled {
+            theme.success
+        } else {
+            muted
+        };
+        let (count_text, count_color) = if tripped > 0 {
+            (
+                language.format(Message::WorkspaceTeamsWatchersTripped, &[("count", &tripped.to_string())]),
+                theme.danger,
+            )
+        } else {
+            (
+                language.format(
+                    Message::WorkspaceTeamsWatchersDayCount,
+                    &[("count", &recovery.recent_24h_count.to_string())],
+                ),
+                muted,
+            )
+        };
+        let mut row = h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .min_w_0()
+            .debug_selector(|| "teams-watcher-recovery-row".to_owned())
+            .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .child(language.text(Message::WorkspaceTeamsWatchersRecovery)),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(div().flex_shrink_0().text_xs().text_color(count_color).child(count_text));
+        if let Some(project_id) = project_id {
+            if tripped > 0 {
+                row = row.child(
+                    Button::new("teams-watcher-recovery-reset")
+                        .xsmall()
+                        .ghost()
+                        .debug_selector(|| "teams-watcher-recovery-reset".to_owned())
+                        .label(language.text(Message::WorkspaceTeamsWatchersReset))
+                        .disabled(self.recovery_busy)
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.reset_recovery(project_id.clone(), cx)
+                        })),
+                );
+            } else {
+                let enabled = recovery.enabled;
+                let icon = if enabled { IconName::Pause } else { IconName::Play };
+                let tooltip = if enabled {
+                    Message::WorkspaceTeamsWatchersDisable
+                } else {
+                    Message::WorkspaceTeamsWatchersEnable
+                };
+                row = row.child(
+                    Button::new("teams-watcher-recovery-toggle")
+                        .xsmall()
+                        .ghost()
+                        .icon(icon)
+                        .tooltip(language.text(tooltip))
+                        .debug_selector(|| "teams-watcher-recovery-toggle".to_owned())
+                        .disabled(self.recovery_busy)
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.toggle_recovery(project_id.clone(), !enabled, cx)
+                        })),
+                );
+            }
         }
         row.into_any_element()
+    }
+
+    fn render_script_row(&self, script: &ScriptItem, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let color = state_color(theme, script_state_key(script));
+        let action = script_toggle_action(script);
+        let icon = if action == ScriptAction::Stop { IconName::Pause } else { IconName::Play };
+        let tooltip = if action == ScriptAction::Stop {
+            Message::WorkspaceTeamsWatchersStop
+        } else {
+            Message::WorkspaceTeamsWatchersStart
+        };
+        let busy = self.toggling_scripts.contains(&script.id);
+        let name = if !script.name.is_empty() {
+            script.name.clone()
+        } else if !script.entry.is_empty() {
+            script.entry.clone()
+        } else {
+            script.id.clone()
+        };
+        let toggle_id = format!("teams-watcher-script-toggle-{}", script.id);
+        let logs_id = format!("teams-watcher-script-logs-{}", script.id);
+        let script_for_toggle = script.clone();
+        let project_for_toggle = self.data.project.as_ref().map(|project| project.id.clone());
+        let logs_url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(
+            |(endpoint, project)| script_logs_deep_link(&endpoint.url, &project.id, &script.id),
+        );
+        let mut row = h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .min_w_0()
+            .debug_selector({
+                let id = script.id.clone();
+                move || format!("teams-watcher-script-{}", id)
+            })
+            .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(color))
+            .child(div().flex_1().min_w_0().truncate().text_xs().child(name));
+        if script.trigger_count > 0 {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("×{}", script.trigger_count)),
+            );
+        }
+        if let Some(project_id) = project_for_toggle {
+            row = row.child(
+                Button::new(SharedString::from(toggle_id.clone()))
+                    .xsmall()
+                    .ghost()
+                    .icon(icon)
+                    .tooltip(language.text(tooltip))
+                    .debug_selector(move || toggle_id.clone())
+                    .disabled(busy)
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.toggle_script(
+                            project_id.clone(),
+                            script_for_toggle.clone(),
+                            cx,
+                        )
+                    })),
+            );
+        }
+        if let Some(url) = logs_url {
+            row = row.child(
+                Button::new(SharedString::from(logs_id.clone()))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpenLogs))
+                    .debug_selector(move || logs_id.clone())
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// "Run progress": counts of the active run's jobs plus a proportional bar.
+    /// Hidden entirely when there is no business run to summarize.
+    fn render_run_progress(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let archived_runs: std::collections::HashSet<&str> = self
+            .data
+            .runs
+            .iter()
+            .filter(|run| run.state == "archived")
+            .map(|run| run.id.as_str())
+            .collect();
+        let all_jobs: Vec<&Job> = self
+            .data
+            .jobs
+            .iter()
+            .filter(|job| job.state != "cancelled" && !archived_runs.contains(job.run_id.as_str()))
+            .collect();
+        if all_jobs.is_empty() {
+            return None;
+        }
+        let total = all_jobs.len();
+        let done =
+            all_jobs.iter().filter(|job| matches!(job.state.as_str(), "done" | "completed")).count();
+        let failed =
+            all_jobs.iter().filter(|job| matches!(job.state.as_str(), "failed" | "error")).count();
+        let running = all_jobs.iter().filter(|job| is_active_state(&job.state)).count();
+        let queued = all_jobs.iter().filter(|job| job.state == "queued").count();
+        let percent = done * 100 / total;
+        let label: Option<String> = None;
+
+        let mut bar = h_flex()
+            .h(px(6.0))
+            .w_full()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(theme.border)
+            .debug_selector(|| "teams-run-progress-bar".to_owned());
+        for (count, color) in [
+            (done, theme.success),
+            (running, theme.primary),
+            (queued, theme.warning),
+            (failed, theme.danger),
+        ] {
+            if count > 0 {
+                bar = bar.child(div().h_full().flex_grow(count as f32).bg(color));
+            }
+        }
+
+        let mut metrics = h_flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .debug_selector(|| "teams-run-progress-metrics".to_owned());
+        for (count, color, message) in [
+            (done, theme.success, Message::WorkspaceTeamsProgressDone),
+            (running, theme.primary, Message::WorkspaceTeamsProgressRunning),
+            (queued, theme.warning, Message::WorkspaceTeamsProgressQueued),
+            (failed, theme.danger, Message::WorkspaceTeamsProgressFailed),
+        ] {
+            metrics = metrics.child(
+                div()
+                    .text_xs()
+                    .text_color(color)
+                    .child(language.format(message, &[("count", &count.to_string())])),
+            );
+        }
+
+        Some(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme.secondary)
+                .debug_selector(|| "teams-run-progress".to_owned())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(language.text(Message::WorkspaceTeamsRunProgress)),
+                        )
+                        .when_some(label, |row, label| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(format!("{done}/{total} · {percent}%")),
+                        ),
+                )
+                .child(bar)
+                .child(metrics)
+                .into_any_element(),
+        )
     }
 
     fn render_jobs_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -313,68 +522,6 @@ impl TeamsPanel {
                     .text_color(muted)
                     .child(language.text(Message::WorkspaceTeamsNoJobs)),
             );
-        }
-        column.into_any_element()
-    }
-
-    pub(super) fn render_job_detail(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let muted = cx.theme().muted_foreground;
-        let mut column = v_flex()
-            .gap_1()
-            .pl_3()
-            .pr_2()
-            .pb_1()
-            .debug_selector({
-                let id = job.id.clone();
-                move || format!("teams-job-detail-{}", id)
-            })
-            .child(detail_row(
-                language.text(Message::WorkspaceTeamsJobId),
-                job.id.clone(),
-                muted,
-            ));
-        if !job.role.is_empty() {
-            column = column.child(detail_row(
-                language.text(Message::WorkspaceTeamsJobRole),
-                job.role.clone(),
-                muted,
-            ));
-        }
-        column = column.child(detail_row(
-            language.text(Message::WorkspaceTeamsJobPriority),
-            job.priority.to_string(),
-            muted,
-        ));
-        if !job.summary.is_empty() {
-            column = column.child(
-                div().text_xs().text_color(muted).child(job.summary.clone()),
-            );
-        }
-        if let Some(path) = non_empty(job.brief_path.as_deref()) {
-            column = column.child(self.render_open_path(
-                cx,
-                format!("teams-open-brief-{}", job.id),
-                language.text(Message::WorkspaceTeamsOpenBrief),
-                PathBuf::from(path),
-            ));
-        }
-        if let Some(path) = non_empty(job.report_path.as_deref()) {
-            column = column.child(self.render_open_path(
-                cx,
-                format!("teams-open-report-{}", job.id),
-                language.text(Message::WorkspaceTeamsOpenReport),
-                PathBuf::from(path),
-            ));
-        }
-        for (label, stamp) in [
-            (Message::WorkspaceTeamsJobCreated, job.created_at.as_deref()),
-            (Message::WorkspaceTeamsJobUpdated, job.updated_at.as_deref()),
-            (Message::WorkspaceTeamsJobAssigned, job.assigned_at.as_deref()),
-        ] {
-            if let Some(stamp) = non_empty(stamp) {
-                column = column.child(detail_row(language.text(label), stamp.to_owned(), muted));
-            }
         }
         column.into_any_element()
     }
@@ -402,6 +549,8 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let secondary = cx.theme().secondary;
+        let link = cx.theme().link;
         let mut column = v_flex()
             .gap_1()
             .pt_1()
@@ -458,48 +607,759 @@ impl TeamsPanel {
             );
         }
         for (run_index, run) in self.reports.iter().enumerate() {
-            if !run.run_id.is_empty() {
-                column = column.child(
+            // The newest run starts open, history starts folded; a click flips
+            // exactly one run away from that default.
+            let run_key = if run.run_id.is_empty() {
+                format!("#{run_index}")
+            } else {
+                run.run_id.clone()
+            };
+            let expanded =
+                (run_index == 0) != self.report_run_toggled.contains(&run_key);
+            let label = if run.run_id.is_empty() {
+                language.text(Message::WorkspaceTeamsSegmentReports).to_owned()
+            } else {
+                language.format(Message::WorkspaceTeamsRunLabel, &[("run", run.run_id.as_str())])
+            };
+            let mut header = h_flex()
+                .id(SharedString::from(format!("teams-report-run-row-{run_index}")))
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .min_w_0()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |row| row.bg(secondary))
+                .child(
                     div()
-                        .pt_1()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(muted)
-                        .debug_selector({
-                            let run_id = run.run_id.clone();
-                            move || format!("teams-report-run-{run_id}")
-                        })
-                        .child(run.run_id.clone()),
-                );
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("({})", run.reports.len())),
+                )
+                .on_click(cx.listener({
+                    let run_key = run_key.clone();
+                    move |panel, _, _, cx| panel.toggle_report_run(run_key.clone(), cx)
+                }));
+            if !run.run_id.is_empty() {
+                header = header.debug_selector({
+                    let run_id = run.run_id.clone();
+                    move || format!("teams-report-run-{run_id}")
+                });
+            }
+            column = column.child(header);
+            if !expanded {
+                continue;
             }
             for (file_index, file) in run.reports.iter().enumerate() {
+                let path = report_host_path(file);
+                let mut meta = vec![human_size(file.size)];
+                if let Some(stamp) = non_empty(file.mtime.as_deref()) {
+                    meta.push(short_stamp(stamp));
+                }
                 let mut row = h_flex()
+                    .id(SharedString::from(format!("teams-report-row-{run_index}-{file_index}")))
                     .items_center()
                     .gap_2()
                     .px_2()
                     .py_1()
+                    .rounded_md()
                     .debug_selector(move || format!("teams-report-{run_index}-{file_index}"))
-                    .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
-                    .child(div().text_xs().text_color(muted).child(human_size(file.size)));
-                if let Some(stamp) = non_empty(file.mtime.as_deref()) {
-                    row = row.child(div().text_xs().text_color(muted).child(short_stamp(stamp)));
-                }
-                let path = non_empty(Some(file.path.as_str())).map(PathBuf::from);
-                let button = Button::new(SharedString::from(format!(
-                    "teams-report-open-{run_index}-{file_index}"
-                )))
-                .small()
-                .ghost()
-                .debug_selector(move || format!("teams-report-open-{run_index}-{file_index}"))
-                .label(language.text(Message::CommonOpen));
-                let button = if let Some(path) = path {
-                    button.on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.open_document(path.clone(), cx)
-                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(file.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(meta.join(" · ")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if path.is_some() { link } else { muted })
+                            .debug_selector({
+                                move || format!("teams-report-open-{run_index}-{file_index}")
+                            })
+                            .child(language.text(Message::CommonOpen)),
+                    );
+                if path.is_some() {
+                    // `host_path` may be a WSL UNC behind an unreachable 9P
+                    // redirect; `open_report` probes off-thread and falls back
+                    // to the hub-proxied read-only preview.
+                    let file = file.clone();
+                    let run_id = run.run_id.clone();
+                    row = row.cursor_pointer().hover(move |row| row.bg(secondary)).on_click(
+                        cx.listener(move |panel, _, _, cx| {
+                            panel.open_report(&run_id, &file, cx)
+                        }),
+                    );
                 } else {
-                    button.disabled(true)
-                };
-                column = column.child(row.child(button));
+                    row = row.opacity(0.6);
+                }
+                column = column.child(row);
             }
+        }
+        column.into_any_element()
+    }
+
+    fn render_member(&self, member: &Member, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let job = self.job_title(member).map(str::to_owned);
+        let pane_id = member.pane_id;
+        let window_id = member.window_id;
+        let offline = member.state == "offline";
+        let pane_label = pane_id.map(|id| {
+            language.format(Message::WorkspaceTeamsPaneLabel, &[("id", &id.to_string())])
+        });
+        let detail = if let Some(job) = &job {
+            Some(format!("{}: {}", language.text(Message::WorkspaceTeamsCurrentJob), job))
+        } else if offline {
+            None
+        } else {
+            (!member.state.is_empty()).then(|| member.state.clone())
+        };
+        // The row is named by its role (中文角色名), falling back to the id; the
+        // raw id always stays visible on the secondary line.
+        let role = member.role.trim();
+        let primary = if role.is_empty() { member.id.clone() } else { role.to_owned() };
+        let hover_group = SharedString::from(format!("teams-member-hover-{}", member.id));
+        let member_for_menu = member.clone();
+        let member_for_button = member.clone();
+        let row = h_flex()
+            .id(SharedString::from(format!("teams-member-row-{}", member.id)))
+            .debug_selector({
+                let id = member.id.clone();
+                move || format!("teams-member-{}", id)
+            })
+            .group(hover_group.clone())
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .when(pane_id.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(theme.secondary)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .bg(state_color(theme, &member.state)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .debug_selector({
+                                        let id = member.id.clone();
+                                        move || format!("teams-member-role-{id}")
+                                    })
+                                    .child(primary),
+                            )
+                            .when(member.is_coordinator, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .px_1()
+                                        .rounded_full()
+                                        .bg(theme.primary.opacity(0.15))
+                                        .text_color(theme.primary)
+                                        .debug_selector({
+                                            let id = member.id.clone();
+                                            move || format!("teams-member-coordinator-{id}")
+                                        })
+                                        .child(language.text(Message::WorkspaceTeamsCoordinator)),
+                                )
+                            })
+                            .when_some(pane_label, |row, label| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .debug_selector({
+                                            let id = member.id.clone();
+                                            move || format!("teams-member-pane-{id}")
+                                        })
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .debug_selector({
+                                        let id = member.id.clone();
+                                        move || format!("teams-member-id-{id}")
+                                    })
+                                    .child(member.id.clone()),
+                            )
+                            .when_some(detail, |line, detail| {
+                                let id = member.id.clone();
+                                let prefix = if job.is_some() {
+                                    "teams-member-job"
+                                } else {
+                                    "teams-member-state"
+                                };
+                                line.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .debug_selector(move || format!("{prefix}-{id}"))
+                                        .child(format!("· {detail}")),
+                                )
+                            }),
+                    ),
+            )
+            .when(offline, |row| {
+                let id = member.id.clone();
+                let on_leave = member.on_leave;
+                let badge_text: &str = if on_leave {
+                    if language.code().starts_with("zh") { "放假" } else { "Leave" }
+                } else {
+                    language.text(Message::MobileOffline)
+                };
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(move || format!("teams-member-offline-{}", id))
+                        .text_xs()
+                        .text_color(if on_leave { theme.warning } else { theme.danger })
+                        .child(badge_text),
+                )
+            })
+            .child(
+                // Hover-only ghost `⋯`; it keeps its 20px slot so rows never
+                // shift, and opens the same menu as right-click.
+                div()
+                    .id(SharedString::from(format!(
+                        "teams-member-menu-button-{}",
+                        member.id
+                    )))
+                    .flex_shrink_0()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .opacity(0.0)
+                    .group_hover(hover_group, |button| button.opacity(1.0))
+                    .hover(|button| button.bg(theme.secondary))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            language.text(Message::WorkspaceTeamsMemberActions),
+                        )
+                        .build(window, cx)
+                    })
+                    .debug_selector({
+                        let id = member.id.clone();
+                        move || format!("teams-member-menu-button-{id}")
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            panel.open_member_menu(
+                                member_for_button.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .child(Icon::new(IconName::Ellipsis).with_size(px(14.0))),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    panel.open_member_menu(member_for_menu.clone(), event.position, window, cx);
+                }),
+            );
+        row.when_some(pane_id, |row, pane_id| {
+            row.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.request_focus(pane_id, window_id, cx)
+            }))
+        })
+        .into_any_element()
+    }
+
+    fn render_job_zones(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let mut column = v_flex().gap_1().pt_2();
+
+        let mut active: Vec<&Job> = self
+            .data
+            .jobs
+            .iter()
+            .filter(|job| is_active_state(&job.state))
+            .collect();
+        active.sort_by_key(|job| u8::from(job.state != "assigned"));
+        let awaiting = active.iter().filter(|job| job.state == "assigned").count();
+        let badge = (awaiting > 0).then(|| {
+            language.format(
+                Message::WorkspaceTeamsPendingAck,
+                &[("count", &awaiting.to_string())],
+            )
+        });
+        column = column.child(self.zone_header(
+            "teams-zone-active",
+            language.text(Message::WorkspaceTeamsZoneActive).to_owned(),
+            active.len(),
+            badge,
+            muted,
+            warning,
+        ));
+        for job in active {
+            column = column.child(self.render_job_row(job, cx));
+        }
+
+        let backlog: Vec<&Job> =
+            self.data.jobs.iter().filter(|job| job.state == "queued").collect();
+        if !backlog.is_empty() {
+            column = column.child(self.zone_header(
+                "teams-zone-backlog",
+                language.text(Message::WorkspaceTeamsZoneBacklog).to_owned(),
+                backlog.len(),
+                None,
+                muted,
+                warning,
+            ));
+            for job in backlog {
+                column = column.child(self.render_job_row(job, cx));
+            }
+        }
+
+        let history: Vec<&Job> =
+            self.data.jobs.iter().filter(|job| is_terminal_state(&job.state)).collect();
+        if !history.is_empty() {
+            column = column.child(self.history_header(history.len(), cx));
+            if self.history_expanded {
+                let mut runs: Vec<(String, Vec<&Job>)> = Vec::new();
+                for job in history {
+                    match runs.iter_mut().find(|(run_id, _)| *run_id == job.run_id) {
+                        Some((_, jobs)) => jobs.push(job),
+                        None => runs.push((job.run_id.clone(), vec![job])),
+                    }
+                }
+                for (run_id, jobs) in runs {
+                    if !run_id.is_empty() {
+                        column = column.child(
+                            div().text_xs().text_color(muted).child(run_id),
+                        );
+                    }
+                    for job in jobs {
+                        column = column.child(self.render_job_row(job, cx));
+                    }
+                }
+            }
+        }
+        column.into_any_element()
+    }
+
+    fn zone_header(
+        &self,
+        id: &'static str,
+        title: String,
+        count: usize,
+        badge: Option<String>,
+        muted: gpui::Hsla,
+        warning: gpui::Hsla,
+    ) -> gpui::AnyElement {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .debug_selector(move || format!("{id}-header"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("{title} ({count})")),
+            )
+            .when_some(badge, |row, badge| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .px_1()
+                        .rounded_full()
+                        .bg(warning.opacity(0.15))
+                        .text_color(warning)
+                        .child(badge),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn history_header(&self, count: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let label = if self.history_expanded {
+            Message::WorkspaceTeamsCollapse
+        } else {
+            Message::WorkspaceTeamsExpand
+        };
+        h_flex()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .debug_selector(|| "teams-zone-history-header".to_owned())
+                    .child(format!("{} ({count})", language.text(Message::WorkspaceTeamsZoneHistory))),
+            )
+            .child(
+                Button::new("teams-history-toggle")
+                    .small()
+                    .ghost()
+                    .debug_selector(|| "teams-history-toggle".to_owned())
+                    .label(language.text(label))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_history(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_job_row(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let expanded = self.expanded_job.as_deref() == Some(job.id.as_str());
+        let mut meta = Vec::new();
+        if let Some(who) = non_empty(job.assigned_to.as_deref()) {
+            meta.push(who.to_owned());
+        }
+        if !job.role.is_empty() {
+            meta.push(job.role.clone());
+        }
+        if job.priority != 0 {
+            meta.push(format!("P{}", job.priority));
+        }
+        meta.push(format!("#{}", job.id));
+        let card = v_flex()
+            .id(SharedString::from(format!("teams-job-row-{}", job.id)))
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|card| card.bg(theme.secondary))
+            .when(expanded, |card| card.bg(theme.secondary))
+            .debug_selector({
+                let id = job.id.clone();
+                move || format!("teams-job-{}", id)
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(state_color(theme, &job.state)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(state_color(theme, &job.state))
+                            .child(job.state.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .debug_selector({
+                        let id = job.id.clone();
+                        move || format!("teams-job-meta-{}", id)
+                    })
+                    .child(meta.join(" · ")),
+            )
+            .on_click(cx.listener({
+                let id = job.id.clone();
+                move |panel, _, _, cx| panel.toggle_job(id.clone(), cx)
+            }));
+        v_flex()
+            .gap_1()
+            .child(card)
+            .when(expanded, |column| column.child(self.render_job_detail(job, cx)))
+            .into_any_element()
+    }
+
+    fn render_job_detail(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mut column = v_flex()
+            .gap_1()
+            .pl_3()
+            .pr_2()
+            .pb_1()
+            .debug_selector({
+                let id = job.id.clone();
+                move || format!("teams-job-detail-{}", id)
+            })
+            .child(detail_row(
+                language.text(Message::WorkspaceTeamsJobId),
+                job.id.clone(),
+                muted,
+            ));
+        if !job.role.is_empty() {
+            column = column.child(detail_row(
+                language.text(Message::WorkspaceTeamsJobRole),
+                job.role.clone(),
+                muted,
+            ));
+        }
+        column = column.child(detail_row(
+            language.text(Message::WorkspaceTeamsJobPriority),
+            job.priority.to_string(),
+            muted,
+        ));
+        if !job.summary.is_empty() {
+            column = column.child(
+                div().text_xs().text_color(muted).child(job.summary.clone()),
+            );
+        }
+        if !job.depends_on.is_empty() {
+            let mut deps = h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .debug_selector({
+                    let id = job.id.clone();
+                    move || format!("teams-job-deps-{}", id)
+                })
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(language.text(Message::WorkspaceTeamsDependsOn)),
+                );
+            for dependency in &job.depends_on {
+                let satisfied = self.data.jobs.iter().any(|candidate| {
+                    candidate.id == *dependency
+                        && matches!(candidate.state.as_str(), "done" | "completed")
+                });
+                let color = if satisfied { theme.success } else { theme.danger };
+                let mut chip = h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .min_w_0()
+                    .max_w_full()
+                    .rounded_full()
+                    .bg(color.opacity(0.12))
+                    .debug_selector({
+                        let job_id = job.id.clone();
+                        let dependency = dependency.clone();
+                        let prefix = if satisfied {
+                            "teams-job-dep"
+                        } else {
+                            "teams-job-dep-unmet"
+                        };
+                        move || format!("{prefix}-{job_id}-{dependency}")
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(color)
+                            .child(dependency.clone()),
+                    );
+                if !satisfied {
+                    chip = chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(color)
+                            .child(language.text(Message::WorkspaceTeamsDependencyPending)),
+                    );
+                }
+                deps = deps.child(chip);
+            }
+            column = column.child(deps);
+        }
+        if let Some(path) = non_empty(job.brief_path.as_deref()) {
+            column = column.child(self.render_open_path(
+                cx,
+                format!("teams-open-brief-{}", job.id),
+                language.text(Message::WorkspaceTeamsOpenBrief),
+                PathBuf::from(path),
+            ));
+        }
+        if let Some(path) = non_empty(job.report_path.as_deref()) {
+            column = column.child(self.render_open_path(
+                cx,
+                format!("teams-open-report-{}", job.id),
+                language.text(Message::WorkspaceTeamsOpenReport),
+                PathBuf::from(path),
+            ));
+        }
+        for (label, stamp) in [
+            (Message::WorkspaceTeamsJobCreated, job.created_at.as_deref()),
+            (Message::WorkspaceTeamsJobUpdated, job.updated_at.as_deref()),
+            (Message::WorkspaceTeamsJobAssigned, job.assigned_at.as_deref()),
+        ] {
+            if let Some(stamp) = non_empty(stamp) {
+                column = column.child(detail_row(language.text(label), stamp.to_owned(), muted));
+            }
+        }
+        column.into_any_element()
+    }
+
+    fn render_recent_messages(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let mut column = v_flex().gap_1().pt_2();
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .debug_selector(|| "teams-recent-messages".to_owned())
+                .child(language.format(
+                    Message::WorkspaceTeamsRecentMessagesLatest,
+                    &[("count", &RECENT_MESSAGE_LIMIT.to_string())],
+                )),
+        );
+        // Newest first: the feed answers "what happened last" without scrolling.
+        for message in self.data.recent_messages.iter().rev().take(RECENT_MESSAGE_LIMIT) {
+            let expanded = self.expanded_messages.contains(&message.id);
+            let color = message_kind_color(theme, &message.kind);
+            let time =
+                message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
+            let mut card = v_flex()
+                .id(SharedString::from(format!("teams-message-row-{}", message.id)))
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|card| card.bg(theme.secondary))
+                .debug_selector({
+                    let id = message.id.clone();
+                    move || format!("teams-message-{}", id)
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .when(!message.kind.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded_full()
+                                    .bg(color.opacity(0.15))
+                                    .text_color(color)
+                                    .debug_selector({
+                                        let id = message.id.clone();
+                                        move || format!("teams-message-kind-{}", id)
+                                    })
+                                    .child(message.kind.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{}→{}", message.from_id, message.to_id)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(time),
+                        ),
+                );
+            if expanded {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .debug_selector({
+                            let id = message.id.clone();
+                            move || format!("teams-message-full-{}", id)
+                        })
+                        .child(message.body.clone()),
+                );
+            } else {
+                let mut summary = v_flex().min_w_0().debug_selector({
+                    let id = message.id.clone();
+                    move || format!("teams-message-summary-{}", id)
+                });
+                for line in message.body.lines().take(2) {
+                    summary = summary.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(line.to_owned()),
+                    );
+                }
+                card = card.child(summary);
+            }
+            column = column.child(card.on_click(cx.listener({
+                let id = message.id.clone();
+                move |panel, _, _, cx| panel.toggle_message(id.clone(), cx)
+            })));
         }
         column.into_any_element()
     }
@@ -519,6 +1379,45 @@ impl TeamsPanel {
             .label(label)
             .on_click(cx.listener(move |panel, _, _, cx| panel.open_document(path.clone(), cx)))
             .into_any_element()
+    }
+}
+
+/// Web console deep link that opens the watchers tab for one project.
+pub(super) fn watchers_deep_link(base: &str, project_id: &str) -> String {
+    format!(
+        "{}/#/p/{}?tab=watchers",
+        base.trim_end_matches('/'),
+        crate::teams::encode_path_segment(project_id)
+    )
+}
+
+/// Same deep link pinned to one script's log drawer.
+pub(super) fn script_logs_deep_link(base: &str, project_id: &str, script_id: &str) -> String {
+    format!(
+        "{}&script={}",
+        watchers_deep_link(base, project_id),
+        crate::teams::encode_path_segment(script_id)
+    )
+}
+
+/// Coordinator first, then members mid-job, then idle/online, offline last.
+fn member_rank(member: &Member) -> u8 {    if member.is_coordinator {
+        0
+    } else if matches!(member.state.as_str(), "running" | "assigned") {
+        1
+    } else if member.state == "offline" {
+        3
+    } else {
+        2
+    }
+}
+
+fn message_kind_color(theme: &gpui_component::Theme, kind: &str) -> gpui::Hsla {
+    match kind.to_ascii_lowercase().as_str() {
+        "assign" | "assigned" | "handoff" | "dispatch" => theme.primary,
+        "report" | "done" | "completed" => theme.success,
+        "alert" | "error" | "blocked" | "failed" => theme.danger,
+        _ => theme.muted_foreground,
     }
 }
 

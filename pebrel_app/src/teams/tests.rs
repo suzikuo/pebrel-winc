@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::{
-    ApprovalDecision, HubClient, HubEndpoint, HubError, HttpResponse, ProjectSummary,
-    StartOptions, Transport, discover_hub, hub_tab_command_for,
+    ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient, HubEndpoint, HubError,
+    HttpResponse, READ_TIMEOUT, ProjectSummary, StartOptions, Transport, WRITE_TIMEOUT,
+    board_tab_command_for, discover_hub, hub_tab_command_for, timeouts_for,
 };
 
 #[derive(Clone, Default)]
@@ -59,6 +61,21 @@ fn write_hub(home: &std::path::Path, contents: &str) {
 }
 
 #[test]
+fn reads_use_the_poll_deadline_and_writes_the_spawn_budget() {
+    assert_eq!(timeouts_for("GET"), (CONNECT_TIMEOUT, READ_TIMEOUT));
+    assert_eq!(timeouts_for("POST"), (CONNECT_TIMEOUT, WRITE_TIMEOUT));
+    assert!(READ_TIMEOUT < WRITE_TIMEOUT, "polling must not reuse the spawn budget");
+    assert!(
+        WRITE_TIMEOUT >= Duration::from_secs(60),
+        "a 20-30 s team start must not surface as a timeout"
+    );
+    assert!(
+        CONNECT_TIMEOUT <= Duration::from_secs(5),
+        "loopback connects fail fast"
+    );
+}
+
+#[test]
 fn discovery_reads_loopback_url_from_hub_json() {
     let home = tempfile::tempdir().expect("home");
     write_hub(
@@ -104,9 +121,89 @@ fn projects_decode_with_missing_optional_fields() {
     assert_eq!(projects[0].members_active, 0);
     assert!(projects[0].daemon.is_none());
     assert_eq!(projects[1].state, "idle");
+    // Hub responses that predate the WSL runtime fields keep decoding: the
+    // project stays a Windows-local one with a single implicit root.
+    assert!(projects[0].roots.is_empty());
+    assert_eq!(projects[0].runtime, None);
+    assert_eq!(projects[0].wsl_distro, None);
     let request = &recorded.requests()[0];
     assert_eq!(request.0, "GET");
     assert_eq!(request.1, "http://127.0.0.1:4318/api/projects");
+}
+
+#[test]
+fn projects_decode_wsl_runtime_roots_and_distro() {
+    let (client, _) = client_with(ok_json(
+        r#"{"ok":true,"projects":[
+            {"id":"wsl-ubuntu-app","name":"app","runtime":"wsl",
+             "wsl_distro":"Ubuntu-24.04",
+             "root":"\\\\wsl.localhost\\Ubuntu-24.04\\home\\alice\\app",
+             "roots":["\\\\wsl.localhost\\Ubuntu-24.04\\home\\alice\\app",
+                      "\\\\wsl.localhost\\Ubuntu-24.04\\home\\alice\\lib"]}
+        ]}"#,
+    ));
+    let projects: Vec<ProjectSummary> = client.list_projects().expect("projects");
+    assert_eq!(projects.len(), 1);
+    let project = &projects[0];
+    assert_eq!(project.runtime.as_deref(), Some("wsl"));
+    assert_eq!(project.wsl_distro.as_deref(), Some("Ubuntu-24.04"));
+    assert_eq!(project.roots.len(), 2);
+    assert!(project.roots[0].ends_with("home\\alice\\app"));
+}
+
+#[test]
+fn reports_decode_host_path_and_keep_old_payloads_readable() {
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"runs":[
+            {"run_id":"run1","reports":[
+              {"name":"dev.md","size":12,"mtime":"m","path":"/home/a/app/report.md"},
+              {"name":"qa.md","size":9,"path":"/home/a/app/qa.md",
+               "host_path":"\\\\wsl.localhost\\Ubuntu\\home\\a\\app\\qa.md"}
+            ]}
+        ]}"#,
+    ));
+    let runs = client.list_reports("proj 1").expect("reports");
+    assert_eq!(recorded.requests()[0].1, "http://127.0.0.1:4318/api/projects/proj%201/reports");
+    let reports = &runs[0].reports;
+    // An older hub only sends `path`; `host_path` defaults to `None`.
+    assert_eq!(reports[0].path, "/home/a/app/report.md");
+    assert_eq!(reports[0].host_path, None);
+    assert_eq!(
+        reports[1].host_path.as_deref(),
+        Some("\\\\wsl.localhost\\Ubuntu\\home\\a\\app\\qa.md")
+    );
+}
+
+#[test]
+fn read_report_encodes_every_segment_and_returns_markdown() {
+    let (client, recorded) = client_with(Ok(HttpResponse {
+        status: 200,
+        body: b"# Dev report\n".to_vec(),
+    }));
+    let text = client.read_report("proj 1", "20261208 run", "dev report.md").expect("report");
+    assert_eq!(text, "# Dev report\n");
+    let (method, url, body) = recorded.requests().remove(0);
+    assert_eq!(method, "GET");
+    assert_eq!(
+        url,
+        "http://127.0.0.1:4318/api/projects/proj%201/reports/20261208%20run/dev%20report.md"
+    );
+    assert!(body.is_none(), "reads carry no body");
+}
+
+#[test]
+fn read_report_maps_http_transport_and_invalid_utf8_errors() {
+    let (client, _) = client_with(Ok(HttpResponse { status: 404, body: Vec::new() }));
+    assert_eq!(client.read_report("p", "r", "n.md"), Err(HubError::Http(404)));
+
+    let (client, _) = client_with(Err("connect refused".to_owned()));
+    assert_eq!(
+        client.read_report("p", "r", "n.md"),
+        Err(HubError::Unavailable("connect refused".to_owned()))
+    );
+
+    let (client, _) = client_with(Ok(HttpResponse { status: 200, body: vec![0xff, 0xfe] }));
+    assert!(matches!(client.read_report("p", "r", "n.md"), Err(HubError::Decode(_))));
 }
 
 #[test]
@@ -196,6 +293,109 @@ fn snapshot_defaults_when_parity_fields_are_absent() {
     assert_eq!(job.assigned_to, None);
     assert_eq!(job.assigned_at, None);
     assert!(job.depends_on.is_empty());
+}
+
+#[test]
+fn snapshot_decodes_recovery_and_scripts_summaries() {
+    let (client, _) = client_with(ok_json(
+        r#"{"members":[],
+            "recovery_summary":{"enabled":true,"circuit_open_count":2,"active_cooldown_count":1,
+              "recent_24h_count":3,
+              "tripped":[{"job_id":"j1","member_id":"be","category":"script","rule_id":"r1",
+                          "tripped_reason":"exit 1","tripped_at":"2026-12-08T01:00:00Z"}]},
+            "scripts_summary":{"total":2,"running":1,"circuit_open":1,"stopped":0,
+              "items":[
+                {"id":"s1","name":"watch","entry":"node watch.js","mode":"daemon",
+                 "status":"running","circuit_open":false,"enabled":true,
+                 "trigger_count":4,"pid":1234,"last_error":""},
+                {"id":"s2","entry":"cmd","status":"backoff","circuit_open":true,
+                 "last_error":"boom"}
+              ]}}"#,
+    ));
+    let snapshot = client.snapshot("p").expect("snapshot");
+    let recovery = &snapshot.recovery_summary;
+    assert!(recovery.enabled);
+    assert_eq!(recovery.circuit_open_count, 2);
+    assert_eq!(recovery.active_cooldown_count, 1);
+    assert_eq!(recovery.recent_24h_count, 3);
+    assert_eq!(recovery.tripped.len(), 1);
+    assert_eq!(recovery.tripped[0].rule_id, "r1");
+    assert_eq!(recovery.tripped[0].tripped_reason, "exit 1");
+    let scripts = &snapshot.scripts_summary;
+    assert_eq!((scripts.total, scripts.running, scripts.circuit_open), (2, 1, 1));
+    assert_eq!(scripts.items.len(), 2);
+    let first = &scripts.items[0];
+    assert_eq!(first.name, "watch");
+    assert_eq!(first.status, "running");
+    assert_eq!(first.trigger_count, 4);
+    assert_eq!(first.pid, Some(1234));
+    let second = &scripts.items[1];
+    assert_eq!(second.name, "");
+    assert_eq!(second.entry, "cmd");
+    assert!(second.circuit_open);
+    assert_eq!(second.pid, None);
+    assert_eq!(second.last_error, "boom");
+}
+
+#[test]
+fn snapshot_defaults_watcher_summaries_on_an_old_hub() {
+    let (client, _) = client_with(ok_json(r#"{"members":[],"jobs":[]}"#));
+    let snapshot = client.snapshot("p").expect("old hub still decodes");
+    assert!(!snapshot.recovery_summary.enabled);
+    assert_eq!(snapshot.recovery_summary.circuit_open_count, 0);
+    assert!(snapshot.recovery_summary.tripped.is_empty());
+    assert_eq!(snapshot.scripts_summary.total, 0);
+    assert!(snapshot.scripts_summary.items.is_empty());
+    // Empty objects partially filled also fall back per field.
+    let (client, _) = client_with(ok_json(
+        r#"{"members":[],"recovery_summary":{},"scripts_summary":{"items":[{"id":"s"}]}}"#,
+    ));
+    let snapshot = client.snapshot("p").expect("partial decode");
+    assert_eq!(snapshot.recovery_summary.recent_24h_count, 0);
+    assert_eq!(snapshot.scripts_summary.items[0].status, "");
+    assert!(!snapshot.scripts_summary.items[0].enabled);
+}
+
+#[test]
+fn recovery_endpoints_post_the_contract_and_encode_the_project() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.toggle_recovery("proj 1", true).expect("toggle on");
+    client.toggle_recovery("proj 1", false).expect("toggle off");
+    client.reset_recovery("proj/2").expect("reset");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 3);
+    let (method, url, body) = &requests[0];
+    assert_eq!(method, "POST");
+    assert_eq!(url, "http://127.0.0.1:4318/api/projects/proj%201/recovery/toggle");
+    let body: serde_json::Value = serde_json::from_slice(body.as_deref().expect("body")).expect("json");
+    assert_eq!(body["enabled"], true);
+    let (_, _, body) = &requests[1];
+    let body: serde_json::Value = serde_json::from_slice(body.as_deref().expect("body")).expect("json");
+    assert_eq!(body["enabled"], false);
+    let (method, url, body) = &requests[2];
+    assert_eq!(method, "POST");
+    assert_eq!(url, "http://127.0.0.1:4318/api/projects/proj%2F2/recovery/reset");
+    let body: serde_json::Value = serde_json::from_slice(body.as_deref().expect("body")).expect("json");
+    assert_eq!(body["all"], true);
+}
+
+#[test]
+fn script_endpoints_post_the_contract_and_encode_both_segments() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.start_script("proj", "rate/limit").expect("start");
+    client.stop_script("proj", "s 1").expect("stop");
+    client.reset_script("proj", "s2").expect("reset");
+    let requests = recorded.requests();
+    let urls: Vec<&str> = requests.iter().map(|(_, url, _)| url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "http://127.0.0.1:4318/api/projects/proj/scripts/rate%2Flimit/start",
+            "http://127.0.0.1:4318/api/projects/proj/scripts/s%201/stop",
+            "http://127.0.0.1:4318/api/projects/proj/scripts/s2/reset",
+        ]
+    );
+    assert!(requests.iter().all(|(method, _, _)| method == "POST"));
 }
 
 #[test]
@@ -349,6 +549,68 @@ fn restart_member_maps_http_and_transport_errors() {
 }
 
 #[test]
+fn stop_member_posts_empty_body_and_encodes_both_segments() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"stopped":true}"#));
+    client.stop_member("proj 3", "m/1").expect("stop");
+    let (method, url, body) = recorded.requests().remove(0);
+    assert_eq!(method, "POST");
+    assert_eq!(
+        url,
+        "http://127.0.0.1:4318/api/projects/proj%203/members/m%2F1/stop"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert_eq!(body, serde_json::json!({}));
+}
+
+#[test]
+fn stop_member_maps_http_and_transport_errors() {
+    let (client, _) = client_with(Ok(HttpResponse {
+        status: 409,
+        body: br#"{"ok":false,"error":"coordinator_protected"}"#.to_vec(),
+    }));
+    assert!(matches!(
+        client.stop_member("p", "lead"),
+        Err(HubError::Http(409))
+    ));
+
+    let (client, _) = client_with(Err("connection refused".to_owned()));
+    match client.stop_member("p", "m") {
+        Err(HubError::Unavailable(message)) => assert!(message.contains("connection refused")),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
+fn bind_member_posts_the_pane_and_encodes_both_segments() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"pane_id":7}"#));
+    client.bind_member("proj 3", "m/1", 7, Some(2)).expect("bind");
+    let (method, url, body) = recorded.requests().remove(0);
+    assert_eq!(method, "POST");
+    assert_eq!(
+        url,
+        "http://127.0.0.1:4318/api/projects/proj%203/members/m%2F1/bind"
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert_eq!(body, serde_json::json!({ "pane_id": 7, "window_id": 2 }));
+}
+
+#[test]
+fn bind_member_omits_an_unknown_window_and_maps_errors() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"pane_id":7}"#));
+    client.bind_member("p", "m", 7, None).expect("bind");
+    let (_, _, body) = recorded.requests().remove(0);
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert!(body.get("window_id").is_none(), "unset window must be omitted");
+
+    let (client, _) =
+        client_with(Ok(HttpResponse { status: 404, body: b"pane_not_found".to_vec() }));
+    assert!(matches!(client.bind_member("p", "m", 7, None), Err(HubError::Http(404))));
+}
+
+#[test]
 fn resolve_project_posts_absolute_root_and_returns_id() {
     let (client, recorded) = client_with(ok_json(
         r#"{"ok":true,"project_id":"pebrel-winc","root":"F:/MyProjects/Pebrel-winc","registered":true}"#,
@@ -410,6 +672,144 @@ fn resolve_project_maps_http_errors() {
         client.resolve_project(std::path::Path::new("C:/tmp")),
         Err(HubError::Http(500))
     ));
+}
+
+#[test]
+fn disband_project_posts_the_fixed_contract_and_parses_steps() {
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"project_id":"proj 1","disbanded":true,
+            "steps":{
+              "archive":{"status":"archived","path":"F:/bus/archive"},
+              "daemon":{"status":"stopped","stopped":true},
+              "panes":{"status":"closed","closed":[5,6],"already_closed":[3],"errors":[],"skipped":[]},
+              "registry":{"status":"removed"}
+            },
+            "orphan_risk":false,
+            "warnings":["pane 7 kept open"]}"#,
+    ));
+    let report = client
+        .disband_project("proj 1", DisbandOptions::default())
+        .expect("disband");
+    let (method, url, body) = recorded.requests().remove(0);
+    assert_eq!(method, "POST");
+    assert_eq!(url, "http://127.0.0.1:4318/api/projects/proj%201/disband");
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert_eq!(body["confirm"], "proj 1");
+    assert_eq!(body["close_panes"], serde_json::json!(true));
+    assert_eq!(body["archive_team"], serde_json::json!(true));
+    assert_eq!(body["force"], serde_json::json!(false));
+    assert_eq!(body["delete_bus"], serde_json::json!(false));
+    assert!(body.get("origin_pane_id").is_none(), "no pane id must be omitted");
+
+    assert!(report.disbanded);
+    assert_eq!(report.project_id, "proj 1");
+    let panes = report.steps.panes.as_ref().expect("panes step");
+    assert_eq!(panes.closed, [5, 6]);
+    assert_eq!(panes.already_closed, [3]);
+    assert_eq!(report.steps.archive.as_ref().and_then(|step| step.path.as_deref()), Some("F:/bus/archive"));
+    assert!(report.steps.daemon.as_ref().is_some_and(|daemon| daemon.stopped));
+    assert_eq!(report.warnings, ["pane 7 kept open"]);
+    assert!(!report.orphan_risk);
+}
+
+#[test]
+fn disband_project_forwards_delete_bus_and_origin_pane() {
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"project_id":"p","disbanded":true,"already":false,"steps":{}}"#,
+    ));
+    let opts = DisbandOptions { delete_bus: true, origin_pane_id: Some(9) };
+    let report = client.disband_project("p", opts).expect("disband");
+    assert!(report.disbanded);
+    assert!(report.steps.panes.is_none(), "missing steps stay None");
+    let (_, _, body) = recorded.requests().remove(0);
+    let body: serde_json::Value =
+        serde_json::from_slice(&body.expect("body")).expect("json body");
+    assert_eq!(body["delete_bus"], serde_json::json!(true));
+    assert_eq!(body["origin_pane_id"], 9);
+}
+
+#[test]
+fn disband_project_parses_already_and_partial_502_body() {
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"project_id":"p","disbanded":false,"already":true,"steps":{}}"#,
+    ));
+    let report = client.disband_project("p", DisbandOptions::default()).expect("already");
+    assert!(!report.disbanded);
+    assert!(report.already);
+    let (_, url, _) = recorded.requests().remove(0);
+    assert_eq!(url, "http://127.0.0.1:4318/api/projects/p/disband");
+
+    let (client, _) = client_with(Ok(HttpResponse {
+        status: 502,
+        body: br#"{"ok":false,"partial":true,"project_id":"p","error":"pane_close_failed",
+                   "closeErrors":[{"pane_id":42,"error":"window gone"}],"steps":{}}"#
+            .to_vec(),
+    }));
+    let report = client.disband_project("p", DisbandOptions::default()).expect("partial body");
+    assert!(report.partial);
+    assert!(!report.disbanded);
+    assert_eq!(report.close_errors.len(), 1);
+    assert_eq!(report.close_errors[0].pane_id, 42);
+    assert_eq!(report.close_errors[0].error, "window gone");
+}
+
+#[test]
+fn disband_project_rejects_missing_confirm_and_maps_other_errors() {
+    let (client, _) = client_with(Ok(HttpResponse {
+        status: 400,
+        body: br#"{"ok":false,"error":"confirm_required"}"#.to_vec(),
+    }));
+    assert!(matches!(
+        client.disband_project("p", DisbandOptions::default()),
+        Err(HubError::Http(400))
+    ));
+
+    let (client, _) = client_with(Err("connection refused".to_owned()));
+    assert!(matches!(
+        client.disband_project("p", DisbandOptions::default()),
+        Err(HubError::Unavailable(_))
+    ));
+
+    let (client, _) = client_with(ok_json(r#"{"ok":true,"unexpected":{"nested":true}}"#));
+    let report = client.disband_project("p", DisbandOptions::default()).expect("unknown fields");
+    assert!(report.ok);
+    assert!(!report.disbanded && !report.already && !report.partial);
+    assert!(report.steps.panes.is_none());
+}
+
+#[test]
+fn board_tab_runs_the_skill_script_against_the_project_bus() {
+    let node = Path::new("C:/fake/node.exe");
+    let script = Path::new("C:/fake/board.mjs");
+    let (name, program, args) = board_tab_command_for(script, node, "/work/orch/.agent-bus");
+    assert_eq!(name, "board");
+    assert_eq!(program, "C:/fake/node.exe");
+    assert!(
+        args.iter().any(|arg| arg.ends_with("board.mjs")),
+        "the tab must run the actual board script, got {args:?}"
+    );
+    assert!(args.contains(&"--disable-warning=ExperimentalWarning".to_owned()));
+    assert!(
+        args.windows(2).any(|pair| pair == ["--bus", "/work/orch/.agent-bus"]),
+        "the bus path must be passed explicitly, got {args:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
+    assert_eq!(
+        super::wsl_unc_to_guest("\\\\wsl.localhost\\Ubuntu\\home\\a\\app\\.agent-bus"),
+        Some(("Ubuntu".to_owned(), "/home/a/app/.agent-bus".to_owned()))
+    );
+    // The legacy `wsl$` spelling reaches the same guest path.
+    assert_eq!(
+        super::wsl_unc_to_guest("\\\\wsl$\\Ubuntu\\home\\a\\.agent-bus"),
+        Some(("Ubuntu".to_owned(), "/home/a/.agent-bus".to_owned()))
+    );
+    assert_eq!(super::wsl_unc_to_guest(r"F:\work\.agent-bus"), None);
+    assert_eq!(super::wsl_unc_to_guest(r"\\server\share\.agent-bus"), None);
 }
 
 #[test]

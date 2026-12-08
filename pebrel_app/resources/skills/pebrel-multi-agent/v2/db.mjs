@@ -1,0 +1,2751 @@
+#!/usr/bin/env node
+// V2 Event-Sourced SQLite (WAL) State Store for Pebrel Multi-Agent Orchestration.
+// Zero external dependencies — uses Node 22+/24+ built-in `node:sqlite`.
+// Decouples:
+//   1. Team & Messaging (members, threads, messages with queued->delivered->acked)
+//   2. Task Pool & Merge Queue (runs, jobs DAG, merge_queue)
+//   3. Approvals & Audit (approvals from Hook or Screen, audit_log, events stream)
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  MAX_SKELETON_LINES,
+  buildFtsQuery,
+  detectSecrets,
+  matchTriggers,
+  memoryRoleMatches,
+  normalizeRole,
+  readSkeleton,
+  tokenizeForSearch,
+  tokenizeForSearchList,
+} from "./memory.mjs";
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function newId(prefix = "id") {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+}
+
+function safeJsonParse(raw, fallback) {
+  if (raw == null || raw === "") return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function jobEditError(code, { status = 400, field, state } = {}) {
+  const err = Object.assign(new Error(code), { code, status });
+  if (field) err.field = field;
+  if (state) err.state = state;
+  return err;
+}
+
+const JOB_PATCH_FIELDS = ["title", "role", "priority", "depends_on", "brief_path", "report_path", "summary"];
+
+const DEFAULT_JOB_LEASE_MS = 30_000;
+
+const CANDIDATE_QUEUE_LIMIT = 50;
+
+// P22-2 merge queue state machine.
+const MERGE_ACTIVE_STATUSES = Object.freeze([
+  "queued",
+  "pending",
+  "rebasing",
+  "verifying",
+  "merging",
+  "waiting_clean_main",
+]);
+const MERGE_STATUSES = new Set([
+  "queued",
+  "pending",
+  "waiting_clean_main",
+  "rebasing",
+  "verifying",
+  "merging",
+  "merged",
+  "conflict",
+  "failed",
+  "cancelled",
+]);
+const MERGE_PATCH_FIELDS = new Set([
+  "status",
+  "source_sha",
+  "base_sha",
+  "merged_sha",
+  "verify_cmd",
+  "verify_output",
+  "conflict_files_json",
+  "conflict_summary",
+  "note",
+  "priority",
+  "diff_stat",
+  "started_at",
+  "completed_at",
+  "branch",
+  "worktree",
+  "repo_root",
+  "base_branch",
+]);
+
+function cpLength(value) {
+  return Array.from(String(value ?? "")).length;
+}
+
+function memoryError(code, { status = 400, ...extra } = {}) {
+  return Object.assign(new Error(code), { code, status }, extra);
+}
+
+function dbError(code, { status = 400, ...extra } = {}) {
+  return Object.assign(new Error(code), { code, status }, extra);
+}
+
+// ---------------- audit.jsonl mirror (NDJSON, redacted) ----------------
+
+// Kept in sync with the pattern names in memory.mjs#detectSecrets so masked
+// output matches the secret detector exactly (detectSecrets only reports a hit,
+// not positions, so the same shapes are re-applied here to redact).
+const AUDIT_SECRET_MASKS = [
+  [/Bearer\s+[A-Za-z0-9._-]{20,}/g, "Bearer [REDACTED]"],
+  [/\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]"],
+  [/-----BEGIN [A-Z ]+ PRIVATE KEY-----/g, "[REDACTED]"],
+];
+
+function maskAuditSecrets(line) {
+  let out = String(line);
+  for (const [re, replacement] of AUDIT_SECRET_MASKS) out = out.replace(re, replacement);
+  return out;
+}
+
+// Append one audit decision to `<busDir>/audit.jsonl`. Best-effort: any write
+// failure only degrades to stderr and must never block approval decisions.
+export function appendAuditMirror(busDir, entry, { maxBytes = 10 * 1024 * 1024, fsImpl = fs, auditFileMirror = true } = {}) {
+  try {
+    const e = entry || {};
+    if (auditFileMirror === false || e.audit_file_mirror === false) return false;
+    if (!busDir) return false;
+    const row = {
+      ts: e.ts || nowIso(),
+      session_id: e.session_id ?? "",
+      mode: e.mode ?? "",
+      source: e.source ?? "",
+      member_id: e.member_id ?? "",
+      pane_id: e.pane_id ?? null,
+      kind: e.kind ?? "",
+      command: e.command ?? "",
+      target_path: e.target_path ?? "",
+      decision: e.decision ?? "",
+      layer: e.layer ?? "",
+      rule: e.rule ?? "",
+      risk: e.risk ?? "",
+      latency_ms: e.latency_ms ?? null,
+      verified: e.verified ?? null,
+    };
+    let line = JSON.stringify(row);
+    if (detectSecrets(line)) line = maskAuditSecrets(line);
+    line += "\n";
+    const dir = String(busDir);
+    fsImpl.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "audit.jsonl");
+    let currentSize = 0;
+    try {
+      currentSize = Number(fsImpl.statSync(file).size) || 0;
+    } catch {
+      currentSize = 0;
+    }
+    if (currentSize > maxBytes) {
+      const f1 = path.join(dir, "audit.jsonl.1");
+      const f2 = path.join(dir, "audit.jsonl.2");
+      const f3 = path.join(dir, "audit.jsonl.3");
+      try { fsImpl.rmSync(f3, { force: true }); } catch {}
+      try { fsImpl.renameSync(f2, f3); } catch {}
+      try { fsImpl.renameSync(f1, f2); } catch {}
+      try { fsImpl.renameSync(file, f1); } catch {}
+    }
+    fsImpl.appendFileSync(file, line, { encoding: "utf8" });
+    return true;
+  } catch (err) {
+    try {
+      process.stderr.write(`[audit-mirror] ${err && err.message ? err.message : err}\n`);
+    } catch {}
+    return false;
+  }
+}
+
+// External-content FTS5 index. Kept out of SCHEMA_SQL so a SQLite build without
+// FTS5 can degrade to in-memory token matching instead of failing to open.
+const MEMORY_FTS_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  title,
+  rule,
+  triggers_json,
+  search_tokens,
+  content='memories',
+  content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_memories_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, title, rule, triggers_json, search_tokens)
+  VALUES (new.rowid, new.title, new.rule, new.triggers_json, new.search_tokens);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_memories_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, title, rule, triggers_json, search_tokens)
+  VALUES ('delete', old.rowid, old.title, old.rule, old.triggers_json, old.search_tokens);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_memories_au AFTER UPDATE OF title, rule, triggers_json, search_tokens ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, title, rule, triggers_json, search_tokens)
+  VALUES ('delete', old.rowid, old.title, old.rule, old.triggers_json, old.search_tokens);
+  INSERT INTO memories_fts(rowid, title, rule, triggers_json, search_tokens)
+  VALUES (new.rowid, new.title, new.rule, new.triggers_json, new.search_tokens);
+END;
+`;
+
+const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS members (
+  id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  cli TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT 'default',
+  mode TEXT,
+  effort TEXT,
+  pane_id INTEGER,
+  window_id INTEGER,
+  worktree TEXT,
+  branch TEXT,
+  state TEXT NOT NULL DEFAULT 'idle',
+  current_job_id TEXT,
+  persona TEXT DEFAULT '',
+  is_coordinator INTEGER NOT NULL DEFAULT 0,
+  last_run_id TEXT,
+  last_active_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'team',
+  run_id TEXT,
+  created_by TEXT NOT NULL DEFAULT 'lead',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'chat',
+  body TEXT NOT NULL,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  reply_to TEXT,
+  status TEXT NOT NULL DEFAULT 'queued',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  delivered_at TEXT,
+  acked_at TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_messages_to_status ON messages(to_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',
+  project_root TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'running',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'dev',
+  priority INTEGER NOT NULL DEFAULT 50,
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  brief_path TEXT,
+  report_path TEXT,
+  state TEXT NOT NULL DEFAULT 'queued',
+  assigned_to TEXT,
+  assigned_at TEXT,
+  lease_expires_at TEXT,
+  rework_count INTEGER NOT NULL DEFAULT 0,
+  max_rework INTEGER NOT NULL DEFAULT 2,
+  summary TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_run_state ON jobs(run_id, state, priority DESC);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  worktree TEXT NOT NULL,
+  base_branch TEXT NOT NULL DEFAULT 'HEAD',
+  diff_stat TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  note TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merge_run_status ON merge_queue(run_id, status);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  pane_id INTEGER,
+  window_id INTEGER,
+  member_id TEXT,
+  source TEXT NOT NULL DEFAULT 'screen',
+  kind TEXT NOT NULL DEFAULT 'command',
+  tool_name TEXT DEFAULT 'Bash',
+  command TEXT DEFAULT '',
+  target_path TEXT DEFAULT '',
+  summary_zh TEXT DEFAULT '',
+  risk TEXT NOT NULL DEFAULT 'medium',
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  decided_by TEXT,
+  reason TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  escalated_at TEXT,
+  timeout_sec INTEGER,
+  suggestion_zh TEXT DEFAULT '',
+  redline_id TEXT DEFAULT '',
+  hard_deny INTEGER NOT NULL DEFAULT 0,
+  cleanup_json TEXT DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_fp ON approvals(fingerprint, status);
+
+CREATE TABLE IF NOT EXISTS session_allowlist (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  pattern TEXT NOT NULL,
+  display_label TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'project',
+  created_by TEXT NOT NULL DEFAULT 'human',
+  source_approval_id TEXT,
+  sample_command TEXT NOT NULL DEFAULT '',
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  last_hit_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(session_id, kind, pattern, scope)
+);
+CREATE INDEX IF NOT EXISTS idx_session_allowlist_sess ON session_allowlist(session_id, kind, pattern);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL,
+  rule TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  mode TEXT DEFAULT '',
+  layer TEXT DEFAULT '',
+  risk TEXT DEFAULT '',
+  latency_ms INTEGER,
+  meta_json TEXT DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT 'project',
+  role TEXT NOT NULL DEFAULT '*',
+  triggers_json TEXT NOT NULL DEFAULT '[]',
+  title TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  rationale TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'candidate',
+  superseded_by TEXT,
+  hits INTEGER NOT NULL DEFAULT 0,
+  last_hit_at TEXT,
+  source_run TEXT,
+  source_job TEXT,
+  proposed_by TEXT NOT NULL DEFAULT 'system',
+  curated_by TEXT,
+  curated_at TEXT,
+  fingerprint TEXT NOT NULL,
+  search_tokens TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_status_role ON memories(status, role, hits DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_fingerprint ON memories(fingerprint, status);
+CREATE INDEX IF NOT EXISTS idx_memories_source_run ON memories(source_run);
+
+-- 1. 原生自愈事件审计表（时序只追加，pruneHistory 按 30 天 / 保留 >=1000 行裁剪）
+CREATE TABLE IF NOT EXISTS recovery_events (
+  id TEXT PRIMARY KEY,                      -- rec_<ts36>_<rand>
+  job_id TEXT NOT NULL,
+  run_id TEXT,
+  member_id TEXT NOT NULL,
+  pane_id INTEGER,
+  category TEXT NOT NULL,                   -- normal_handoff | unrecoverable | output_truncated | context_overflow | transient_error | unknown_early_stop | system
+  rule_id TEXT NOT NULL,                    -- R1_BALANCE_QUOTA | R2_OUTPUT_LIMIT | R3_RATE_LIMIT | ...
+  action TEXT NOT NULL,                     -- ignore | scheduled | injected | circuit_open | reset | requeued
+  attempt INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  backoff_sec INTEGER NOT NULL DEFAULT 0,
+  tail_hash TEXT NOT NULL DEFAULT '',
+  tail_snippet TEXT NOT NULL DEFAULT '',    -- 脱敏后 <=600 chars
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_events_created ON recovery_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_recovery_events_job ON recovery_events(job_id, member_id, created_at DESC);
+
+-- 2. 原生自愈状态与熔断表（每 (job_id, member_id) 唯一，daemon 重启后保持熔断记忆）
+CREATE TABLE IF NOT EXISTS recovery_state (
+  job_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'normal',     -- normal | cooldown | circuit_open
+  attempts INTEGER NOT NULL DEFAULT 0,
+  consecutive_same_tail INTEGER NOT NULL DEFAULT 0,
+  last_tail_hash TEXT NOT NULL DEFAULT '',
+  last_category TEXT NOT NULL DEFAULT '',
+  last_rule_id TEXT NOT NULL DEFAULT '',
+  cooldown_until TEXT,
+  tripped_at TEXT,
+  tripped_reason TEXT NOT NULL DEFAULT '',
+  reset_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_state_state ON recovery_state(state, updated_at DESC);
+
+-- 3. 伴生脚本注册表（与 .agent-bus/scripts/scripts.json 双向同步 + 实时状态）
+CREATE TABLE IF NOT EXISTS scripts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  entry TEXT NOT NULL,                      -- 相对 .agent-bus/scripts/ 的文件名
+  runtime TEXT NOT NULL DEFAULT 'auto',     -- auto | node | powershell | bash
+  mode TEXT NOT NULL DEFAULT 'daemon',      -- daemon | interval
+  args_json TEXT NOT NULL DEFAULT '[]',
+  env_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  auto_start INTEGER NOT NULL DEFAULT 0,
+  interval_sec INTEGER NOT NULL DEFAULT 60,
+  timeout_sec INTEGER NOT NULL DEFAULT 0,
+  restart_policy TEXT NOT NULL DEFAULT 'on-failure', -- never | on-failure | always
+  backoff_json TEXT NOT NULL DEFAULT '[5,15,30,60]',
+  cooldown_sec INTEGER NOT NULL DEFAULT 15,
+  max_restarts INTEGER NOT NULL DEFAULT 5,
+  max_triggers INTEGER NOT NULL DEFAULT 20,
+  template_id TEXT,
+  status TEXT NOT NULL DEFAULT 'stopped',   -- stopped | starting | running | backoff | circuit_open | error
+  pid INTEGER,
+  current_run_id TEXT,
+  trigger_count INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  circuit_open INTEGER NOT NULL DEFAULT 0,
+  last_exit_code INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_started_at TEXT,
+  last_stopped_at TEXT,
+  last_trigger_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 4. 伴生脚本运行历史表（用于 PID 存活追踪、孤儿清理与退出码审计）
+CREATE TABLE IF NOT EXISTS script_runs (
+  id TEXT PRIMARY KEY,                      -- srun_<ts36>_<rand>
+  script_id TEXT NOT NULL,
+  pid INTEGER,
+  pgid INTEGER,
+  exe_hint TEXT NOT NULL DEFAULT '',        -- 用于启动孤儿清理的 cmdline 校验
+  status TEXT NOT NULL DEFAULT 'running',   -- running | exited | stopped | timed_out | crashed | orphaned_reaped | stale_exit
+  trigger_count INTEGER NOT NULL DEFAULT 0,
+  exit_code INTEGER,
+  signal TEXT,
+  error TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  stopped_at TEXT,
+  FOREIGN KEY (script_id) REFERENCES scripts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_script_runs_script ON script_runs(script_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_script_runs_status ON script_runs(status);
+`;
+
+export class OrchStore {
+  constructor(dbPath, { leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || DEFAULT_JOB_LEASE_MS, nowFn = Date.now } = {}) {
+    this.dbPath = dbPath;
+    this.leaseTtlMs = Math.max(1, Math.floor(Number(leaseTtlMs) || DEFAULT_JOB_LEASE_MS));
+    this._now = typeof nowFn === "function" ? nowFn : Date.now;
+    if (dbPath !== ":memory:") {
+      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(SCHEMA_SQL);
+    // Safe idempotent migrations for existing V2 SQLite DBs
+    const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
+    if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
+    if (!memberCols.has("last_active_at")) this.db.exec("ALTER TABLE members ADD COLUMN last_active_at TEXT");
+    const jobCols = new Set(this.db.prepare("PRAGMA table_info(jobs)").all().map((c) => c.name));
+    if (!jobCols.has("assigned_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN assigned_at TEXT");
+    if (!jobCols.has("lease_expires_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT");
+    const runCols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => c.name));
+    if (!runCols.has("distilled_at")) this.db.exec("ALTER TABLE runs ADD COLUMN distilled_at TEXT");
+    const auditCols = new Set(this.db.prepare("PRAGMA table_info(audit_log)").all().map((c) => c.name));
+    if (!auditCols.has("mode")) this.db.exec("ALTER TABLE audit_log ADD COLUMN mode TEXT DEFAULT ''");
+    if (!auditCols.has("layer")) this.db.exec("ALTER TABLE audit_log ADD COLUMN layer TEXT DEFAULT ''");
+    if (!auditCols.has("risk")) this.db.exec("ALTER TABLE audit_log ADD COLUMN risk TEXT DEFAULT ''");
+    if (!auditCols.has("latency_ms")) this.db.exec("ALTER TABLE audit_log ADD COLUMN latency_ms INTEGER");
+    if (!auditCols.has("meta_json")) this.db.exec("ALTER TABLE audit_log ADD COLUMN meta_json TEXT DEFAULT '{}'");
+    const aprCols = new Set(this.db.prepare("PRAGMA table_info(approvals)").all().map((c) => c.name));
+    if (!aprCols.has("escalated_at")) this.db.exec("ALTER TABLE approvals ADD COLUMN escalated_at TEXT");
+    if (!aprCols.has("timeout_sec")) this.db.exec("ALTER TABLE approvals ADD COLUMN timeout_sec INTEGER");
+    if (!aprCols.has("suggestion_zh")) this.db.exec("ALTER TABLE approvals ADD COLUMN suggestion_zh TEXT DEFAULT ''");
+    if (!aprCols.has("redline_id")) this.db.exec("ALTER TABLE approvals ADD COLUMN redline_id TEXT DEFAULT ''");
+    if (!aprCols.has("hard_deny")) this.db.exec("ALTER TABLE approvals ADD COLUMN hard_deny INTEGER NOT NULL DEFAULT 0");
+    if (!aprCols.has("cleanup_json")) this.db.exec("ALTER TABLE approvals ADD COLUMN cleanup_json TEXT DEFAULT '[]'");
+    // P22-2: idempotent merge_queue / jobs / members migration (existing 12 cols kept).
+    const mergeCols = new Set(this.db.prepare("PRAGMA table_info(merge_queue)").all().map((c) => c.name));
+    const mergeAdds = [
+      ["repo_root", "TEXT NOT NULL DEFAULT ''"],
+      ["source_sha", "TEXT NOT NULL DEFAULT ''"],
+      ["base_sha", "TEXT NOT NULL DEFAULT ''"],
+      ["merged_sha", "TEXT NOT NULL DEFAULT ''"],
+      ["priority", "INTEGER NOT NULL DEFAULT 50"],
+      ["verify_cmd", "TEXT NOT NULL DEFAULT ''"],
+      ["verify_output", "TEXT NOT NULL DEFAULT ''"],
+      ["conflict_files_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["conflict_summary", "TEXT NOT NULL DEFAULT ''"],
+      ["attempt_count", "INTEGER NOT NULL DEFAULT 0"],
+      ["started_at", "TEXT"],
+      ["completed_at", "TEXT"],
+    ];
+    for (const [name, ddl] of mergeAdds) {
+      if (!mergeCols.has(name)) this.db.exec(`ALTER TABLE merge_queue ADD COLUMN ${name} ${ddl}`);
+    }
+    if (!jobCols.has("repo_root")) this.db.exec("ALTER TABLE jobs ADD COLUMN repo_root TEXT");
+    if (!jobCols.has("branch")) this.db.exec("ALTER TABLE jobs ADD COLUMN branch TEXT");
+    if (!jobCols.has("base_sha")) this.db.exec("ALTER TABLE jobs ADD COLUMN base_sha TEXT");
+    if (!memberCols.has("repo_root")) this.db.exec("ALTER TABLE members ADD COLUMN repo_root TEXT");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_merge_repo_status ON merge_queue(repo_root, status, priority DESC, id ASC)",
+    );
+    // One-time idempotent backfill so pending rows always carry a timeout baseline.
+    this.db.exec("UPDATE approvals SET escalated_at = created_at WHERE escalated_at IS NULL");
+    this._ftsEnabled = true;
+    try {
+      this._ensureMemoryFts();
+    } catch {
+      this._ftsEnabled = false;
+    }
+    this._listeners = new Set();
+    this.reconcileRunStates();
+  }
+
+  // Create the external-content FTS5 index, migrating legacy DBs whose index
+  // still uses the old `triggers_text` column (FTS5 virtual tables cannot be
+  // ALTERed, so they must be dropped and rebuilt from the content table).
+  _ensureMemoryFts() {
+    const hadTable = !!this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get("memories_fts");
+    let needsRebuild = false;
+    if (hadTable) {
+      const cols = new Set(this.db.prepare("PRAGMA table_info(memories_fts)").all().map((c) => c.name));
+      if (!cols.has("triggers_json") || cols.has("triggers_text")) {
+        this.db.exec(`
+          DROP TRIGGER IF EXISTS trg_memories_ai;
+          DROP TRIGGER IF EXISTS trg_memories_ad;
+          DROP TRIGGER IF EXISTS trg_memories_au;
+          DROP TABLE IF EXISTS memories_fts;
+        `);
+        needsRebuild = true;
+      }
+    }
+    this.db.exec(MEMORY_FTS_SQL);
+    if (needsRebuild) {
+      this.db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
+    } else if (!hadTable) {
+      // A fresh index over an existing content table (for example, a prior run
+      // crashed between DROP and CREATE): backfill so MATCH never misses rows.
+      const { n } = this.db.prepare("SELECT count(*) AS n FROM memories").get();
+      if (Number(n) > 0) this.db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
+    }
+  }
+
+  _nowIso(ms = null) {
+    return new Date(ms == null ? this._now() : ms).toISOString();
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  onEvent(fn) {
+    this._listeners.add(fn);
+    return () => this._listeners.delete(fn);
+  }
+
+  withTx(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    const pendingEvents = [];
+    const emit = (kind, entityType, entityId, payload) => {
+      const ts = nowIso();
+      const stmt = this.db.prepare(
+        "INSERT INTO events (kind, entity_type, entity_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+      );
+      const res = stmt.run(kind, entityType, String(entityId), JSON.stringify(payload ?? {}), ts);
+      pendingEvents.push({
+        seq: Number(res.lastInsertRowid),
+        kind,
+        entity_type: entityType,
+        entity_id: String(entityId),
+        payload: payload ?? {},
+        created_at: ts,
+      });
+    };
+    try {
+      const result = fn(emit);
+      this.db.exec("COMMIT");
+      for (const ev of pendingEvents) {
+        for (const fnListener of this._listeners) {
+          try {
+            fnListener(ev);
+          } catch {}
+        }
+      }
+      return { result, events: pendingEvents };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+  }
+
+  // ---------------- Events ----------------
+
+  listEventsSince(sinceSeq = 0, limit = 200) {
+    const rows = this.db
+      .prepare("SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+      .all(Number(sinceSeq) || 0, Math.min(1000, Math.max(1, Number(limit) || 200)));
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      kind: r.kind,
+      entity_type: r.entity_type,
+      entity_id: r.entity_id,
+      payload: safeJsonParse(r.payload_json, {}),
+      created_at: r.created_at,
+    }));
+  }
+
+  latestSeq() {
+    const row = this.db.prepare("SELECT MAX(seq) AS s FROM events").get();
+    return Number(row?.s || 0);
+  }
+
+  // ---------------- Domain 1: Team & Members ----------------
+
+  upsertMember(member) {
+    const id = String(member.id || "").trim();
+    if (!id) throw new Error("member.id is required");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const existing = this.getMember(id);
+      const next = {
+        id,
+        role: member.role ?? existing?.role ?? id,
+        cli: member.cli ?? existing?.cli ?? "qodercli",
+        model: member.model ?? existing?.model ?? "default",
+        mode: member.mode !== undefined ? member.mode : (existing?.mode ?? null),
+        effort: member.effort !== undefined ? member.effort : (existing?.effort ?? null),
+        pane_id: member.pane_id !== undefined ? (member.pane_id == null ? null : Number(member.pane_id)) : (existing?.pane_id ?? null),
+        window_id: member.window_id !== undefined ? (member.window_id == null ? null : Number(member.window_id)) : (existing?.window_id ?? null),
+        worktree: member.worktree !== undefined ? member.worktree : (existing?.worktree ?? null),
+        branch: member.branch !== undefined ? member.branch : (existing?.branch ?? null),
+        state: member.state ?? existing?.state ?? "idle",
+        current_job_id: member.current_job_id !== undefined ? member.current_job_id : (existing?.current_job_id ?? null),
+        persona: member.persona ?? existing?.persona ?? "",
+        is_coordinator: member.is_coordinator !== undefined ? (member.is_coordinator ? 1 : 0) : (existing?.is_coordinator ? 1 : 0),
+        updated_at: ts,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO members (id, role, cli, model, mode, effort, pane_id, window_id, worktree, branch, state, current_job_id, persona, is_coordinator, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             role=excluded.role, cli=excluded.cli, model=excluded.model, mode=excluded.mode,
+             effort=excluded.effort, pane_id=excluded.pane_id, window_id=excluded.window_id,
+             worktree=excluded.worktree, branch=excluded.branch, state=excluded.state,
+             current_job_id=excluded.current_job_id, persona=excluded.persona,
+             is_coordinator=excluded.is_coordinator, updated_at=excluded.updated_at`,
+        )
+        .run(
+          next.id, next.role, next.cli, next.model, next.mode, next.effort,
+          next.pane_id, next.window_id, next.worktree, next.branch,
+          next.state, next.current_job_id, next.persona, next.is_coordinator, next.updated_at,
+        );
+      const saved = this.getMember(id);
+      emit("member.updated", "member", id, saved);
+      return saved;
+    }).result;
+  }
+
+  getMember(id) {
+    const row = this.db.prepare("SELECT * FROM members WHERE id = ?").get(String(id));
+    return row ? { ...row, is_coordinator: Boolean(row.is_coordinator) } : null;
+  }
+
+  getMemberByPane(paneId) {
+    const row = this.db.prepare("SELECT * FROM members WHERE pane_id = ?").get(Number(paneId));
+    return row ? { ...row, is_coordinator: Boolean(row.is_coordinator) } : null;
+  }
+
+  listMembers() {
+    return this.db
+      .prepare("SELECT * FROM members ORDER BY is_coordinator DESC, id ASC")
+      .all()
+      .map((r) => ({ ...r, is_coordinator: Boolean(r.is_coordinator) }));
+  }
+
+  removeMember(id, { requeueRunningJobs = true } = {}) {
+    const mid = String(id || "").trim();
+    if (!mid) throw new Error("member id is required");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const existing = this.getMember(mid);
+      if (!existing) return { removed: false, member: null, requeued_jobs: [] };
+      const requeued = [];
+      if (requeueRunningJobs) {
+        const running = this.db
+          .prepare("SELECT id FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running')")
+          .all(mid);
+        for (const r of running) {
+          this.db
+            .prepare("UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?")
+            .run(ts, r.id);
+          requeued.push(r.id);
+          emit("job.requeued", "job", r.id, { job_id: r.id, reason: `member_removed:${mid}` });
+        }
+      }
+      this.db.prepare("DELETE FROM members WHERE id = ?").run(mid);
+      emit("member.removed", "member", mid, { member: existing, requeued_jobs: requeued });
+      return { removed: true, member: existing, requeued_jobs: requeued };
+    }).result;
+  }
+
+  // Take one member offline without deleting the row: its pane binding is
+  // cleared and its running jobs go back to the queue (never rework_count++).
+  // The roster lives in team.json, so a later restart can bring the seat back.
+  stopMember(id) {
+    const mid = String(id || "").trim();
+    if (!mid) throw new Error("member id is required");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const existing = this.getMember(mid);
+      if (!existing) return { stopped: false, member: null, requeued_jobs: [] };
+      const running = this.db
+        .prepare("SELECT id FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running')")
+        .all(mid);
+      const alreadyOffline =
+        String(existing.state || "").toLowerCase() === "offline" &&
+        existing.pane_id == null &&
+        !existing.current_job_id &&
+        running.length === 0;
+      if (alreadyOffline) return { stopped: false, member: existing, requeued_jobs: [] };
+      const requeued = [];
+      for (const r of running) {
+        this.db
+          .prepare("UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?")
+          .run(ts, r.id);
+        requeued.push(r.id);
+        emit("job.requeued", "job", r.id, { job_id: r.id, reason: `member_stopped:${mid}` });
+      }
+      this.db
+        .prepare("UPDATE members SET state = 'offline', pane_id = NULL, window_id = NULL, current_job_id = NULL, updated_at = ? WHERE id = ?")
+        .run(ts, mid);
+      const saved = this.getMember(mid);
+      emit("member.updated", "member", mid, saved);
+      return { stopped: true, member: saved, requeued_jobs: requeued };
+    }).result;
+  }
+
+  // ---------------- Domain 1: Threads & Reliable Messages ----------------
+
+  ensureThread({ id, title, kind = "team", run_id = null, created_by = "lead" }) {
+    const tid = id || newId("thr");
+    const existing = this.getThread(tid);
+    if (existing) return existing;
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(tid, title || tid, kind, run_id, created_by, ts, ts);
+      const saved = this.getThread(tid);
+      emit("thread.created", "thread", tid, saved);
+      return saved;
+    }).result;
+  }
+
+  getThread(id) {
+    return this.db.prepare("SELECT * FROM threads WHERE id = ?").get(String(id)) || null;
+  }
+
+  listThreads(limit = 50) {
+    return this.db.prepare("SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?").all(limit);
+  }
+
+  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
+    if (!from_id || !to_id) throw new Error("from_id and to_id are required");
+    if (!body || !String(body).trim()) throw new Error("message body is required");
+    const msgId = newId("msg");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      if (!this.getThread(thread_id)) {
+        this.db
+          .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
+          .run(thread_id, thread_id === "general" ? "团队协作频道" : thread_id, from_id, ts, ts);
+      } else {
+        this.db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(ts, thread_id);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
+        )
+        .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
+      const saved = this.getMessage(msgId);
+      emit("message.queued", "message", msgId, saved);
+      return saved;
+    }).result;
+  }
+
+  getMessage(id) {
+    const r = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(String(id));
+    return r ? { ...r, attachments: safeJsonParse(r.attachments_json, []) } : null;
+  }
+
+  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50 } = {}) {
+    const placeholders = statuses.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE to_id = ? AND status IN (${placeholders}) ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(String(memberId), ...statuses, limit);
+    return rows.map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+  }
+
+  listThreadMessages(threadId, limit = 100) {
+    return this.db
+      .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ?")
+      .all(String(threadId), limit)
+      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+  }
+
+  listRecentMessages(limit = 50) {
+    return this.db
+      .prepare("SELECT * FROM messages ORDER BY created_at DESC LIMIT ?")
+      .all(limit)
+      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }))
+      .reverse();
+  }
+
+  listRepliesTo(msgId) {
+    return this.db
+      .prepare("SELECT * FROM messages WHERE reply_to = ? ORDER BY created_at ASC")
+      .all(String(msgId))
+      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+  }
+
+  markMessageDelivered(msgId) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare("UPDATE messages SET status = 'delivered', delivered_at = ?, retry_count = retry_count + 1 WHERE id = ? AND status = 'queued'")
+        .run(ts, String(msgId));
+      const saved = this.getMessage(msgId);
+      if (saved) emit("message.delivered", "message", msgId, saved);
+      return saved;
+    }).result;
+  }
+
+  bumpMessageRetry(msgId) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare("UPDATE messages SET delivered_at = ?, retry_count = retry_count + 1 WHERE id = ? AND status IN ('queued','delivered')")
+        .run(ts, String(msgId));
+      const saved = this.getMessage(msgId);
+      if (saved) emit("message.retried", "message", msgId, saved);
+      return saved;
+    }).result;
+  }
+
+  ackMessage(msgId, actorId = null) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND status != 'acked'")
+        .run(ts, String(msgId));
+      const saved = this.getMessage(msgId);
+      if (saved) emit("message.acked", "message", msgId, { ...saved, acked_by: actorId });
+      return saved;
+    }).result;
+  }
+
+  ackAllMessages({ to_id = null, actor_id = "human" } = {}) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const info = to_id
+        ? this.db
+            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status != 'acked' AND to_id = ?")
+            .run(ts, String(to_id))
+        : this.db
+            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status != 'acked'")
+            .run(ts);
+      const acked_count = Number(info.changes || 0);
+      if (acked_count > 0) {
+        emit("messages.acked_all", "message", to_id || "*", { to_id: to_id || null, acked_count, acked_by: actor_id });
+      }
+      return { acked_count };
+    }).result;
+  }
+
+  listUndeliveredMessages(staleMs = 20_000) {
+    const cutoff = new Date(Date.now() - staleMs).toISOString();
+    return this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE status = 'queued'
+            OR (status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ? AND retry_count < 3)
+         ORDER BY created_at ASC`,
+      )
+      .all(cutoff)
+      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+  }
+
+  // ---------------- Domain 2: Task Pool (Runs, Jobs DAG, Merge Queue) ----------------
+
+  createRun({ id, title, goal = "", project_root }) {
+    const rid = id || newId("run");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare(
+          `INSERT INTO runs (id, title, goal, project_root, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'running', ?, ?)
+           ON CONFLICT(id) DO UPDATE SET title=excluded.title, goal=excluded.goal, updated_at=excluded.updated_at`,
+        )
+        .run(rid, title || rid, goal, String(project_root || process.cwd()), ts, ts);
+      const saved = this.getRun(rid);
+      emit("run.upserted", "run", rid, saved);
+      return saved;
+    }).result;
+  }
+
+  getRun(id) {
+    return this.db.prepare("SELECT * FROM runs WHERE id = ?").get(String(id)) || null;
+  }
+
+  listRuns(limit = 50) {
+    return this.db.prepare("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?").all(limit);
+  }
+
+  archiveRun(runId) {
+    const rid = String(runId || "");
+    const run = this.getRun(rid);
+    if (!run) return { ok: false, error: "run_not_found" };
+    const active = this.db
+      .prepare("SELECT COUNT(*) as c FROM jobs WHERE run_id = ? AND state IN ('running','assigned')")
+      .get(rid)?.c;
+    if (Number(active || 0) > 0) {
+      return { ok: false, error: "run_has_active_jobs" };
+    }
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db.prepare("UPDATE runs SET state = 'archived', updated_at = ? WHERE id = ?").run(ts, rid);
+      const saved = this.getRun(rid);
+      emit("run.archived", "run", rid, saved);
+      return { ok: true, run: saved };
+    }).result;
+  }
+
+  unarchiveRun(runId) {
+    const rid = String(runId || "");
+    const run = this.getRun(rid);
+    if (!run) return { ok: false, error: "run_not_found" };
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db.prepare("UPDATE runs SET state = 'done', updated_at = ? WHERE id = ? AND state = 'archived'").run(ts, rid);
+      const saved = this.getRun(rid);
+      emit("run.unarchived", "run", rid, saved);
+      return { ok: true, run: saved };
+    }).result;
+  }
+
+  archiveCompletedRuns() {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const candidates = this.db
+        .prepare(
+          `SELECT r.id FROM runs r
+           WHERE r.state != 'archived'
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs j WHERE j.run_id = r.id AND j.state IN ('running','assigned','queued')
+             )`,
+        )
+        .all()
+        .map((r) => r.id);
+      for (const rid of candidates) {
+        this.db.prepare("UPDATE runs SET state = 'archived', updated_at = ? WHERE id = ?").run(ts, rid);
+      }
+      if (candidates.length > 0) {
+        emit("runs.archived", "run", "*", { archived_runs: candidates, count: candidates.length });
+      }
+      return { ok: true, archived_runs: candidates, count: candidates.length };
+    }).result;
+  }
+
+  enqueueJob({
+    id,
+    run_id,
+    title,
+    role = "dev",
+    priority = 50,
+    depends_on = [],
+    brief_path = null,
+    report_path = null,
+    max_rework = 2,
+  }) {
+    if (!run_id) throw new Error("run_id is required");
+    const jid = id || newId("job");
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      if (!this.getRun(run_id)) {
+        this.db
+          .prepare("INSERT INTO runs (id, title, goal, project_root, state, created_at, updated_at) VALUES (?, ?, '', '', 'running', ?, ?)")
+          .run(run_id, run_id, ts, ts);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO jobs (id, run_id, title, role, priority, depends_on_json, brief_path, report_path, state, max_rework, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+        )
+        .run(jid, run_id, title || jid, role, Number(priority) || 50, JSON.stringify(depends_on || []), brief_path, report_path, Number(max_rework) || 2, ts, ts);
+      const saved = this.getJob(jid);
+      emit("job.queued", "job", jid, saved);
+      return saved;
+    }).result;
+  }
+
+  getJob(id) {
+    const r = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(String(id));
+    return r ? { ...r, depends_on: safeJsonParse(r.depends_on_json, []) } : null;
+  }
+
+  listJobs(runId = null) {
+    const rows = runId
+      ? this.db.prepare("SELECT * FROM jobs WHERE run_id = ? ORDER BY priority DESC, created_at ASC").all(String(runId))
+      : this.db.prepare("SELECT * FROM jobs ORDER BY priority DESC, created_at ASC").all();
+    return rows.map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
+  }
+
+  selectDispatchableJobs(runId = null) {
+    const jobs = this.listJobs(runId);
+    const stateById = new Map(jobs.map((j) => [j.id, j.state]));
+    return jobs.filter((j) => {
+      if (j.state !== "queued") return false;
+      return (j.depends_on || []).every((dep) => stateById.get(dep) === "done");
+    });
+  }
+
+  claimJob(jobId, memberId) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error(`job not found: ${jobId}`);
+      if (job.state !== "queued") throw new Error(`job ${jobId} is ${job.state}, not queued`);
+      const member = this.getMember(memberId);
+      if (!member) throw new Error(`member not found: ${memberId}`);
+      this.db
+        .prepare("UPDATE jobs SET state = 'running', assigned_to = ?, updated_at = ? WHERE id = ?")
+        .run(memberId, ts, jobId);
+      this.db
+        .prepare("UPDATE members SET state = 'running', current_job_id = ?, last_run_id = ?, last_active_at = ?, updated_at = ? WHERE id = ?")
+        .run(jobId, job.run_id, ts, ts, memberId);
+      const updatedJob = this.getJob(jobId);
+      emit("job.claimed", "job", jobId, { job: updatedJob, member_id: memberId });
+      return updatedJob;
+    }).result;
+  }
+
+  assignJob(jobId, memberId) {
+    const nowMs = this._now();
+    const ts = this._nowIso(nowMs);
+    const leaseExpiresAt = this._nowIso(nowMs + this.leaseTtlMs);
+    return this.withTx((emit) => {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error(`job not found: ${jobId}`);
+      if (job.state !== "queued") throw new Error(`job ${jobId} is ${job.state}, not queued`);
+      const member = this.getMember(memberId);
+      if (!member) throw new Error(`member not found: ${memberId}`);
+      this.db
+        .prepare("UPDATE jobs SET state = 'assigned', assigned_to = ?, assigned_at = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?")
+        .run(memberId, ts, leaseExpiresAt, ts, jobId);
+      this.db
+        .prepare("UPDATE members SET state = 'running', current_job_id = ?, last_run_id = ?, last_active_at = ?, updated_at = ? WHERE id = ?")
+        .run(jobId, job.run_id, ts, ts, memberId);
+      const updatedJob = this.getJob(jobId);
+      emit("job.assigned", "job", jobId, updatedJob);
+      return updatedJob;
+    }).result;
+  }
+
+  // Refresh only the activity clock (cache-guard); never touches last_run_id.
+  touchMemberActivity(memberId, ts = nowIso()) {
+    const id = String(memberId || "").trim();
+    if (!id) throw new Error("member id is required");
+    this.db
+      .prepare("UPDATE members SET last_active_at = ?, updated_at = ? WHERE id = ?")
+      .run(ts, ts, id);
+    return this.getMember(id);
+  }
+
+  ackJob(jobId, memberId) {
+    const nowMs = this._now();
+    const ts = this._nowIso(nowMs);
+    return this.withTx((emit) => {
+      const job = this.getJob(jobId);
+      if (!job) throw jobEditError("job_not_found", { status: 404 });
+      if (job.state !== "assigned" || job.assigned_to !== String(memberId)) {
+        throw jobEditError("job_not_assigned", { status: 409, state: job.state });
+      }
+      if (job.lease_expires_at && Date.parse(job.lease_expires_at) < nowMs) {
+        throw jobEditError("lease_expired", { status: 409, state: "assigned" });
+      }
+      this.db
+        .prepare("UPDATE jobs SET state = 'running', lease_expires_at = NULL, updated_at = ? WHERE id = ?")
+        .run(ts, jobId);
+      this.db
+        .prepare("UPDATE members SET state = 'running', current_job_id = ?, last_run_id = ?, last_active_at = ?, updated_at = ? WHERE id = ?")
+        .run(jobId, job.run_id, ts, ts, memberId);
+      const updatedJob = this.getJob(jobId);
+      emit("job.acknowledged", "job", jobId, updatedJob);
+      return updatedJob;
+    }).result;
+  }
+
+  expireLeases(now = this._now()) {
+    const nowMs = Number(now) || this._now();
+    const cutoff = this._nowIso(nowMs);
+    const ts = cutoff;
+    return this.withTx((emit) => {
+      const expired = this.db
+        .prepare("SELECT * FROM jobs WHERE state = 'assigned' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? ORDER BY priority DESC, created_at ASC")
+        .all(cutoff);
+      const requeued = [];
+      for (const row of expired) {
+        this.db
+          .prepare("UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ?")
+          .run(ts, row.id);
+        if (row.assigned_to) {
+          this.db
+            .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")
+            .run(ts, row.assigned_to, row.id);
+        }
+        const job = this.getJob(row.id);
+        requeued.push(job);
+        emit("job.lease_expired", "job", row.id, job);
+      }
+      return requeued;
+    }).result;
+  }
+
+  packageInbox(memberId, { statuses = ["queued", "delivered"], include_acked = false } = {}) {
+    const mid = String(memberId);
+    const assigned = this.db
+      .prepare("SELECT id FROM jobs WHERE state = 'assigned' AND assigned_to = ?")
+      .all(mid);
+    for (const row of assigned) {
+      try {
+        this.ackJob(row.id, mid);
+      } catch {
+        // expired between read and ack: leave for expireLeases
+      }
+    }
+    const jobs = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE assigned_to = ? AND state IN ('assigned','running')
+         ORDER BY CASE state WHEN 'assigned' THEN 0 ELSE 1 END, priority DESC, created_at ASC`,
+      )
+      .all(mid)
+      .map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
+    const inboxStatuses = include_acked ? ["queued", "delivered", "acked"] : statuses;
+    return {
+      jobs,
+      messages: this.listInbox(mid, { statuses: inboxStatuses }),
+    };
+  }
+
+  _runCompletionState(runId) {
+    const rows = this.db.prepare("SELECT state FROM jobs WHERE run_id = ?").all(String(runId));
+    if (rows.length === 0) return null;
+    if (rows.some((r) => r.state === "queued" || r.state === "assigned" || r.state === "running")) return null;
+    return rows.some((r) => r.state === "failed") ? "failed" : "done";
+  }
+
+  // Idempotent: corrects legacy runs left in `running` although all their jobs are terminal.
+  reconcileRunStates() {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const runs = this.db.prepare("SELECT id FROM runs WHERE state = 'running'").all();
+      let fixed = 0;
+      for (const row of runs) {
+        const state = this._runCompletionState(row.id);
+        if (!state) continue;
+        const res = this.db
+          .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+          .run(state, ts, row.id);
+        if (res.changes > 0) {
+          fixed += 1;
+          emit("run.finished", "run", row.id, this.getRun(row.id));
+        }
+      }
+      return fixed;
+    }).result;
+  }
+
+  completeJob(jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
+    if (!["done", "failed", "review", "cancelled"].includes(status)) {
+      throw new Error(`invalid completion status: ${status}`);
+    }
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error(`job not found: ${jobId}`);
+      const nextReport = report_path || job.report_path;
+      const completedAt = status === "done" || status === "failed" ? ts : null;
+      this.db
+        .prepare("UPDATE jobs SET state = ?, summary = ?, report_path = ?, updated_at = ?, completed_at = ?, lease_expires_at = NULL WHERE id = ?")
+        .run(status, summary || "", nextReport, ts, completedAt, jobId);
+
+      const runState = this._runCompletionState(job.run_id);
+      if (runState) {
+        const res = this.db
+          .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+          .run(runState, ts, job.run_id);
+        if (res.changes > 0) emit("run.finished", "run", job.run_id, this.getRun(job.run_id));
+      }
+
+      let mergeItem = null;
+      if (job.assigned_to) {
+        const m = this.getMember(job.assigned_to);
+        if (m && m.current_job_id === jobId) {
+          this.db
+            .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, last_active_at = ?, updated_at = ? WHERE id = ?")
+            .run(ts, ts, m.id);
+        }
+        if (enqueue_merge && status === "done" && m?.branch && m?.worktree) {
+          const r = this.db
+            .prepare(
+              `INSERT INTO merge_queue (run_id, job_id, member_id, branch, worktree, diff_stat, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+            )
+            .run(job.run_id, jobId, m.id, m.branch, m.worktree, diff_stat || "", ts, ts);
+          mergeItem = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
+          emit("merge.queued", "merge", mergeItem.id, mergeItem);
+        }
+      }
+      const updatedJob = this.getJob(jobId);
+      emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
+      return { job: updatedJob, merge: mergeItem };
+    }).result;
+  }
+
+  reworkJob(jobId, { reason = "", brief_path = null } = {}) {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const job = this.getJob(jobId);
+      if (!job) throw new Error(`job not found: ${jobId}`);
+      if (job.rework_count >= job.max_rework) {
+        throw new Error(`job ${jobId} exceeded max_rework (${job.max_rework}); escalate to coordinator`);
+      }
+      this.db
+        .prepare(
+          "UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, rework_count = rework_count + 1, summary = ?, brief_path = ?, updated_at = ?, completed_at = NULL WHERE id = ?",
+        )
+        .run(reason || job.summary, brief_path || job.brief_path, ts, jobId);
+      if (job.assigned_to) {
+        this.db
+          .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")
+          .run(ts, job.assigned_to, jobId);
+      }
+      const updated = this.getJob(jobId);
+      emit("job.reworked", "job", jobId, updated);
+      return updated;
+    }).result;
+  }
+
+  // Queued-only edits: running/done/failed/review/cancelled rows are history-read-only (409).
+  updateQueuedJob(id, patch) {
+    const jobId = String(id == null ? "" : id).trim();
+    const input = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const job = jobId ? this.getJob(jobId) : null;
+      if (!job) throw jobEditError("job_not_found", { status: 404 });
+      if (job.state !== "queued") throw jobEditError("job_not_editable", { status: 409, state: job.state });
+
+      const present = JOB_PATCH_FIELDS.filter((f) => Object.prototype.hasOwnProperty.call(input, f));
+      if (present.length === 0) throw jobEditError("empty_patch");
+
+      const next = {};
+      for (const field of present) {
+        const value = input[field];
+        if (field === "title" || field === "role") {
+          if (typeof value !== "string" || !value.trim()) throw jobEditError("invalid_patch", { field });
+          next[field] = value.trim();
+        } else if (field === "priority") {
+          const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+          if (!Number.isFinite(n)) throw jobEditError("invalid_patch", { field });
+          next.priority = n;
+        } else if (field === "depends_on") {
+          if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+            throw jobEditError("invalid_patch", { field });
+          }
+          const deps = [];
+          for (const raw of value) {
+            const dep = raw.trim();
+            if (!dep) continue;
+            if (dep === jobId) throw jobEditError("invalid_patch", { field });
+            if (!deps.includes(dep)) deps.push(dep);
+          }
+          next.depends_on = deps;
+        } else if (value !== null && typeof value !== "string") {
+          throw jobEditError("invalid_patch", { field });
+        } else if (field === "summary") {
+          next.summary = value == null ? "" : value;
+        } else {
+          next[field] = value == null || value.trim() === "" ? null : value;
+        }
+      }
+
+      const columns = [];
+      const values = [];
+      for (const [field, value] of Object.entries(next)) {
+        if (field === "depends_on") {
+          columns.push("depends_on_json = ?");
+          values.push(JSON.stringify(value));
+        } else {
+          columns.push(`${field} = ?`);
+          values.push(value);
+        }
+      }
+      columns.push("updated_at = ?");
+      values.push(ts, jobId);
+      this.db.prepare(`UPDATE jobs SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+
+      const updated = this.getJob(jobId);
+      emit("job.updated", "job", jobId, updated);
+      return updated;
+    }).result;
+  }
+
+  deleteQueuedJob(id) {
+    const jobId = String(id == null ? "" : id).trim();
+    return this.withTx((emit) => {
+      const job = jobId ? this.getJob(jobId) : null;
+      if (!job) throw jobEditError("job_not_found", { status: 404 });
+      if (job.state !== "queued") throw jobEditError("job_not_editable", { status: 409, state: job.state });
+      this.db.prepare("DELETE FROM jobs WHERE id = ?").run(jobId);
+      emit("job.deleted", "job", jobId, job);
+      return job;
+    }).result;
+  }
+
+  listMergeQueue(runId = null) {
+    return runId
+      ? this.db.prepare("SELECT * FROM merge_queue WHERE run_id = ? ORDER BY id ASC").all(String(runId))
+      : this.db.prepare("SELECT * FROM merge_queue ORDER BY id ASC").all();
+  }
+
+  _normalizeMergeRow(row) {
+    if (!row) return row;
+    return { ...row, conflict_files: safeJsonParse(row.conflict_files_json, []) };
+  }
+
+  enqueueMergeItem({
+    run_id,
+    job_id,
+    member_id,
+    repo_root = "",
+    branch = "",
+    worktree = "",
+    base_branch = "HEAD",
+    source_sha = "",
+    base_sha = "",
+    diff_stat = "",
+    verify_cmd = "",
+    priority = 50,
+  } = {}) {
+    const rid = String(run_id ?? "").trim();
+    const jid = String(job_id ?? "").trim();
+    if (!rid) throw jobEditError("run_id_required", { field: "run_id" });
+    if (!jid) throw jobEditError("job_id_required", { field: "job_id" });
+    if (!member_id) throw jobEditError("member_id_required", { field: "member_id" });
+    const repo = String(repo_root ?? "");
+    const prio = Number.isFinite(Number(priority)) ? Math.floor(Number(priority)) : 50;
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const placeholders = MERGE_ACTIVE_STATUSES.map(() => "?").join(",");
+      const existing = this.db
+        .prepare(
+          `SELECT * FROM merge_queue WHERE repo_root = ? AND job_id = ?
+             AND status IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
+        )
+        .get(repo, jid, ...MERGE_ACTIVE_STATUSES);
+      if (existing) return this._normalizeMergeRow(existing);
+      const r = this.db
+        .prepare(
+          `INSERT INTO merge_queue
+             (run_id, job_id, member_id, repo_root, branch, worktree, base_branch,
+              source_sha, base_sha, diff_stat, verify_cmd, priority, conflict_files_json,
+              status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'queued', ?, ?)`,
+        )
+        .run(
+          rid,
+          jid,
+          String(member_id),
+          repo,
+          String(branch ?? ""),
+          String(worktree ?? ""),
+          String(base_branch || "HEAD"),
+          String(source_sha ?? ""),
+          String(base_sha ?? ""),
+          String(diff_stat ?? ""),
+          String(verify_cmd ?? ""),
+          prio,
+          ts,
+          ts,
+        );
+      const row = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
+      emit("merge.queued", "merge", row.id, row);
+      return this._normalizeMergeRow(row);
+    }).result;
+  }
+
+  claimNextMergeItem(repoRoot = null) {
+    const repo = repoRoot == null ? null : String(repoRoot);
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const row =
+        repo == null
+          ? this.db
+              .prepare("SELECT * FROM merge_queue WHERE status = 'queued' ORDER BY priority DESC, id ASC LIMIT 1")
+              .get()
+          : this.db
+              .prepare(
+                "SELECT * FROM merge_queue WHERE repo_root = ? AND status = 'queued' ORDER BY priority DESC, id ASC LIMIT 1",
+              )
+              .get(repo);
+      if (!row) return null;
+      const upd = this.db
+        .prepare(
+          "UPDATE merge_queue SET status = 'rebasing', started_at = ?, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ? AND status = 'queued'",
+        )
+        .run(ts, ts, row.id);
+      if (upd.changes === 0) return null;
+      const claimed = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(row.id);
+      emit("merge.rebasing", "merge", claimed.id, claimed);
+      return this._normalizeMergeRow(claimed);
+    }).result;
+  }
+
+  updateMergeItem(id, patch = {}) {
+    const mid = Number(id);
+    if (!Number.isInteger(mid)) throw jobEditError("merge_id_invalid", { status: 400, field: "id" });
+    const incoming = patch && typeof patch === "object" ? patch : {};
+    const sets = [];
+    const binds = [];
+    for (const [key, value] of Object.entries(incoming)) {
+      if (key === "conflict_files") {
+        sets.push("conflict_files_json = ?");
+        binds.push(JSON.stringify(Array.isArray(value) ? value : []));
+        continue;
+      }
+      if (key === "error") {
+        sets.push("note = ?");
+        binds.push(value == null ? "" : String(value));
+        continue;
+      }
+      if (!MERGE_PATCH_FIELDS.has(key)) continue;
+      if (key === "status" && !MERGE_STATUSES.has(String(value))) {
+        throw jobEditError("invalid_merge_status", { status: 400, field: "status" });
+      }
+      if (key === "conflict_files_json") {
+        sets.push("conflict_files_json = ?");
+        binds.push(typeof value === "string" ? value : JSON.stringify(value ?? []));
+        continue;
+      }
+      sets.push(`${key} = ?`);
+      binds.push(value === undefined ? null : value);
+    }
+    if (sets.length === 0) {
+      return this._normalizeMergeRow(this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(mid));
+    }
+    sets.push("updated_at = ?");
+    binds.push(nowIso(), mid);
+    return this.withTx((emit) => {
+      this.db.prepare(`UPDATE merge_queue SET ${sets.join(", ")} WHERE id = ?`).run(...binds);
+      const row = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(mid);
+      if (row) emit(incoming.status ? `merge.${row.status}` : "merge.updated", "merge", row.id, row);
+      return this._normalizeMergeRow(row);
+    }).result;
+  }
+
+  retryMergeItem(id, { source_sha } = {}) {
+    const patch = {
+      status: "queued",
+      completed_at: null,
+      verify_output: "",
+      conflict_summary: "",
+      conflict_files: [],
+    };
+    if (source_sha != null) patch.source_sha = String(source_sha);
+    return this.updateMergeItem(id, patch);
+  }
+
+  cancelMergeItem(id, note = "") {
+    return this.updateMergeItem(id, {
+      status: "cancelled",
+      note: note == null ? "" : String(note),
+      completed_at: nowIso(),
+    });
+  }
+
+  listMergeItems({ repoRoot = null, status = null } = {}) {
+    const where = [];
+    const binds = [];
+    if (repoRoot != null) {
+      where.push("repo_root = ?");
+      binds.push(String(repoRoot));
+    }
+    if (status != null) {
+      const statuses = (Array.isArray(status) ? status : [status]).map(String);
+      if (statuses.length) {
+        where.push(`status IN (${statuses.map(() => "?").join(",")})`);
+        binds.push(...statuses);
+      }
+    }
+    const sql = `SELECT * FROM merge_queue${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY priority DESC, id ASC`;
+    return this.db.prepare(sql).all(...binds).map((r) => this._normalizeMergeRow(r));
+  }
+
+  requeueStaleMergeItems() {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const stale = this.db
+        .prepare("SELECT * FROM merge_queue WHERE status IN ('rebasing','verifying','merging') ORDER BY id ASC")
+        .all();
+      if (stale.length === 0) return 0;
+      this.db
+        .prepare(
+          "UPDATE merge_queue SET status = 'queued', started_at = NULL, updated_at = ? WHERE status IN ('rebasing','verifying','merging')",
+        )
+        .run(ts);
+      for (const row of stale) {
+        const fresh = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(row.id);
+        emit("merge.queued", "merge", row.id, fresh);
+      }
+      return stale.length;
+    }).result;
+  }
+
+  // ---------------- Domain 3: Approvals & Audit ----------------
+
+  upsertPendingApproval(item) {
+    const fp = String(item.fingerprint || newId("fp"));
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const existing = this.db.prepare("SELECT * FROM approvals WHERE fingerprint = ? AND status = 'pending'").get(fp);
+      if (existing) return existing;
+      const aid = item.id || newId("apr");
+      const escalatedAt = item.escalated_at != null ? String(item.escalated_at) : ts;
+      const timeoutSec = item.timeout_sec != null && Number.isFinite(Number(item.timeout_sec)) ? Math.floor(Number(item.timeout_sec)) : null;
+      this.db
+        .prepare(
+          `INSERT INTO approvals (id, pane_id, window_id, member_id, source, kind, tool_name, command, target_path, summary_zh, risk, fingerprint, status, created_at, escalated_at, timeout_sec, suggestion_zh, redline_id, hard_deny, cleanup_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          aid,
+          item.pane_id != null ? Number(item.pane_id) : null,
+          item.window_id != null ? Number(item.window_id) : null,
+          item.member_id || null,
+          item.source || "screen",
+          item.kind || "command",
+          item.tool_name || "Bash",
+          item.command || "",
+          item.target_path || "",
+          item.summary_zh || "",
+          item.risk || "medium",
+          fp,
+          ts,
+          escalatedAt,
+          timeoutSec,
+          item.suggestion_zh || "",
+          item.redline_id || "",
+          item.hard_deny ? 1 : 0,
+          JSON.stringify(Array.isArray(item.cleanup_targets) ? item.cleanup_targets : []),
+        );
+      const saved = this.db.prepare("SELECT * FROM approvals WHERE id = ?").get(aid);
+      emit("approval.pending", "approval", aid, saved);
+      return saved;
+    }).result;
+  }
+
+  decideApproval(id, { status, decided_by = "human", reason = "" }) {
+    if (!["allowed", "denied", "dismissed"].includes(status)) throw new Error(`invalid approval status: ${status}`);
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      this.db
+        .prepare("UPDATE approvals SET status = ?, decided_by = ?, reason = ?, decided_at = ? WHERE id = ?")
+        .run(status, decided_by, reason, ts, String(id));
+      const row = this.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(id));
+      if (row) {
+        this.db
+          .prepare("INSERT INTO audit_log (actor, action, target, decision, rule, detail, created_at) VALUES (?, 'approval', ?, ?, ?, ?, ?)")
+          .run(decided_by, row.member_id || `pane:${row.pane_id}`, status, reason || decided_by, row.command || row.target_path || "", ts);
+        emit("approval.decided", "approval", id, row);
+      }
+      return row;
+    }).result;
+  }
+
+  listApprovals(status = "pending") {
+    if (status === "all") {
+      return this.db.prepare("SELECT * FROM approvals ORDER BY created_at DESC LIMIT 100").all();
+    }
+    return this.db.prepare("SELECT * FROM approvals WHERE status = ? ORDER BY created_at ASC").all(status);
+  }
+
+  // Conditional decision: only the first caller that flips a pending row wins,
+  // guaranteeing manual vs. timeout never double-write (decided_by races).
+  decideApprovalIfPending(id, { status, decided_by = "human", reason = "" } = {}) {
+    if (!["allowed", "denied", "dismissed"].includes(status)) {
+      throw new Error(`invalid approval status: ${status}`);
+    }
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const res = this.db
+        .prepare("UPDATE approvals SET status = ?, decided_by = ?, reason = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+        .run(status, decided_by, reason, ts, String(id));
+      if (Number(res.changes) === 1) {
+        const row = this.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(id));
+        emit("approval.decided", "approval", id, row);
+        return { ok: true, row };
+      }
+      return { ok: false, row: null };
+    }).result;
+  }
+
+  // ---------------- Domain 3b: Session allowlist ----------------
+
+  listSessionAllowlist(sessionId) {
+    return this.db
+      .prepare("SELECT * FROM session_allowlist WHERE session_id = ? ORDER BY created_at ASC, id ASC")
+      .all(String(sessionId));
+  }
+
+  insertAllowlistRule(rule = {}) {
+    const sessionId = String(rule.session_id ?? "").trim();
+    const kind = String(rule.kind ?? "").trim();
+    const pattern = String(rule.pattern ?? "").trim();
+    if (!sessionId) throw new Error("rule.session_id is required");
+    if (!kind) throw new Error("rule.kind is required");
+    if (!pattern) throw new Error("rule.pattern is required");
+    const scope = String(rule.scope ?? "project").trim() || "project";
+    const ts = nowIso();
+    const id = rule.id || newId("alw");
+    return this.withTx((emit) => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO session_allowlist
+             (id, session_id, kind, pattern, display_label, scope, created_by, source_approval_id, sample_command, hit_count, last_hit_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+        )
+        .run(
+          id,
+          sessionId,
+          kind,
+          pattern,
+          String(rule.display_label ?? pattern),
+          scope,
+          String(rule.created_by ?? "human"),
+          rule.source_approval_id != null ? String(rule.source_approval_id) : null,
+          String(rule.sample_command ?? ""),
+          ts,
+        );
+      const row = this.db
+        .prepare("SELECT * FROM session_allowlist WHERE session_id = ? AND kind = ? AND pattern = ? AND scope = ?")
+        .get(sessionId, kind, pattern, scope);
+      emit("approval.allowlist_updated", "allowlist", row ? row.id : id, { action: "insert", rule: row });
+      return row;
+    }).result;
+  }
+
+  removeAllowlistRule(id) {
+    const rid = String(id ?? "").trim();
+    if (!rid) return { removed: false, id: rid };
+    return this.withTx((emit) => {
+      const res = this.db.prepare("DELETE FROM session_allowlist WHERE id = ?").run(rid);
+      const removed = Number(res.changes) > 0;
+      if (removed) emit("approval.allowlist_updated", "allowlist", rid, { action: "revoke", id: rid });
+      return { removed, id: rid };
+    }).result;
+  }
+
+  clearSessionAllowlist(sessionId) {
+    return this.withTx((emit) => {
+      const res = this.db.prepare("DELETE FROM session_allowlist WHERE session_id = ?").run(String(sessionId));
+      const cleared = Number(res.changes) || 0;
+      emit("approval.allowlist_updated", "allowlist", String(sessionId), { action: "clear", cleared });
+      return { cleared };
+    }).result;
+  }
+
+  bumpAllowlistHit(id) {
+    const rid = String(id ?? "").trim();
+    const ts = nowIso();
+    return this.withTx(() => {
+      this.db.prepare("UPDATE session_allowlist SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?").run(ts, rid);
+      return this.db.prepare("SELECT * FROM session_allowlist WHERE id = ?").get(rid) || null;
+    }).result;
+  }
+
+  resetAllowlistExcept(sessionId) {
+    return this.withTx(() => {
+      const res = this.db.prepare("DELETE FROM session_allowlist WHERE session_id != ?").run(String(sessionId));
+      return { cleared: Number(res.changes) || 0 };
+    }).result;
+  }
+
+  recordAudit({ actor, action, target = "", decision, rule = "", detail = "", mode = "", layer = "", risk = "", latency_ms = null, meta = null, meta_json = null }) {
+    const ts = nowIso();
+    const metaJson = meta_json != null ? String(meta_json) : meta != null ? JSON.stringify(meta) : "{}";
+    const latency = latency_ms != null && Number.isFinite(Number(latency_ms)) ? Math.floor(Number(latency_ms)) : null;
+    return this.withTx((emit) => {
+      const r = this.db
+        .prepare(
+          `INSERT INTO audit_log (actor, action, target, decision, rule, detail, created_at, mode, layer, risk, latency_ms, meta_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(actor, action, target, decision, rule, detail, ts, mode || "", layer || "", risk || "", latency, metaJson);
+      const row = this.db.prepare("SELECT * FROM audit_log WHERE id = ?").get(r.lastInsertRowid);
+      emit("audit.recorded", "audit", row.id, row);
+      return row;
+    }).result;
+  }
+
+  listAudit(limit = 80) {
+    return this.db.prepare("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?").all(limit).reverse();
+  }
+
+  // ---------------- Domain 4: Memory bank ----------------
+
+  _mapMemory(row) {
+    if (!row) return null;
+    return { ...row, triggers: safeJsonParse(row.triggers_json, []) };
+  }
+
+  _normalizeMemoryRole(role) {
+    const raw = String(role == null ? "*" : role).trim();
+    if (!raw || raw === "*") return "*";
+    const normalized = raw
+      .split(",")
+      .map((part) => normalizeRole(part.trim()))
+      .filter(Boolean)
+      .join(",");
+    return normalized || "*";
+  }
+
+  _memoryFingerprint({ scope, role, title, rule }) {
+    const norm = (value) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+    return crypto
+      .createHash("sha256")
+      .update([norm(scope), norm(role), norm(title), norm(rule)].join("|"))
+      .digest("hex")
+      .slice(0, 24);
+  }
+
+  _prepareMemoryFields(input = {}, { defaultStatus = "candidate", actor = "system" } = {}) {
+    const scope = String(input.scope ?? "project").trim() || "project";
+    const role = this._normalizeMemoryRole(input.role);
+    const triggers = Array.isArray(input.triggers)
+      ? input.triggers.map((t) => String(t).trim()).filter(Boolean)
+      : [];
+    const title = String(input.title ?? "").trim();
+    const rule = String(input.rule ?? "").trim();
+    const rationale = String(input.rationale ?? "").trim();
+
+    if (!title) throw memoryError("memory_title_required", { field: "title" });
+    if (cpLength(title) > 60) throw memoryError("memory_title_too_long", { field: "title", limit: 60 });
+    if (!rule) throw memoryError("memory_rule_required", { field: "rule" });
+    if (cpLength(rule) > 240) throw memoryError("memory_rule_too_long", { field: "rule", limit: 240 });
+    if (cpLength(rationale) > 240) throw memoryError("memory_rationale_too_long", { field: "rationale", limit: 240 });
+    if (triggers.length > 8) throw memoryError("memory_triggers_limit_exceeded", { field: "triggers", limit: 8 });
+
+    const status = ["candidate", "active"].includes(input.status) ? input.status : defaultStatus;
+    return {
+      scope,
+      role,
+      triggers,
+      title,
+      rule,
+      rationale,
+      status,
+      fingerprint: this._memoryFingerprint({ scope, role, title, rule }),
+      search_tokens: tokenizeForSearch([title, rule, ...triggers].join(" ")),
+      source_run: input.source_run ? String(input.source_run) : null,
+      source_job: input.source_job ? String(input.source_job) : null,
+      proposed_by: String(input.proposed_by || actor || "system"),
+      curated_by: input.curated_by ? String(input.curated_by) : null,
+      curated_at: input.curated_at ? String(input.curated_at) : null,
+    };
+  }
+
+  _assertMemoryNoSecrets(fields, secrets = []) {
+    const hit = detectSecrets(
+      [fields.title, fields.rule, fields.rationale, ...fields.triggers].join("\n"),
+      Array.isArray(secrets) ? secrets : [],
+    );
+    if (hit) throw memoryError("secret_detected", { pattern: hit });
+  }
+
+  _insertMemoryRow(fields, ts, id = null) {
+    const memoryId = id || newId("mem");
+    this.db
+      .prepare(
+        `INSERT INTO memories (
+           id, scope, role, triggers_json, title, rule, rationale, status,
+           superseded_by, hits, last_hit_at, source_run, source_job, proposed_by,
+           curated_by, curated_at, fingerprint, search_tokens, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        memoryId,
+        fields.scope,
+        fields.role,
+        JSON.stringify(fields.triggers || []),
+        fields.title,
+        fields.rule,
+        fields.rationale || "",
+        fields.status || "candidate",
+        fields.source_run,
+        fields.source_job,
+        fields.proposed_by || "system",
+        fields.curated_by || null,
+        fields.curated_at || null,
+        fields.fingerprint,
+        fields.search_tokens || "",
+        ts,
+        ts,
+      );
+    return memoryId;
+  }
+
+  _findMemoryConflicts(fields) {
+    const mine = new Set(String(fields.search_tokens || "").split(/\s+/).filter(Boolean));
+    if (mine.size === 0) return [];
+    const rows = this.db
+      .prepare("SELECT id, title, search_tokens FROM memories WHERE status = 'active' AND scope = ? LIMIT 200")
+      .all(fields.scope);
+    const scored = [];
+    for (const row of rows) {
+      let overlap = 0;
+      for (const token of new Set(String(row.search_tokens || "").split(/\s+/).filter(Boolean))) {
+        if (mine.has(token)) overlap += 1;
+      }
+      if (overlap > 0) scored.push({ id: row.id, title: row.title, score: overlap });
+    }
+    scored.sort((a, b) => b.score - a.score || String(a.id).localeCompare(String(b.id)));
+    return scored.slice(0, 3);
+  }
+
+  createMemory(input = {}, { secrets = [], actor = input?.proposed_by || "system" } = {}) {
+    const fields = this._prepareMemoryFields(input, { defaultStatus: "candidate", actor });
+    this._assertMemoryNoSecrets(fields, secrets);
+    return this.withTx((emit) => {
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM memories WHERE fingerprint = ? AND status IN ('active','candidate') ORDER BY created_at ASC LIMIT 1",
+        )
+        .get(fields.fingerprint);
+      if (existing) {
+        return { memory: this._mapMemory(existing), deduplicated: true, potential_conflicts: [] };
+      }
+      if (fields.status === "candidate") {
+        const count = Number(this.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0);
+        if (count >= CANDIDATE_QUEUE_LIMIT) {
+          throw memoryError("candidate_queue_full", { status: 429, limit: CANDIDATE_QUEUE_LIMIT });
+        }
+      }
+      const conflicts = this._findMemoryConflicts(fields);
+      const ts = nowIso();
+      const memoryId = this._insertMemoryRow(fields, ts, input.id);
+      const saved = this.getMemory(memoryId);
+      emit("memory.created", "memory", memoryId, saved);
+      return { memory: saved, deduplicated: false, potential_conflicts: conflicts };
+    }).result;
+  }
+
+  listMemories({ status = null, role = null, scope = null, q = null, stale_days = null, limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    if (status && status !== "all") {
+      where.push("status = ?");
+      params.push(String(status));
+    }
+    if (scope) {
+      where.push("scope = ?");
+      params.push(String(scope));
+    }
+    if (role) {
+      const normalized = normalizeRole(role);
+      if (normalized) {
+        where.push("(role = '*' OR instr(',' || replace(role, ' ', '') || ',', ?) > 0)");
+        params.push(`,${normalized},`);
+      }
+    }
+    if (q) {
+      const ftsQuery = buildFtsQuery(q);
+      if (ftsQuery && this._ftsEnabled) {
+        where.push("rowid IN (SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?)");
+        params.push(ftsQuery);
+      } else {
+        const tokens = tokenizeForSearchList(q).slice(0, 8);
+        if (tokens.length > 0) {
+          where.push(`(${tokens.map(() => "search_tokens LIKE ?").join(" OR ")})`);
+          for (const token of tokens) params.push(`%${token}%`);
+        }
+      }
+    }
+    if (stale_days != null) {
+      const days = Math.max(0, Number(stale_days) || 0);
+      const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+      where.push("status = 'active' AND ((last_hit_at IS NULL AND created_at < ?) OR (last_hit_at IS NOT NULL AND last_hit_at < ?))");
+      params.push(cutoff, cutoff);
+    }
+    const sql = `SELECT * FROM memories ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated_at DESC, id ASC LIMIT ?`;
+    params.push(Math.min(500, Math.max(1, Number(limit) || 50)));
+    return this.db.prepare(sql).all(...params).map((row) => this._mapMemory(row));
+  }
+
+  getMemory(id) {
+    const row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(String(id));
+    return this._mapMemory(row);
+  }
+
+  matchMemories({ role = "", queryText = "", filePaths = [], commands = [], limit = 3 } = {}) {
+    const normalizedRole = normalizeRole(role || "");
+    const rows = this.db.prepare("SELECT rowid AS _rowid, * FROM memories WHERE status = 'active'").all();
+    const candidates = rows.map((row) => this._mapMemory(row)).filter((m) => memoryRoleMatches(m.role, normalizedRole));
+    if (candidates.length === 0) return [];
+
+    const paths = (Array.isArray(filePaths) ? filePaths : []).map((p) => String(p || "").trim()).filter(Boolean);
+    const cmds = (Array.isArray(commands) ? commands : []).map((c) => String(c || "")).filter(Boolean);
+    const text = [String(queryText || ""), ...cmds].filter(Boolean).join("\n");
+    const queryTokens = new Set(tokenizeForSearchList(text));
+
+    const ftsRaw = new Map();
+    if (this._ftsEnabled && text) {
+      const ftsQuery = buildFtsQuery(text);
+      if (ftsQuery) {
+        try {
+          const matched = this.db
+            .prepare(
+              "SELECT rowid AS rid, -bm25(memories_fts, 2.0, 1.5, 1.5, 1.0) AS s FROM memories_fts WHERE memories_fts MATCH ?",
+            )
+            .all(ftsQuery);
+          for (const row of matched) ftsRaw.set(Number(row.rid), Number(row.s) || 0);
+        } catch {
+          ftsRaw.clear();
+        }
+      }
+    }
+
+    const results = [];
+    for (const memory of candidates) {
+      const rid = Number(memory._rowid);
+      const { pathMatches, keywordMatches } = matchTriggers(
+        { filePaths: paths, text, commands: cmds },
+        memory.triggers,
+      );
+
+      let ftsScore = 0;
+      if (this._ftsEnabled) {
+        if (ftsRaw.has(rid)) {
+          const raw = ftsRaw.get(rid);
+          // bm25 is idf-clamped to ~1e-6 when a term is everywhere (tiny corpora),
+          // so fall back to deterministic token overlap in that degenerate range.
+          if (raw > 0.05) {
+            ftsScore = 6.0 * (raw / (raw + 4.0));
+          } else {
+            const memoryTokens = new Set(String(memory.search_tokens || "").split(/\s+/).filter(Boolean));
+            let overlap = 0;
+            for (const token of queryTokens) if (memoryTokens.has(token)) overlap += 1;
+            ftsScore = 6.0 * (overlap / (overlap + 4.0));
+          }
+        }
+      } else if (text) {
+        const memoryTokens = new Set(String(memory.search_tokens || "").split(/\s+/).filter(Boolean));
+        let overlap = 0;
+        for (const token of queryTokens) if (memoryTokens.has(token)) overlap += 1;
+        ftsScore = 6.0 * (overlap / (overlap + 4.0));
+      }
+
+      const pathScore = Math.min(10, pathMatches.length * 5);
+      const keywordScore = Math.min(9, keywordMatches.length * 3);
+      const roleAffinity = String(memory.role || "*").trim() === "*" ? 0 : 1.5;
+      const hitsPrior = Math.min(0.8, Math.log1p(Number(memory.hits) || 0) * 0.2);
+      const score = pathScore + keywordScore + ftsScore + roleAffinity + hitsPrior;
+      if (score < 2.5) continue;
+
+      const matched_by = [...pathMatches, ...keywordMatches];
+      if (ftsScore > 0) matched_by.push("fts");
+      if (roleAffinity > 0) matched_by.push(`role:${normalizedRole}`);
+
+      const { _rowid, ...clean } = memory;
+      results.push({ ...clean, score: Math.round(score * 100) / 100, matched_by });
+    }
+
+    results.sort(
+      (a, b) =>
+        b.score - a.score ||
+        String(b.updated_at).localeCompare(String(a.updated_at)) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
+    return results.slice(0, Math.max(1, Math.min(10, Number(limit) || 3)));
+  }
+
+  recordMemoryHits(ids = []) {
+    const list = [...new Set((Array.isArray(ids) ? ids : [ids]).map((id) => String(id)).filter(Boolean))];
+    if (list.length === 0) return 0;
+    const ts = nowIso();
+    return this.withTx(() => {
+      let changed = 0;
+      for (const id of list) {
+        const res = this.db.prepare("UPDATE memories SET hits = hits + 1, last_hit_at = ? WHERE id = ?").run(ts, id);
+        changed += Number(res.changes || 0);
+      }
+      return changed;
+    }).result;
+  }
+
+  _applyMemoryPatch(id, patch, ts, { secrets = [], curated_by = null } = {}) {
+    const current = this.getMemory(id);
+    if (!current) throw memoryError("memory_not_found", { status: 404 });
+    const input = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+    if (Object.keys(input).length === 0) return current;
+    const merged = {
+      scope: input.scope !== undefined ? input.scope : current.scope,
+      role: input.role !== undefined ? input.role : current.role,
+      triggers: input.triggers !== undefined ? input.triggers : current.triggers,
+      title: input.title !== undefined ? input.title : current.title,
+      rule: input.rule !== undefined ? input.rule : current.rule,
+      rationale: input.rationale !== undefined ? input.rationale : current.rationale,
+      status: current.status,
+      source_run: current.source_run,
+      source_job: current.source_job,
+      proposed_by: current.proposed_by,
+    };
+    const fields = this._prepareMemoryFields(merged, { defaultStatus: current.status, actor: current.proposed_by });
+    this._assertMemoryNoSecrets(fields, secrets);
+    this.db
+      .prepare(
+        `UPDATE memories SET scope = ?, role = ?, triggers_json = ?, title = ?, rule = ?, rationale = ?,
+           fingerprint = ?, search_tokens = ?, curated_by = ?, curated_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        fields.scope,
+        fields.role,
+        JSON.stringify(fields.triggers),
+        fields.title,
+        fields.rule,
+        fields.rationale,
+        fields.fingerprint,
+        fields.search_tokens,
+        curated_by ?? current.curated_by ?? null,
+        ts,
+        ts,
+        id,
+      );
+    return this.getMemory(id);
+  }
+
+  _auditMemoryCurate(actor, memory, action, reason, ts, replacement = null) {
+    this.db
+      .prepare(
+        "INSERT INTO audit_log (actor, action, target, decision, rule, detail, created_at) VALUES (?, 'memory_curate', ?, ?, ?, ?, ?)",
+      )
+      .run(
+        actor,
+        memory.id,
+        action,
+        "memory_curate",
+        JSON.stringify({ reason: reason || "", status: memory.status, replacement_id: replacement?.id || null }),
+        ts,
+      );
+  }
+
+  curateMemory(memoryId, { action, actor_id = "pm", patch = null, replacement_id = null, replacement = null, reason = "", secrets = [] } = {}) {
+    const id = String(memoryId || "").trim();
+    if (!id) throw memoryError("memory_id_required");
+    const act = String(action || "").trim().toLowerCase();
+    if (!["approve", "update", "supersede", "reject"].includes(act)) {
+      throw memoryError("invalid_curate_action", { action: act });
+    }
+    const actor = String(actor_id || "pm").trim() || "pm";
+    const extraSecrets = Array.isArray(secrets) ? secrets : [];
+
+    return this.withTx((emit) => {
+      const target = this.getMemory(id);
+      if (!target) throw memoryError("memory_not_found", { status: 404 });
+      const ts = nowIso();
+      let updated = null;
+      let replaced = null;
+
+      if (act === "approve") {
+        if (target.status !== "candidate") throw memoryError("memory_status_invalid", { status: 409, state: target.status });
+        if (patch) this._applyMemoryPatch(id, patch, ts, { secrets: extraSecrets, curated_by: actor });
+        this.db
+          .prepare("UPDATE memories SET status = 'active', curated_by = ?, curated_at = ?, updated_at = ? WHERE id = ?")
+          .run(actor, ts, ts, id);
+        updated = this.getMemory(id);
+      } else if (act === "update") {
+        if (!["active", "candidate"].includes(target.status)) {
+          throw memoryError("memory_status_invalid", { status: 409, state: target.status });
+        }
+        updated = this._applyMemoryPatch(id, patch, ts, { secrets: extraSecrets, curated_by: actor });
+      } else if (act === "reject") {
+        if (!["candidate", "active"].includes(target.status)) {
+          throw memoryError("memory_status_invalid", { status: 409, state: target.status });
+        }
+        this.db
+          .prepare("UPDATE memories SET status = 'rejected', curated_by = ?, curated_at = ?, updated_at = ? WHERE id = ?")
+          .run(actor, ts, ts, id);
+        updated = this.getMemory(id);
+      } else {
+        if (!["active", "candidate"].includes(target.status)) {
+          throw memoryError("memory_status_invalid", { status: 409, state: target.status });
+        }
+        if (replacement_id) {
+          const replacementId = String(replacement_id);
+          if (replacementId === id) throw memoryError("invalid_replacement");
+          const existing = this.getMemory(replacementId);
+          if (!existing) throw memoryError("memory_not_found", { status: 404, field: "replacement_id" });
+          if (!["candidate", "active"].includes(existing.status)) {
+            throw memoryError("memory_status_invalid", { status: 409, state: existing.status });
+          }
+          if (patch) this._applyMemoryPatch(replacementId, patch, ts, { secrets: extraSecrets, curated_by: actor });
+          this.db
+            .prepare("UPDATE memories SET status = 'active', superseded_by = NULL, curated_by = ?, curated_at = ?, updated_at = ? WHERE id = ?")
+            .run(actor, ts, ts, replacementId);
+          replaced = this.getMemory(replacementId);
+        } else if (replacement && typeof replacement === "object") {
+          const fields = this._prepareMemoryFields(
+            { ...replacement, status: "active", proposed_by: replacement.proposed_by || actor },
+            { defaultStatus: "active", actor },
+          );
+          this._assertMemoryNoSecrets(fields, extraSecrets);
+          const newMemoryId = this._insertMemoryRow(
+            { ...fields, curated_by: actor, curated_at: ts },
+            ts,
+            replacement.id,
+          );
+          replaced = this.getMemory(newMemoryId);
+        } else {
+          throw memoryError("replacement_required");
+        }
+        this.db
+          .prepare("UPDATE memories SET status = 'superseded', superseded_by = ?, curated_by = ?, curated_at = ?, updated_at = ? WHERE id = ?")
+          .run(replaced.id, actor, ts, ts, id);
+        updated = this.getMemory(id);
+      }
+
+      this._auditMemoryCurate(actor, updated || target, act, reason, ts, replaced);
+      emit("memory.curated", "memory", id, { action: act, memory: updated, replacement: replaced });
+      return { memory: updated, replacement: replaced };
+    }).result;
+  }
+
+  markRunDistilled(runId) {
+    const id = String(runId || "").trim();
+    if (!id) throw memoryError("run_id_required");
+    return this.withTx((emit) => {
+      const run = this.getRun(id);
+      if (!run) throw memoryError("run_not_found", { status: 404 });
+      const ts = nowIso();
+      this.db.prepare("UPDATE runs SET distilled_at = ?, updated_at = ? WHERE id = ?").run(ts, ts, id);
+      const saved = this.getRun(id);
+      emit("run.distilled", "run", id, saved);
+      return saved;
+    }).result;
+  }
+
+  // ---------------- P26: Recovery engine (native self-heal) ----------------
+
+  insertRecoveryEvent(evt = {}) {
+    const id = String(evt.id || newId("rec"));
+    const row = {
+      id,
+      job_id: String(evt.job_id ?? evt.jobId ?? ""),
+      run_id: evt.run_id ?? evt.runId ?? null,
+      member_id: String(evt.member_id ?? evt.memberId ?? ""),
+      pane_id: evt.pane_id == null && evt.paneId == null ? null : Number(evt.pane_id ?? evt.paneId),
+      category: String(evt.category ?? "system"),
+      rule_id: String(evt.rule_id ?? evt.ruleId ?? ""),
+      action: String(evt.action ?? "ignore"),
+      attempt: Number(evt.attempt ?? 0) || 0,
+      max_attempts: Number(evt.max_attempts ?? evt.maxAttempts ?? 3) || 3,
+      backoff_sec: Number(evt.backoff_sec ?? evt.backoffSec ?? 0) || 0,
+      tail_hash: String(evt.tail_hash ?? evt.tailHash ?? ""),
+      tail_snippet: String(evt.tail_snippet ?? evt.tailSnippet ?? "").slice(0, 600),
+      detail: String(evt.detail ?? ""),
+      created_at: evt.created_at ?? evt.createdAt ?? nowIso(),
+    };
+    this.db
+      .prepare(
+        `INSERT INTO recovery_events
+           (id, job_id, run_id, member_id, pane_id, category, rule_id, action, attempt, max_attempts,
+            backoff_sec, tail_hash, tail_snippet, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id, row.job_id, row.run_id, row.member_id, row.pane_id, row.category, row.rule_id, row.action,
+        row.attempt, row.max_attempts, row.backoff_sec, row.tail_hash, row.tail_snippet, row.detail, row.created_at,
+      );
+    return { ...this.db.prepare("SELECT * FROM recovery_events WHERE id = ?").get(id) };
+  }
+
+  listRecoveryEvents({ limit = 50, jobId, memberId, category } = {}) {
+    const clauses = [];
+    const params = [];
+    if (jobId != null && String(jobId).trim()) {
+      clauses.push("job_id = ?");
+      params.push(String(jobId));
+    }
+    if (memberId != null && String(memberId).trim()) {
+      clauses.push("member_id = ?");
+      params.push(String(memberId));
+    }
+    if (category != null && String(category).trim()) {
+      clauses.push("category = ?");
+      params.push(String(category));
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const lim = Math.min(1000, Math.max(1, Number(limit) || 50));
+    const rows = this.db
+      .prepare(`SELECT * FROM recovery_events ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...params, lim);
+    return rows.map((r) => ({ ...r }));
+  }
+
+  getRecoveryState(jobId, memberId) {
+    const row = this.db
+      .prepare("SELECT * FROM recovery_state WHERE job_id = ? AND member_id = ?")
+      .get(String(jobId), String(memberId));
+    return row ? { ...row } : null;
+  }
+
+  upsertRecoveryState(patch = {}) {
+    const jobId = String(patch.job_id ?? patch.jobId ?? "").trim();
+    const memberId = String(patch.member_id ?? patch.memberId ?? "").trim();
+    if (!jobId || !memberId) throw dbError("recovery_target_required");
+    const existing = this.getRecoveryState(jobId, memberId);
+    const pick = (camel, snake, fallback) => {
+      const value = patch[snake] !== undefined ? patch[snake] : patch[camel];
+      if (value !== undefined) return value;
+      return existing ? existing[snake] : fallback;
+    };
+    const ts = nowIso();
+    const next = {
+      job_id: jobId,
+      member_id: memberId,
+      state: String(pick("state", "state", "normal")),
+      attempts: Number(pick("attempts", "attempts", 0)) || 0,
+      consecutive_same_tail: Number(pick("consecutiveSameTail", "consecutive_same_tail", 0)) || 0,
+      last_tail_hash: String(pick("lastTailHash", "last_tail_hash", "")),
+      last_category: String(pick("lastCategory", "last_category", "")),
+      last_rule_id: String(pick("lastRuleId", "last_rule_id", "")),
+      cooldown_until: pick("cooldownUntil", "cooldown_until", null) ?? null,
+      tripped_at: pick("trippedAt", "tripped_at", null) ?? null,
+      tripped_reason: String(pick("trippedReason", "tripped_reason", "")),
+      reset_at: pick("resetAt", "reset_at", null) ?? null,
+      updated_at: ts,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO recovery_state
+           (job_id, member_id, state, attempts, consecutive_same_tail, last_tail_hash, last_category,
+            last_rule_id, cooldown_until, tripped_at, tripped_reason, reset_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(job_id, member_id) DO UPDATE SET
+           state=excluded.state, attempts=excluded.attempts,
+           consecutive_same_tail=excluded.consecutive_same_tail, last_tail_hash=excluded.last_tail_hash,
+           last_category=excluded.last_category, last_rule_id=excluded.last_rule_id,
+           cooldown_until=excluded.cooldown_until, tripped_at=excluded.tripped_at,
+           tripped_reason=excluded.tripped_reason, reset_at=excluded.reset_at, updated_at=excluded.updated_at`,
+      )
+      .run(
+        next.job_id, next.member_id, next.state, next.attempts, next.consecutive_same_tail,
+        next.last_tail_hash, next.last_category, next.last_rule_id, next.cooldown_until,
+        next.tripped_at, next.tripped_reason, next.reset_at, next.updated_at,
+      );
+    return this.getRecoveryState(jobId, memberId);
+  }
+
+  listRecoveryState({ state } = {}) {
+    const st = String(state ?? "").trim();
+    const rows =
+      !st || st === "all"
+        ? this.db.prepare("SELECT * FROM recovery_state ORDER BY updated_at DESC").all()
+        : this.db.prepare("SELECT * FROM recovery_state WHERE state = ? ORDER BY updated_at DESC").all(st);
+    return rows.map((r) => ({ ...r }));
+  }
+
+  resetRecoveryState({ jobId, memberId, all = false, resumeNow = false } = {}) {
+    // `resumeNow` is a daemon-level re-queue hint; the data layer only resets the breaker.
+    const ts = nowIso();
+    const clauses = [];
+    const params = [];
+    if (!all) {
+      if (jobId != null && String(jobId).trim()) {
+        clauses.push("job_id = ?");
+        params.push(String(jobId));
+      }
+      if (memberId != null && String(memberId).trim()) {
+        clauses.push("member_id = ?");
+        params.push(String(memberId));
+      }
+      if (clauses.length === 0) throw dbError("reset_target_required");
+    }
+    const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `UPDATE recovery_state
+       SET state = 'normal', attempts = 0, consecutive_same_tail = 0, reset_at = ?, updated_at = ?${where}`;
+    return Number(this.db.prepare(sql).run(ts, ts, ...params).changes || 0);
+  }
+
+  clearRecoveryForJob(jobId) {
+    const id = String(jobId ?? "").trim();
+    if (!id) return 0;
+    return Number(this.db.prepare("DELETE FROM recovery_state WHERE job_id = ?").run(id).changes || 0);
+  }
+
+  getRecoverySummary({ enabled = true } = {}) {
+    const counts = this.db.prepare("SELECT state, COUNT(*) AS c FROM recovery_state GROUP BY state").all();
+    let circuit_open_count = 0;
+    let active_cooldown_count = 0;
+    for (const row of counts) {
+      if (row.state === "circuit_open") circuit_open_count = Number(row.c) || 0;
+      else if (row.state === "cooldown") active_cooldown_count = Number(row.c) || 0;
+    }
+    const since = new Date(Date.now() - 86_400_000).toISOString();
+    const recent = this.db
+      .prepare("SELECT COUNT(*) AS c FROM recovery_events WHERE created_at >= ?")
+      .get(since);
+    const tripped = this.db
+      .prepare(
+        `SELECT job_id, member_id, last_category AS category, last_rule_id AS rule_id,
+                tripped_reason, tripped_at
+           FROM recovery_state WHERE state = 'circuit_open'
+          ORDER BY tripped_at DESC LIMIT 10`,
+      )
+      .all()
+      .map((r) => ({ ...r }));
+    return {
+      enabled: Boolean(enabled),
+      circuit_open_count,
+      active_cooldown_count,
+      recent_24h_count: Number(recent?.c || 0),
+      tripped,
+    };
+  }
+
+  // ---------------- P26: Companion scripts (.agent-bus/scripts) ----------------
+
+  upsertScript(script = {}) {
+    const id = String(script.id ?? "").trim();
+    if (!id) throw dbError("script_id_required");
+    const existing = this.getScript(id);
+    const str = (value, fallback) => (value === undefined ? fallback : String(value));
+    const intOr = (value, fallback) => {
+      if (value === undefined) return fallback;
+      const num = Number(value);
+      return Number.isFinite(num) ? Math.trunc(num) : fallback;
+    };
+    const boolInt = (value, fallback) => (value === undefined ? fallback : value ? 1 : 0);
+    const nullable = (value, fallback) => (value === undefined ? fallback : value);
+    const json = (value, fallback) => {
+      if (value === undefined) return JSON.stringify(fallback);
+      return typeof value === "string" ? value : JSON.stringify(value ?? fallback);
+    };
+    const ts = nowIso();
+    const next = {
+      id,
+      name: str(script.name, existing?.name ?? id),
+      description: str(script.description, existing?.description ?? ""),
+      entry: str(script.entry, existing?.entry ?? ""),
+      runtime: str(script.runtime, existing?.runtime ?? "auto"),
+      mode: str(script.mode, existing?.mode ?? "daemon"),
+      args_json: json(script.args !== undefined ? script.args : existing?.args, []),
+      env_json: json(script.env !== undefined ? script.env : existing?.env, {}),
+      enabled: boolInt(script.enabled, existing ? (existing.enabled ? 1 : 0) : 1),
+      auto_start: boolInt(script.auto_start ?? script.autoStart, existing ? (existing.auto_start ? 1 : 0) : 0),
+      interval_sec: intOr(script.interval_sec ?? script.intervalSec, existing?.interval_sec ?? 60),
+      timeout_sec: intOr(script.timeout_sec ?? script.timeoutSec, existing?.timeout_sec ?? 0),
+      restart_policy: str(script.restart_policy ?? script.restartPolicy, existing?.restart_policy ?? "on-failure"),
+      backoff_json: json(script.backoff_sec ?? script.backoffSec ?? existing?.backoff_sec, [5, 15, 30, 60]),
+      cooldown_sec: intOr(script.cooldown_sec ?? script.cooldownSec, existing?.cooldown_sec ?? 15),
+      max_restarts: intOr(script.max_restarts ?? script.maxRestarts, existing?.max_restarts ?? 5),
+      max_triggers: intOr(script.max_triggers ?? script.maxTriggers, existing?.max_triggers ?? 20),
+      template_id: nullable(script.template_id ?? script.templateId, existing?.template_id ?? null),
+      status: str(script.status, existing?.status ?? "stopped"),
+      pid: nullable(script.pid, existing?.pid ?? null),
+      current_run_id: nullable(script.current_run_id ?? script.currentRunId, existing?.current_run_id ?? null),
+      trigger_count: intOr(script.trigger_count ?? script.triggerCount, existing?.trigger_count ?? 0),
+      consecutive_failures: intOr(script.consecutive_failures ?? script.consecutiveFailures, existing?.consecutive_failures ?? 0),
+      circuit_open: boolInt(script.circuit_open ?? script.circuitOpen, existing ? (existing.circuit_open ? 1 : 0) : 0),
+      last_exit_code: nullable(script.last_exit_code ?? script.lastExitCode, existing?.last_exit_code ?? null),
+      last_error: str(script.last_error ?? script.lastError, existing?.last_error ?? ""),
+      last_started_at: nullable(script.last_started_at ?? script.lastStartedAt, existing?.last_started_at ?? null),
+      last_stopped_at: nullable(script.last_stopped_at ?? script.lastStoppedAt, existing?.last_stopped_at ?? null),
+      last_trigger_at: nullable(script.last_trigger_at ?? script.lastTriggerAt, existing?.last_trigger_at ?? null),
+      created_at: existing?.created_at ?? str(script.created_at ?? script.createdAt, ts),
+      updated_at: ts,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO scripts
+           (id, name, description, entry, runtime, mode, args_json, env_json, enabled, auto_start,
+            interval_sec, timeout_sec, restart_policy, backoff_json, cooldown_sec, max_restarts,
+            max_triggers, template_id, status, pid, current_run_id, trigger_count, consecutive_failures,
+            circuit_open, last_exit_code, last_error, last_started_at, last_stopped_at, last_trigger_at,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name, description=excluded.description, entry=excluded.entry,
+           runtime=excluded.runtime, mode=excluded.mode, args_json=excluded.args_json,
+           env_json=excluded.env_json, enabled=excluded.enabled, auto_start=excluded.auto_start,
+           interval_sec=excluded.interval_sec, timeout_sec=excluded.timeout_sec,
+           restart_policy=excluded.restart_policy, backoff_json=excluded.backoff_json,
+           cooldown_sec=excluded.cooldown_sec, max_restarts=excluded.max_restarts,
+           max_triggers=excluded.max_triggers, template_id=excluded.template_id,
+           status=excluded.status, pid=excluded.pid, current_run_id=excluded.current_run_id,
+           trigger_count=excluded.trigger_count, consecutive_failures=excluded.consecutive_failures,
+           circuit_open=excluded.circuit_open, last_exit_code=excluded.last_exit_code,
+           last_error=excluded.last_error, last_started_at=excluded.last_started_at,
+           last_stopped_at=excluded.last_stopped_at, last_trigger_at=excluded.last_trigger_at,
+           updated_at=excluded.updated_at`,
+      )
+      .run(
+        next.id, next.name, next.description, next.entry, next.runtime, next.mode, next.args_json,
+        next.env_json, next.enabled, next.auto_start, next.interval_sec, next.timeout_sec,
+        next.restart_policy, next.backoff_json, next.cooldown_sec, next.max_restarts, next.max_triggers,
+        next.template_id, next.status, next.pid, next.current_run_id, next.trigger_count,
+        next.consecutive_failures, next.circuit_open, next.last_exit_code, next.last_error,
+        next.last_started_at, next.last_stopped_at, next.last_trigger_at, next.created_at, next.updated_at,
+      );
+    return this.getScript(id);
+  }
+
+  _mapScriptRow(row) {
+    return {
+      ...row,
+      args: safeJsonParse(row.args_json, []),
+      env: safeJsonParse(row.env_json, {}),
+      backoff_sec: safeJsonParse(row.backoff_json, [5, 15, 30, 60]),
+      enabled: Boolean(row.enabled),
+      auto_start: Boolean(row.auto_start),
+      circuit_open: Boolean(row.circuit_open),
+    };
+  }
+
+  getScript(id) {
+    const row = this.db.prepare("SELECT * FROM scripts WHERE id = ?").get(String(id));
+    return row ? this._mapScriptRow(row) : null;
+  }
+
+  listScripts() {
+    return this.db
+      .prepare("SELECT * FROM scripts ORDER BY created_at ASC, id ASC")
+      .all()
+      .map((row) => this._mapScriptRow(row));
+  }
+
+  deleteScript(id) {
+    const sid = String(id ?? "").trim();
+    if (!sid) return false;
+    return Number(this.db.prepare("DELETE FROM scripts WHERE id = ?").run(sid).changes || 0) > 0;
+  }
+
+  bumpScriptTrigger(id) {
+    const sid = String(id ?? "").trim();
+    const ts = nowIso();
+    const res = this.db
+      .prepare("UPDATE scripts SET trigger_count = trigger_count + 1, last_trigger_at = ?, updated_at = ? WHERE id = ?")
+      .run(ts, ts, sid);
+    return Number(res.changes || 0) > 0 ? this.getScript(sid) : null;
+  }
+
+  insertScriptRun(run = {}) {
+    const id = String(run.id || newId("srun"));
+    const row = {
+      id,
+      script_id: String(run.script_id ?? run.scriptId ?? ""),
+      pid: run.pid == null ? null : Number(run.pid),
+      pgid: run.pgid == null ? null : Number(run.pgid),
+      exe_hint: String(run.exe_hint ?? run.exeHint ?? ""),
+      status: String(run.status ?? "running"),
+      trigger_count: Number(run.trigger_count ?? run.triggerCount ?? 0) || 0,
+      exit_code: run.exit_code ?? run.exitCode ?? null,
+      signal: run.signal ?? null,
+      error: String(run.error ?? ""),
+      started_at: run.started_at ?? run.startedAt ?? nowIso(),
+      stopped_at: run.stopped_at ?? run.stoppedAt ?? null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO script_runs
+           (id, script_id, pid, pgid, exe_hint, status, trigger_count, exit_code, signal, error,
+            started_at, stopped_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id, row.script_id, row.pid, row.pgid, row.exe_hint, row.status, row.trigger_count,
+        row.exit_code, row.signal, row.error, row.started_at, row.stopped_at,
+      );
+    return this.getScriptRun(id);
+  }
+
+  getScriptRun(id) {
+    const row = this.db.prepare("SELECT * FROM script_runs WHERE id = ?").get(String(id));
+    return row ? { ...row } : null;
+  }
+
+  updateScriptRun(id, patch = {}) {
+    const rid = String(id ?? "").trim();
+    const aliases = {
+      exeHint: "exe_hint",
+      triggerCount: "trigger_count",
+      exitCode: "exit_code",
+      startedAt: "started_at",
+      stoppedAt: "stopped_at",
+    };
+    const allowed = new Set([
+      "pid", "pgid", "exe_hint", "status", "trigger_count", "exit_code", "signal", "error",
+      "started_at", "stopped_at",
+    ]);
+    const sets = [];
+    const params = [];
+    for (const [key, value] of Object.entries(patch)) {
+      const col = aliases[key] || key;
+      if (!allowed.has(col)) continue;
+      sets.push(`${col} = ?`);
+      params.push(value === undefined ? null : value);
+    }
+    if (sets.length === 0) return this.getScriptRun(rid);
+    this.db.prepare(`UPDATE script_runs SET ${sets.join(", ")} WHERE id = ?`).run(...params, rid);
+    return this.getScriptRun(rid);
+  }
+
+  listScriptRuns(scriptId, { limit = 20 } = {}) {
+    const lim = Math.min(200, Math.max(1, Number(limit) || 20));
+    return this.db
+      .prepare("SELECT * FROM script_runs WHERE script_id = ? ORDER BY started_at DESC, id DESC LIMIT ?")
+      .all(String(scriptId), lim)
+      .map((r) => ({ ...r }));
+  }
+
+  listRunningScriptRuns() {
+    return this.db
+      .prepare("SELECT * FROM script_runs WHERE status = 'running' ORDER BY started_at ASC")
+      .all()
+      .map((r) => ({ ...r }));
+  }
+
+  listStaleScriptRuns(olderThanDays = 1) {
+    const days = Number.isFinite(Number(olderThanDays)) ? Math.max(0, Number(olderThanDays)) : 1;
+    const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+    return this.db
+      .prepare("SELECT * FROM script_runs WHERE status = 'running' AND started_at < ? ORDER BY started_at ASC")
+      .all(cutoff)
+      .map((r) => ({ ...r }));
+  }
+
+  getScriptsSummary() {
+    const rows = this.db.prepare("SELECT * FROM scripts ORDER BY created_at ASC, id ASC").all();
+    let running = 0;
+    let circuit_open = 0;
+    let stopped = 0;
+    const items = rows.map((row) => {
+      if (row.status === "running") running += 1;
+      if (row.circuit_open) circuit_open += 1;
+      if (row.status === "stopped") stopped += 1;
+      return {
+        id: row.id,
+        name: row.name,
+        entry: row.entry,
+        mode: row.mode,
+        status: row.status,
+        circuit_open: Boolean(row.circuit_open),
+        enabled: Boolean(row.enabled),
+        trigger_count: Number(row.trigger_count) || 0,
+        pid: row.pid ?? null,
+        last_error: row.last_error || "",
+      };
+    });
+    return { total: rows.length, running, circuit_open, stopped, items };
+  }
+
+  pruneHistory(options = {}) {
+    const read = (key, fallback) => {
+      const raw = options[key] ?? options[key.replace(/[A-Z]/g, (ch) => `_${ch.toLowerCase()}`)];
+      const num = Number(raw);
+      return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
+    };
+    const eventDays = read("eventDays", 30);
+    const eventMinRows = read("eventMinRows", 5000);
+    const auditDays = read("auditDays", 30);
+    const auditMinRows = read("auditMinRows", 2000);
+    const messageDays = read("messageDays", 30);
+    const messageMinRows = read("messageMinRows", 1000);
+    const memoryDays = read("memoryDays", 90);
+    const recoveryEventDays = read("recoveryEventDays", 30);
+    const recoveryEventMinRows = read("recoveryEventMinRows", 1000);
+    const scriptRunDays = read("scriptRunDays", 30);
+    const scriptRunMinRows = read("scriptRunMinRows", 500);
+    const cutoff = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+    const pruned = this.withTx(() => {
+      const del = (sql, params) => Number(this.db.prepare(sql).run(...params).changes || 0);
+      const events = del(
+        "DELETE FROM events WHERE created_at < ? AND seq NOT IN (SELECT seq FROM events ORDER BY seq DESC LIMIT ?)",
+        [cutoff(eventDays), eventMinRows],
+      );
+      const audit_log = del(
+        "DELETE FROM audit_log WHERE created_at < ? AND id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
+        [cutoff(auditDays), auditMinRows],
+      );
+      const messages = del(
+        `DELETE FROM messages WHERE status = 'acked' AND created_at < ?
+           AND id NOT IN (SELECT id FROM messages WHERE status = 'acked' ORDER BY created_at DESC LIMIT ?)`,
+        [cutoff(messageDays), messageMinRows],
+      );
+      const memories = del("DELETE FROM memories WHERE status IN ('rejected','superseded') AND updated_at < ?", [
+        cutoff(memoryDays),
+      ]);
+      const recovery_events = del(
+        `DELETE FROM recovery_events WHERE created_at < ?
+           AND id NOT IN (SELECT id FROM recovery_events ORDER BY created_at DESC LIMIT ?)`,
+        [cutoff(recoveryEventDays), recoveryEventMinRows],
+      );
+      const script_runs = del(
+        `DELETE FROM script_runs WHERE status != 'running' AND COALESCE(stopped_at, started_at) < ?
+           AND id NOT IN (SELECT id FROM script_runs ORDER BY COALESCE(stopped_at, started_at) DESC LIMIT ?)`,
+        [cutoff(scriptRunDays), scriptRunMinRows],
+      );
+      return { events, audit_log, messages, memories, recovery_events, script_runs };
+    }).result;
+
+    let wal_checkpointed = false;
+    try {
+      this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      wal_checkpointed = true;
+    } catch {
+      wal_checkpointed = false;
+    }
+    try {
+      this.db.prepare("PRAGMA optimize").get();
+    } catch {}
+    return { ...pruned, wal_checkpointed };
+  }
+
+  memoryStats() {
+    const counts = { active: 0, candidate: 0, superseded: 0, rejected: 0 };
+    let total_hits = 0;
+    for (const row of this.db
+      .prepare("SELECT status, COUNT(*) AS c, COALESCE(SUM(hits), 0) AS h FROM memories GROUP BY status")
+      .all()) {
+      if (Object.prototype.hasOwnProperty.call(counts, row.status)) counts[row.status] = Number(row.c) || 0;
+      total_hits += Number(row.h) || 0;
+    }
+    let skeleton_exists = false;
+    let skeleton_lines = 0;
+    if (this.dbPath && this.dbPath !== ":memory:") {
+      const busDir = path.dirname(path.dirname(path.resolve(this.dbPath)));
+      const skeleton = readSkeleton(busDir);
+      skeleton_exists = skeleton.exists;
+      skeleton_lines = skeleton.line_count;
+    }
+    return {
+      skeleton_exists,
+      skeleton_lines,
+      max_lines: MAX_SKELETON_LINES,
+      ...counts,
+      total_hits,
+    };
+  }
+
+  snapshot(runId = null) {
+    return {
+      seq: this.latestSeq(),
+      members: this.listMembers(),
+      threads: this.listThreads(30),
+      recent_messages: this.listRecentMessages(40),
+      runs: this.listRuns(50),
+      jobs: this.listJobs(runId),
+      merge_queue: this.listMergeQueue(runId),
+      pending_approvals: this.listApprovals("pending"),
+      recent_audit: this.listAudit(40),
+      memory_stats: this.memoryStats(),
+      recovery_summary: this.getRecoverySummary(),
+      scripts_summary: this.getScriptsSummary(),
+    };
+  }
+}

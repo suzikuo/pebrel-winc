@@ -62,6 +62,7 @@ pub enum RuntimeCommand {
     ClosePane {
         window_id: Option<u64>,
         pane_id: u64,
+        force: bool,
     },
     ZoomPane {
         window_id: Option<u64>,
@@ -341,6 +342,16 @@ struct ScrollParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ClosePaneParams {
+    #[serde(default)]
+    window_id: Option<u64>,
+    pane_id: u64,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PaneParams {
     #[serde(default)]
     window_id: Option<u64>,
@@ -583,8 +594,12 @@ impl RuntimeCommand {
                 })
             },
             "pane.close" => {
-                let params: PaneParams = parse_params(&request.params)?;
-                Ok(Self::ClosePane { window_id: params.window_id, pane_id: params.pane_id })
+                let params: ClosePaneParams = parse_params(&request.params)?;
+                Ok(Self::ClosePane {
+                    window_id: params.window_id,
+                    pane_id: params.pane_id,
+                    force: params.force,
+                })
             },
             "pane.zoom" => {
                 let params: ZoomPaneParams = parse_params(&request.params)?;

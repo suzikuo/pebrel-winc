@@ -54,6 +54,11 @@ const LEGACY_BIN_DIR_ENV: &str = "NEBULA_BIN_DIR";
 /// Pebrel 实例各自的 pane 1 被身份探测混在一起；数字值可原样穿过 WSL。
 pub const PROCESS_ENV: &str = "PEBREL_PROCESS_ID";
 
+/// 宿主 orch-hub 元数据目录（`%USERPROFILE%\.pebrel-orch`）。WSL 侧
+/// `orch-daemon` 靠它零猜测找到 `hub.json`、`hub-token` 与信标目录。
+pub const ORCH_HUB_DIR_ENV: &str = "PEBREL_ORCH_HUB_DIR";
+const ORCH_HUB_DIR_NAME: &str = ".pebrel-orch";
+
 const TERM_PROGRAM_ENV: &str = "TERM_PROGRAM";
 const TERM_PROGRAM_VERSION_ENV: &str = "TERM_PROGRAM_VERSION";
 const PATH_ENV: &str = "PATH";
@@ -76,6 +81,9 @@ pub fn apply(env: &mut HashMap<String, String>, pane_id: impl Display) {
     insert_env(env, PANE_ENV, pane_id.clone());
     insert_env(env, crate::ai_hook::LEGACY_PANE_ENV, pane_id);
     insert_env(env, PROCESS_ENV, std::process::id().to_string());
+    if let Some(home) = crate::platform::dirs::home_dir() {
+        insert_env(env, ORCH_HUB_DIR_ENV, home.join(ORCH_HUB_DIR_NAME).display().to_string());
+    }
     insert_env(env, TERM_PROGRAM_ENV, TERM_PROGRAM.to_owned());
     insert_env(env, TERM_PROGRAM_VERSION_ENV, env!("VERSION").to_owned());
 
@@ -177,6 +185,7 @@ const WSLENV_ENTRIES: &[&str] = &[
     "PEBREL_CLI/p",
     "PEBREL_BIN_DIR/p",
     "PEBREL_HOOK_EXE/p",
+    "PEBREL_ORCH_HUB_DIR/p",
     PROCESS_ENV,
     crate::runtime_api::ENDPOINT_ENV,
     "NEBULA_CLI/p",
@@ -243,6 +252,8 @@ mod tests {
         let cli = PathBuf::from(env.get(CLI_ENV).expect("cli path"));
         let bin_dir = PathBuf::from(env.get(BIN_DIR_ENV).expect("bin dir"));
         assert_eq!(cli.parent(), Some(bin_dir.as_path()));
+        let hub = env.get(ORCH_HUB_DIR_ENV).expect("orch hub dir");
+        assert!(hub.ends_with(ORCH_HUB_DIR_NAME), "unexpected hub dir: {hub}");
     }
 
     #[test]
@@ -330,6 +341,10 @@ mod tests {
                 "{hook_exe} missing from WSLENV passthrough: {names:?}"
             );
             assert!(names.contains(&PROCESS_ENV), "{PROCESS_ENV} missing: {names:?}");
+            assert!(
+                names.contains(&ORCH_HUB_DIR_ENV),
+                "{ORCH_HUB_DIR_ENV} missing from WSLENV passthrough: {names:?}"
+            );
             assert!(names.contains(&crate::runtime_api::ENDPOINT_ENV));
             assert!(names.contains(&"COLORTERM"));
         }
@@ -368,6 +383,10 @@ mod tests {
             assert!(entries.contains(&PANE_ENV), "pane identity must cross into WSL: {wslenv}");
             // 路径必须带 `/p`，否则来宾拿到无法执行的 `D:\…` 字面量。
             assert!(entries.contains(&"NEBULA_CLI/p"), "cli path needs translation: {wslenv}");
+            assert!(
+                entries.contains(&"PEBREL_ORCH_HUB_DIR/p"),
+                "orch hub dir needs translation: {wslenv}"
+            );
         }
 
         #[test]

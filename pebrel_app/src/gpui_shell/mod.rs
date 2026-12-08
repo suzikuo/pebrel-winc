@@ -289,6 +289,10 @@ pub fn run_shell(
             launched_at_login,
             hold,
         );
+        // Host + running-WSL official skill refresh, 800 ms after the first
+        // frame and entirely off the UI thread. Offline distros wait for their
+        // own tab (never cold-started from here).
+        crate::skills::wsl_sync::spawn_startup_official_sync();
     });
     crate::tray::shutdown();
     crate::ai_hook::shutdown();

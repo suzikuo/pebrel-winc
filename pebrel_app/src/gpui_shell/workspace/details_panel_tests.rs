@@ -546,6 +546,56 @@ fn hub_tab_opens_in_the_background_with_the_foreground_command(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn board_tab_opens_in_the_foreground_with_the_board_command(cx: &mut TestAppContext) {
+    use crate::session::LaunchSession;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("board.md");
+    std::fs::write(&path, "# Heading").unwrap();
+    let (workspace, mut cx) = open(path, cx);
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let before = workspace.read_with(&cx, |view, _| view.tabs.len());
+    // A missing program exercises the tab identity without launching a board.
+    let launch = LaunchSession::Command {
+        name: "board".to_owned(),
+        program: "pebrel-test-missing-node".to_owned(),
+        args: [
+            "--disable-warning=ExperimentalWarning",
+            "board.mjs",
+            "--bus",
+            "/work/orch/.agent-bus",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    };
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.open_board_terminal_tab(launch, "board/proj".to_owned(), window, cx)
+        });
+    });
+
+    workspace.read_with(&cx, |view, _| {
+        assert_eq!(view.tabs.len(), before + 1, "exactly one board tab is added");
+        let ix = (0..view.tabs.len())
+            .find(|ix| view.meta(*ix).custom_name.as_deref() == Some("board/proj"))
+            .expect("a tab named board/proj");
+        assert_eq!(ix, view.active, "the board tab opens in the foreground");
+        let Some(LaunchSession::Command { program, args, .. }) = view.meta(ix).launch else {
+            panic!("the board tab must freeze a command launch");
+        };
+        assert!(!program.to_ascii_lowercase().contains("cmd"), "{program}");
+        assert!(args.iter().any(|arg| arg.ends_with("board.mjs")), "{args:?}");
+        assert!(
+            args.windows(2).any(|pair| pair == ["--bus", "/work/orch/.agent-bus"]),
+            "{args:?}"
+        );
+    });
+}
+
+#[gpui::test]
 fn document_outline_and_files_share_one_slot_and_one_width(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tabs.md");

@@ -60,7 +60,11 @@ impl NebulaWorkspace {
                 meta.has_bell = false;
             }
             self.reveal_active_tab();
-            if let Some(WorkspaceTab::Terminal { panes, .. }) = self.tabs.get(ix) {
+            if let Some(WorkspaceTab::Terminal { panes, focused, .. }) = self.tabs.get(ix) {
+                // Remember the terminal the user actually switched to; the Teams
+                // drawer reuses it as the coordinator pane after a detour into a
+                // document tab.
+                self.details_panel.last_terminal_pane = i64::try_from(*focused).ok();
                 for pane in panes {
                     pane.view.update(cx, |view, cx| view.release_staggered_startup_command(cx));
                 }

@@ -1,8 +1,9 @@
 //! Local orch-hub client: discovery, read-only project/approval views and decisions.
 //!
-//! The hub trusts loopback callers, so no token is sent. Every request is bounded
-//! by a 2 s connect/read timeout and maps failures to [`HubError`] instead of
-//! panicking; UI code keeps its last good snapshot on error.
+//! The hub trusts loopback callers, so no token is sent. Read polls keep a short
+//! deadline while writes wait for the hub's own spawn budget, and failures map to
+//! [`HubError`] instead of panicking; UI code keeps its last good snapshot on
+//! error.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,16 @@ use std::time::Duration;
 
 const HUB_FILE_DIR: &str = ".pebrel-orch";
 const HUB_FILE_NAME: &str = "hub.json";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Writes (start / stop / restart / disband / bind / decide) answer only after
+/// the hub's `team.mjs spawn`, which itself allows 90 s per member; a short
+/// read-style deadline reported finished operations as
+/// `hub unavailable: timeout: receive response`.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Read polls keep a tight deadline: the panel refetches on its own schedule, so
+/// retrying a slow GET on the next tick beats stalling the drawer.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Loopback connects are local; waiting longer than this never helps.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const DECIDED_BY: &str = "pebrel-app";
 
@@ -26,6 +36,16 @@ pub struct StartOptions {
     pub coordinator_pane_id: Option<i64>,
     pub group: Option<String>,
     pub spawn_coordinator: bool,
+}
+
+/// Options for `POST /api/projects/:id/disband` (spike §4.3). `close_panes`,
+/// `archive_team` and `force` are fixed by the client contract: the panel never
+/// asks for a force retry, so a partial failure always keeps the registry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisbandOptions {
+    pub delete_bus: bool,
+    /// Pane that triggered the request; the hub skips it when reclaiming panes.
+    pub origin_pane_id: Option<i64>,
 }
 
 /// Read `~/.pebrel-orch/hub.json` and return its loopback endpoint.
@@ -84,30 +104,60 @@ pub(crate) trait Transport: Send + Sync {
     fn execute(&self, method: &str, url: &str, body: Option<&[u8]>) -> Result<HttpResponse, String>;
 }
 
+/// `(connect, io)` deadlines for one request: writes carry the spawn budget,
+/// reads stay on the poll deadline.
+pub(crate) fn timeouts_for(method: &str) -> (Duration, Duration) {
+    if method == "GET" {
+        (CONNECT_TIMEOUT, READ_TIMEOUT)
+    } else {
+        (CONNECT_TIMEOUT, WRITE_TIMEOUT)
+    }
+}
+
 struct UreqTransport {
-    agent: ureq::Agent,
+    read: ureq::Agent,
+    write: ureq::Agent,
 }
 
 impl UreqTransport {
     fn new() -> Self {
-        let config = ureq::config::Config::builder()
-            .timeout_connect(Some(REQUEST_TIMEOUT))
-            .timeout_recv_response(Some(REQUEST_TIMEOUT))
-            .timeout_recv_body(Some(REQUEST_TIMEOUT))
-            .http_status_as_error(false);
-        Self { agent: config.build().new_agent() }
+        Self {
+            read: agent_with(timeouts_for("GET").1),
+            write: agent_with(timeouts_for("POST").1),
+        }
     }
+
+    fn agent(&self, method: &str) -> &ureq::Agent {
+        if method == "GET" {
+            &self.read
+        } else {
+            &self.write
+        }
+    }
+}
+
+fn agent_with(io_timeout: Duration) -> ureq::Agent {
+    ureq::config::Config::builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(io_timeout))
+        .timeout_recv_body(Some(io_timeout))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
 }
 
 impl Transport for UreqTransport {
     fn execute(&self, method: &str, url: &str, body: Option<&[u8]>) -> Result<HttpResponse, String> {
+        let agent = self.agent(method);
         let response = match (method, body) {
-            ("GET", _) => self.agent.get(url).call(),
-            ("POST", Some(payload)) => self
-                .agent
-                .post(url)
-                .header("content-type", "application/json")
-                .send(payload),
+            ("GET", _) => agent.get(url).call(),
+            ("POST", Some(payload)) => {
+                agent.post(url).header("content-type", "application/json").send(payload)
+            }
+            ("PUT", Some(payload)) => {
+                agent.put(url).header("content-type", "application/json").send(payload)
+            }
+            ("PUT", None) => agent.put(url).send_empty(),
             _ => return Err(format!("unsupported request {method}")),
         };
         let mut response = response.map_err(|error| error.to_string())?;
@@ -188,6 +238,26 @@ impl HubClient {
         Ok(response.runs)
     }
 
+    /// Raw Markdown of one report
+    /// (`GET /api/projects/:id/reports/:run_id/:name`). The fallback reader for
+    /// reports whose host path is unreachable (WSL 9P down): the hub proxies the
+    /// read through the WSL daemon instead of the app touching `\\wsl.localhost\`.
+    pub fn read_report(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        name: &str,
+    ) -> Result<String, HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/reports/{}/{}",
+            encode_path_segment(project_id),
+            encode_path_segment(run_id),
+            encode_path_segment(name)
+        ));
+        let response = self.execute("GET", &url, None)?;
+        String::from_utf8(response.body).map_err(|error| HubError::Decode(error.to_string()))
+    }
+
     pub fn decide(
         &self,
         project_id: &str,
@@ -252,6 +322,158 @@ impl HubClient {
         ));
         self.execute("POST", &url, Some(b"{}"))?;
         Ok(())
+    }
+
+    /// Stop one member: close its pane, requeue its running jobs and mark it
+    /// offline (`POST /api/projects/:id/members/:member/stop`). The roster
+    /// stays in team.json, so the member can be restarted later.
+    pub fn stop_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/stop",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Put one member on leave (`POST /api/projects/:id/members/:member/leave`):
+    /// stops the member and writes `on_leave: true` to team.json so team startup
+    /// skips this seat until manually brought back to work.
+    pub fn leave_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/leave",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Permanently dismiss one member (`POST /api/projects/:id/members/:member/dismiss`):
+    /// stops the member, closes its pane, requeues jobs, and removes it from team.json.
+    pub fn dismiss_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/dismiss",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Bind one member to an existing pane without spawning a Tab
+    /// (`POST /api/projects/:id/members/:member/bind`). Used to bring an
+    /// offline coordinator back onto the user's current terminal.
+    pub fn bind_member(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        pane_id: i64,
+        window_id: Option<i64>,
+    ) -> Result<(), HubError> {
+        let mut payload = serde_json::json!({ "pane_id": pane_id });
+        if let Some(window_id) = window_id {
+            payload["window_id"] = serde_json::json!(window_id);
+        }
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/bind",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Toggle the project-wide native self-healing switch
+    /// (`POST /api/projects/:id/recovery/toggle`). The daemon also accepts
+    /// `PUT /recovery/config`; the dedicated POST keeps this call one-shot.
+    pub fn toggle_recovery(&self, project_id: &str, enabled: bool) -> Result<(), HubError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/recovery/toggle",
+            encode_path_segment(project_id)
+        ));
+        self.execute("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Clear every open recovery circuit (`POST /api/projects/:id/recovery/reset`).
+    pub fn reset_recovery(&self, project_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/recovery/reset",
+            encode_path_segment(project_id)
+        ));
+        self.execute("POST", &url, Some(b"{\"all\":true}"))?;
+        Ok(())
+    }
+
+    /// Start one managed script (`POST /api/projects/:id/scripts/:script/start`).
+    pub fn start_script(&self, project_id: &str, script_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/scripts/{}/start",
+            encode_path_segment(project_id),
+            encode_path_segment(script_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Stop one managed script (`POST /api/projects/:id/scripts/:script/stop`).
+    pub fn stop_script(&self, project_id: &str, script_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/scripts/{}/stop",
+            encode_path_segment(project_id),
+            encode_path_segment(script_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Clear one script's circuit so it can be started again
+    /// (`POST /api/projects/:id/scripts/:script/reset`).
+    pub fn reset_script(&self, project_id: &str, script_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/scripts/{}/reset",
+            encode_path_segment(project_id),
+            encode_path_segment(script_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    /// Disband a project (`POST /api/projects/:id/disband`, hub-disband-api
+    /// report). A `502 partial` still carries the step report, so it is decoded
+    /// like a success and the caller decides from `partial`/`close_errors`.
+    pub fn disband_project(
+        &self,
+        project_id: &str,
+        opts: DisbandOptions,
+    ) -> Result<DisbandResult, HubError> {
+        let mut payload = serde_json::json!({
+            "confirm": project_id,
+            "close_panes": true,
+            "archive_team": true,
+            "force": false,
+            "delete_bus": opts.delete_bus,
+        });
+        if let Some(pane_id) = opts.origin_pane_id {
+            payload["origin_pane_id"] = serde_json::json!(pane_id);
+        }
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url =
+            self.url(&format!("/api/projects/{}/disband", encode_path_segment(project_id)));
+        let response =
+            self.transport.execute("POST", &url, Some(&body)).map_err(HubError::Unavailable)?;
+        if !(200..300).contains(&response.status) && response.status != 502 {
+            return Err(HubError::Http(response.status));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))
     }
 
     /// Ask the hub to map one active-pane cwd to registered projects
@@ -339,6 +561,151 @@ fn orch_script(home: Option<&Path>) -> Option<PathBuf> {
     script.is_file().then_some(script)
 }
 
+/// Launch identity for the in-app "task board" terminal tab.
+///
+/// The pane runs `node --disable-warning=ExperimentalWarning <board.mjs> --bus
+/// <bus>` directly so the TUI board lives in a normal Pebrel tab. WSL projects
+/// are wrapped in `wsl.exe`, mirroring the board's own tab launcher: the login
+/// shell resolves `$HOME` and Node, and the guest bus path is passed as a
+/// positional argument (never re-quoted into shell text).
+pub fn board_tab_launch(
+    project: &ProjectSummary,
+    home: Option<&Path>,
+) -> Result<crate::session::LaunchSession, String> {
+    let bus = project.bus.trim();
+    if bus.is_empty() {
+        return Err("project bus path is unknown".to_owned());
+    }
+    #[cfg(windows)]
+    if project.runtime.as_deref() == Some("wsl") {
+        return wsl_board_tab_launch(project, bus);
+    }
+    let script = board_script(home).ok_or_else(|| {
+        "board.mjs not found; install the skill or set PEBREL_BOARD_SCRIPT".to_owned()
+    })?;
+    let (name, program, args) = board_tab_command_for(&script, &node_program(), bus);
+    Ok(crate::session::LaunchSession::Command { name, program, args })
+}
+
+/// Visible argv for the board tab, split out so tests can assert the exact
+/// command without spawning a process.
+pub(crate) fn board_tab_command_for(
+    script: &Path,
+    node: &Path,
+    bus: &str,
+) -> (String, String, Vec<String>) {
+    (
+        "board".to_owned(),
+        node.to_string_lossy().into_owned(),
+        vec![
+            "--disable-warning=ExperimentalWarning".to_owned(),
+            script.to_string_lossy().into_owned(),
+            "--bus".to_owned(),
+            bus.to_owned(),
+        ],
+    )
+}
+
+/// `~/.agents/skills/pebrel-multi-agent/v2/board.mjs`, the sibling of the hub
+/// script; `PEBREL_BOARD_SCRIPT` (or the `PEBREL_ORCH_SCRIPT` directory) injects
+/// a replacement for tests and packaged layouts.
+#[cfg(windows)]
+fn board_script(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PEBREL_BOARD_SCRIPT") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    if let Some(orch) = std::env::var_os("PEBREL_ORCH_SCRIPT") {
+        let candidate = PathBuf::from(orch).with_file_name("board.mjs");
+        return candidate.is_file().then_some(candidate);
+    }
+    let home = home.map(Path::to_path_buf).or_else(default_home)?;
+    let script = home
+        .join(".agents")
+        .join("skills")
+        .join("pebrel-multi-agent")
+        .join("v2")
+        .join("board.mjs");
+    script.is_file().then_some(script)
+}
+
+/// Login-shell wrapper for a WSL board tab. Kept in sync with the skill's
+/// `LOGIN_WRAP_SCRIPT`: restore hand-installed Node bins from `~/.bashrc`,
+/// then exec the board with `$HOME` expanded and the guest bus as `$1`.
+#[cfg(windows)]
+const WSL_BOARD_SCRIPT: &str = r#"for _d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.nvm/current/bin"; do
+  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac
+done
+export PATH
+exec node --disable-warning=ExperimentalWarning "$HOME/.agents/skills/pebrel-multi-agent/v2/board.mjs" --bus "$1""#;
+
+/// `wsl.exe -d <distro> -- bash -lc <script> _ <guest_bus>`; the bus travels as
+/// a positional argument so path characters never enter the shell text.
+#[cfg(windows)]
+pub(crate) fn wsl_board_command_for(distro: &str, guest_bus: &str) -> (String, Vec<String>) {
+    let program = crate::platform::shell::wsl_executable().unwrap_or_else(|| "wsl.exe".to_owned());
+    (
+        program,
+        vec![
+            "-d".to_owned(),
+            distro.to_owned(),
+            "--".to_owned(),
+            "bash".to_owned(),
+            "-lc".to_owned(),
+            WSL_BOARD_SCRIPT.to_owned(),
+            "_".to_owned(),
+            guest_bus.to_owned(),
+        ],
+    )
+}
+
+#[cfg(windows)]
+fn wsl_board_tab_launch(
+    project: &ProjectSummary,
+    bus: &str,
+) -> Result<crate::session::LaunchSession, String> {
+    let (distro, guest_bus) = wsl_board_bus(project, bus)?;
+    let (program, args) = wsl_board_command_for(&distro, &guest_bus);
+    Ok(crate::session::LaunchSession::Command { name: "board".to_owned(), program, args })
+}
+
+/// Resolve the distro and guest-side bus path for a WSL project: either the bus
+/// is already a Linux path (distro from the hub) or it is a `\\wsl.localhost\…`
+/// UNC path we convert back.
+#[cfg(windows)]
+fn wsl_board_bus(project: &ProjectSummary, bus: &str) -> Result<(String, String), String> {
+    if bus.starts_with('/') {
+        let distro = project
+            .wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|distro| !distro.is_empty())
+            .ok_or_else(|| "WSL project is missing its distro".to_owned())?;
+        return Ok((distro.to_owned(), bus.to_owned()));
+    }
+    wsl_unc_to_guest(bus).ok_or_else(|| format!("cannot resolve WSL bus path: {bus}"))
+}
+
+/// `\\wsl.localhost\<distro>\home\…` → `(<distro>, /home/…)`. Pure string work;
+/// shares the path-key contract used for project matching.
+#[cfg(windows)]
+pub(crate) fn wsl_unc_to_guest(raw: &str) -> Option<(String, String)> {
+    let slashed = raw.trim().replace('\\', "/");
+    let rest = slashed.strip_prefix("//")?;
+    let mut parts = rest.splitn(2, '/');
+    let host = parts.next()?.to_ascii_lowercase();
+    if host != "wsl.localhost" && host != "wsl$" {
+        return None;
+    }
+    let mut tail = parts.next()?.splitn(2, '/');
+    let distro = tail.next()?.trim();
+    if distro.is_empty() {
+        return None;
+    }
+    let guest = tail.next().unwrap_or_default();
+    Some((distro.to_owned(), format!("/{guest}")))
+}
+
 /// PATH lookup first: Explorer-started GUI processes only inherit the user
 /// PATH, which is where the Node installer registers `node.exe`.
 #[cfg(windows)]
@@ -370,6 +737,30 @@ fn node_program() -> PathBuf {
     PathBuf::from("node.exe")
 }
 
+/// Unix hosts run `node` from `PATH`.
+#[cfg(not(windows))]
+fn node_program() -> PathBuf {
+    PathBuf::from("node")
+}
+
+/// `~/.agents/skills/pebrel-multi-agent/v2/board.mjs` on a Unix host;
+/// `PEBREL_BOARD_SCRIPT` injects a replacement for tests and packaged layouts.
+#[cfg(not(windows))]
+fn board_script(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PEBREL_BOARD_SCRIPT") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let home = home.map(Path::to_path_buf).or_else(default_home)?;
+    let script = home
+        .join(".agents")
+        .join("skills")
+        .join("pebrel-multi-agent")
+        .join("v2")
+        .join("board.mjs");
+    script.is_file().then_some(script)
+}
+
 #[cfg(test)]
 impl HubClient {
     fn with_transport(endpoint: HubEndpoint, transport: Arc<dyn Transport>) -> Self {
@@ -378,7 +769,7 @@ impl HubClient {
 }
 
 /// Percent-encode one path segment; unreserved bytes stay readable for tests.
-fn encode_path_segment(segment: &str) -> String {
+pub(crate) fn encode_path_segment(segment: &str) -> String {
     use std::fmt::Write as _;
 
     let mut encoded = String::with_capacity(segment.len());
@@ -433,6 +824,11 @@ pub struct ReportFile {
     /// Absolute local path; opening it locally avoids re-downloading a report.
     #[serde(default)]
     pub path: String,
+    /// Host-side path of the same file. WSL projects report
+    /// `\\wsl.localhost\<distro>\…` here so the app can open a native tab
+    /// without guessing; older hubs omit the field.
+    #[serde(default)]
+    pub host_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -466,6 +862,98 @@ pub struct ResolvedProject {
     pub matches: Vec<ProjectMatch>,
 }
 
+/// `POST /api/projects/:id/disband` response (spike §4.7). Unknown fields are
+/// ignored; a `502 partial` body fills `partial` and `close_errors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub disbanded: bool,
+    #[serde(default)]
+    pub already: bool,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub steps: DisbandSteps,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default, rename = "closeErrors")]
+    pub close_errors: Vec<DisbandPaneError>,
+    #[serde(default)]
+    pub orphan_risk: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandSteps {
+    #[serde(default)]
+    pub archive: Option<DisbandStep>,
+    #[serde(default)]
+    pub daemon: Option<DisbandDaemonStep>,
+    #[serde(default)]
+    pub panes: Option<DisbandPanesStep>,
+    #[serde(default)]
+    pub registry: Option<DisbandStep>,
+    #[serde(default)]
+    pub delete_bus: Option<DisbandStep>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandStep {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandDaemonStep {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandPanesStep {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub closed: Vec<i64>,
+    #[serde(default)]
+    pub already_closed: Vec<i64>,
+    #[serde(default)]
+    pub errors: Vec<DisbandPaneError>,
+    #[serde(default)]
+    pub skipped: Vec<DisbandSkippedPane>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandPaneError {
+    #[serde(default)]
+    pub pane_id: i64,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DisbandSkippedPane {
+    #[serde(default)]
+    pub pane_id: i64,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct ProjectSummary {
     #[serde(default)]
@@ -493,6 +981,17 @@ pub struct ProjectSummary {
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub daemon: Option<DaemonInfo>,
+    /// Every registry root of the project (multi-root workspaces and WSL
+    /// projects list more than one); empty on hubs that predate the field.
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// `"local"` or `"wsl"`. `None` means a hub without runtime routing, i.e.
+    /// a Windows-local project.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// WSL distro of a `runtime == "wsl"` project; `None` for local ones.
+    #[serde(default)]
+    pub wsl_distro: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -539,6 +1038,85 @@ pub struct TeamSnapshot {
     pub runs: Vec<Run>,
     #[serde(default)]
     pub recent_messages: Vec<Message>,
+    /// Lightweight self-healing counters from `/snapshot`; hubs that predate
+    /// P26 omit the field and decode to the zero value.
+    #[serde(default)]
+    pub recovery_summary: RecoverySummary,
+    /// Managed-script counters and rows from `/snapshot`; optional like above.
+    #[serde(default)]
+    pub scripts_summary: ScriptsSummary,
+}
+
+/// Self-healing counters shown in the overview watcher strip (spec §5.2).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct RecoverySummary {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub circuit_open_count: u32,
+    #[serde(default)]
+    pub active_cooldown_count: u32,
+    #[serde(default)]
+    pub recent_24h_count: u32,
+    #[serde(default)]
+    pub tripped: Vec<RecoveryTrippedItem>,
+}
+
+/// One job whose self-healing circuit is open.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct RecoveryTrippedItem {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub rule_id: String,
+    #[serde(default)]
+    pub tripped_reason: String,
+    #[serde(default)]
+    pub tripped_at: Option<String>,
+}
+
+/// Managed-script counters shown in the overview watcher strip (spec §5.2).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ScriptsSummary {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub running: u32,
+    #[serde(default)]
+    pub circuit_open: u32,
+    #[serde(default)]
+    pub stopped: u32,
+    #[serde(default)]
+    pub items: Vec<ScriptItem>,
+}
+
+/// One supervised script row (`scripts_summary.items[]`).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ScriptItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub entry: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub circuit_open: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trigger_count: u32,
+    #[serde(default)]
+    pub pid: Option<u64>,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -557,6 +1135,8 @@ pub struct Member {
     pub current_job_id: Option<String>,
     #[serde(default)]
     pub is_coordinator: bool,
+    #[serde(default)]
+    pub on_leave: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
