@@ -18,6 +18,42 @@ Every release entry is provided in English and Simplified Chinese.
 
 - 终端目录导入支持 Niu（niubash 的 `niu.exe`）。导入后的 Niu 配置会出现在默认 Shell 下拉中，以 `--login -i` 启动。
 
+## 2.8.0 - 2026-12-08 (Pebrel Winc)
+
+### English
+
+#### Added
+
+- The native Teams panel is now a segmented view with Overview / Jobs / Messages / Reports tabs.
+- Added a job detail view that shows a job's full brief, state, assignee and history in place.
+- Briefs and reports open as native document tabs with syntax highlighting instead of a modal.
+- Quick `team.json` editing directly from the Teams panel.
+- One-click restart of an offline member from the native Teams panel.
+- Multi-repo workspaces via `roots[]`, with capsule switching between repositories in the Teams panel.
+- Official core skills are embedded in the binary and shipped with the executable; they are installed on startup and synced safely, backing up user modifications to `.bak` before overwrite.
+
+#### Changed
+
+- Launch Hub is now an in-app background tab instead of a detached external window, so the hub log stays visible and no stray console is spawned.
+- Removed the big-screen button; the in-app hub tab supersedes the separate app window.
+
+### 简体中文
+
+#### 新增
+
+- 原生 Teams 面板改为分段视图：概览 / 任务 / 消息 / 报告 四个标签。
+- 新增任务详情，可在面板内查看完整 Brief、状态、执行人与历史。
+- Brief 与报告以原生文档 Tab 打开并带语法高亮，不再使用弹窗。
+- 支持在 Teams 面板内快捷编辑 `team.json`。
+- 原生 Teams 面板支持离线成员单点重启。
+- 通过 `roots[]` 支持多仓工作区，Teams 面板提供仓库间的胶囊切换。
+- 官方核心 Skill 内嵌于可执行文件并随 exe 分发，启动时安装并安全同步，覆盖前自动将用户改动备份为 `.bak`。
+
+#### 变更
+
+- 「启动 Hub」改为 Pebrel 内的后台 Tab，不再弹出外部独立窗口，Hub 日志在 Tab 内可见且无多余黑窗。
+- 移除大屏按钮，改由内置 Hub Tab 承担。
+
 ## 2.7.1 - 2026-12-07 (Pebrel Winc)
 
 ### English
