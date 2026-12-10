@@ -799,7 +799,7 @@ function patchMembers(d) {
   const el = document.getElementById("members-inner");
   if (!el) return;
   patchMarkup(el, d.snapshot
-    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig)
+    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig, { offline: d.offline === true })
     : d.offline
     ? offlineNote("成员数据不可用（本地编制读取失败）")
     : renderMembers(null));
@@ -3657,6 +3657,10 @@ async function restartMember(projectId, memberId, btn) {
   if (btn && (btn.disabled || btn.dataset.busy === "1")) return;
   const d = state.detail;
   const label = "↻ 重启";
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再让成员上班", "warn");
+    return;
+  }
   if (btn) {
     btn.dataset.busy = "1";
     btn.disabled = true;
@@ -3690,6 +3694,10 @@ async function restartMember(projectId, memberId, btn) {
 async function stopMember(projectId, memberId, btn) {
   const d = state.detail;
   if (!projectId || !memberId) return;
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再安排下班", "warn");
+    return;
+  }
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
   const ok = await confirmDialog({
@@ -3735,6 +3743,10 @@ async function stopMember(projectId, memberId, btn) {
 async function leaveMember(projectId, memberId, btn) {
   const d = state.detail;
   if (!projectId || !memberId) return;
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再安排放假", "warn");
+    return;
+  }
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
   const ok = await confirmDialog({
@@ -4661,6 +4673,8 @@ async function onDocumentClick(e) {
         toast(
           m?.is_approver || m?.id === "approver"
             ? "内置审批引擎不占用窗格，可在「审批模式」栏查看状态"
+            : state.detail?.offline
+            ? "daemon 离线，请先启动团队再绑定窗格"
             : "该成员暂无 Pane，可在 ⋯ 菜单中绑定窗格",
           "warn"
         );

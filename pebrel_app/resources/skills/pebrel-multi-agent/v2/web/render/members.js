@@ -74,29 +74,31 @@ function memberChips(member, approvalConfig) {
   return chips.join("");
 }
 
-export function renderMembers(members, projectId, approvalConfig) {
+export function renderMembers(members, projectId, approvalConfig, opts = {}) {
   if (!members) {
     return `<div class="members-skeleton">${'<div class="skeleton" style="height:120px"></div>'.repeat(3)}</div>`;
   }
   if (members.length === 0) {
     return `<div class="empty-inline">${icon("users")}本地编制为空。可在「团队配置」中添加成员并保存。</div>`;
   }
-  return members.map((member) => renderMemberCard(member, projectId, approvalConfig)).join("");
+  return members.map((member) => renderMemberCard(member, projectId, approvalConfig, opts)).join("");
 }
 
-export function renderMemberCard(member, projectId, approvalConfig) {
+export function renderMemberCard(member, projectId, approvalConfig, opts = {}) {
   const id = String(member?.id || "");
   const pane = paneOf(member);
   const approver = isApprover(member);
   const offline = member?.state === "offline" && !approver;
   const running = member?.state === "running";
+  const projectOffline = opts.offline === true;
+  // Spawning a pane needs the online daemon; the offline overview is read-only.
   const restartable = offline && !member?.is_coordinator && !approver && !!projectId;
   const title = memberTitle(member);
   return `
     <article class="member-card${pane == null ? " no-pane" : ""}${offline ? " member-offline" : ""}" data-member="${esc(id)}">
       <button type="button" class="member-open" data-action="member-card" data-id="${esc(id)}"
         data-pane="${pane == null ? "" : pane}" data-role="${esc(roleLabel(member))}"
-        title="${pane == null ? "该成员暂无 Pane，可尝试重启或绑定窗格" : `点击在网页中实时查看 Pane #${pane}`}">
+        title="${pane == null ? (projectOffline ? "daemon 离线，启动团队后可绑定或拉起窗格" : "该成员暂无 Pane，可尝试重启或绑定窗格") : `点击在网页中实时查看 Pane #${pane}`}">
         <span class="member-top">
           <span class="light ${approver ? "" : running ? "on" : ""}" aria-hidden="true"></span>
           <b class="member-id">${esc(title)}</b>
@@ -121,9 +123,11 @@ export function renderMemberCard(member, projectId, approvalConfig) {
         }</span>
         ${
           restartable
-            ? `<button type="button" class="member-restart" data-action="restart-member" data-member="${esc(
-                id
-              )}" data-project="${esc(projectId)}" title="拉起该成员上班">↻ 上班</button>`
+            ? projectOffline
+              ? `<button type="button" class="member-restart" disabled title="daemon 离线，启动团队后可让成员上班">↻ 上班</button>`
+              : `<button type="button" class="member-restart" data-action="restart-member" data-member="${esc(
+                  id
+                )}" data-project="${esc(projectId)}" title="拉起该成员上班">↻ 上班</button>`
             : ""
         }
       </footer>
@@ -172,23 +176,35 @@ export function renderMemberMenu(member, projectId, opts = {}) {
   }
   if (offline && !member?.is_coordinator) {
     items.push(
-      `<button type="button" class="menu-item" role="menuitem" data-action="restart-member" data-member="${id}" data-project="${esc(
-        projectId
-      )}">${icon("refresh")}上班（拉起 / 重启）</button>`
+      projectOffline
+        ? `<button type="button" class="menu-item" role="menuitem" disabled title="daemon 离线，启动团队后可拉起成员">${icon(
+            "refresh"
+          )}上班（需先启动团队）</button>`
+        : `<button type="button" class="menu-item" role="menuitem" data-action="restart-member" data-member="${id}" data-project="${esc(
+            projectId
+          )}">${icon("refresh")}上班（拉起 / 重启）</button>`
     );
   }
   if (!offline && !member?.is_coordinator) {
     items.push(
-      `<button type="button" class="menu-item" role="menuitem" data-action="member-stop" data-member="${id}" data-project="${esc(
-        projectId
-      )}">${icon("stop")}下班（临时撤下）</button>`
+      projectOffline
+        ? `<button type="button" class="menu-item" role="menuitem" disabled title="daemon 离线，启动团队后可安排下班">${icon(
+            "stop"
+          )}下班（需先启动团队）</button>`
+        : `<button type="button" class="menu-item" role="menuitem" data-action="member-stop" data-member="${id}" data-project="${esc(
+            projectId
+          )}">${icon("stop")}下班（临时撤下）</button>`
     );
   }
   if (!member?.on_leave && !member?.is_coordinator) {
     items.push(
-      `<button type="button" class="menu-item" role="menuitem" data-action="member-leave" data-member="${id}" data-project="${esc(
-        projectId
-      )}">${icon("clock")}放假（启动团队不拉起）</button>`
+      projectOffline
+        ? `<button type="button" class="menu-item" role="menuitem" disabled title="daemon 离线，启动团队后可安排放假">${icon(
+            "clock"
+          )}放假（需先启动团队）</button>`
+        : `<button type="button" class="menu-item" role="menuitem" data-action="member-leave" data-member="${id}" data-project="${esc(
+            projectId
+          )}">${icon("clock")}放假（启动团队不拉起）</button>`
     );
   }
   if (!member?.is_coordinator) {

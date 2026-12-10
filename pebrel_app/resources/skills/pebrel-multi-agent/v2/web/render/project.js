@@ -660,7 +660,7 @@ export function renderTerminalDrawer(term) {
 
 function memberNote(d) {
   return d.snapshot
-    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig)
+    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig, { offline: d.offline === true })
     : d.offline
     ? `<div class="empty-inline">${icon("alert")}成员数据不可用（daemon 离线）</div>`
     : renderMembers(null);

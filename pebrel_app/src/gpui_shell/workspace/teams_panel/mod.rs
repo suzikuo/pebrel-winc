@@ -565,7 +565,9 @@ impl TeamsPanel {
                         );
                     }
                 }
-                if stoppable && !on_leave {
+                // Leave closes the pane and persists on_leave through the online
+                // daemon, so the read-only offline overview must not offer it.
+                if stoppable && !on_leave && !daemon_offline {
                     if let Some(project_id) = project_id.clone() {
                         let leave_entity = weak.clone();
                         let leave_id = member_id.clone();
