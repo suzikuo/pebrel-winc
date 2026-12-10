@@ -902,6 +902,25 @@ export class OrchStore {
     })).result;
   }
 
+  // Durable dedupe for system notices: the message id is derived from the key,
+  // so re-submitting the same event (or replaying it after a restart) cannot
+  // enqueue a second wake. An existing row is returned with sent=false.
+  sendNotice({ dedupe_key, thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
+    const key = String(dedupe_key || "").trim();
+    if (!key) throw new Error("dedupe_key is required");
+    if (!from_id || !to_id) throw new Error("from_id and to_id are required");
+    if (!body || !String(body).trim()) throw new Error("message body is required");
+    const msgId = `msg_notice_${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    const ts = this._nowIso();
+    return this.withTx((emit) => {
+      const existing = this.getMessage(msgId);
+      if (existing) return { message: existing, sent: false };
+      return { message: this._insertMessage(emit, {
+        msgId, thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
+      }), sent: true };
+    }).result;
+  }
+
   _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }) {
     if (!this.getThread(thread_id)) {
       this.db
@@ -1353,7 +1372,7 @@ export class OrchStore {
     return this.withTx((emit) => this._completeJob(emit, jobId, options)).result;
   }
 
-  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
+  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "", actor = null } = {}) {
     if (!["done", "failed", "review", "cancelled"].includes(status)) {
       throw new Error(`invalid completion status: ${status}`);
     }
@@ -1394,7 +1413,7 @@ export class OrchStore {
       }
     }
     const updatedJob = this.getJob(jobId);
-    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
+    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem, actor: actor || updatedJob.assigned_to || null });
     return { job: updatedJob, merge: mergeItem };
   }
 

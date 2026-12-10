@@ -104,6 +104,10 @@ function job(store, id, fields = {}) {
   return store.enqueueJob({ id, run_id: "run", title: id, role: "dev", ...fields });
 }
 
+function writeTeam(f, routes) {
+  fs.writeFileSync(path.join(f.root, ".agent-bus", "team.json"), JSON.stringify({ collaboration_routes: routes }));
+}
+
 function audit(store, action) {
   return store.db.prepare("SELECT * FROM audit_log WHERE action = ? ORDER BY id").all(action);
 }
@@ -497,4 +501,129 @@ test("configured timeout hops to a terminal state and human override cancels aba
   const stale = await f.mcp("operator", "submit_turn_artifact", { ...work, body: "Late" });
   assert.equal(stale.error, "turn_not_active");
   assert.deepEqual(stale.pending_obligations, []);
+});
+
+test("protocol failure sends one durable PM triage notice and downstream jobs stay queued", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.bind("pm", 11, "产研主管");
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "run", title: "Failure triage" });
+  job(store, "build");
+  job(store, "qa-a", { depends_on: ["build"] });
+  job(store, "qa-b", { depends_on: ["build"] });
+  await reconcile();
+  const work = obligation(await f.mcp("dev", "team_inbox"), "job_artifact");
+  const failed = await f.mcp("dev", "submit_turn_artifact", {
+    ...work, status: "failed", body: "compile failed", report_path: "reports/build.md",
+  });
+  assert.equal(failed.job.state, "failed");
+  assert.equal(store.getJob("qa-a").state, "queued");
+  assert.equal(store.getJob("qa-b").state, "queued");
+  const triage = () => store.listInbox("pm").filter((m) => m.body.includes("[失败分诊]"));
+  assert.equal(triage().length, 1);
+  const notice = triage()[0];
+  assert.equal(notice.kind, "wake");
+  assert.match(notice.body, /Run run/);
+  assert.match(notice.body, /build/);
+  assert.match(notice.body, /compile failed/);
+  assert.match(notice.body, /reports\/build\.md/);
+  assert.match(notice.body, /qa-a/);
+  assert.match(notice.body, /qa-b/);
+  await reconcile();
+  assert.ok(f.sends.some(({ paneId, text }) => paneId === 11 && text.includes("[失败分诊]")));
+
+  store.completeJob("build", { status: "failed", summary: "duplicate submission" });
+  assert.equal(triage().length, 1, "same failure generation must not wake twice");
+
+  store.reworkJob("build", { reason: "retry build" });
+  await f.end(10);
+  await reconcile();
+  const retry = obligation(await f.mcp("dev", "team_inbox"), "job_artifact");
+  const failedAgain = await f.mcp("dev", "submit_turn_artifact", { ...retry, status: "failed", body: "second failure" });
+  assert.equal(failedAgain.job.state, "failed");
+  assert.equal(triage().length, 2, "a failure after rework is an independent generation");
+  assert.ok(triage().some((m) => /second failure/.test(m.body)), "a new generation carries its own failure summary");
+  assert.equal(store.getJob("qa-a").state, "queued");
+  assert.equal(store.getJob("qa-b").state, "queued");
+});
+
+test("legacy completion and direct failure share the triage route with self-route fallback", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.bind("lead", 11, "CEO");
+  f.bind("pm", 12, "产研主管");
+  writeTeam(f, { review: "dev", escalation: "lead", curation: "pm" });
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "routes", title: "Routes" });
+  job(store, "direct");
+  job(store, "legacy");
+  await reconcile();
+  const triageTo = (member) => store.listInbox(member).filter((m) => m.body.includes("[失败分诊]"));
+
+  store.completeJob("direct", { status: "failed", summary: "direct boom", report_path: "direct.txt" });
+  assert.equal(triageTo("lead").length, 1, "a review route pointing at the submitter falls back to escalation");
+  assert.equal(triageTo("dev").length, 0);
+  assert.equal(triageTo("pm").length, 0);
+  assert.match(triageTo("lead")[0].body, /direct boom/);
+  assert.match(triageTo("lead")[0].body, /direct\.txt/);
+
+  await reconcile();
+  const legacy = await f.mcp("dev", "job_complete", { job_id: "legacy", status: "failed", summary: "legacy boom" });
+  assert.equal(legacy.job.state, "failed");
+  assert.equal(triageTo("lead").length, 2, "legacy completion uses the same single notice path");
+});
+
+test("every finished run reminds the curator exactly once and queued notices survive restart", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.daemon.store.upsertMember({ id: "pm", role: "产研主管" });
+  let { store } = f.daemon;
+  const distill = (runId) => store.listInbox("pm")
+    .filter((m) => m.body.includes("[记忆蒸馏提醒]") && m.body.includes(`Run ${runId} `));
+  const emitFinished = (runId) => store.withTx((emit) => emit("run.finished", "run", runId, store.getRun(runId)));
+
+  store.createRun({ id: "clean", title: "Clean" });
+  job(store, "clean-job", { run_id: "clean" });
+  store.completeJob("clean-job", { status: "done" });
+  assert.equal(store.getRun("clean").state, "done");
+  assert.equal(distill("clean").length, 1, "a clean run still asks the curator to distill");
+  assert.match(distill("clean")[0].body, /候选经验 0 条，返工 0 次/);
+  assert.match(distill("clean")[0].body, /状态: done/);
+  emitFinished("clean");
+  assert.equal(distill("clean").length, 1, "duplicate run.finished must not enqueue a second reminder");
+  store.markRunDistilled("clean");
+  emitFinished("clean");
+  assert.equal(distill("clean").length, 1, "distilled runs stay silent");
+
+  store.createRun({ id: "failed-run", title: "Failed" });
+  job(store, "failed-job", { run_id: "failed-run" });
+  store.completeJob("failed-job", { status: "failed", summary: "boom" });
+  assert.equal(store.getRun("failed-run").state, "failed");
+  assert.equal(distill("failed-run").length, 1, "failed runs also remind the curator");
+  assert.match(distill("failed-run")[0].body, /状态: failed/);
+  assert.equal(store.listInbox("pm").filter((m) => m.body.includes("[失败分诊]")).length, 1);
+
+  store.createRun({ id: "running-run", title: "Running" });
+  job(store, "r1", { run_id: "running-run" });
+  job(store, "r2", { run_id: "running-run", depends_on: ["r1"] });
+  store.completeJob("r1", { status: "done" });
+  assert.equal(store.getRun("running-run").state, "running");
+  assert.equal(store.getJob("r2").state, "queued");
+  assert.equal(distill("running-run").length, 0, "a run with queued jobs is not finished");
+  store.completeJob("r2", { status: "done" });
+  assert.equal(distill("running-run").length, 1);
+
+  await f.restart();
+  store = f.daemon.store;
+  f.bind("pm", 11, "产研主管");
+  for (let i = 0; i < 6 && store.listInbox("pm", { statuses: ["queued"] }).length; i += 1) {
+    f.advance(120_000);
+    await f.daemon.reconcile();
+    await f.end(11);
+  }
+  assert.equal(store.listInbox("pm", { statuses: ["queued"] }).length, 0, "restart redelivers the unacked notices");
+  assert.ok(f.sends.some(({ paneId, text }) => paneId === 11 && text.includes("[记忆蒸馏提醒]")));
+  emitFinished("failed-run");
+  assert.equal(distill("failed-run").length, 1, "persistent dedupe survives restart");
 });

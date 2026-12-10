@@ -1043,6 +1043,7 @@ export async function startDaemon({
     const comp = store._completeJob(emit, job.id, {
       status: body.status || "done", summary: body.summary || "", report_path: body.report_path || null,
       enqueue_merge: Boolean(pre?.legacy_enqueue), diff_stat: String(body.diff_stat || pre?.payload?.diff_stat || ""),
+      actor: body.actor || null,
     });
     const merge = pre?.payload ? store._enqueueMergeItem(emit, pre.payload) : comp.merge;
     return { ...comp, merge, ...(pre?.skipped ? { merge_skipped: pre.skipped } : {}) };
@@ -1053,20 +1054,56 @@ export async function startDaemon({
     clearRecoveryForJob(result.job.id);
   }
 
-  async function completeJobWithPreflight(jobId, body = {}) {
+  async function completeJobWithPreflight(jobId, body = {}, actor = null) {
     const job = store.getJob(jobId);
     if (!job) throw new Error(`job not found: ${jobId}`);
-    const pre = await prepareCompletion(job, body);
-    const result = store.withTx((emit) => applyCompletion(emit, job, body, pre)).result;
+    const payload = actor ? { ...body, actor } : body;
+    const pre = await prepareCompletion(job, payload);
+    const result = store.withTx((emit) => applyCompletion(emit, job, payload, pre)).result;
     afterCompletion(result, pre);
     return result;
   }
 
   function notifyJobCompletion(job, actor = "scheduler") {
+    if (!job || job.state === "review" || job.state === "failed") return;
     const reviewer = collaboration.reviewer(job);
-    if (!reviewer || job.state === "review") return;
+    if (!reviewer) return;
     store.sendMessage({ thread_id: `run:${job.run_id}`, from_id: job.assigned_to || actor, to_id: reviewer, kind: "wake",
       body: `Job ${job.id} (${job.title}) finished with status=${job.state}. ${job.report_path ? `Report: ${job.report_path}` : ""} ${job.summary || ""}`.trim() });
+  }
+
+  // Single failure triage entry: every transition into `failed` (protocol
+  // submit_turn_artifact, legacy job_complete, direct store completion) emits
+  // job.failed, so the durable notice is produced here exactly once per
+  // generation. A rework changes the generation and may wake again.
+  function notifyJobFailure(job, actor = null) {
+    if (!job || job.state !== "failed") return;
+    const submitter = job.assigned_to || actor || null;
+    const target = collaboration.triageTarget(job, submitter);
+    if (!target) return;
+    const blocked = store
+      .listJobs(job.run_id)
+      .filter((row) => Array.isArray(row.depends_on) && row.depends_on.includes(job.id)
+        && ["queued", "assigned", "running"].includes(row.state));
+    const blockedText = blocked.length
+      ? blocked.map((row) => `${row.id}「${row.title}」`).join("、")
+      : "无已登记下游";
+    const run = store.getRun(job.run_id);
+    const body = [
+      `[失败分诊] Run ${job.run_id}（${run?.title || job.run_id}）任务 ${job.id}「${job.title}」已失败。`,
+      `提交者: ${submitter || "unknown"}；失败摘要: ${String(job.summary || "").trim() || "（未提供）"}。`,
+      job.report_path ? `报告: ${job.report_path}。` : "",
+      `阻塞下游: ${blockedText}。`,
+      `请在 run:${job.run_id} 会话内分诊（返工/升级/取消），并同步相关成员。`,
+    ].filter(Boolean).join(" ");
+    store.sendNotice({
+      dedupe_key: `job-failed:${job.id}:${JSON.stringify([job.created_at, job.assigned_at, job.rework_count])}`,
+      thread_id: `run:${job.run_id}`,
+      from_id: submitter || "system",
+      to_id: target,
+      kind: "wake",
+      body,
+    });
   }
 
   const modeInit = { mode: startupConfig.mode, source: startupConfig.mode_source };
@@ -2511,7 +2548,10 @@ export async function startDaemon({
     }
   }
 
-  // run.finished => one distillation reminder to the curator per run (idempotent in-process).
+  // run.finished => one distillation reminder to the curator per run. The
+  // reminder is sent even for clean runs (no candidates, no rework) and is
+  // persisted with a deterministic id so restarts/duplicate events cannot
+  // wake the curator twice.
   const distillNotified = new Set();
   function maybeNotifyRunDistill(runId) {
     const id = String(runId || "").trim();
@@ -2530,20 +2570,17 @@ export async function startDaemon({
     const reworkCount = Number(
       store.db.prepare("SELECT COALESCE(SUM(rework_count), 0) AS c FROM jobs WHERE run_id = ?").get(id)?.c || 0,
     );
-    if (candidateCount === 0 && reworkCount === 0) {
-      distillNotified.add(id);
-      return;
-    }
     const curator = route("curation");
     if (!curator) return;
     distillNotified.add(id);
     try {
-      store.sendMessage({
+      store.sendNotice({
+        dedupe_key: `run-distill:${id}`,
         thread_id: `run:${id}`,
         from_id: "system",
         to_id: curator,
         kind: "system",
-        body: `[记忆蒸馏提醒] Run ${id} 已完结（候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
+        body: `[记忆蒸馏提醒] Run ${id} 已完结（状态: ${run.state}；候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
       });
     } catch {}
   }
@@ -2552,6 +2589,13 @@ export async function startDaemon({
     if (ev?.kind !== "run.finished") return;
     try {
       maybeNotifyRunDistill(ev.entity_id);
+    } catch {}
+  });
+
+  const unsubFailure = store.onEvent((ev) => {
+    if (ev?.kind !== "job.failed") return;
+    try {
+      notifyJobFailure(ev.payload?.job || store.getJob(ev.entity_id), ev.payload?.actor || null);
     } catch {}
   });
 
@@ -3766,7 +3810,7 @@ export async function startDaemon({
       const compMatch = pathname.match(/^\/jobs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch) {
         const body = await readJsonBody(req);
-        const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body);
+        const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body, body.member_id || body.actor || null);
         notifyJobCompletion(resObj.job);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, ...resObj });
@@ -4207,7 +4251,7 @@ export async function startDaemon({
             let comp;
             try {
               collaboration.legacyJobAction(memberId, ta.job_id);
-              comp = await completeJobWithPreflight(ta.job_id, ta);
+              comp = await completeJobWithPreflight(ta.job_id, ta, memberId);
             } catch (err) {
               if (!err?.code) throw err;
               const errBody = { ok: false, error: err.code };
@@ -4608,6 +4652,7 @@ export async function startDaemon({
     }
     unsubEvents();
     unsubDistill();
+    unsubFailure();
     contextResets.clear();
     memoryHitCache.clear();
     distillNotified.clear();
