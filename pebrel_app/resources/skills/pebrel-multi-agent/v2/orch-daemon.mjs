@@ -506,9 +506,17 @@ export async function startDaemon({
   // PM seat identity is independent of collaboration_routes.review: that route is a
   // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
   // must not widen session protection to a QA/worker reviewer or drop the real PM.
+  const isPmRole = (member) =>
+    /^(?:product manager|pm|产研主管|产品经理)$/i.test(String(member?.role || ""));
+  // Session protection matches each seat independently: the stable `pm` id and an
+  // explicit PM role are both protected, so a coexisting `acting-pm` cannot take
+  // over the single-seat resolution and leave `pm` exposed to an auto reset.
+  const isPmSeat = (member) =>
+    Boolean(member) && (String(member.id) === "pm" || isPmRole(member));
+  // Single-PM selection kept for callers that need one seat; protection above does
+  // not use it because it can only ever return one of several PM seats.
   const pmSeatId = () => {
-    const byRole = store.listMembers().find((member) =>
-      /^(?:product manager|pm|产研主管|产品经理)$/i.test(String(member.role || "")))?.id;
+    const byRole = store.listMembers().find(isPmRole)?.id;
     return byRole ?? store.getMember("pm")?.id ?? null;
   };
   const token = crypto.randomBytes(24).toString("hex");
@@ -2806,7 +2814,7 @@ export async function startDaemon({
     return Boolean(member) && (
       String(member.id) === "lead"
       || Boolean(member.is_coordinator)
-      || String(member.id) === pmSeatId()
+      || isPmSeat(member)
     );
   }
 

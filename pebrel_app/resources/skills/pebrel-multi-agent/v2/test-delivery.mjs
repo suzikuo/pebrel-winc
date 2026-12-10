@@ -634,6 +634,65 @@ test("a configured reviewer keeps the real PM protected and the non-PM reviewer 
   assert.equal(store.getMessage(qaMsg.id).status, "delivered");
 });
 
+test("a stable pm id and a coexisting PM role are both protected while review: qa stays isolated", async (t) => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, ".agent-bus", "team.json"),
+    JSON.stringify({ collaboration_routes: { review: "qa" } }));
+  f.bind("pm", 6, "产研主管");
+  f.bind("acting-pm", 7, "Product Manager");
+  f.bind("qa", 11, "测试");
+  const { store, reconcile } = f.daemon;
+  for (const [member, pane] of [["pm", 6], ["acting-pm", 7], ["qa", 11]]) previousTurn(store, member, pane);
+  const pmMsg = threadMessage(store, "pm", "run:pm-coexist");
+  const actingMsg = threadMessage(store, "acting-pm", "run:acting-coexist");
+  const qaMsg = threadMessage(store, "qa", "run:qa-isolated");
+  await reconcile();
+  for (const pane of [6, 7]) {
+    assert.deepEqual(paneSends(f, pane).filter((text) => text === "/new" || text === "/clear"), []);
+    assert.equal(paneSends(f, pane).length, 1);
+  }
+  assert.match(paneSends(f, 6)[0], new RegExp(pmMsg.id));
+  assert.match(paneSends(f, 6)[0], /Thread run:pm-coexist/);
+  assert.match(paneSends(f, 7)[0], new RegExp(actingMsg.id));
+  assert.match(paneSends(f, 7)[0], /Thread run:acting-coexist/);
+  const qaSends = paneSends(f, 11);
+  assert.equal(qaSends[0], "/new");
+  assert.match(qaSends[1], new RegExp(qaMsg.id));
+  assert.match(qaSends[1], /Thread run:qa-isolated/);
+  assert.equal(store.getMessage(pmMsg.id).status, "delivered");
+  assert.equal(store.getMessage(actingMsg.id).status, "delivered");
+  assert.equal(store.getMessage(qaMsg.id).status, "delivered");
+});
+
+test("RPC seats protect both pm and an explicit PM role while review: qa stays isolated", async (t) => {
+  const sessions = fakeAgentSessions();
+  const f = await fixture(t, { agentSessions: sessions });
+  fs.writeFileSync(path.join(f.root, ".agent-bus", "team.json"),
+    JSON.stringify({ collaboration_routes: { review: "qa" } }));
+  f.bind("pm", 6, "产研主管");
+  f.bind("acting-pm", 7, "Product Manager");
+  f.bind("qa", 11, "测试");
+  for (const [member, pane] of [["pm", 6], ["acting-pm", 7], ["qa", 11]]) {
+    const state = f.panes.get(pane);
+    state.member_id = member;
+    state.rpc_session = `rpc-${pane}`;
+  }
+  const { store, reconcile } = f.daemon;
+  for (const [member, pane] of [["pm", 6], ["acting-pm", 7], ["qa", 11]]) previousTurn(store, member, pane);
+  const pmMsg = threadMessage(store, "pm", "run:pm-rpc-coexist");
+  const actingMsg = threadMessage(store, "acting-pm", "run:acting-rpc-coexist");
+  const qaMsg = threadMessage(store, "qa", "run:qa-rpc-isolated");
+  await reconcile();
+  const actions = (member) => sessions.calls.filter((call) => call.memberId === member).map((call) => call.action);
+  assert.deepEqual(actions("pm"), ["send_turn"]);
+  assert.deepEqual(actions("acting-pm"), ["send_turn"]);
+  assert.deepEqual(actions("qa"), ["new_session", "send_turn"]);
+  assert.equal(paneSends(f, 6).length + paneSends(f, 7).length + paneSends(f, 11).length, 0);
+  assert.match(sessions.sends.find(({ memberId }) => memberId === "pm").text, new RegExp(pmMsg.id));
+  assert.match(sessions.sends.find(({ memberId }) => memberId === "acting-pm").text, new RegExp(actingMsg.id));
+  assert.match(sessions.sends.find(({ memberId }) => memberId === "qa").text, new RegExp(qaMsg.id));
+});
+
 test("protected seats skip clean and snapshot resets while workers still isolate", async (t) => {
   const f = await fixture(t);
   f.bind("lead", 4);
