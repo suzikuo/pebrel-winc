@@ -12,16 +12,20 @@ export class ProjectAgentSessions {
     return seed?.transport === "rpc" && (this.store.getMember(memberId)?.cli ?? seed.cli) === "pi";
   }
 
-  async start(member, cwd) {
+  async start(member, cwd, { previous } = {}) {
     if (!this.wantsRpc(member.id)) return null;
-    return this.startCandidate(member, cwd);
+    return this.startCandidate(member, cwd, null, previous);
   }
 
-  async startCandidate(member, cwd, key = null) {
+  async startCandidate(member, cwd, key = null, previous = null) {
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
+    const prior = previous?.pebrel_generation ? {
+      pane_id: previous.pane_id, window_id: previous.window_id,
+      pebrel_process_id: previous.pebrel_process_id, pebrel_generation: previous.pebrel_generation,
+    } : undefined;
     const result = await this.client.command("start", {
       member: { id: member_id, model: member.model, mode: member.mode, effort: member.effort, session_key: key },
-      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
+      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd, previous: prior,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
     return result.session;
@@ -56,7 +60,7 @@ export class ProjectAgentSessions {
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
     if (action === "snapshot") return current;
-    return this.client.command(action, { member, ...input });
+    return this.client.command(action, { member, ...input, pane_id: current.session.target.pane_id, id: input.id ?? current.session.id });
   }
 
   async candidateSnapshot(memberId, paneId, id) {
@@ -71,8 +75,8 @@ export class ProjectAgentSessions {
     return this.client.command(action, { member: { id: memberId }, pane_id: pane.pane_id, id: pane.rpc_session, ...input });
   }
 
-  async close(memberId) {
-    if (!this.wantsRpc(memberId)) return;
+  async close(memberId, { knownRpc = this.wantsRpc(memberId) } = {}) {
+    if (!knownRpc) return;
     const current = await this.command(memberId, "snapshot");
     if (current.ok) await this.client.command("close", { member: { id: memberId }, id: current.session.id });
   }

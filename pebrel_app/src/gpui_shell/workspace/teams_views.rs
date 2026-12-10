@@ -48,8 +48,14 @@ impl TeamsPanel {
             .gap_1()
             .pt_1()
             .debug_selector(|| "teams-view-overview".to_owned());
+        if let Some(banner) = self.render_offline_banner(cx) {
+            column = column.child(banner);
+        }
         if let Some(alert) = self.render_watcher_alert_banner(cx) {
             column = column.child(alert);
+        }
+        if let Some(engine) = self.render_approval_strip(cx) {
+            column = column.child(engine);
         }
         if let Some(progress) = self.render_run_progress(cx) {
             column = column.child(progress);
@@ -84,6 +90,241 @@ impl TeamsPanel {
     fn has_watcher_alert(&self) -> bool {
         self.data.recovery_summary.circuit_open_count > 0
             || self.data.scripts_summary.circuit_open > 0
+    }
+
+    /// Offline snapshot strip: the hub served `team.json` plus the read-only
+    /// history DB because the project daemon is down. Degradation codes tell an
+    /// intentionally empty roster/history apart from an unreadable one.
+    fn render_offline_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.data.daemon_offline {
+            return None;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let items: Vec<String> = self
+            .data
+            .degradation
+            .iter()
+            .map(|code| degradation_label(language, code))
+            .collect();
+        let mut column = v_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.warning)
+            .bg(theme.warning.opacity(0.10))
+            .debug_selector(|| "teams-offline-banner".to_owned())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.warning)
+                    .child(language.text(Message::WorkspaceTeamsOfflineSnapshot)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(language.text(Message::WorkspaceTeamsOfflineSnapshotHint)),
+            );
+        if !items.is_empty() {
+            column = column.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .debug_selector(|| "teams-degraded-reads".to_owned())
+                    .child(language.format(
+                        Message::WorkspaceTeamsDegradedReads,
+                        &[("items", &items.join("; "))],
+                    )),
+            );
+        }
+        Some(column.into_any_element())
+    }
+
+    /// Built-in approval engine row: current mode plus daemon availability.
+    /// The engine replaces the approver's shift state, so this row never paints
+    /// 放假/下班 markers; the fallback ConPTY control only appears while smart
+    /// mode needs one or a pane already exists.
+    fn render_approval_strip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let config = &self.data.approval_config;
+        let engine = &config.approval_engine;
+        if config.mode.is_empty() && config.approval_mode.is_empty() && engine.state.is_empty() {
+            return None;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let mode = [config.mode.as_str(), config.approval_mode.as_str(), engine.mode.as_str()]
+            .into_iter()
+            .find(|mode| !mode.is_empty())
+            .unwrap_or("");
+        let mode_label = approval_mode_label(language, mode);
+        let online = engine.state == "online";
+        let dot = if online {
+            theme.success
+        } else if engine.state == "unavailable" {
+            theme.danger
+        } else {
+            theme.warning
+        };
+        let mut row = h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .debug_selector(|| "teams-approval-engine".to_owned())
+            .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(language.text(Message::WorkspaceTeamsApprovalEngine)),
+            )
+            .when(!mode.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(|| "teams-approval-mode".to_owned())
+                        .child(language.format(
+                            Message::WorkspaceTeamsApprovalEngineMode,
+                            &[("mode", &mode_label)],
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(if online { theme.success } else { theme.warning })
+                    .child(approval_engine_state_label(language, &engine.state)),
+            );
+        if online {
+            row = row.child(div().flex_1());
+        } else {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .debug_selector(|| "teams-approval-engine-offline".to_owned())
+                    .child(language.text(Message::WorkspaceTeamsApprovalEngineOfflineHint)),
+            );
+        }
+        if let Some(control) = self.render_conpty_control(cx) {
+            row = row.child(control);
+        }
+        Some(row.into_any_element())
+    }
+
+    /// ConPTY open/close control, only painted while a fallback pane is needed
+    /// or exists. The button delegates to the dedicated lifecycle endpoint; no
+    /// pane choreography happens in the renderer.
+    fn render_conpty_control(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let conpty = &self.data.approval_config.conpty;
+        let visible = conpty.required
+            || conpty.pane_id.is_some()
+            || matches!(conpty.state.as_str(), "open" | "opening" | "closing" | "failed");
+        if !visible {
+            return None;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let busy = self.conpty_busy || matches!(conpty.state.as_str(), "opening" | "closing");
+        let mut control = h_flex().flex_shrink_0().items_center().gap_1();
+        if let Some(pane) = conpty.pane_id {
+            control = control.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .debug_selector(|| "teams-conpty-pane".to_owned())
+                    .child(language.format(
+                        Message::WorkspaceTeamsConptyPane,
+                        &[("id", &pane.to_string())],
+                    )),
+            );
+        }
+        if busy {
+            let opening = conpty.state == "opening";
+            return Some(
+                control
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .debug_selector(|| "teams-conpty-busy".to_owned())
+                            .child(language.text(if opening {
+                                Message::WorkspaceTeamsConptyOpening
+                            } else {
+                                Message::WorkspaceTeamsConptyClosing
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if conpty.pane_id.is_some() && conpty.can_close {
+            let selector = "teams-conpty-toggle".to_owned();
+            return Some(
+                control
+                    .child(
+                        Button::new(SharedString::from(selector.clone()))
+                            .small()
+                            .ghost()
+                            .debug_selector(move || selector.clone())
+                            .label(language.text(Message::WorkspaceTeamsConptyClose))
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.toggle_approval_conpty(false, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if conpty.can_open {
+            let selector = "teams-conpty-toggle".to_owned();
+            return Some(
+                control
+                    .child(
+                        Button::new(SharedString::from(selector.clone()))
+                            .small()
+                            .ghost()
+                            .debug_selector(move || selector.clone())
+                            .label(language.text(Message::WorkspaceTeamsConptyOpen))
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.toggle_approval_conpty(true, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let hint = if !conpty.runtime_available {
+            language.text(Message::WorkspaceTeamsConptyUnavailable)
+        } else if conpty.required {
+            language.text(Message::WorkspaceTeamsConptyRequired)
+        } else {
+            language.text(Message::WorkspaceTeamsConptyUnavailable)
+        };
+        Some(
+            control
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(|| "teams-conpty-hint".to_owned())
+                        .child(hint),
+                )
+                .into_any_element(),
+        )
     }
 
     /// One-row danger strip, only painted while a recovery or script circuit is
@@ -506,7 +747,11 @@ impl TeamsPanel {
                     .debug_selector(|| "teams-jobs-empty".to_owned())
                     .text_xs()
                     .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsNoJobs)),
+                    .child(language.text(if self.data.daemon_offline {
+                        Message::WorkspaceTeamsNoHistoricalJobs
+                    } else {
+                        Message::WorkspaceTeamsNoJobs
+                    })),
             );
         }
         column.into_any_element()
@@ -706,14 +951,32 @@ impl TeamsPanel {
     fn render_member(&self, member: &Member, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
+        let approver = member.is_approver || member.id == "approver";
+        let engine = &self.data.approval_config;
+        let engine_state = approval_engine_state_label(language, &engine.approval_engine.state);
+        let engine_mode = approval_mode_label(
+            language,
+            if engine.mode.is_empty() { engine.approval_engine.mode.as_str() } else { engine.mode.as_str() },
+        );
         let job = self.job_title(member).map(str::to_owned);
         let pane_id = member.pane_id;
         let window_id = member.window_id;
-        let offline = member.state == "offline";
+        let offline = member.state == "offline" && !approver;
         let pane_label = pane_id.map(|id| {
             language.format(Message::WorkspaceTeamsPaneLabel, &[("id", &id.to_string())])
         });
-        let detail = if let Some(job) = &job {
+        let detail = if approver {
+            let mut parts = vec![
+                language.text(Message::WorkspaceTeamsApprovalEngine).to_owned(),
+            ];
+            if !engine_mode.is_empty() {
+                parts.push(engine_mode);
+            }
+            if !engine.approval_engine.state.is_empty() {
+                parts.push(engine_state.to_owned());
+            }
+            Some(parts.join(" · "))
+        } else if let Some(job) = &job {
             Some(format!("{}: {}", language.text(Message::WorkspaceTeamsCurrentJob), job))
         } else if offline {
             None
@@ -747,7 +1010,17 @@ impl TeamsPanel {
                     .w(px(7.0))
                     .h(px(7.0))
                     .rounded_full()
-                    .bg(state_color(theme, &member.state)),
+                    .bg(if approver {
+                        if engine.approval_engine.state.is_empty() {
+                            theme.muted_foreground
+                        } else if engine.approval_engine.state == "online" {
+                            theme.success
+                        } else {
+                            theme.warning
+                        }
+                    } else {
+                        state_color(theme, &member.state)
+                    }),
             )
             .child(
                 v_flex()
@@ -818,7 +1091,9 @@ impl TeamsPanel {
                             )
                             .when_some(detail, |line, detail| {
                                 let id = member.id.clone();
-                                let prefix = if job.is_some() {
+                                let prefix = if approver {
+                                    "teams-member-engine"
+                                } else if job.is_some() {
                                     "teams-member-job"
                                 } else {
                                     "teams-member-state"
@@ -1061,6 +1336,7 @@ impl TeamsPanel {
 
     fn render_job_row(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
+        let language = crate::gpui_shell::config::ui_language(cx);
         let expanded = self.expanded_job.as_deref() == Some(job.id.as_str());
         let mut meta = Vec::new();
         if let Some(who) = non_empty(job.assigned_to.as_deref()) {
@@ -1106,7 +1382,21 @@ impl TeamsPanel {
                             .text_xs()
                             .text_color(state_color(theme, &job.state))
                             .child(job.state.clone()),
-                    ),
+                    )
+                    .when(job.historical, |row| {
+                        let id = job.id.clone();
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .px_1()
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .text_color(theme.muted_foreground)
+                                .debug_selector(move || format!("teams-job-historical-{id}"))
+                                .child(language.text(Message::WorkspaceTeamsHistorical)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1406,6 +1696,43 @@ fn member_rank(member: &Member) -> u8 {    if member.is_coordinator {
     } else {
         2
     }
+}
+
+fn approval_mode_label(language: crate::display::UiLanguage, mode: &str) -> String {
+    match mode {
+        "auto-safe" | "auto_safe" => language.text(Message::WorkspaceTeamsApprovalModeAutoSafe).to_owned(),
+        "smart" => language.text(Message::WorkspaceTeamsApprovalModeSmart).to_owned(),
+        "manual" => language.text(Message::WorkspaceTeamsApprovalModeManual).to_owned(),
+        "" => language.text(Message::WorkspaceTeamsApprovalEngine).to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn approval_engine_state_label(
+    language: crate::display::UiLanguage,
+    state: &str,
+) -> &'static str {
+    match state {
+        "online" => language.text(Message::WorkspaceTeamsApprovalEngineOnline),
+        "not_started" => language.text(Message::WorkspaceTeamsApprovalEngineNotStarted),
+        "unavailable" => language.text(Message::WorkspaceTeamsApprovalEngineUnavailable),
+        _ => language.text(Message::WorkspaceTeamsApprovalEngine),
+    }
+}
+
+fn degradation_label(language: crate::display::UiLanguage, code: &str) -> String {
+    let text = match code {
+        "roster_unavailable" => Message::WorkspaceTeamsDegradationRosterUnavailable,
+        "roster_invalid" => Message::WorkspaceTeamsDegradationRosterInvalid,
+        "history_missing" => Message::WorkspaceTeamsDegradationHistoryMissing,
+        "history_locked" => Message::WorkspaceTeamsDegradationHistoryLocked,
+        "history_unavailable" => Message::WorkspaceTeamsDegradationHistoryUnavailable,
+        "history_invalid" => Message::WorkspaceTeamsDegradationHistoryInvalid,
+        "history_schema" => Message::WorkspaceTeamsDegradationHistorySchema,
+        "daemon_unreachable" => Message::WorkspaceTeamsDegradationDaemonUnreachable,
+        _ => return code.to_owned(),
+    };
+    language.text(text).to_owned()
 }
 
 fn message_kind_color(theme: &gpui_component::Theme, kind: &str) -> gpui::Hsla {

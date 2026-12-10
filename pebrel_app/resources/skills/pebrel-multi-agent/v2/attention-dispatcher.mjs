@@ -211,7 +211,7 @@ export class PebrelEventBridge {
     } catch {
       return; // half-line / non-JSON noise
     }
-    const result = msg?.result && typeof msg.result === "object" ? msg.result : msg;
+    const result = msg?.event === "runtime.snapshot" ? msg.data : msg?.result && typeof msg.result === "object" ? msg.result : msg;
     const now = this.nowFn();
     const revision = Number(result?.revision);
     const revisionAdvanced = Number.isFinite(revision) && revision > this._lastRevision;
@@ -221,7 +221,7 @@ export class PebrelEventBridge {
       this._lastRevisionAt = now;
     }
     const paneMap = panesFromSnapshot(msg);
-    if (paneMap.size === 0) return; // non-snapshot event line
+    if (paneMap.size === 0 && !Array.isArray(result?.windows)) return;
 
     const firstSnapshot = !this._connected;
     const stateChanged = this._nonApprovalChanged(paneMap);
@@ -242,7 +242,7 @@ export class PebrelEventBridge {
 
     if (typeof this.onPaneSnapshot === "function") {
       try {
-        const out = this.onPaneSnapshot(paneMap);
+        const out = this.onPaneSnapshot(paneMap, undefined, result);
         if (out && typeof out.then === "function") out.catch((err) => stderrWrite(`onPaneSnapshot failed: ${err?.message || err}`));
       } catch (err) {
         stderrWrite(`onPaneSnapshot failed: ${err?.message || err}`);

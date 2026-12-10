@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::teams::{
-    discover_hub, HubClient, RecoverySummary, ScriptsSummary, TeamSnapshot,
+    discover_hub, ApprovalConfig, HubClient, RecoverySummary, ScriptsSummary, TeamSnapshot,
 };
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
@@ -25,6 +25,15 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub recovery_summary: RecoverySummary,
     /// Managed-script counters carried by the same `/snapshot` poll.
     pub scripts_summary: ScriptsSummary,
+    /// Approval engine/mode plus ConPTY fallback state from `/approval/config`.
+    pub approval_config: ApprovalConfig,
+    /// `daemon` for a live snapshot, `local` when the hub served `team.json`
+    /// and the read-only history database.
+    pub source: String,
+    pub daemon_offline: bool,
+    pub daemon_status: String,
+    pub degraded: bool,
+    pub degradation: Vec<String>,
 }
 
 /// One background poll result. `snapshot` keeps the last good data on error.
@@ -79,6 +88,13 @@ pub(in crate::gpui_shell::workspace) type TeamsStopMember =
 /// takes the ids plus the target pane.
 pub(in crate::gpui_shell::workspace) type TeamsBindMember =
     Arc<dyn Fn(&str, &str, i64, Option<i64>) -> Result<(), String> + Send + Sync>;
+/// Bind one member to the pane the user is focusing; the hub resolves and
+/// verifies it server-side.
+pub(in crate::gpui_shell::workspace) type TeamsBindCurrentMember =
+    Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+/// Open/close the approver ConPTY fallback pane and return the refreshed config.
+pub(in crate::gpui_shell::workspace) type TeamsToggleConpty =
+    Arc<dyn Fn(&str, bool) -> Result<ApprovalConfig, String> + Send + Sync>;
 /// Reports live under `GET /api/projects/:id/reports`; the endpoint is
 /// discovered by the default implementation, so the seam takes the project id.
 pub(in crate::gpui_shell::workspace) type TeamsReports =
@@ -167,36 +183,77 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             let current = project.as_ref().map(|project| project.id.as_str());
             Some(approval.project_id.as_str()) == current
         });
-        let (members, jobs, runs, recent_messages, recovery_summary, scripts_summary) =
-            match &project {
-                Some(project) => match client.snapshot(&project.id) {
-                    Ok(TeamSnapshot {
-                        members,
-                        jobs,
-                        runs,
-                        recent_messages,
-                        recovery_summary,
-                        scripts_summary,
-                        ..
-                    }) => (members, jobs, runs, recent_messages, recovery_summary, scripts_summary),
-                    Err(_) => (
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        RecoverySummary::default(),
-                        ScriptsSummary::default(),
-                    ),
-                },
-                None => (
+        let (
+            members,
+            jobs,
+            runs,
+            recent_messages,
+            recovery_summary,
+            scripts_summary,
+            source,
+            daemon_offline,
+            daemon_status,
+            degraded,
+            degradation,
+        ) = match &project {
+            Some(project) => match client.snapshot(&project.id) {
+                Ok(TeamSnapshot {
+                    members,
+                    jobs,
+                    runs,
+                    recent_messages,
+                    recovery_summary,
+                    scripts_summary,
+                    source,
+                    daemon_offline,
+                    daemon_status,
+                    degraded,
+                    degradation,
+                }) => (
+                    members,
+                    jobs,
+                    runs,
+                    recent_messages,
+                    recovery_summary,
+                    scripts_summary,
+                    source,
+                    daemon_offline,
+                    daemon_status,
+                    degraded,
+                    degradation,
+                ),
+                Err(_) => (
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     RecoverySummary::default(),
                     ScriptsSummary::default(),
+                    String::new(),
+                    false,
+                    String::new(),
+                    false,
+                    Vec::new(),
                 ),
-            };
+            },
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                RecoverySummary::default(),
+                ScriptsSummary::default(),
+                String::new(),
+                false,
+                String::new(),
+                false,
+                Vec::new(),
+            ),
+        };
+        let approval_config = project
+            .as_ref()
+            .and_then(|project| client.approval_config(&project.id).ok())
+            .unwrap_or_default();
         Ok(TeamsSnapshot {
             project,
             approvals,
@@ -206,6 +263,12 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             recent_messages,
             recovery_summary,
             scripts_summary,
+            approval_config,
+            source,
+            daemon_offline,
+            daemon_status,
+            degraded,
+            degradation,
         })
     })();
     TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
@@ -514,6 +577,24 @@ pub(super) fn default_bind_member(
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     HubClient::new(endpoint)
         .bind_member(project_id, member_id, pane_id, window_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_bind_member_current(
+    project_id: &str,
+    member_id: &str,
+) -> Result<(), String> {
+    default_hub_client()
+        .bind_member_current(project_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_toggle_conpty(
+    project_id: &str,
+    enabled: bool,
+) -> Result<ApprovalConfig, String> {
+    default_hub_client()
+        .set_approval_conpty(project_id, enabled)
         .map_err(|error| error.to_string())
 }
 

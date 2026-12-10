@@ -428,6 +428,7 @@ impl TeamsPanel {
             FeedbackSource::Restart => "teams-restart-error",
             FeedbackSource::Bind => "teams-bind-error",
             FeedbackSource::Stop => "teams-stop-member-error",
+            FeedbackSource::Approval => "teams-approval-control-error",
             FeedbackSource::Notice => "teams-control-notice",
             FeedbackSource::Snapshot => "teams-error",
         };
