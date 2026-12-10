@@ -436,6 +436,7 @@ export async function startDaemon({
   pebrelTabCloseFn = null,
   pebrelSubscribeFn = null,
   pebrelRuntimeClient = null,
+  agentSessions = null,
   attentionStaleMs = null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (h) => clearTimeout(h),
@@ -483,7 +484,7 @@ export async function startDaemon({
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
   const paneOwnership = mount?.paneOwnership;
   const unmountPanes = paneOwnership?.attach(store, mount.id);
-  const rpcSessions = mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null;
+  const rpcSessions = agentSessions ?? (mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null);
   const refreshPaneOwnership = async () => {
     if (!paneOwnership) return;
     const response = await (ipc?.list() ?? invokePaneFn(pebrelListFn || defaultListPanes));
@@ -502,6 +503,19 @@ export async function startDaemon({
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
   const reviewRoute = () => route("review");
+  // PM seat resolution without the coordinator fallback of route("review"):
+  // protection must not widen to protocol owners that only carry a CEO role.
+  const pmSeatId = () => {
+    const configured = readTeamJson()?.collaboration_routes?.review;
+    if (typeof configured === "string" && configured) {
+      if (configured.startsWith("role:")) {
+        return store.listMembers().find((member) => member.role === configured.slice(5))?.id ?? null;
+      }
+      return store.getMember(configured)?.id ?? null;
+    }
+    return store.listMembers().find((member) => /^(?:review|reviewer|product manager|pm|产研主管|产品经理)$/i.test(String(member.role || "")))?.id
+      ?? store.getMember("pm")?.id ?? null;
+  };
   const token = crypto.randomBytes(24).toString("hex");
 
   // P22: members.repo_root was added by the P22-2 migration but upsertMember()
@@ -2791,6 +2805,15 @@ export async function startDaemon({
       ? pane && !pane.exited && !pane.rpc_paused && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase())
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
   }
+  // The lead/coordinator seat and the PM keep their live CLI session: the scheduler
+  // must never auto-reset them (PTY clear or RPC new_session) on thread switches.
+  function isSessionProtected(member) {
+    return Boolean(member) && (
+      String(member.id) === "lead"
+      || Boolean(member.is_coordinator)
+      || String(member.id) === pmSeatId()
+    );
+  }
 
   let stopping = false;
   let reconcilePending = false;
@@ -3063,8 +3086,10 @@ export async function startDaemon({
         const inFlightReset = contextResets.get(toId);
         const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
         const explicit = Boolean(protocol.get(threadId));
-        const resetRequired = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished");
+        const protectedSeat = isSessionProtected(target);
+        const resetRequired = !protectedSeat && (switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
+          || (explicit && !previous && expectedPane?.task_state === "finished"));
+        if (protectedSeat) contextResets.delete(toId);
         if (enablePebrel && !resetFinished && resetRequired) {
           if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
           const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
