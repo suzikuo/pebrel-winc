@@ -27,10 +27,45 @@ function memberSubtitle(member) {
   return `${id} · ${paneText}`;
 }
 
-function memberChips(member) {
+const ENGINE_STATE_LABEL = {
+  online: "运行中",
+  not_started: "未启动",
+  unavailable: "不可用",
+};
+const APPROVAL_MODE_LABEL = {
+  "auto-safe": "自动安全",
+  smart: "智能审批",
+  manual: "手动审批",
+};
+
+export function approvalEngineText(cfg) {
+  const engine = cfg?.approval_engine;
+  if (!engine) return "内置审批引擎";
+  const state = ENGINE_STATE_LABEL[engine.state] || engine.state || "状态未知";
+  const mode = APPROVAL_MODE_LABEL[engine.mode || cfg?.mode] || engine.mode || cfg?.mode || "";
+  return mode ? `内置审批引擎 · ${mode} · ${state}` : `内置审批引擎 · ${state}`;
+}
+
+export function approvalEngineClass(cfg) {
+  const state = cfg?.approval_engine?.state;
+  if (state === "online") return "badge-ok";
+  if (state === "not_started" || state === "unavailable") return "badge-warn";
+  return "";
+}
+
+function memberChips(member, approvalConfig) {
   const chips = [];
   if (member?.is_coordinator) chips.push(`<span class="badge badge-coord">协调员</span>`);
-  if (isApprover(member)) chips.push(`<span class="badge badge-approver">审批员</span>`);
+  if (isApprover(member)) {
+    // The resident approver is a built-in engine, not a shift seat: pane/online
+    // markers do not apply, only the daemon-backed engine state does.
+    chips.push(
+      `<span class="badge ${approvalEngineClass(approvalConfig)}" title="${esc(
+        approvalEngineText(approvalConfig)
+      )}">${esc(approvalEngineText(approvalConfig))}</span>`
+    );
+    return chips.join("");
+  }
   if (member?.on_leave) chips.push(`<span class="badge badge-offline">放假</span>`);
   else if (member?.state === "offline") chips.push(`<span class="badge badge-offline">下班</span>`);
   if (member?.current_job_id) {
@@ -39,22 +74,23 @@ function memberChips(member) {
   return chips.join("");
 }
 
-export function renderMembers(members, projectId) {
+export function renderMembers(members, projectId, approvalConfig) {
   if (!members) {
     return `<div class="members-skeleton">${'<div class="skeleton" style="height:120px"></div>'.repeat(3)}</div>`;
   }
   if (members.length === 0) {
-    return `<div class="empty-inline">${icon("users")}暂无成员。可在「团队配置」中添加成员并保存。</div>`;
+    return `<div class="empty-inline">${icon("users")}本地编制为空。可在「团队配置」中添加成员并保存。</div>`;
   }
-  return members.map((member) => renderMemberCard(member, projectId)).join("");
+  return members.map((member) => renderMemberCard(member, projectId, approvalConfig)).join("");
 }
 
-export function renderMemberCard(member, projectId) {
+export function renderMemberCard(member, projectId, approvalConfig) {
   const id = String(member?.id || "");
   const pane = paneOf(member);
-  const offline = member?.state === "offline";
+  const approver = isApprover(member);
+  const offline = member?.state === "offline" && !approver;
   const running = member?.state === "running";
-  const restartable = offline && !member?.is_coordinator && !!projectId;
+  const restartable = offline && !member?.is_coordinator && !approver && !!projectId;
   const title = memberTitle(member);
   return `
     <article class="member-card${pane == null ? " no-pane" : ""}${offline ? " member-offline" : ""}" data-member="${esc(id)}">
@@ -62,11 +98,11 @@ export function renderMemberCard(member, projectId) {
         data-pane="${pane == null ? "" : pane}" data-role="${esc(roleLabel(member))}"
         title="${pane == null ? "该成员暂无 Pane，可尝试重启或绑定窗格" : `点击在网页中实时查看 Pane #${pane}`}">
         <span class="member-top">
-          <span class="light ${running ? "on" : ""}" aria-hidden="true"></span>
+          <span class="light ${approver ? "" : running ? "on" : ""}" aria-hidden="true"></span>
           <b class="member-id">${esc(title)}</b>
-          ${memberChips(member)}
+          ${memberChips(member, approvalConfig)}
         </span>
-        <span class="member-sub">${esc(memberSubtitle(member))}</span>
+        <span class="member-sub">${esc(approver ? (projectId ? "内置审批引擎 · 跟随 daemon 状态" : "内置审批引擎") : memberSubtitle(member))}</span>
         <span class="member-meta">${esc(member?.cli || "")}/${esc(member?.model || "")}${
           member?.mode ? ` · ${esc(member.mode)}` : ""
         }${member?.effort ? ` · ${esc(member.effort)}` : ""}</span>
@@ -75,8 +111,14 @@ export function renderMemberCard(member, projectId) {
       <button type="button" class="member-more" data-action="member-menu" data-member="${esc(id)}"
         aria-haspopup="menu" aria-expanded="false" title="成员操作" aria-label="${esc(title)} 的操作">⋯</button>
       <footer class="member-foot">
-        <span>${pane == null ? "无 Pane" : `Pane #${pane}`}</span>
-        <span>${member?.last_active_at ? fmtTime(member.last_active_at) : "未活动"}</span>
+        <span>${approver ? "审批引擎" : pane == null ? "无 Pane" : `Pane #${pane}`}</span>
+        <span>${
+          approver
+            ? esc(ENGINE_STATE_LABEL[approvalConfig?.approval_engine?.state] || "未知")
+            : member?.last_active_at
+            ? fmtTime(member.last_active_at)
+            : "未活动"
+        }</span>
         ${
           restartable
             ? `<button type="button" class="member-restart" data-action="restart-member" data-member="${esc(
@@ -88,12 +130,16 @@ export function renderMemberCard(member, projectId) {
     </article>`;
 }
 
-export function renderMemberMenu(member, projectId) {
+export function renderMemberMenu(member, projectId, opts = {}) {
   if (!member || !projectId) return "";
   const id = esc(member.id);
   const pane = paneOf(member);
   const offline = member?.state === "offline";
+  const projectOffline = opts.offline === true;
   const items = [];
+  if (isApprover(member)) {
+    return `<div class="menu-note muted small">审批员由内置审批引擎承担，请在「审批模式」栏查看运行状态与 ConPTY 兜底窗格。</div>`;
+  }
   if (pane != null) {
     items.push(
       `<button type="button" class="menu-item" role="menuitem" data-action="member-focus" data-pane="${pane}" data-member="${id}">${icon(
@@ -106,6 +152,24 @@ export function renderMemberMenu(member, projectId) {
       )}">${icon("message")}实时查看对话 / 终端</button>`
     );
   }
+  if (projectOffline) {
+    items.push(
+      `<button type="button" class="menu-item" role="menuitem" disabled title="daemon 离线，启动团队后可绑定">${icon(
+        "link"
+      )}绑定窗格（需先启动团队）</button>`
+    );
+  } else {
+    items.push(
+      `<button type="button" class="menu-item" role="menuitem" data-action="member-bind" data-member="${id}" data-project="${esc(
+        projectId
+      )}" data-mode="current">${icon("link")}绑定当前窗格</button>`
+    );
+    items.push(
+      `<button type="button" class="menu-item" role="menuitem" data-action="member-bind" data-member="${id}" data-project="${esc(
+        projectId
+      )}" data-mode="specified">${icon("grid")}指定窗格绑定…</button>`
+    );
+  }
   if (offline && !member?.is_coordinator) {
     items.push(
       `<button type="button" class="menu-item" role="menuitem" data-action="restart-member" data-member="${id}" data-project="${esc(
@@ -113,32 +177,25 @@ export function renderMemberMenu(member, projectId) {
       )}">${icon("refresh")}上班（拉起 / 重启）</button>`
     );
   }
-  if (!offline && !member?.is_coordinator && !isApprover(member)) {
+  if (!offline && !member?.is_coordinator) {
     items.push(
       `<button type="button" class="menu-item" role="menuitem" data-action="member-stop" data-member="${id}" data-project="${esc(
         projectId
       )}">${icon("stop")}下班（临时撤下）</button>`
     );
   }
-  if (!member?.on_leave && !member?.is_coordinator && !isApprover(member)) {
+  if (!member?.on_leave && !member?.is_coordinator) {
     items.push(
       `<button type="button" class="menu-item" role="menuitem" data-action="member-leave" data-member="${id}" data-project="${esc(
         projectId
       )}">${icon("clock")}放假（启动团队不拉起）</button>`
     );
   }
-  if (!member?.is_coordinator && !isApprover(member)) {
+  if (!member?.is_coordinator) {
     items.push(
       `<button type="button" class="menu-item danger" role="menuitem" data-action="member-dismiss" data-member="${id}" data-project="${esc(
         projectId
       )}">${icon("trash")}开除（移出团队）</button>`
-    );
-  }
-  if (offline && member?.is_coordinator) {
-    items.push(
-      `<button type="button" class="menu-item" role="menuitem" data-action="member-bind" data-member="${id}" data-project="${esc(
-        projectId
-      )}">${icon("link")}绑定当前窗格</button>`
     );
   }
   return items.join("") || `<div class="menu-note muted small">暂无可执行操作</div>`;
