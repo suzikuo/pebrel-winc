@@ -503,18 +503,13 @@ export async function startDaemon({
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
   const reviewRoute = () => route("review");
-  // PM seat resolution without the coordinator fallback of route("review"):
-  // protection must not widen to protocol owners that only carry a CEO role.
+  // PM seat identity is independent of collaboration_routes.review: that route is a
+  // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
+  // must not widen session protection to a QA/worker reviewer or drop the real PM.
   const pmSeatId = () => {
-    const configured = readTeamJson()?.collaboration_routes?.review;
-    if (typeof configured === "string" && configured) {
-      if (configured.startsWith("role:")) {
-        return store.listMembers().find((member) => member.role === configured.slice(5))?.id ?? null;
-      }
-      return store.getMember(configured)?.id ?? null;
-    }
-    return store.listMembers().find((member) => /^(?:review|reviewer|product manager|pm|产研主管|产品经理)$/i.test(String(member.role || "")))?.id
-      ?? store.getMember("pm")?.id ?? null;
+    const byRole = store.listMembers().find((member) =>
+      /^(?:product manager|pm|产研主管|产品经理)$/i.test(String(member.role || "")))?.id;
+    return byRole ?? store.getMember("pm")?.id ?? null;
   };
   const token = crypto.randomBytes(24).toString("hex");
 

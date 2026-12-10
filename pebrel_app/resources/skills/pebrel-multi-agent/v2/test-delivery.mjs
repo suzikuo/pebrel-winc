@@ -611,6 +611,29 @@ test("lead and PM RPC seats skip new_session across runs while workers still rec
   assert.match(sessions.sends.find(({ memberId }) => memberId === "dev").text, new RegExp(devMsg.id));
 });
 
+test("a configured reviewer keeps the real PM protected and the non-PM reviewer isolated", async (t) => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, ".agent-bus", "team.json"),
+    JSON.stringify({ collaboration_routes: { review: "qa" } }));
+  f.bind("lead", 4, "CEO");
+  f.bind("pm", 6, "产研主管");
+  f.bind("qa", 11, "测试");
+  const { store, reconcile } = f.daemon;
+  for (const [member, pane] of [["lead", 4], ["pm", 6], ["qa", 11]]) previousTurn(store, member, pane);
+  const pmMsg = threadMessage(store, "pm", "run:pm-protected");
+  const qaMsg = threadMessage(store, "qa", "run:qa-isolated");
+  await reconcile();
+  assert.deepEqual(paneSends(f, 6).filter((text) => text === "/clear"), []);
+  assert.equal(paneSends(f, 6).length, 1);
+  assert.match(paneSends(f, 6)[0], new RegExp(pmMsg.id));
+  const qaSends = paneSends(f, 11);
+  assert.equal(qaSends[0], "/new");
+  assert.match(qaSends[1], new RegExp(qaMsg.id));
+  assert.match(qaSends[1], /Thread run:qa-isolated/);
+  assert.equal(store.getMessage(pmMsg.id).status, "delivered");
+  assert.equal(store.getMessage(qaMsg.id).status, "delivered");
+});
+
 test("protected seats skip clean and snapshot resets while workers still isolate", async (t) => {
   const f = await fixture(t);
   f.bind("lead", 4);
