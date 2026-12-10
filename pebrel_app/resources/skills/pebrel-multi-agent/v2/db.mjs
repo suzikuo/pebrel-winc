@@ -1470,6 +1470,13 @@ export class OrchStore {
         "UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, rework_count = rework_count + 1, summary = ?, brief_path = ?, updated_at = ?, completed_at = NULL WHERE id = ?",
       )
       .run(reason || job.summary, brief_path || job.brief_path, ts, jobId);
+    // Reopening is part of the same transaction: a reworked job means the run
+    // has live work again, even when it was already reported done/failed.
+    // Archived runs keep their archived state.
+    const reopened = this.db
+      .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+      .run(ts, job.run_id);
+    if (reopened.changes > 0) emit("run.reopened", "run", job.run_id, this.getRun(job.run_id));
     if (job.assigned_to) {
       this.db
         .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")

@@ -2562,6 +2562,9 @@ export async function startDaemon({
       run = store.getRun(id);
     } catch {}
     if (!run || run.distilled_at) return;
+    // A replayed run.finished can be stale after the run was reopened by a
+    // rework; only the currently terminal run may consume the dedupe key.
+    if (!["done", "failed", "cancelled"].includes(run.state)) return;
     const candidateCount = Number(
       store.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0,
     );

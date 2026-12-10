@@ -665,6 +665,56 @@ test("failed notice writes replay from committed events after restart exactly on
   assert.equal(distill(store).length, 1);
 });
 
+test("rework reopens a finished run atomically and stale run.finished keeps the distill key free", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.daemon.store.upsertMember({ id: "pm", role: "产研主管" });
+  f.daemon.store.upsertMember({ id: "lead", role: "CEO" });
+  writeTeam(f, { review: "pm", escalation: "lead", curation: "pm" });
+  let { store } = f.daemon;
+  store.createRun({ id: "rework-replay", title: "Rework replay" });
+  job(store, "boom", { run_id: "rework-replay" });
+  store.claimJob("boom", "dev");
+  const triage = (s) => s.listInbox("lead").filter((m) => m.body.includes("[失败分诊]"));
+  const distill = (s) => s.listInbox("pm")
+    .filter((m) => m.body.includes("[记忆蒸馏提醒]") && m.body.includes("Run rework-replay "));
+
+  const realSendNotice = store.sendNotice;
+  store.sendNotice = () => { throw new Error("injected durable write failure"); };
+  store.completeJob("boom", { status: "failed", summary: "injected failure", actor: "pm" });
+  assert.equal(store.getRun("rework-replay").state, "failed");
+  assert.equal(triage(store).length, 0);
+  assert.equal(distill(store).length, 0);
+  store.sendNotice = realSendNotice;
+
+  store.reworkJob("boom", { reason: "retry after fix" });
+  assert.equal(store.getJob("boom").state, "queued");
+  assert.equal(store.getRun("rework-replay").state, "running", "rework reopens the run without a restart");
+  await f.daemon.reconcile();
+  assert.equal(store.getRun("rework-replay").state, "running");
+
+  await f.restart();
+  store = f.daemon.store;
+  assert.equal(triage(store).length, 1, "the failure triage still replays");
+  assert.equal(distill(store).length, 0, "a stale run.finished must not consume the distill key");
+
+  store.completeJob("boom", { status: "done", summary: "approved after rework" });
+  assert.equal(store.getRun("rework-replay").state, "done");
+  assert.equal(distill(store).length, 1, "the real completion stores exactly one reminder");
+  assert.match(distill(store)[0].body, /状态: done/);
+
+  await f.restart();
+  store = f.daemon.store;
+  assert.equal(triage(store).length, 1);
+  assert.equal(distill(store).length, 1);
+
+  store.createRun({ id: "keep-archived", title: "Keep archived" });
+  job(store, "archived-job", { run_id: "keep-archived" });
+  assert.equal(store.archiveRun("keep-archived").ok, true);
+  store.reworkJob("archived-job", { reason: "stays archived" });
+  assert.equal(store.getRun("keep-archived").state, "archived", "archived runs keep their state");
+});
+
 test("every finished run reminds the curator exactly once and queued notices survive restart", async (t) => {
   const f = await fixture(t);
   f.bind("dev", 10, "dev");
