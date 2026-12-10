@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { PiRpcClient } from "./pi-rpc-client.mjs";
+import { providerQuota } from "./member-quota-signals.mjs";
 
 function codeError(code) { return Object.assign(new Error(code), { code, status: 409 }); }
 
@@ -11,6 +12,8 @@ export class PiAgentSession extends EventEmitter {
   #sequence = 0;
   #stateSequence = 0;
   #stopReason = null;
+  #quota = null;
+  #dialogs = new Set();
 
   constructor({ target, client, ...options }) {
     super();
@@ -41,6 +44,7 @@ export class PiAgentSession extends EventEmitter {
       if (this.state !== "running") this.#stateSequence++;
       this.state = "running";
       this.#stopReason = null;
+      this.#quota = null;
       this.#publish("running");
     } else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
       this.#publish("text_delta", { text: String(event.assistantMessageEvent.delta).slice(0, 32768) });
@@ -48,13 +52,21 @@ export class PiAgentSession extends EventEmitter {
       this.#publish(event.type, { tool_name: event.toolName ?? "", failed: Boolean(event.isError) });
     } else if (event.type === "message_end" && event.message?.role === "assistant") {
       this.#stopReason = event.message.stopReason ?? null;
+      this.#quota = this.#stopReason === "error" ? providerQuota(event.message.error ?? event.message.errorMessage) : null;
+    } else if (event.type === "auto_retry_end") {
+      this.#quota = event.success ? null : providerQuota(event.finalError) ?? this.#quota;
     } else if (event.type === "agent_settled") {
       this.state = "finished";
       this.#stateSequence++;
+      const signal = this.#quota;
+      this.#quota = !event.aborted && signal ? { context: this.contextId, seq: this.#stateSequence, signal } : null;
       this.#publish("turn_end", { stop_reason: this.#stopReason, truncated: this.#stopReason === "length", aborted: Boolean(event.aborted) });
       void this.#serialize(() => this.#drainHeld()).catch((error) => this.#publish("command_failed", { error: error.code ?? error.message }));
-    } else if (event.type === "extension_ui_request" && event.method === "confirm" && event.title === "Pebrel permission") {
-      this.#publish("permission_ask", { id: event.id, message: event.message });
+    } else if (event.type === "extension_ui_request") {
+      if (["select", "confirm", "input", "editor"].includes(event.method)) this.#dialogs.add(event.id);
+      if (event.method === "confirm" && event.title === "Pebrel permission") {
+        this.#publish("permission_ask", { id: event.id, message: event.message });
+      }
     }
   }
 
@@ -71,6 +83,8 @@ export class PiAgentSession extends EventEmitter {
 
   get pane() {
     return { ...this.target, task_state: this.state, state_change_seq: this.#stateSequence,
+      ...(this.#quota?.context ? { provider_quota: this.#quota } : {}),
+      ...(this.#dialogs.size ? { rpc_waiting_input: true } : {}),
       exited: this.state === "exited", exit_code: this.exit?.code ?? null,
       agent: { kind: "pi", session_id: this.contextId, generation: this.id } };
   }
@@ -86,7 +100,7 @@ export class PiAgentSession extends EventEmitter {
   send_turn(text, expectedContext) {
     return this.#serialize(() => {
       if (expectedContext && this.contextId !== expectedContext) throw codeError("stale_agent_session");
-      if (this.paused) throw codeError("agent_paused");
+      if (this.paused || this.#dialogs.size) throw codeError("agent_paused");
       if (this.state === "running") throw codeError("target_busy");
       return this.#prompt(text);
     });
@@ -147,6 +161,7 @@ export class PiAgentSession extends EventEmitter {
         const pending = this.#history.some((event) => event.kind === "permission_ask" && event.id === id);
         if (!pending || typeof confirmed !== "boolean") throw codeError("unknown_permission_request");
         await this.client.respondToExtensionUI(id, { confirmed });
+        this.#dialogs.delete(id);
       } else throw codeError("unknown_pi_action");
       return this.snapshot(this.#sequence);
     });

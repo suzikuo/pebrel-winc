@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { PiAgentSession } from "./pi-agent-session.mjs";
 import { PiRuntimeHostClient, startPiRuntimeHost } from "./pi-runtime-host.mjs";
 
@@ -51,6 +53,28 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   assert.equal(agent.snapshot().exit.code, 17);
 });
 
+test("Pi forwards only settled provider errors, ignoring assistant text and successful retries", async () => {
+  const client = new FakePi();
+  const agent = new PiAgentSession({ target, client });
+  await agent.send_turn("ordinary", agent.contextId);
+  client.push("message_update", { assistantMessageEvent: { type: "text_delta", delta: "API Error: HTTP 429 Too Many Requests" } });
+  client.push("message_end", { message: { role: "assistant", stopReason: "stop" } });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota, undefined);
+  await agent.send_turn("provider attempt", agent.contextId);
+  client.push("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429: Retry after 10 seconds" } });
+  assert.equal(agent.pane.provider_quota, undefined);
+  client.push("auto_retry_end", { success: true });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota, undefined);
+  await agent.send_turn("quota exhausted", agent.contextId);
+  client.push("auto_retry_end", { success: false, finalError: "usage limit exceeded" });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota.context, agent.contextId);
+  assert.equal(agent.pane.provider_quota.signal.message, "usage limit exceeded");
+  await agent.close();
+});
+
 test("the Pi host preserves session and process across client reattachment and rejects stale actions", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-rpc-host-"));
   const host = await startPiRuntimeHost({ dir, createSession: (options) => new PiAgentSession({ ...options, client: new FakePi() }) });
@@ -70,6 +94,49 @@ test("the Pi host preserves session and process across client reattachment and r
   assert.equal(state.session.pid, pid);
   assert.equal(state.session.pane.task_state, "running");
   assert.equal((await successor.command("pause", { member, id: "stale" })).error, "stale_agent_session");
+  const moved = { ...target, pane_id: 8 };
+  assert.equal((await successor.command("start", { member, cwd: dir, target: moved, previous: target })).session.id, id);
+  assert.equal((await successor.command("snapshot", { member, pane_id: 8 })).session.id, id);
+  const candidate = await successor.command("start", { member: { ...member, session_key: "candidate" }, cwd: dir,
+    target: { ...target, pane_id: 9 } });
+  assert.notEqual(candidate.session.id, id);
+  assert.equal((await successor.command("pause", { member, pane_id: 9, id })).error, "stale_agent_session");
+});
+
+test("real Pi starts a scoped candidate and initializes its orchestrator MCP bridge", { skip: !process.env.PEBREL_TEST_PI_CLI }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-scoped-pi-"));
+  const bus = path.join(dir, ".agent-bus");
+  const fixtureToken = "fixture-daemon";
+  const sessionKey = "a".repeat(48);
+  let readyCalls = 0;
+  const daemon = http.createServer((req, res) => {
+    const ready = req.method === "POST" && req.url === "/member-session/ready" &&
+      req.headers.authorization === `Bearer ${fixtureToken}` && req.headers["x-orch-member"] === "dev" &&
+      req.headers["x-orch-member-session"] === sessionKey;
+    if (ready) readyCalls++;
+    res.writeHead(ready ? 200 : 404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: ready }));
+  });
+  let host;
+  t.after(async () => {
+    await host?.stop();
+    await new Promise((resolve) => daemon.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve) => daemon.listen(0, "127.0.0.1", resolve));
+  await mkdir(path.join(bus, "v2"), { recursive: true });
+  await writeFile(path.join(bus, "v2", "daemon.json"), JSON.stringify({
+    url: `http://127.0.0.1:${daemon.address().port}`, token: fixtureToken,
+  }));
+  host = await startPiRuntimeHost({ dir: path.join(dir, "host"), env: { ...process.env,
+    PI_CODING_AGENT_DIR: path.join(dir, "pi"), ORCH_PI_RPC_CLI: process.env.PEBREL_TEST_PI_CLI } });
+  const client = new PiRuntimeHostClient(dir, bus);
+  client.meta = host.meta;
+  const started = await client.command("start", { member: { id: "dev", session_key: sessionKey }, cwd: dir, target });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.session.pane.task_state, "idle");
+  for (let attempt = 0; attempt < 50 && !readyCalls; attempt++) await delay(100);
+  assert.equal(readyCalls, 1);
 });
 
 test("real Pi emits native output through the runtime host", { skip: !process.env.PEBREL_TEST_PI_CLI || !process.env.PEBREL_TEST_PI_MODEL }, async (t) => {

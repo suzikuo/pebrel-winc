@@ -209,7 +209,10 @@ export class ProtocolEngine {
             continue;
           }
         }
-        if (state.timeout_ms && row.entered_at + state.timeout_ms <= this.ledger.now()) this.outcome(emit, row, state.on_timeout, "timeout");
+        if (state.timeout_ms && row.entered_at + state.timeout_ms <= this.ledger.now() &&
+            !this.db.prepare("SELECT 1 FROM quota_protocol_clock WHERE thread_id = ? AND revision = ?").get(row.thread_id, row.revision)) {
+          this.outcome(emit, row, state.on_timeout, "timeout");
+        }
       }
     });
   }

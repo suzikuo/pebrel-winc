@@ -81,14 +81,22 @@ fn snapshot() -> TeamsSnapshot {
             window_id: Some(1),
             current_job_id: Some("job1".to_owned()),
             is_coordinator: false,
+            is_approver: false,
             on_leave: false,
             rpc: false,
+            ..Member::default()
         }],
         jobs: vec![job("job1", "Ship it", "running")],
         runs: Vec::new(),
         recent_messages: vec![message()],
         recovery_summary: Default::default(),
         scripts_summary: Default::default(),
+        approval_config: Default::default(),
+        source: "daemon".to_owned(),
+        daemon_offline: false,
+        daemon_status: "online".to_owned(),
+        degraded: false,
+        degradation: Vec::new(),
     }
 }
 
@@ -674,7 +682,7 @@ fn member_rows_use_the_role_as_title_and_keep_the_id_below(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn right_click_opens_a_focus_only_menu_for_online_members(cx: &mut TestAppContext) {
+fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -691,11 +699,15 @@ fn right_click_opens_a_focus_only_menu_for_online_members(cx: &mut TestAppContex
     assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
     assert!(
         window.debug_bounds("teams-restart-member-m1").is_none(),
-        "online members only focus"
+        "online members are not restarted from the menu"
     );
     assert!(
-        window.debug_bounds("teams-member-menu-bind-m1").is_none(),
-        "only the offline coordinator binds"
+        window.debug_bounds("teams-member-menu-bind-m1").is_some(),
+        "any member can be rebound to the current pane"
+    );
+    assert!(
+        window.debug_bounds("teams-member-menu-bind-specified-m1").is_some(),
+        "any member can be rebound to a typed pane"
     );
     assert!(events.borrow().is_empty(), "opening the menu must not focus the pane");
 
@@ -926,7 +938,7 @@ fn a_second_stop_while_the_first_is_in_flight_is_ignored(cx: &mut TestAppContext
     );
 }
 
-/// Two offline seats: the coordinator must offer "bind", the worker "restart".
+/// Two offline seats: both can bind or restart; only the coordinator skips restart.
 fn coordinator_offline_snapshot() -> TeamsSnapshot {
     let mut data = snapshot();
     data.members = vec![
@@ -972,8 +984,12 @@ fn offline_coordinator_menu_binds_instead_of_restart(cx: &mut TestAppContext) {
         "workers still restart normally"
     );
     assert!(
-        window.debug_bounds("teams-member-menu-bind-dev").is_none(),
-        "only the coordinator binds a pane"
+        window.debug_bounds("teams-member-menu-bind-dev").is_some(),
+        "plain members bind too, not just the coordinator"
+    );
+    assert!(
+        window.debug_bounds("teams-member-menu-bind-specified-dev").is_some(),
+        "plain members can pick an explicit pane"
     );
 }
 
@@ -1017,15 +1033,23 @@ fn binding_the_coordinator_uses_the_active_pane_and_refetches(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn bind_without_an_active_pane_reports_a_clear_error(cx: &mut TestAppContext) {
+fn bind_without_an_active_pane_falls_back_to_the_hub_resolved_pane(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(coordinator_offline_snapshot()));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
+    let explicit = Arc::new(AtomicUsize::new(0));
+    let explicit_calls = explicit.clone();
     panel.update(window, |panel, _| {
         panel.bind_member_fn = Arc::new(move |_, _, _, _| {
-            counter.fetch_add(1, Ordering::SeqCst);
+            explicit_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        });
+    });
+    let resolved = Arc::new(AtomicUsize::new(0));
+    let resolved_calls = resolved.clone();
+    panel.update(window, |panel, _| {
+        panel.bind_current_member_fn = Arc::new(move |_, _| {
+            resolved_calls.fetch_add(1, Ordering::SeqCst);
+            Err("hub has no current pane".to_owned())
         });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
@@ -1035,11 +1059,75 @@ fn bind_without_an_active_pane_reports_a_clear_error(cx: &mut TestAppContext) {
     window.simulate_click(bind.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing is sent without a pane");
+    assert_eq!(explicit.load(Ordering::SeqCst), 0, "no pane id is fabricated");
+    assert_eq!(resolved.load(Ordering::SeqCst), 1, "the hub resolves the pane server-side");
     assert!(
         window.debug_bounds("teams-bind-error").is_some(),
-        "the missing pane is reported instead of pretending success"
+        "a server-side resolve failure is reported instead of pretending success"
     );
+}
+
+#[gpui::test]
+fn specified_pane_dialog_opens_for_a_plain_member(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    open_member_menu(window, "teams-member-m1");
+    let item = window
+        .debug_bounds("teams-member-menu-bind-specified-m1")
+        .expect("specified bind item");
+    window.simulate_click(item.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-bind-pane-input").is_some(),
+        "the dialog asks for a pane id"
+    );
+}
+
+#[gpui::test]
+fn specified_pane_bind_uses_the_typed_pane_and_refetches(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot(), calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.bind_member_fn = Arc::new(move |project_id, member_id, pane_id, window_id| {
+            sink.lock().unwrap().push((
+                project_id.to_owned(),
+                member_id.to_owned(),
+                pane_id,
+                window_id,
+            ));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.bind_member_to_pane("proj".to_owned(), "m1".to_owned(), 12, cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("proj".to_owned(), "m1".to_owned(), 12, None)]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a bind refetches the snapshot");
+}
+
+#[gpui::test]
+fn pane_ids_must_be_non_negative_integers() {
+    assert_eq!(parse_pane_id("7"), Some(7));
+    assert_eq!(parse_pane_id(" 12 "), Some(12));
+    assert_eq!(parse_pane_id("0"), Some(0));
+    assert_eq!(parse_pane_id("-1"), None);
+    assert_eq!(parse_pane_id("pane"), None);
+    assert_eq!(parse_pane_id(""), None);
 }
 
 #[gpui::test]
@@ -1553,8 +1641,10 @@ fn member(id: &str, state: &str, coordinator: bool, pane: Option<i64>) -> Member
         window_id: Some(1),
         current_job_id: None,
         is_coordinator: coordinator,
+        is_approver: false,
         on_leave: false,
         rpc: false,
+        ..Member::default()
     }
 }
 

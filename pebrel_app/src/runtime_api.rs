@@ -27,6 +27,7 @@ pub mod shortcuts;
 mod tests;
 
 pub(crate) use cli::request_once_bounded;
+pub use agent_api::RuntimeProviderFailure;
 pub use cli::run_cli;
 #[cfg(all(test, feature = "gpui-test-support"))]
 pub(crate) use cli::test_tab_launch_params;
@@ -533,6 +534,8 @@ pub struct RuntimePane {
     pub running_program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<RuntimeAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<RuntimeProviderFailure>,
     pub task_state: RuntimeTaskState,
     /// Monotonic count of this pane's task-state transitions. A state value on
     /// its own cannot answer "did anything happen since I submitted?", so

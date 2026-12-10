@@ -17,14 +17,46 @@ function mtimeLabel(value) {
   return Number.isNaN(d.getTime()) ? "—" : fmtTime(d.toISOString());
 }
 
+const DEGRADATION_TEXT = {
+  roster_unavailable: "本地 team.json 不可读，编制列表不可用",
+  roster_invalid: "本地 team.json 格式异常，已显示可解析部分",
+  history_missing: "暂无历史数据库，任务与 Run 历史为空",
+  history_locked: "历史数据库被占用，任务与 Run 历史暂不可读",
+  history_unavailable: "历史数据库不可用，任务与 Run 历史暂不可读",
+  history_invalid: "历史数据库损坏，任务与 Run 历史暂不可读",
+  history_schema: "历史数据库版本不兼容，任务与 Run 历史暂不可读",
+  daemon_unreachable: "daemon 无响应，当前显示本地快照",
+};
+
 export function renderOfflineBanner(d) {
   const wsl = isWslProject(d?.project);
+  const local = d?.snapshot && (d.snapshot.source === "local" || d.snapshot.daemon_offline === true);
+  const degradation = Array.isArray(d?.snapshotDegradation)
+    ? d.snapshotDegradation
+    : Array.isArray(d?.snapshot?.degradation)
+    ? d.snapshot.degradation
+    : [];
+  const items = degradation.map((entry) => {
+    const key = typeof entry === "string" ? entry : entry?.code || entry?.kind || "";
+    return DEGRADATION_TEXT[key] || (typeof entry === "string" ? entry : entry?.message || key);
+  }).filter(Boolean);
   return `
     <div class="offline-banner glass" role="status">
       <span class="offline-icon">${icon("alert")}</span>
       <div class="offline-text">
-        <b>${d.offline ? "daemon 当前离线" : "项目数据读取失败"}</b>
-        <span class="muted">${d.offline ? "成员与任务数据可能已过期；团队编辑、报告与启停仍可用。" : esc(d.snapshotError)}</span>
+        <b>${d.offline ? (local ? "daemon 未运行 · 本地快照" : "daemon 当前离线") : "项目数据读取失败"}</b>
+        <span class="muted">${
+          d.offline
+            ? local
+              ? "已加载本地团队编制、任务池与 Run 历史；绑定、上班与实时审批需启动团队后可用。离线可直接开除非受保护成员。"
+              : "成员与任务数据可能已过期；请启动团队或重试读取。"
+            : esc(d.snapshotError)
+        }</span>
+        ${
+          items.length
+            ? `<span class="muted offline-degraded">读取降级：${items.map((item) => esc(item)).join("；")}</span>`
+            : ""
+        }
         ${wsl && d.offline ? `<span class="muted offline-wsl">检测到 WSL 团队守护离线，请确认发行版已启动且 localhostForwarding / mirrored 网络正常。</span>` : ""}
       </div>
       <button type="button" class="btn btn-sm btn-ghost" data-action="retry-snapshot">${icon("refresh")}重试</button>
@@ -38,12 +70,65 @@ const APPROVAL_MODE_META = [
 ];
 const APPROVAL_MODE_LABEL = Object.fromEntries(APPROVAL_MODE_META.map(([key, label]) => [key, label]));
 
+const ENGINE_STATE_META = {
+  online: ["引擎运行中", "ok"],
+  not_started: ["引擎未启动", "warn"],
+  unavailable: ["引擎不可用", "warn"],
+};
+const CONPTY_STATE_META = {
+  open: ["兜底窗格已开启", "ok"],
+  opening: ["兜底窗格开启中…", "pending"],
+  closing: ["兜底窗格关闭中…", "pending"],
+  closed: ["兜底窗格未开启", ""],
+  failed: ["兜底窗格操作失败", "warn"],
+  unavailable: ["ConPTY 不可用", "warn"],
+};
+
+function renderConptyControl(cfg, locked) {
+  if (!cfg) return "";
+  const conpty = cfg.conpty || {};
+  const mode = String(cfg.mode || cfg.approval_mode || "");
+  const state = String(conpty.state || "unavailable");
+  const hasPaneState = conpty.pane_id != null || ["open", "opening", "closing", "failed"].includes(state);
+  // The fallback pane only matters in smart mode or while a pane already exists.
+  if (mode !== "smart" && !hasPaneState) return "";
+  const [stateText, stateKind] = CONPTY_STATE_META[state] || [state, ""];
+  const busy = state === "opening" || state === "closing";
+  const enabled = state !== "open";
+  const capabilityOk = enabled ? conpty.can_open !== false : conpty.can_close !== false;
+  const disabled = locked || busy || !capabilityOk || conpty.runtime_available === false;
+  const label = busy
+    ? state === "opening"
+      ? "正在开启…"
+      : "正在关闭…"
+    : enabled
+    ? "开启兜底窗格"
+    : "关闭兜底窗格";
+  const reason = conpty.error
+    ? String(conpty.error)
+    : conpty.runtime_available === false
+    ? "当前 Runtime 不支持 ConPTY 操作"
+    : capabilityOk
+    ? ""
+    : "当前状态下不可操作";
+  return `<div class="conpty-control">
+      <span class="mode-chip ${stateKind}">${esc(stateText)}${
+        conpty.pane_id != null ? ` · Pane #${fmtNum(conpty.pane_id)}` : ""
+      }</span>
+      ${conpty.required === true ? `<span class="mode-chip">智能审批需要兜底窗格</span>` : ""}
+      <button type="button" class="btn btn-sm btn-ghost" data-action="approval-conpty" data-enabled="${enabled}"
+        title="${esc(reason || (enabled ? "为智能审批开启 ConPTY 兜底窗格" : "关闭 ConPTY 兜底窗格并清理旧绑定"))}"${disabled ? " disabled" : ""}>
+        ${esc(label)}</button>
+      ${reason ? `<span class="mode-note warn">${icon("alert")}${esc(reason)}</span>` : ""}
+    </div>`;
+}
+
 export function renderApprovalModeBar(d) {
   const cfg = d?.approvalConfig;
   const loading = Boolean(d?.approvalConfigLoading && !cfg);
   const error = String(d?.approvalConfigError || "");
   const mode = cfg ? String(cfg.mode || cfg.approval_mode || "") : "";
-  const offline = cfg ? cfg.daemon_offline === true : Boolean(error);
+  const offline = cfg ? cfg.daemon_offline === true || cfg.approval_engine?.state === "not_started" : Boolean(error);
   const locked = loading || offline ? " disabled" : "";
   const escalation = cfg?.escalation || {};
   const modeButtons = APPROVAL_MODE_META.map(
@@ -52,6 +137,11 @@ export function renderApprovalModeBar(d) {
         title="${esc(hint)}" aria-pressed="${mode === key}"${locked}>${esc(label)}</button>`
   ).join("");
   const chips = [];
+  const engine = cfg?.approval_engine;
+  if (engine) {
+    const [engineText, engineKind] = ENGINE_STATE_META[engine.state] || [`引擎状态：${engine.state || "未知"}`, ""];
+    chips.push(`<span class="mode-chip ${engineKind}">${esc(engineText)}</span>`);
+  }
   const timeoutSec = Number(escalation.effective_sec ?? escalation.timeout_sec);
   if (Number.isFinite(timeoutSec) && timeoutSec > 0) chips.push(`<span class="mode-chip">超时 ${fmtNum(timeoutSec)}s 自动拒绝</span>`);
   if (escalation.unattended_mode === true) chips.push(`<span class="mode-chip warn">夜间无人值守：红线即时拒绝</span>`);
@@ -61,7 +151,7 @@ export function renderApprovalModeBar(d) {
   } else if (loading) {
     note = `<span class="mode-note">正在读取审批配置…</span>`;
   } else if (offline) {
-    note = `<span class="mode-note">${icon("alert")}daemon 离线，启动后生效；可在「团队配置」中修改并保存。</span>`;
+    note = `<span class="mode-note">${icon("alert")}daemon 离线，审批引擎未启动；模式修改将在启动后生效（可在「团队配置」中保存）。</span>`;
   } else if (!mode) {
     note = `<span class="mode-note">审批模式未知</span>`;
   }
@@ -73,6 +163,7 @@ export function renderApprovalModeBar(d) {
         ${mode ? `<span class="muted small">当前：${esc(APPROVAL_MODE_LABEL[mode] || mode)}</span>` : ""}
         ${chips.join("")}
       </div>
+      ${renderConptyControl(cfg, Boolean(locked))}
       ${note}
     </section>`;
 }
@@ -569,7 +660,7 @@ export function renderTerminalDrawer(term) {
 
 function memberNote(d) {
   return d.snapshot
-    ? renderMembers(d.snapshot.members || [], d.id)
+    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig, { offline: d.offline === true })
     : d.offline
     ? `<div class="empty-inline">${icon("alert")}成员数据不可用（daemon 离线）</div>`
     : renderMembers(null);

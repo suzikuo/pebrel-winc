@@ -29,6 +29,7 @@ function parseArgs(argv) {
 const CLI_ARGS = parseArgs(process.argv.slice(2));
 const BUS_DIR = path.resolve(String(CLI_ARGS.bus || process.env.ORCH_BUS_DIR || path.join(process.cwd(), ".agent-bus")));
 const DEFAULT_MEMBER = String(CLI_ARGS.member || process.env.ORCH_MEMBER_ID || "agent");
+const MEMBER_SESSION_KEY = process.env.ORCH_MEMBER_SESSION_KEY;
 
 const TRANSIENT_NET_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_CONNECT_TIMEOUT"]);
 
@@ -53,6 +54,8 @@ async function callDaemon(method, apiPath, body = null, { allowInvalid = false, 
         headers: {
           Authorization: `Bearer ${meta.token}`,
           "Content-Type": "application/json",
+          "X-Orch-Member": DEFAULT_MEMBER,
+          ...(MEMBER_SESSION_KEY ? { "X-Orch-Member-Session": MEMBER_SESSION_KEY } : {}),
         },
       };
       if (body != null) opts.body = JSON.stringify(body);
@@ -466,6 +469,7 @@ async function handleRequest(msg) {
 
   try {
     if (method === "initialize") {
+      if (MEMBER_SESSION_KEY) await callDaemon("POST", "/member-session/ready");
       return writeResponse({
         jsonrpc: "2.0",
         id,

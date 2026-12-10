@@ -88,6 +88,28 @@ impl TerminalView {
             return false;
         }
         self.agent_activity.apply_hook(event);
+        if event.pane == Some(self.pane_id) {
+            match event.kind {
+                AiHookKind::SessionStart | AiHookKind::PromptSubmit | AiHookKind::SessionEnd => {
+                    self.provider_failure = None;
+                },
+                AiHookKind::TurnDone if event.active_background_tasks() == 0 => {
+                    self.provider_failure = match (&event.session_id, &event.message) {
+                        (Some(context), Some(message))
+                            if event.turn_outcome == crate::ai_hook::AiTurnOutcome::Failed =>
+                        {
+                            Some(crate::runtime_api::RuntimeProviderFailure {
+                                context: context.clone(),
+                                seq: event.received_sequence,
+                                message: message.chars().take(512).collect(),
+                            })
+                        },
+                        _ => None,
+                    };
+                },
+                _ => {},
+            }
+        }
         self.observe_agent_image_lifetime(event, cx);
         if matches!(
             event.kind,

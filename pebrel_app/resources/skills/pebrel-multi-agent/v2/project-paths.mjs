@@ -28,18 +28,24 @@ export function pathSignature(raw) {
   if (wsl) {
     // distro is case-insensitive; the Linux canonical path keeps its case (§3.5).
     const distro = String(wsl.distro).toLowerCase();
-    return { kind: "wsl", canonical: wsl.guest, wslKey: `wsl:${distro}:${wsl.guest}`, wslDistro: distro };
+    const guest = path.posix.normalize(wsl.guest).replace(/\/+$/, "") || "/";
+    return { kind: "wsl", canonical: guest, wslKey: `wsl:${distro}:${guest}`, wslDistro: distro };
+  }
+  if (/^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(input)) {
+    const canonical = path.win32.normalize(input).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return { kind: "win", canonical, wslKey: null, wslDistro: null };
   }
   let s = input.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
   const drive = /^([a-zA-Z]):(?:\/|$)/.exec(s);
   if (drive) {
     const rest = s.slice(2);
-    s = `${drive[1].toLowerCase()}:${rest.startsWith("/") ? rest : `/${rest}`}`;
+    s = path.win32.normalize(`${drive[1].toLowerCase()}:${rest.startsWith("/") ? rest : `/${rest}`}`).replace(/\\/g, "/");
     if (s.length > 3) s = s.replace(/\/+$/, "");
     // Windows drive-letter paths compare case-insensitively.
     s = s.toLowerCase();
     return { kind: "win", canonical: s, wslKey: null, wslDistro: null };
   }
+  if (s.startsWith("/")) s = path.posix.normalize(s);
   if (s.length > 1) s = s.replace(/\/+$/, "");
   if (!s) s = "/";
   // A bare POSIX absolute path is "posix" (no distro context); anything else is win-ish.

@@ -123,7 +123,8 @@ export class PebrelAgentSession extends EventEmitter {
     for (const [key, pane] of current) {
       const previous = this.panes.get(key);
       const same = previous && sameAgent(previous.agent, pane.agent);
-      changed ||= !same || previous?.state_change_seq !== pane.state_change_seq || previous?.exited !== pane.exited;
+      changed ||= !same || previous?.state_change_seq !== pane.state_change_seq || previous?.exited !== pane.exited
+        || previous?.provider_failure?.seq !== pane.provider_failure?.seq;
       if (pane.exited || !pane.agent) continue;
       if (same && active.has(previous.task_state) && settled.has(pane.task_state)
           && pane.state_change_seq > previous.state_change_seq) this.emit("turn_end", pane);
@@ -133,7 +134,7 @@ export class PebrelAgentSession extends EventEmitter {
       }
     }
     this.panes = current;
-    this.emit("snapshot", current, { revision, changed });
+    this.emit("snapshot", current, { revision, changed, instance: this.instance(data) });
   }
 
   send_turn(target, text) {

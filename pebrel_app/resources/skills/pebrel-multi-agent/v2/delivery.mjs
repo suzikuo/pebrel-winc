@@ -49,7 +49,7 @@ CREATE VIEW delivery_work AS
 const generationMatch = `work.kind = wake.kind AND work.item_id = wake.item_id
   AND work.member_id = wake.member_id AND work.generation = wake.generation`;
 
-export function listDueWakes(store, { now, memberId = null, limit = -1 }) {
+export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
   return store.db.prepare(`
     SELECT work.*, COALESCE(wake.attempts, 0) AS attempts
       FROM delivery_work AS work
@@ -57,6 +57,7 @@ export function listDueWakes(store, { now, memberId = null, limit = -1 }) {
      WHERE (wake.next_at IS NULL OR wake.next_at <= ?)
        AND (work.lease_expires_at IS NULL OR work.lease_expires_at >= ?)
        ${memberId == null ? "" : "AND work.member_id = ?"}
+       ${excludePaused ? "AND NOT EXISTS (SELECT 1 FROM member_quota AS quota WHERE quota.member_id = work.member_id AND quota.phase <> 'active')" : ""}
      ORDER BY work.blocking DESC, work.generation ASC, work.item_id ASC
      LIMIT ?
   `).all(now, new Date(now).toISOString(),

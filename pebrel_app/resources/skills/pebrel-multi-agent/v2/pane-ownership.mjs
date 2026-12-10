@@ -12,6 +12,7 @@ function bindingError(code) {
 export class PaneOwnership {
   #projects = new Set();
   #instance = null;
+  #retiredGenerations = new Set();
   #online = false;
 
   constructor(claimsDir = null) {
@@ -47,11 +48,14 @@ export class PaneOwnership {
   }
 
   observe({ process_id, instance_generation } = {}) {
-    if (!Number.isSafeInteger(process_id) || process_id <= 0 || !instance_generation) return;
+    if (!Number.isSafeInteger(process_id) || process_id <= 0 || !instance_generation || this.#retiredGenerations.has(instance_generation)) return false;
+    if (this.#instance?.instance_generation === instance_generation && this.#instance.process_id !== process_id) return false;
     this.#online = true;
-    if (this.#matches({ pebrel_process_id: process_id, pebrel_generation: instance_generation })) return;
+    if (this.#matches({ pebrel_process_id: process_id, pebrel_generation: instance_generation })) return true;
+    if (this.#instance) this.#retiredGenerations.add(this.#instance.instance_generation);
     this.#instance = { process_id, instance_generation };
     for (const store of this.#projects) this.#invalidate(store);
+    return true;
   }
 
   #matches(member) {
