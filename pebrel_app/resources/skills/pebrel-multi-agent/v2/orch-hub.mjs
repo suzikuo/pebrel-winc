@@ -456,6 +456,9 @@ export function validateTeam(team) {
     if (m.repo_root !== undefined && (typeof m.repo_root !== "string" || !m.repo_root.trim())) {
       errors.push({ path: `${at}.repo_root`, message: "must be a non-empty string when present" });
     }
+    if (m.cache_ttl_ms !== undefined && (!Number.isSafeInteger(m.cache_ttl_ms) || m.cache_ttl_ms < 1 || m.cache_ttl_ms > 2147483647)) {
+      errors.push({ path: `${at}.cache_ttl_ms`, message: "must be a positive integer when present" });
+    }
   });
   return errors;
 }

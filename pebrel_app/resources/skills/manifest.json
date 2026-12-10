@@ -20,24 +20,24 @@
       "version": "2.8.3",
       "files": {
         "SKILL.md": {
-          "sha256": "370552fcb033a008e069daf827e7e2a527f29e62fddbb8116b47bc1766758955",
-          "len": 829
+          "sha256": "cb14ca462a63b24667a614df2100b1a60fe0c400d0a4f4ae711add7e10db16c8",
+          "len": 1250
         },
         "references/cli-catalog.json": {
           "sha256": "e33bc67dc85ea40e60edfbc8603bfef7eec10b99da74b85e91f45c4172fe2f41",
           "len": 36687
         },
         "references/configuration.md": {
-          "sha256": "6c4ec20190df1bb201962e1e9999b3b8a121c30af079cef5ff3922d085ea5ac2",
-          "len": 8903
+          "sha256": "a8b15dfcfa42f7321d51151350a749598806cbdaa41b3f2a31c2640c9a63bc0b",
+          "len": 11484
         },
         "references/policy.json": {
-          "sha256": "686a9175c551f159337babbe23a61fbfb94f4d643e4ba46f98fcc331da6fb11e",
-          "len": 2467
+          "sha256": "dc077931b61d34ebc5ccd7101784447ea64ba2b59e3c615b86beb4dff4a77df1",
+          "len": 2498
         },
         "references/policy.schema.json": {
-          "sha256": "2ec494f3ab1809830625e41f097a30d2a8836a6360b1b73c6c671fb1972a75c4",
-          "len": 4069
+          "sha256": "53b6ce5d4905939b2c273a04654b49327f245f7d54494c257630729897d0ae83",
+          "len": 4467
         },
         "scripts/agent-board.mjs": {
           "sha256": "cb08624c26f37806b902c22ab49bccf54111f29fa77d12d66be5f8d3b1571586",
@@ -56,8 +56,8 @@
           "len": 5586
         },
         "scripts/cli-catalog.mjs": {
-          "sha256": "fa7fc5bf55c64c0866ecd8e7fae4f0b636821ef430e27048ee1f87e211fb7e75",
-          "len": 22135
+          "sha256": "0a96b845d46de4c45ab7072509d578ff73511aa838fe7bcbb9f695d9706cf112",
+          "len": 22606
         },
         "scripts/coord-wait.mjs": {
           "sha256": "07b16e59d9c7ba2b6044fc69ed733631728c9cc63c4c151802cb89040751aacf",
@@ -115,6 +115,10 @@
           "sha256": "a20c6a55b12b2cc6a9c96be69191d6ab82dc809de6915552bccc227a61d664b4",
           "len": 29005
         },
+        "v2/cache-policy.mjs": {
+          "sha256": "8ced2027de20bb0719a1910439b47dcf274130fa9e33cc62b410bacdf8063399",
+          "len": 4377
+        },
         "v2/collaboration.mjs": {
           "sha256": "2f992a2f69438a646ca5d5bc79c3b6c1f4da49bc91c4d6ae57d25518d1aa8fa6",
           "len": 13945
@@ -124,8 +128,8 @@
           "len": 7393
         },
         "v2/db.mjs": {
-          "sha256": "e6f74ccafea6c5e52896d6b5d577f8562cc2ddf9bfda6b7a8db2b07be9d57720",
-          "len": 120388
+          "sha256": "90c899c1de5770d908839bc853767eb76a6f9b5acb19036450d70e621dcc7078",
+          "len": 122172
         },
         "v2/delivery.mjs": {
           "sha256": "83c15b2c48bff80efcfb026ba94ecc2f10446590ce24f2373433dc58dc7d6a16",
@@ -168,20 +172,20 @@
           "len": 10292
         },
         "v2/orch-config.mjs": {
-          "sha256": "4bf9c75b590134dd58566d328747dea7a2ed2f138a4ddb7f83fbfe0f1926b847",
-          "len": 13095
+          "sha256": "9852c43544ea00cfbeebe7235fe5fd1577dba1f58a59e6ef3b3ac7e4ea005a11",
+          "len": 14364
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "71a6d87823abc2e1a4f0d01eac63b596e266271e7336872f06f1f3add94d19e1",
-          "len": 232040
+          "sha256": "664551fa992e569efeddc5d98ce7329702951ab8a391a83f0576b654cf3f8f79",
+          "len": 237773
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "6fb639882d6a83d80ecaa5b103c06d33d544e76a41a1d6d6d1dda3aeb5996f48",
-          "len": 212623
+          "sha256": "e90d03d219d0c0f5c814a89781b3a80dea228697e934c68fe39d417a2dcc7a6b",
+          "len": 212868
         },
         "v2/orch-mcp.mjs": {
           "sha256": "7dee827441ff4da4d65079028d3081c3187a1d876988df60f798b42ce1498252",

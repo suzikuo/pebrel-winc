@@ -544,6 +544,15 @@ export class OrchStore {
     if (!jobCols.has("assigned_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN assigned_at TEXT");
     if (!jobCols.has("lease_expires_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT");
     this.db.exec(TURN_SCHEMA);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS inbox_memory_injections (
+      member_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT '',
+      line_count INTEGER NOT NULL DEFAULT 0,
+      content_hash TEXT NOT NULL DEFAULT '',
+      injected_at INTEGER NOT NULL,
+      PRIMARY KEY (member_id, session_id)
+    );`);
     this.db.exec(PROTOCOL_SCHEMA);
     this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
@@ -1241,6 +1250,32 @@ export class OrchStore {
       .prepare("UPDATE members SET last_active_at = ?, updated_at = ? WHERE id = ?")
       .run(ts, ts, id);
     return this.getMember(id);
+  }
+
+  // First team_inbox call per trusted runtime session returns true exactly once,
+  // even for concurrent readers (INSERT OR IGNORE is atomic).
+  markInboxMemoryInjected(memberId, sessionId, { source = "", lineCount = 0, contentHash = "" } = {}) {
+    const member = String(memberId || "").trim();
+    const session = String(sessionId || "").trim();
+    if (!member || !session) return false;
+    const res = this.db.prepare(`INSERT OR IGNORE INTO inbox_memory_injections
+      (member_id, session_id, source, line_count, content_hash, injected_at)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(member, session, String(source || ""), Number.isSafeInteger(lineCount) ? lineCount : 0, String(contentHash || ""), this._now());
+    return res.changes > 0;
+  }
+
+  inboxMemoryInjected(memberId, sessionId) {
+    return Boolean(this.db.prepare("SELECT 1 FROM inbox_memory_injections WHERE member_id = ? AND session_id = ?")
+      .get(String(memberId || ""), String(sessionId || "")));
+  }
+
+  // Latest activity recorded for one agent session (session_id changes on
+  // /new or Pi RPC new_session, so this is the trusted cache generation clock).
+  sessionActivity(memberId, sessionId) {
+    const row = this.db.prepare(`SELECT MAX(COALESCE(ended_at, started_at)) AS at FROM turns
+      WHERE member_id = ? AND session_id = ?`).get(String(memberId || ""), String(sessionId || ""));
+    return Number.isFinite(row?.at) ? row.at : null;
   }
 
   ackJob(jobId, memberId, assignedAt = null) {

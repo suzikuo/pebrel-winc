@@ -32,7 +32,9 @@ import {
   extractReportCandidates,
   normalizeRole,
   tokenizeForSearchList,
+  detectSecrets,
 } from "./memory.mjs";
+import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
 import { ResidentApprover, computeFingerprint, APPROVAL_MODES } from "./approver.mjs";
 import { APPROVER_PANE_ACTIONS, ApproverConpty, approverPaneIdentity, findApproverPane } from "./approver-conpty.mjs";
@@ -48,7 +50,7 @@ import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
-import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { dismissedRosterIds } from "./local-overview.mjs";
@@ -2646,6 +2648,75 @@ export async function startDaemon({
     return "project";
   }
 
+  // Trusted session identity comes from the Runtime pane snapshot, never from
+  // client-supplied arguments. A member without an observed pane session cannot
+  // be de-duplicated safely, so the skeleton is not inlined for it.
+  function memberSessionIdentity(memberId) {
+    const member = store.getMember(memberId);
+    if (!member || member.pane_id == null) return { member, session_id: null, source: null };
+    const pane = latestPaneById.get(Number(member.pane_id));
+    if (!pane || pane.exited === true) return { member, session_id: null, source: null, pane: pane || null };
+    const sessionId = pane.agent?.session_id ? String(pane.agent.session_id) : "";
+    return { member, session_id: sessionId || null, source: sessionId ? "runtime_pane" : null, pane };
+  }
+
+  function filterSkeletonLines(content) {
+    const kept = [];
+    let redacted = 0;
+    for (const line of String(content ?? "").split(/\r?\n/)) {
+      if (line.trim() && detectSecrets(line, [token])) { redacted += 1; continue; }
+      kept.push(line);
+    }
+    return { lines: kept, redacted };
+  }
+
+  // Project MEMORY.md is inlined on the first team_inbox call of each trusted
+  // runtime session, capped at MAX_SKELETON_LINES. Existing inbox package,
+  // obligations and memory_hint semantics are untouched; this adds one field.
+  function projectMemoryForInbox(memberId) {
+    const identity = memberSessionIdentity(memberId);
+    const base = { path: "memory/MEMORY.md", session_id: identity.session_id, source: identity.source };
+    if (!identity.session_id) return { ...base, injected: false, reason: "no_trusted_session" };
+    if (store.inboxMemoryInjected(memberId, identity.session_id)) return { ...base, injected: false, reason: "already_injected" };
+    const skeleton = readSkeleton(absBus);
+    if (!skeleton.exists) return { ...base, injected: false, reason: "memory_missing" };
+    const filtered = filterSkeletonLines(skeleton.content);
+    const truncated = filtered.lines.length > MAX_SKELETON_LINES;
+    const lines = filtered.lines.slice(0, MAX_SKELETON_LINES);
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    if (!lines.some((line) => line.trim())) {
+      return { ...base, injected: false, reason: "memory_empty", redacted_lines: filtered.redacted };
+    }
+    const content = lines.join("\n");
+    const contentHash = crypto.createHash("sha256").update(content).digest("hex");
+    if (!store.markInboxMemoryInjected(memberId, identity.session_id, { source: "memory/MEMORY.md", lineCount: lines.length, contentHash })) {
+      return { ...base, injected: false, reason: "already_injected" };
+    }
+    return { ...base, injected: true, reason: "first_inbox", line_count: lines.length,
+      truncated, redacted_lines: filtered.redacted, content };
+  }
+
+  // Effective session-cache state for one member: the trusted pane session id
+  // plus the latest turn activity recorded for that session generation.
+  function sessionCacheState(member, pane, now = nowFn()) {
+    const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+    if (!member || !sessionId) {
+      return { session_id: sessionId, enabled: false, hot: false, expiring: false, expired: false,
+        reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
+    }
+    const team = readTeamJson();
+    const teamMember = Array.isArray(team?.members) ? team.members.find((m) => m?.id === member.id) || null : null;
+    const state = resolveSessionCache({
+      member,
+      teamMember,
+      sessionReset: startupConfig.session_reset,
+      catalog: loadCatalog(),
+      activity_ms: store.sessionActivity(member.id, sessionId),
+      now,
+    });
+    return { ...state, session_id: sessionId };
+  }
+
   // Rework reasons are captured as candidate memories (never auto-active).
   function buildReworkCandidate(job, reason) {
     const cleanReason = String(reason || "").trim();
@@ -2954,20 +3025,28 @@ export async function startDaemon({
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   let reconciling = false;
-  const contextResets = new Map();
   function isWakeIdle(member, pane) {
     return enablePebrel
       ? settled(pane)
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
   }
-  // The lead/coordinator seat and the PM keep their live CLI session: the scheduler
-  // must never auto-reset them (PTY clear or RPC new_session) on thread switches.
-  function isSessionProtected(member) {
-    return Boolean(member) && (
-      String(member.id) === "lead"
-      || Boolean(member.is_coordinator)
-      || isPmSeat(member)
-    );
+  // Same-Run hot-session affinity: only idle eligible seats are considered and a
+  // miss falls straight back to roster order, so affinity never waits on a busy
+  // member. The session generation (pane agent session_id) plus the latest turn
+  // activity in that generation are the trusted cold/hot signals.
+  function pickRunAffinityCandidate(job, candidates, paneById, now = nowFn()) {
+    const threadId = `run:${job.run_id}`;
+    let best = null;
+    for (const member of candidates) {
+      const pane = paneById.get(Number(member.pane_id));
+      const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+      if (!sessionId || ledger.lastThread(member.id, sessionId) !== threadId) continue;
+      const cache = sessionCacheState(member, pane, now);
+      if (!cache.hot) continue;
+      const activity = store.sessionActivity(member.id, sessionId) ?? 0;
+      if (!best || activity > best.activity) best = { member, activity };
+    }
+    return best?.member || null;
   }
 
   let stopping = false;
@@ -3156,10 +3235,12 @@ export async function startDaemon({
       }
 
       // 2. Reserve one dispatchable job per eligible member in priority order.
+      //    Same-role idle seats prefer a hot session already in this Run; ties go
+      //    to the most recently active session, otherwise existing roster order.
       const readyJobs = store.selectDispatchableJobs().filter((job) => protocol.canDispatch(job.run_id));
       const jobByMember = new Map();
       for (const job of readyJobs) {
-        const candidate = members.find((m) => {
+        const eligible = members.filter((m) => {
           if (jobByMember.has(m.id) || memberQuota.frozen(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) return false;
           if (m.pane_id == null || m.current_job_id) return false;
@@ -3170,6 +3251,7 @@ export async function startDaemon({
             (job.role === "qa" && /qa|测试/i.test(`${m.id} ${m.role}`));
           return roleMatch && isWakeIdle(m, paneById.get(Number(m.pane_id)));
         });
+        const candidate = pickRunAffinityCandidate(job, eligible, paneById) || eligible[0];
         if (candidate) jobByMember.set(candidate.id, job);
       }
 
@@ -3191,7 +3273,8 @@ export async function startDaemon({
         };
         let expectedPane = pane;
         let job = target.current_job_id ? null : jobByMember.get(toId);
-        const next = dueWakes(toId)[0];
+        const pendingWakes = dueWakes(toId);
+        const next = pendingWakes[0];
         if (next?.kind === "obligation" || (next && job && next.thread_id !== `run:${job.run_id}`)) job = null;
         let jobSync = null;
         if (job && target.worktree) {
@@ -3202,45 +3285,58 @@ export async function startDaemon({
           expectedPane = await refreshPane();
           if (!isWakeIdle(target, expectedPane) || !stillBound() || (winId != null && expectedPane.window_id !== winId)) continue;
         }
+        // TTL/cache reset happens before a new round is dispatched or woken, so
+        // no dispatch message or wake is produced against a session that must be
+        // reset first. A failed transport reset keeps the work queued for retry.
+        const prospectiveThread = job ? `run:${job.run_id}` : dueWakes(toId)[0]?.thread_id;
+        if (!prospectiveThread) continue;
+        const context = protocol.context(prospectiveThread);
+        const session = expectedPane?.agent?.session_id;
+        const previous = session ? ledger.lastThread(toId, session) : null;
+        const switchThread = Boolean(previous && previous !== prospectiveThread);
+        const explicit = Boolean(protocol.get(prospectiveThread));
+        const permanentProtected = String(target.id) === "lead" || Boolean(target.is_coordinator);
+        const pmSeat = isPmSeat(target);
+        const cache = sessionCacheState(target, expectedPane);
+        // PM seats keep cross-Thread/cross-Run protection while the cache is hot;
+        // an expiring/expired cache (ttlReset) overrides it. lead/coordinator are
+        // exempt from every automatic reset regardless of cache state.
+        const ttlReset = enablePebrel && cache.reset_due;
+        const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
+        const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
+        const contextReset = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
+          || (explicit && !previous && expectedPane?.task_state === "finished");
+        const resetRequired = !protectedSeat && !restoredContext && (contextReset || ttlReset);
+        if (enablePebrel && resetRequired) {
+          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
+          const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
+          if (!canReset) {
+            if (contextReset) {
+              auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
+              continue;
+            }
+            // TTL-only reset without a usable transport must not strand the work.
+            auditSkippedSessionReset("scheduler:cache-ttl", toId, target.cli, "cache_ttl_reset_unavailable");
+          } else {
+            const reset = expectedPane.rpc_session
+              ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
+              : await sendToPane(paneId, winId, command);
+            // A failed reset keeps the work queued; the next reconcile retries it.
+            if (!reset?.ok) continue;
+            if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
+            expectedPane = await refreshPane();
+            if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
+                || expectedPane.agent.session_id === session) continue;
+          }
+        }
+        if (!stillBound() || stopping) continue;
         if (job && !store.getMember(toId)?.current_job_id) {
           try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
         const items = dueWakes(toId);
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
-        const context = protocol.context(threadId);
-        const session = expectedPane?.agent?.session_id;
-        const previous = session ? ledger.lastThread(toId, session) : null;
-        const switchThread = Boolean(previous && previous !== threadId);
-        const inFlightReset = contextResets.get(toId);
-        const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
-        const explicit = Boolean(protocol.get(threadId));
-        const protectedSeat = isSessionProtected(target);
-        const restoredContext = memberQuota.handoffMatches(toId, expectedPane, threadId);
-        const resetRequired = !protectedSeat && !restoredContext && (switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished"));
-        if (protectedSeat) contextResets.delete(toId);
-        if (enablePebrel && !resetFinished && resetRequired) {
-          if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
-          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
-          if ((!command && !expectedPane?.rpc_session) || !session) {
-            contextResets.set(toId, { paneId, session });
-            auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
-            continue;
-          }
-          contextResets.set(toId, { paneId, session });
-          const reset = expectedPane.rpc_session
-            ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
-            : await sendToPane(paneId, winId, command);
-          if (!reset?.ok) continue;
-          if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
-          expectedPane = await refreshPane();
-          if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
-              || expectedPane.agent.session_id === session) continue;
-        }
-        contextResets.delete(toId);
-        if (!stillBound() || stopping) continue;
-        const work = dueWakes(toId).filter((item) => item.thread_id === threadId);
+        const work = items.filter((item) => item.thread_id === threadId);
         if (!work.length) continue;
         if (enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
           const screen = await liveScreen(expectedPane).catch(() => null);
@@ -3628,7 +3724,7 @@ export async function startDaemon({
           ? collaboration.inbox(member, { include_acked: includeAcked })
           : store.packageInbox(member, { include_acked: includeAcked });
         const enriched = enrichInboxWithMemories(member, pkg);
-        return sendJson(res, 200, { ok: true, ...pkg, ...enriched });
+        return sendJson(res, 200, { ok: true, ...pkg, ...enriched, project_memory: projectMemoryForInbox(member) });
       }
       if (req.method === "GET" && pathname === "/inbox-page") {
         try {
@@ -4339,7 +4435,7 @@ export async function startDaemon({
             }
           } else if (tn === "team_inbox") {
             const pkg = collaboration.inbox(memberId, ta);
-            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg) };
+            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg), project_memory: projectMemoryForInbox(memberId) };
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"
@@ -4786,7 +4882,6 @@ export async function startDaemon({
     }
     unsubEvents();
     unsubDistill();
-    contextResets.clear();
     memoryHitCache.clear();
     distillNotified.clear();
     try {

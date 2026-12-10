@@ -426,6 +426,14 @@ export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
     if (!entry.models?.items?.length && (entry.models || entry.models_cmd || entry.guard?.supported)) {
       errors.push(`${key}: models.items is empty`);
     }
+    if (entry.cache_ttl_ms !== undefined && (!Number.isSafeInteger(entry.cache_ttl_ms) || entry.cache_ttl_ms < 1)) {
+      errors.push(`${key}: cache_ttl_ms must be a positive integer`);
+    }
+    for (const item of entry.models?.items || []) {
+      if (item.cache_ttl_ms !== undefined && (!Number.isSafeInteger(item.cache_ttl_ms) || item.cache_ttl_ms < 1)) {
+        errors.push(`${key}: model ${item.id || "?"} cache_ttl_ms must be a positive integer`);
+      }
+    }
     for (const action of ["clear", "exit"]) {
       const command = entry.tui?.[action];
       if (action === "exit" && command === undefined) continue;
