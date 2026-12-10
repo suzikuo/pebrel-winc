@@ -962,6 +962,19 @@ impl TeamsPanel {
         let pane_id = member.pane_id;
         let window_id = member.window_id;
         let offline = member.state == "offline" && !approver;
+        let quota_status = if member.quota_paused() {
+            let resume = member.resume_at.as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|time| time.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
+            Some(match resume {
+                Some(resume) => language.format(Message::WorkspaceTeamsQuotaResumeAt, &[("time", &resume)]),
+                None => language.text(Message::WorkspaceTeamsQuotaPaused).to_owned(),
+            })
+        } else if member.state == "switching_agent" {
+            Some(language.text(Message::WorkspaceTeamsSwitchingAgent).to_owned())
+        } else {
+            None
+        };
         let pane_label = pane_id.map(|id| {
             language.format(Message::WorkspaceTeamsPaneLabel, &[("id", &id.to_string())])
         });
@@ -981,7 +994,7 @@ impl TeamsPanel {
         } else if offline {
             None
         } else {
-            (!member.state.is_empty()).then(|| member.state.clone())
+            (quota_status.is_none() && !member.state.is_empty()).then(|| member.state.clone())
         };
         // The row is named by its role (中文角色名), falling back to the id; the
         // raw id always stays visible on the secondary line.
@@ -1010,7 +1023,9 @@ impl TeamsPanel {
                     .w(px(7.0))
                     .h(px(7.0))
                     .rounded_full()
-                    .bg(if approver {
+                    .bg(if quota_status.is_some() {
+                        theme.warning
+                    } else if approver {
                         if engine.approval_engine.state.is_empty() {
                             theme.muted_foreground
                         } else if engine.approval_engine.state == "online" {
@@ -1106,7 +1121,17 @@ impl TeamsPanel {
                                         .child(format!("· {detail}")),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(quota_status, |column, status| {
+                        let id = member.id.clone();
+                        column.child(div().text_xs().text_color(theme.warning)
+                            .debug_selector(move || format!("teams-member-quota-{id}"))
+                            .child(status))
+                    })
+                    .when_some(member.agent_action_error.as_ref(), |column, error| {
+                        column.child(div().text_xs().text_color(theme.danger).truncate()
+                            .child(language.format(Message::WorkspaceTeamsAgentActionError, &[("detail", error)])))
+                    }),
             )
             .when(offline, |row| {
                 let id = member.id.clone();

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { startDaemon } from "./orch-daemon.mjs";
+import { startHub } from "./orch-hub.mjs";
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
 import { memberOperationError } from "./member-quota.mjs";
@@ -34,6 +35,7 @@ async function fixture(t) {
   const f = {
     get daemon() { return daemon; }, get now() { return now; },
     root, bus, panes, screens, sends, closed, launches,
+    runtimeInstance: { ...instance },
     advance: (duration) => { now += duration; },
     async restart() { await daemon.stop(); await start(); },
     async request(route, input, headers = {}) {
@@ -70,7 +72,7 @@ async function fixture(t) {
   const start = async () => {
     daemon = await startDaemon({ projectRoot: root, busDir: bus, hubMetaDir: path.join(root, "no-hub"),
       leaseTtlMs: 10_000, nowFn: () => now, jitterFn: () => 0, keepaliveEnabled: true,
-      pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [...panes.values()] } }),
+      pebrelListFn: () => ({ ok: true, result: { ...f.runtimeInstance, panes: [...panes.values()] } }),
       pebrelReadViewportFn: (p) => screens.get(p.pane_id) ?? ready,
       pebrelPaneCloseFn: (_command, _verb, id) => { closed.push(Number(id)); panes.delete(Number(id)); return ok; },
       pebrelSendFn: (id, _window, text) => { sends.push({ id, text }); return ok; },
@@ -162,6 +164,17 @@ test("typed provider failures survive restart and older hook events cannot postp
   assert.equal(f.daemon.memberQuota.get("dev").attempts, 2);
 });
 
+test("a provider failure on a reused pane ID cannot pause the previous runtime's member", async (t) => {
+  const f = await fixture(t);
+  f.daemon.store.upsertMember({ id: "dev", pane_id: 1, window_id: 1,
+    pebrel_process_id: instance.process_id, pebrel_generation: instance.instance_generation }, { verifiedPane: true });
+  f.runtimeInstance = { process_id: 200, instance_generation: "runtime-2" };
+  const reused = f.panes.get(1);
+  reused.provider_failure = { context: reused.agent.session_id, seq: 101, message: providerError };
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.memberQuota.get("dev"), undefined);
+});
+
 test("retry after exit relaunches once and delivers the snapshot before the queue", async (t) => {
   const f = await fixture(t);
   const job = f.job();
@@ -207,6 +220,76 @@ test("controlled fallback rejects scoped callers and protected seats and preserv
   assert.equal(result.body.member.cli, "qodercli");
   assert.equal(result.body.member.model, "dfmodel");
   assert.equal(f.daemon.store.getMember("dev").worktree, f.root);
+});
+
+test("failed switch keeps the member paused if its previously ready session disappeared", async (t) => {
+  const f = await fixture(t);
+  f.launch = async () => {
+    f.panes.delete(1);
+    throw memberOperationError("agent_ready_timeout", 504);
+  };
+  assert.equal((await f.request("/members/dev/switch-agent", { fallback_index: 0 })).body.error, "agent_ready_timeout");
+  const member = (await f.request("/members")).body.members.find(({ id }) => id === "dev");
+  assert.equal(member.state, "quota_paused");
+  assert.equal(member.agent_action_error, "agent_ready_timeout");
+  assert.equal(member.pane_id, 1);
+});
+
+test("the Hub publishes paused members and proxies retry and switch with their upstream results", async (t) => {
+  const f = await fixture(t);
+  f.job();
+  await f.daemon.reconcile();
+  await f.finish(1, `${providerError}\n${ready}`);
+  const registryPath = path.join(f.root, "hub", "registry.json");
+  fs.mkdirSync(path.dirname(registryPath));
+  fs.writeFileSync(registryPath, JSON.stringify({ projects: [
+    { id: "fixture", name: "fixture", root: f.root, bus: f.bus },
+  ] }));
+  const hub = await startHub({ quiet: true, port: 0, registryPath, unified: false });
+  t.after(() => hub.stop());
+  const request = async (route, body) => {
+    const response = await fetch(`${hub.meta.url}/api/projects/fixture/${route}`, body == null ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const snapshot = await request("snapshot");
+  assert.equal(snapshot.status, 200);
+  const paused = snapshot.body.members.find(({ id }) => id === "dev");
+  assert.equal(paused.state, "quota_paused");
+  assert.equal(paused.resume_at, new Date(f.now + 120_000).toISOString());
+  const retried = await request("members/dev/retry-quota", {});
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(retried.body.replaced, false);
+  assert.equal((await request("members/dev/retry-quota", {})).body.error, "member_not_quota_paused");
+  assert.equal((await request("members/dev/switch-agent", { fallback_index: 0 })).body.member.cli, "qodercli");
+});
+
+test("a protocol timeout keeps its remaining time across a quota pause and daemon restart", async (t) => {
+  const f = await fixture(t);
+  const thread = await f.request("/threads", { id: "quota-timed", participants: { dev: "owner" }, protocol: {
+    id: "quota-timed", context_mode: "sticky", initial: "review", terminals: ["done", "timeout"], states: {
+      review: { owner: "role:owner", allowed_actions: ["contribute"], timeout_ms: 1_000,
+        on_timeout: { state: "timeout" }, transitions: { contribute: "done" } },
+    },
+  } });
+  assert.equal(thread.status, 200, JSON.stringify(thread.body));
+  assert.equal(thread.body.protocol.state, "review");
+  await f.daemon.reconcile();
+  f.advance(100);
+  await f.finish(1, `${providerError}\n${ready}`);
+  assert.equal(f.daemon.memberQuota.frozen("dev"), true);
+  f.advance(50_000);
+  await f.restart();
+  await f.daemon.reconcile();
+  await f.daemon.memberQuota.retry("dev");
+  const state = async () => (await f.request("/threads/quota-timed/protocol")).body.protocol.state;
+  f.advance(800);
+  await f.daemon.reconcile();
+  assert.equal(await state(), "review");
+  f.advance(101);
+  await f.daemon.reconcile();
+  assert.equal(await state(), "timeout");
 });
 
 test("new PTY launch uses each catalog's MCP flag, validates readiness and discards blocked candidates", async (t) => {

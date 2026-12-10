@@ -76,6 +76,7 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
             if (!sameTarget(current.target, target)) {
               if (!sameTarget(current.target, previous)) return json(res, 409, { ok: false, error: "rpc_session_already_bound" });
               current.target = Object.freeze({ ...target });
+              entry.paneId = target.pane_id;
             }
             return json(res, 200, { ok: true, session: current.snapshot() });
           }
@@ -96,8 +97,8 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
         }
       }
       const entries = [...(sessions?.entries() ?? [])].filter(([, entry]) => entry.memberId === member.id);
-      const [slot, entry] = entries.find(([, item]) => id ? item.session?.id === id :
-        pane_id != null ? item.paneId === pane_id : true) ?? [];
+      const [slot, entry] = entries.find(([, item]) =>
+        (id == null || item.session?.id === id) && (pane_id == null || item.paneId === pane_id)) ?? [];
       const session = entry && await entry.ready;
       if (!session) return id && entries.length
         ? json(res, 409, { ok: false, error: "stale_agent_session" })

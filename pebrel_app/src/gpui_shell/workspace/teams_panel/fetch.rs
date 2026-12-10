@@ -559,6 +559,14 @@ pub(super) fn default_restart_member(project_id: &str, member_id: &str) -> Resul
         .map_err(|error| error.to_string())
 }
 
+pub(super) fn retry_member_quota(project_id: &str, member_id: &str) -> Result<(), String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+        .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
+    HubClient::new(endpoint)
+        .retry_member_quota(project_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
 pub(super) fn default_stop_member(project_id: &str, member_id: &str) -> Result<(), String> {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });

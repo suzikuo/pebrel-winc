@@ -53,8 +53,17 @@ export function approvalEngineClass(cfg) {
   return "";
 }
 
-function memberChips(member, approvalConfig) {
+function memberChips(member, approvalConfig, quotaPaused) {
   const chips = [];
+  if (quotaPaused) {
+    const resume = member.resume_at && new Date(member.resume_at);
+    const label = resume && Number.isFinite(resume.getTime())
+      ? `配额暂停 · 预计 ${resume.toLocaleString()} 重试`
+      : "配额暂停";
+    chips.push(`<span class="badge badge-offline">${esc(label)}</span>`);
+  } else if (member?.state === "switching_agent") {
+    chips.push(`<span class="badge badge-offline">正在切换 Agent…</span>`);
+  }
   if (member?.is_coordinator) chips.push(`<span class="badge badge-coord">协调员</span>`);
   if (isApprover(member)) {
     // The resident approver is a built-in engine, not a shift seat: pane/online
@@ -93,6 +102,8 @@ export function renderMemberCard(member, projectId, approvalConfig, opts = {}) {
   const projectOffline = opts.offline === true;
   // Spawning a pane needs the online daemon; the offline overview is read-only.
   const restartable = offline && !member?.is_coordinator && !approver && !!projectId;
+  const quotaPaused = member?.quota_paused === true || member?.state === "quota_paused";
+  const canRetryQuota = quotaPaused && !projectOffline && !!projectId;
   const title = memberTitle(member);
   return `
     <article class="member-card${pane == null ? " no-pane" : ""}${offline ? " member-offline" : ""}" data-member="${esc(id)}">
@@ -102,13 +113,14 @@ export function renderMemberCard(member, projectId, approvalConfig, opts = {}) {
         <span class="member-top">
           <span class="light ${approver ? "" : running ? "on" : ""}" aria-hidden="true"></span>
           <b class="member-id">${esc(title)}</b>
-          ${memberChips(member, approvalConfig)}
+          ${memberChips(member, approvalConfig, quotaPaused)}
         </span>
         <span class="member-sub">${esc(approver ? (projectId ? "内置审批引擎 · 跟随 daemon 状态" : "内置审批引擎") : memberSubtitle(member))}</span>
         <span class="member-meta">${esc(member?.cli || "")}/${esc(member?.model || "")}${
           member?.mode ? ` · ${esc(member.mode)}` : ""
         }${member?.effort ? ` · ${esc(member.effort)}` : ""}</span>
         <span class="member-persona" title="${esc(member?.persona || "")}">${esc(member?.persona || "暂无 persona")}</span>
+        ${member?.agent_action_error ? `<span class="member-sub">Agent 恢复失败（${esc(member.agent_action_error)}）</span>` : ""}
       </button>
       <button type="button" class="member-more" data-action="member-menu" data-member="${esc(id)}"
         aria-haspopup="menu" aria-expanded="false" title="成员操作" aria-label="${esc(title)} 的操作">⋯</button>
@@ -122,8 +134,9 @@ export function renderMemberCard(member, projectId, approvalConfig, opts = {}) {
             : "未活动"
         }</span>
         ${
-          restartable
-            ? projectOffline
+          canRetryQuota
+            ? `<button type="button" class="member-restart" data-action="retry-member-quota" data-member="${esc(id)}" data-project="${esc(projectId)}">立即重试</button>`
+            : restartable ? projectOffline
               ? `<button type="button" class="member-restart" disabled title="daemon 离线，启动团队后可让成员上班">↻ 上班</button>`
               : `<button type="button" class="member-restart" data-action="restart-member" data-member="${esc(
                   id

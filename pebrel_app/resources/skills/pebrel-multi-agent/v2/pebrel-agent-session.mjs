@@ -134,7 +134,7 @@ export class PebrelAgentSession extends EventEmitter {
       }
     }
     this.panes = current;
-    this.emit("snapshot", current, { revision, changed });
+    this.emit("snapshot", current, { revision, changed, instance: this.instance(data) });
   }
 
   send_turn(target, text) {

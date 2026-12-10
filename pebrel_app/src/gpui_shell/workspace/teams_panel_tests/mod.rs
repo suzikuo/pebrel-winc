@@ -84,6 +84,7 @@ fn snapshot() -> TeamsSnapshot {
             is_approver: false,
             on_leave: false,
             rpc: false,
+            ..Member::default()
         }],
         jobs: vec![job("job1", "Ship it", "running")],
         runs: Vec::new(),
@@ -1643,6 +1644,7 @@ fn member(id: &str, state: &str, coordinator: bool, pane: Option<i64>) -> Member
         is_approver: false,
         on_leave: false,
         rpc: false,
+        ..Member::default()
     }
 }
 

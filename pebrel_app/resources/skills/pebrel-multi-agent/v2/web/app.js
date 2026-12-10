@@ -3691,6 +3691,25 @@ async function restartMember(projectId, memberId, btn) {
   }
 }
 
+async function retryMemberQuota(projectId, memberId, btn) {
+  const d = state.detail;
+  if (!projectId || !memberId || d?.offline || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "正在重试…";
+  try {
+    await api(`/api/projects/${encodePathPart(projectId)}/members/${encodePathPart(memberId)}/retry-quota`, {
+      method: "POST", body: {},
+    });
+    toast(`${memberId} 已恢复`, "ok");
+  } catch (err) {
+    toast(`配额重试失败（${errMessage(err)}）`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即重试";
+    if (d && state.detail === d) await refreshSnapshot(d);
+  }
+}
+
 async function stopMember(projectId, memberId, btn) {
   const d = state.detail;
   if (!projectId || !memberId) return;
@@ -4685,6 +4704,9 @@ async function onDocumentClick(e) {
     }
     case "member-focus":
       await focusPane(el.dataset.pane, detailMember(el.dataset.member)?.window_id);
+      break;
+    case "retry-member-quota":
+      await retryMemberQuota(el.dataset.project, el.dataset.member, el);
       break;
     case "member-stop":
       await stopMember(el.dataset.project, el.dataset.member, el);

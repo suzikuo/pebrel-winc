@@ -473,7 +473,10 @@ impl TeamsPanel {
         } else {
             Message::WorkspaceTeamsStopMember
         });
-        let restart_label = language.text(if restarting {
+        let quota_paused = member.quota_paused();
+        let restart_label = language.text(if quota_paused {
+            if restarting { Message::WorkspaceTeamsQuotaRetrying } else { Message::WorkspaceTeamsQuotaRetry }
+        } else if restarting {
             Message::WorkspaceTeamsRestarting
         } else {
             Message::WorkspaceTeamsRestartMember
@@ -628,7 +631,7 @@ impl TeamsPanel {
                         );
                     }
                 }
-                if offline && !coordinator && !approver && !daemon_offline {
+                if (quota_paused || (offline && !coordinator && !approver)) && !daemon_offline {
                     if let Some(project_id) = project_id.clone() {
                         let restart_entity = weak.clone();
                         let restart_id = member_id.clone();
@@ -645,11 +648,11 @@ impl TeamsPanel {
                                 if let Some(panel) = restart_entity.upgrade() {
                                     let _ = panel.update(cx, |panel, cx| {
                                         panel.member_menu = None;
-                                        panel.restart_member(
-                                            project_id.clone(),
-                                            action_member.clone(),
-                                            cx,
-                                        );
+                                        if quota_paused {
+                                            panel.resume_member(project_id.clone(), action_member.clone(), true, cx);
+                                        } else {
+                                            panel.restart_member(project_id.clone(), action_member.clone(), cx);
+                                        }
                                     });
                                 }
                             }),
@@ -1122,6 +1125,10 @@ impl TeamsPanel {
     /// Restart one offline member. The id stays in `restarting` until the hub
     /// answers, so a second click while a restart is in flight is a no-op.
     fn restart_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
+        self.resume_member(project_id, member_id, false, cx);
+    }
+
+    fn resume_member(&mut self, project_id: String, member_id: String, quota_retry: bool, cx: &mut Context<Self>) {
         if !self.restarting.insert(member_id.clone()) {
             return;
         }
@@ -1133,7 +1140,13 @@ impl TeamsPanel {
         let lookup = member_id.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { (restart)(&project_id, &member_id) });
+            .spawn(async move {
+                if quota_retry {
+                    fetch::retry_member_quota(&project_id, &member_id)
+                } else {
+                    (restart)(&project_id, &member_id)
+                }
+            });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -1143,11 +1156,20 @@ impl TeamsPanel {
                 }
                 match result {
                     Ok(()) => {
-                        panel.feedback_success(Message::WorkspaceTeamsRestartDone, cx);
+                        panel.feedback_success(if quota_retry {
+                            Message::WorkspaceTeamsQuotaRetryDone
+                        } else {
+                            Message::WorkspaceTeamsRestartDone
+                        }, cx);
                         panel.start_fetch(cx);
                     },
                     Err(detail) => {
-                        panel.feedback_error(FeedbackSource::Restart, detail)
+                        if quota_retry {
+                            panel.feedback_error(FeedbackSource::QuotaRetry, detail);
+                            panel.start_fetch(cx);
+                        } else {
+                            panel.feedback_error(FeedbackSource::Restart, detail);
+                        }
                     },
                 }
                 cx.notify();

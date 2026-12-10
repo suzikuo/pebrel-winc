@@ -124,12 +124,12 @@
           "len": 7393
         },
         "v2/db.mjs": {
-          "sha256": "dabcdfcc1ae35833c9440cff569283d5f343f695479510d842773605eab00b3a",
-          "len": 119745
+          "sha256": "e6f74ccafea6c5e52896d6b5d577f8562cc2ddf9bfda6b7a8db2b07be9d57720",
+          "len": 120388
         },
         "v2/delivery.mjs": {
-          "sha256": "e7104b88ece73bb0f884a817b64e3d72bfe33debd9cd3ab4b3d72ee3028694b0",
-          "len": 7207
+          "sha256": "83c15b2c48bff80efcfb026ba94ecc2f10446590ce24f2373433dc58dc7d6a16",
+          "len": 7383
         },
         "v2/gc.mjs": {
           "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
@@ -139,9 +139,21 @@
           "sha256": "32e344d38ed1d559d70becf679d2093231f87f4740f2be784af63351f59c4694",
           "len": 6241
         },
+        "v2/member-agent-runtime.mjs": {
+          "sha256": "f958d9d0888a32e2b3dd80d81277f66b8a0c785be13f8d902655104026d1ab96",
+          "len": 5303
+        },
         "v2/member-management.mjs": {
           "sha256": "48e209320cf5364138f2f672a0b659b30ac3d8de3279a6f79e5ee6ec7e7eced7",
           "len": 7366
+        },
+        "v2/member-quota-signals.mjs": {
+          "sha256": "d1f103d2ef0a9b3c4b945585efe2bb095c0e863378d2468b90762ebe876f3ac8",
+          "len": 5594
+        },
+        "v2/member-quota.mjs": {
+          "sha256": "e43a70b3aa85a22ec77cf8d7899721e5a1c87b7c52a6ef3173b2976627ac5383",
+          "len": 14976
         },
         "v2/memory.mjs": {
           "sha256": "af290e18496a8c0df17f9c32788ef8bb50a63aca9c1cb5a054978ecb1370246e",
@@ -160,52 +172,52 @@
           "len": 13095
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "3b703d179cbe75486f9d68639130b3d31d79d3d971b7c04dc0ba41c5b99b05a0",
-          "len": 217433
+          "sha256": "e50b47b76494a5cfb4ffcb11c74ba764d2a7fb32fda94f011d4719291caa2815",
+          "len": 230370
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "3007f1764c7d808cb114b8b46ee0fb0e5238eff85092e7352846b9751eb65803",
-          "len": 211372
+          "sha256": "6fb639882d6a83d80ecaa5b103c06d33d544e76a41a1d6d6d1dda3aeb5996f48",
+          "len": 212623
         },
         "v2/orch-mcp.mjs": {
-          "sha256": "7c9006c076d4606ee87183a7c0a14db7fd636c552a871d06a3c9799ab9cd2d6e",
-          "len": 18252
+          "sha256": "7dee827441ff4da4d65079028d3081c3187a1d876988df60f798b42ce1498252",
+          "len": 18530
         },
         "v2/orch.mjs": {
-          "sha256": "5b3b886ec405e968416b9244f1ef921b7681700ab75aea19b8d285b5871d27b2",
-          "len": 49323
+          "sha256": "33d4e385a36ab85f422bf71f219f80ba1be4b1adb1a4a1a518346ade8cdb9f49",
+          "len": 50146
         },
         "v2/pane-ownership.mjs": {
           "sha256": "ce63eba16f538de6f685f92e8f91528a524f4c44b2a12f567fc09f1a4ac4af71",
           "len": 4803
         },
         "v2/pebrel-agent-session.mjs": {
-          "sha256": "66664984ecce7dc039217c082e9fe6d63b180a4865e0ac4ec58cb38033a1d367",
-          "len": 9747
+          "sha256": "d4ef7a4c488e374bccb1b64380d70179ad3c8836b6cd2d2ca7432b53046459de",
+          "len": 9852
         },
         "v2/pebrel-runtime-client.mjs": {
           "sha256": "84acb27a2ab402ebbde442326b163584cdbdadcd1aa3bff9238cd4d17d0dbec4",
           "len": 6164
         },
         "v2/pi-agent-session.mjs": {
-          "sha256": "7cf73d9d230b1604b71b20654c938217053926361a48f00fe2cb4f4f749ed87c",
-          "len": 6427
+          "sha256": "1025a55e66b45111826ae5a705032541f57b03c49ffc8095d9d8848fec63184f",
+          "len": 7288
         },
         "v2/pi-rpc-client.mjs": {
           "sha256": "1f4015c4bc85781f33a821272c86f2f6181758cf6a29bbc66e83e5fa975893dd",
           "len": 11080
         },
         "v2/pi-runtime-host.mjs": {
-          "sha256": "73adf1b4c83d01d655780ff56d7d2a86e648539fe3e4fe15994b9f7242caa46d",
-          "len": 8642
+          "sha256": "9d6fc16dd4a08bec8b134c8cbd4a124b7c1731d5343fd1be19ecc1226a987dc3",
+          "len": 9562
         },
         "v2/project-agent-sessions.mjs": {
-          "sha256": "1c3cc9a2256edbeb53f527e5e3002797056322abdb496c48556fb4230b6b2e95",
-          "len": 3009
+          "sha256": "fc26ee489408dde8efd527d62429b27fadafab76c55755ead37d47afeabf6d90",
+          "len": 4043
         },
         "v2/project-init.mjs": {
           "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",
@@ -220,8 +232,8 @@
           "len": 2526
         },
         "v2/protocol-engine.mjs": {
-          "sha256": "5c9b3192fb3504a27dac25451afbc14d929a0ce82d88f676314f78f57d7d38c9",
-          "len": 14063
+          "sha256": "c490c2cd2ea77fa25dbcfaf3849b0aeba3a5860117b5855e2ece23c17352efbe",
+          "len": 14225
         },
         "v2/protocols/brainstorm.json": {
           "sha256": "c4fda82d32db749b31420cd95d588913aa4b0f2d2e193edd71c3577be4cc7737",
@@ -268,12 +280,12 @@
           "len": 22317
         },
         "v2/turn-ledger.mjs": {
-          "sha256": "8d8b5ee602895dc39d25edd704b4970e66082f08ede5ba2a61bd939585cb2c97",
-          "len": 9071
+          "sha256": "8af8cebaec30794a5832af4f4bc0c1762080947dfa1852ec0f54330b078c67e1",
+          "len": 9178
         },
         "v2/web/app.js": {
-          "sha256": "81b774c9708e4aa62bea0c2b7de37d7c0e046290e7547795717be7b082f94d52",
-          "len": 183478
+          "sha256": "b7d4682b215adcb12851c16a629b3928f966a839bcfc0b12c6ae0ce92d9dd003",
+          "len": 184240
         },
         "v2/web/css/base.css": {
           "sha256": "5e7ca10c9f876df668fa6063d4aa17c0b866fa531669113662fe5b5ec7b3a70f",
@@ -336,8 +348,8 @@
           "len": 4278
         },
         "v2/web/render/members.js": {
-          "sha256": "1fb28e98e503c1761e91cd3e4467faf5b246fbcf1836b59fa3782256172e6f5a",
-          "len": 9806
+          "sha256": "f7d51c176a15bef544d4e15b6cf34683c039e4f5c71fd0a79387bab19fffe46a",
+          "len": 10772
         },
         "v2/web/render/memory.js": {
           "sha256": "59cdd75f74689a56ddb8acd8b52b71d54d1ba1e227f05788598835d51c212d30",

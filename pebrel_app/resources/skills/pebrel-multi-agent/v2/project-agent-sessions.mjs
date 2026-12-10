@@ -59,8 +59,9 @@ export class ProjectAgentSessions {
     const current = await this.client.command("snapshot", { member, pane_id: this.store.getMember(memberId)?.pane_id, since: input.since });
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
+    if (input.id != null && input.id !== current.session.id) return { ok: false, error: "stale_agent_session" };
     if (action === "snapshot") return current;
-    return this.client.command(action, { member, ...input, pane_id: current.session.target.pane_id, id: input.id ?? current.session.id });
+    return this.client.command(action, { member, ...input, pane_id: current.session.target.pane_id, id: current.session.id });
   }
 
   async candidateSnapshot(memberId, paneId, id) {

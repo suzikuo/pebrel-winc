@@ -395,6 +395,16 @@ impl HubClient {
         Ok(())
     }
 
+    pub fn retry_member_quota(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/retry-quota",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
     /// Stop one member: close its pane, requeue its running jobs and mark it
     /// offline (`POST /api/projects/:id/members/:member/stop`). The roster
     /// stays in team.json, so the member can be restarted later.
@@ -1232,6 +1242,16 @@ pub struct Member {
     pub on_leave: bool,
     #[serde(default)]
     pub rpc: bool,
+    #[serde(default)]
+    pub resume_at: Option<String>,
+    #[serde(default)]
+    pub agent_action_error: Option<String>,
+}
+
+impl Member {
+    pub fn quota_paused(&self) -> bool {
+        self.state == "quota_paused"
+    }
 }
 
 /// Effective approval settings returned by the hub (`GET /approval/config`).

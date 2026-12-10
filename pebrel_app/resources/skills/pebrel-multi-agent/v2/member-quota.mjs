@@ -92,6 +92,7 @@ export class MemberQuota {
       paused_at: previous?.paused_at ?? now, resume_at: resumeTime(signal, attempts, now, this.random),
       attempts, signal_key: key, identity, error: null }, "member.quota_paused");
     this.runtime.unbindTurn(member.id);
+    this.syncProtocolClocks();
     return true;
   }
 
@@ -100,9 +101,9 @@ export class MemberQuota {
     if (identity && screen != null) this.terminal.set(member.id, { identity, seq: pane.state_change_seq, diagnostic: terminalQuota(screen)?.message });
   }
 
-  async observe(member, pane) {
+  async observe(member, pane, runtimeInstance) {
     const identity = paneIdentity(pane);
-    if (!identity || !this.runtime.currentPane(member.id, pane)) return;
+    if (!identity || !this.runtime.currentPane(member, pane, runtimeInstance)) return;
     const native = pane.rpc_session ? pane.provider_quota : pane.provider_failure;
     if (native?.context === pane.agent.session_id && Number.isSafeInteger(native.seq)) {
       const quota = pane.rpc_session ? native.signal : providerQuota({ message: native.message });
@@ -115,7 +116,7 @@ export class MemberQuota {
     if (!before || before.identity !== identity || pane.state_change_seq <= before.seq ||
         !["finished", "idle", "failed", "exited"].includes(pane.task_state)) return;
     const screen = await this.runtime.readViewport(pane).catch(() => null);
-    if (this.terminal.get(member.id) !== before || !this.runtime.currentPane(member.id, pane)) return;
+    if (this.terminal.get(member.id) !== before || !this.runtime.currentPane(member, pane, runtimeInstance)) return;
     this.terminal.delete(member.id);
     const diagnostic = terminalQuota(screen);
     if (diagnostic?.message !== before.diagnostic) {
@@ -168,6 +169,7 @@ export class MemberQuota {
     this.runtime.validate(member, target);
     const row = this.save(id, { phase: target ? "switch" : "quota", paused_at: before?.paused_at ?? this.now(),
       generation: (before?.generation ?? 0) + 1, error: null }, target ? "member.agent_switch_started" : "member.quota_retry_started");
+    this.syncProtocolClocks();
     const operation = this.perform(member, row, target, before).finally(() => {
       this.inFlight.delete(id);
       this.candidates.delete(id);
@@ -210,12 +212,15 @@ export class MemberQuota {
         handoffThread = await this.runtime.handoff(member, candidate, current);
       }
       if (!current()) throw memberOperationError("stale_member_action");
+      this.runtime.validate(member, target);
       saved = this.release(member, row, candidate, key, null, handoffThread);
     } catch (failure) {
       const error = failure?.code ?? "member_recovery_failed";
       if (candidate) await this.runtime.close(candidate).catch(() => {});
+      const canRollback = current() && target && prior && before?.phase !== "quota" &&
+        await this.runtime.inspect(member, paneIdentity(prior)).catch(() => null);
       if (current()) {
-        if (target && prior && before?.phase !== "quota") this.release(member, row, null, row.active_key, error);
+        if (canRollback) this.release(member, row, null, row.active_key, error);
         else {
           const attempts = Math.min(32, row.attempts + 1);
           this.save(id, { phase: "quota", attempts, resume_at: resumeTime(failure?.quota, attempts, this.now(), this.random), error }, "member.agent_action_failed");
@@ -248,6 +253,7 @@ export class MemberQuota {
       commit(emit, active);
       return active;
     }).result;
+    this.syncProtocolClocks();
     this.runtime.released();
     return saved;
   }

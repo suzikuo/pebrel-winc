@@ -1723,13 +1723,13 @@ export async function startDaemon({
       nowFn,
     });
     let observation = 0;
-    async function observePanes(paneMap, completeSnapshot = false) {
+    async function observePanes(paneMap, completeSnapshot = false, instance = {}) {
       const revision = ++observation;
       const bindings = memberManagement.revision;
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
       if (revision !== observation || bindings !== memberManagement.revision) return;
-      rememberPaneSnapshot(panes);
-      await observeQuotaPanes(latestPaneById);
+      rememberPaneSnapshot(panes, instance);
+      await observeQuotaPanes(latestPaneById, instance);
       if (revision !== observation) return;
       collaboration.syncJobs();
       ledger.observe(latestPaneById, { completeSnapshot, skipMember: (id) => memberQuota.frozen(id) });
@@ -1743,7 +1743,7 @@ export async function startDaemon({
       getPebrelCli,
       onPaneSnapshot: (panes, complete, snapshot) => {
         if (conpty.target && snapshot?.instance_generation && !findApproverPane(snapshot, conpty.target)) void conpty.refresh();
-        void observePanes(panes, complete).catch(() => {});
+        void observePanes(panes, complete, snapshot).catch(() => {});
       },
       onScheduleReconcile: () => {
         setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
@@ -1757,8 +1757,8 @@ export async function startDaemon({
       nowFn,
       ...(jitterFn ? { jitterFn } : {}),
     });
-    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed }) => {
-      void observePanes(panes, true).catch(() => {});
+    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed, instance }) => {
+      void observePanes(panes, true, instance).catch(() => {});
       if (changed) setImmediate(() => reconcile({ scanPanes: true }).catch(() => {}));
     }) ?? legacyBridge;
     attention.bridge_status = () => attention.bridge.status;
@@ -1767,6 +1767,7 @@ export async function startDaemon({
   // ---------------- P26: native recovery engine + companion scripts ----------------
   // Wiring only; all logic lives in recovery-engine.mjs / script-runner.mjs (P26-2/P26-3).
   let latestPaneById = new Map();
+  let latestRuntimeInstance = {};
   function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
   function protectedMember(member) {
     const seed = memberSeed(member.id);
@@ -1784,14 +1785,15 @@ export async function startDaemon({
     const result = await ipc.client.request("pane.read", { pane_id: pane.pane_id, window_id: pane.window_id, lines: 1, screen: true });
     return result?.ok ? result.result?.screen?.rows?.map((row) => row.map(([text]) => text).join("")).join("\n") ?? null : null;
   }
-  async function observeQuotaPanes(panes) {
+  async function observeQuotaPanes(panes, instance) {
     const members = store.listMembers().filter((member) => member.pane_id != null);
-    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id))));
+    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id), instance)));
   }
   const memberQuota = new MemberQuota({ store, now: nowFn, random: jitterFn ?? Math.random, runtime: {
     seed: memberSeed,
     protected: protectedMember,
-    currentPane: (id, pane) => store.getMember(id)?.pane_id === pane.pane_id &&
+    currentPane: (member, pane, instance) => sameMemberBinding(member) && bindingMatches(member, instance, pane) &&
+      instance.instance_generation === latestRuntimeInstance.instance_generation && instance.process_id === latestRuntimeInstance.process_id &&
       paneIdentity(latestPaneById.get(pane.pane_id)) === paneIdentity(pane) &&
       latestPaneById.get(pane.pane_id)?.state_change_seq === pane.state_change_seq,
     readViewport: liveScreen,
@@ -1882,8 +1884,9 @@ export async function startDaemon({
       if (!closed?.ok) throw memberOperationError("member_candidate_cleanup_failed", 502);
     }
   }
-  function rememberPaneSnapshot(paneMap) {
+  function rememberPaneSnapshot(paneMap, instance) {
     if (!paneMap) return;
+    latestRuntimeInstance = { process_id: instance?.process_id, instance_generation: instance?.instance_generation };
     const panes = Array.isArray(paneMap)
       ? paneMap
       : paneMap instanceof Map
@@ -2179,7 +2182,7 @@ export async function startDaemon({
       try {
         await refreshPaneOwnership();
         const pr = await listPanes();
-        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || []);
+        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || [], pr.result);
       } catch {}
     }
     try {
@@ -2984,8 +2987,8 @@ export async function startDaemon({
         if (pr?.ok && Array.isArray(pr.result?.panes)) {
           paneScanOk = true;
           paneById = uniquePaneIds(pr.result.panes);
-          rememberPaneSnapshot(paneById);
-          await observeQuotaPanes(paneById);
+          rememberPaneSnapshot(paneById, pr.result);
+          await observeQuotaPanes(paneById, pr.result);
           try {
             engine?.tick(paneById);
           } catch {}

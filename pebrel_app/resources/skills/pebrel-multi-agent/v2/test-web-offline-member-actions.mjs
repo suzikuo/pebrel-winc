@@ -77,6 +77,16 @@ test("coordinator is protected from stop, leave, restart and dismissal", () => {
   assert.ok(offline.includes("绑定窗格（需先启动团队）"));
 });
 
+test("quota cards show the deadline and surface retry only when the daemon is online", () => {
+  const paused = member({ state: "quota_paused", resume_at: "2026-12-10T12:02:00Z", agent_action_error: "fixture<&>" });
+  const online = cardOf([paused], "demo", { offline: false });
+  assert.ok(online.includes("配额暂停 · 预计"));
+  assert.ok(online.includes("fixture&lt;&amp;&gt;"));
+  assert.equal(hasAction(online, "retry-member-quota"), true);
+  assert.equal(hasAction(online, "restart-member"), false);
+  assert.equal(hasAction(cardOf([paused], "demo", { offline: true }), "retry-member-quota"), false);
+});
+
 test("approver rows render the built-in engine note instead of shift actions", () => {
   const html = renderMemberMenu(member({ id: "approver", is_approver: true, state: "online" }), "demo", {
     offline: false,
