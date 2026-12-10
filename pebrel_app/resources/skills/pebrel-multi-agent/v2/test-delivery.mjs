@@ -574,6 +574,97 @@ test("legacy completion and direct failure share the triage route with self-rout
   assert.equal(triageTo("lead").length, 2, "legacy completion uses the same single notice path");
 });
 
+test("legacy HTTP failure attributes the real submitter and escalates past the assignee", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.bind("lead", 11, "CEO");
+  f.bind("pm", 12, "产研主管");
+  writeTeam(f, { review: "pm", escalation: "lead", curation: "pm" });
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "http-actor", title: "HTTP actor" });
+  job(store, "http-job");
+  await reconcile();
+  const res = await f.http("/jobs/http-job/complete", { status: "failed", summary: "reviewer rejected", member_id: "pm" });
+  assert.equal(res.ok, true);
+  assert.equal(res.job.state, "failed");
+  assert.equal(store.getJob("http-job").assigned_to, "dev");
+  const triageTo = (member) => store.listInbox(member).filter((m) => m.body.includes("[失败分诊]"));
+  assert.equal(triageTo("lead").length, 1, "the escalation owner receives the triage");
+  assert.equal(triageTo("pm").length, 0, "the submitter never receives their own triage");
+  assert.equal(triageTo("dev").length, 0, "the assignee is not credited as the submitter");
+  assert.equal(triageTo("lead")[0].from_id, "pm");
+  assert.match(triageTo("lead")[0].body, /提交者: pm/);
+});
+
+test("the review gate keeps a one-job run open until approval and reminds once", async (t) => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  store.upsertMember({ id: "pm", role: "产研主管" });
+  const distill = (runId) => store.listInbox("pm")
+    .filter((m) => m.body.includes("[记忆蒸馏提醒]") && m.body.includes(`Run ${runId} `));
+
+  store.createRun({ id: "gated", title: "Gated" });
+  job(store, "impl", { run_id: "gated" });
+  store.completeJob("impl", { status: "review", summary: "please review" });
+  assert.equal(store.getJob("impl").state, "review");
+  assert.equal(store.getRun("gated").state, "running", "a review job keeps the run unfinished");
+  assert.equal(distill("gated").length, 0, "no reminder before the acceptance gate closes");
+
+  store.reworkJob("impl", { reason: "changes requested" });
+  assert.equal(store.getRun("gated").state, "running");
+  store.completeJob("impl", { status: "done", summary: "approved" });
+  assert.equal(store.getRun("gated").state, "done");
+  assert.equal(distill("gated").length, 1);
+  assert.match(distill("gated")[0].body, /状态: done/);
+
+  // Legacy DBs were closed while the last job still awaited review.
+  store.createRun({ id: "legacy", title: "Legacy" });
+  job(store, "legacy-impl", { run_id: "legacy" });
+  store.completeJob("legacy-impl", { status: "review" });
+  store.db.prepare("UPDATE runs SET state = 'done' WHERE id = 'legacy'").run();
+  assert.ok(store.reconcileRunStates() >= 1);
+  assert.equal(store.getRun("legacy").state, "running", "premature completions are reopened");
+  store.completeJob("legacy-impl", { status: "done" });
+  assert.equal(store.getRun("legacy").state, "done");
+  assert.equal(distill("legacy").length, 1);
+});
+
+test("failed notice writes replay from committed events after restart exactly once", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.daemon.store.upsertMember({ id: "pm", role: "产研主管" });
+  f.daemon.store.upsertMember({ id: "lead", role: "CEO" });
+  writeTeam(f, { review: "pm", escalation: "lead", curation: "pm" });
+  let { store } = f.daemon;
+  store.createRun({ id: "crash", title: "Crash" });
+  job(store, "boom", { run_id: "crash" });
+  store.claimJob("boom", "dev");
+  const triage = (s) => s.listInbox("lead").filter((m) => m.body.includes("[失败分诊]"));
+  const distill = (s) => s.listInbox("pm")
+    .filter((m) => m.body.includes("[记忆蒸馏提醒]") && m.body.includes("Run crash "));
+
+  const realSendNotice = store.sendNotice;
+  store.sendNotice = () => { throw new Error("injected durable write failure"); };
+  store.completeJob("boom", { status: "failed", summary: "injected failure", actor: "pm" });
+  assert.equal(store.getJob("boom").state, "failed");
+  assert.equal(store.getRun("crash").state, "failed");
+  assert.equal(triage(store).length, 0, "the failed write leaves no notice behind");
+  assert.equal(distill(store).length, 0);
+
+  store.sendNotice = realSendNotice;
+  await f.restart();
+  store = f.daemon.store;
+  assert.equal(triage(store).length, 1, "failure triage is replayed from the committed event");
+  assert.equal(distill(store).length, 1, "the distillation reminder is replayed too");
+  assert.ok(store.listInbox("lead").some((m) => m.status === "queued"), "offline notices stay queued for redelivery");
+
+  await f.daemon.reconcile();
+  await f.restart();
+  store = f.daemon.store;
+  assert.equal(triage(store).length, 1);
+  assert.equal(distill(store).length, 1);
+});
+
 test("every finished run reminds the curator exactly once and queued notices survive restart", async (t) => {
   const f = await fixture(t);
   f.bind("dev", 10, "dev");

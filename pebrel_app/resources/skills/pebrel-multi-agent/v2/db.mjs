@@ -227,6 +227,12 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notice_cursors (
+  name TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY,
   role TEXT NOT NULL,
@@ -594,6 +600,11 @@ export class OrchStore {
       this._ftsEnabled = false;
     }
     this._listeners = new Set();
+    // Seed the durable notice cursor before reconciliation emits run.finished so
+    // restarts replay offline completions without flooding on ancient history.
+    this.db
+      .prepare("INSERT OR IGNORE INTO notice_cursors (name, seq, updated_at) VALUES ('notices', ?, ?)")
+      .run(this.latestSeq(), nowIso());
     this.reconcileRunStates();
   }
 
@@ -698,6 +709,20 @@ export class OrchStore {
   latestSeq() {
     const row = this.db.prepare("SELECT MAX(seq) AS s FROM events").get();
     return Number(row?.s || 0);
+  }
+
+  // Durable progress marker for event-driven notices. Callers persist the seq
+  // only after a notice is safely enqueued, so a failed write is replayed.
+  getNoticeCursor(name = "notices") {
+    const row = this.db.prepare("SELECT seq FROM notice_cursors WHERE name = ?").get(String(name));
+    return row ? Number(row.seq) : null;
+  }
+
+  setNoticeCursor(seq, name = "notices") {
+    this.db
+      .prepare("INSERT INTO notice_cursors (name, seq, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at")
+      .run(String(name), Number(seq) || 0, nowIso());
+    return Number(seq) || 0;
   }
 
   // ---------------- Domain 1: Team & Members ----------------
@@ -1343,17 +1368,21 @@ export class OrchStore {
   _runCompletionState(runId) {
     const rows = this.db.prepare("SELECT state FROM jobs WHERE run_id = ?").all(String(runId));
     if (rows.length === 0) return null;
-    if (rows.some((r) => r.state === "queued" || r.state === "assigned" || r.state === "running")) return null;
+    // `review` is a live acceptance gate: the run is not finished until the
+    // last job is approved (or otherwise terminal).
+    if (rows.some((r) => ["queued", "assigned", "running", "review"].includes(r.state))) return null;
     return rows.some((r) => r.state === "failed") ? "failed" : "done";
   }
 
-  // Idempotent: corrects legacy runs left in `running` although all their jobs are terminal.
+  // Idempotent: corrects legacy run states. Runs left in `running` although all
+  // their jobs are terminal are closed; runs a previous build closed while a
+  // job still awaited review (or new queued work arrived) are reopened.
   reconcileRunStates() {
     const ts = nowIso();
     return this.withTx((emit) => {
-      const runs = this.db.prepare("SELECT id FROM runs WHERE state = 'running'").all();
       let fixed = 0;
-      for (const row of runs) {
+      const running = this.db.prepare("SELECT id FROM runs WHERE state = 'running'").all();
+      for (const row of running) {
         const state = this._runCompletionState(row.id);
         if (!state) continue;
         const res = this.db
@@ -1363,6 +1392,14 @@ export class OrchStore {
           fixed += 1;
           emit("run.finished", "run", row.id, this.getRun(row.id));
         }
+      }
+      const closed = this.db.prepare("SELECT id FROM runs WHERE state IN ('done', 'failed')").all();
+      for (const row of closed) {
+        if (this._runCompletionState(row.id) !== null) continue;
+        const res = this.db
+          .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+          .run(ts, row.id);
+        if (res.changes > 0) fixed += 1;
       }
       return fixed;
     }).result;

@@ -1078,7 +1078,9 @@ export async function startDaemon({
   // generation. A rework changes the generation and may wake again.
   function notifyJobFailure(job, actor = null) {
     if (!job || job.state !== "failed") return;
-    const submitter = job.assigned_to || actor || null;
+    // The member that actually submitted the failure outranks the assignee;
+    // legacy HTTP callers may complete a job assigned to someone else.
+    const submitter = actor || job.assigned_to || null;
     const target = collaboration.triageTarget(job, submitter);
     if (!target) return;
     const blocked = store
@@ -2552,18 +2554,14 @@ export async function startDaemon({
   // reminder is sent even for clean runs (no candidates, no rework) and is
   // persisted with a deterministic id so restarts/duplicate events cannot
   // wake the curator twice.
-  const distillNotified = new Set();
   function maybeNotifyRunDistill(runId) {
     const id = String(runId || "").trim();
-    if (!id || distillNotified.has(id)) return;
+    if (!id) return;
     let run = null;
     try {
       run = store.getRun(id);
     } catch {}
-    if (!run || run.distilled_at) {
-      distillNotified.add(id);
-      return;
-    }
+    if (!run || run.distilled_at) return;
     const candidateCount = Number(
       store.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0,
     );
@@ -2572,32 +2570,57 @@ export async function startDaemon({
     );
     const curator = route("curation");
     if (!curator) return;
-    distillNotified.add(id);
-    try {
-      store.sendNotice({
-        dedupe_key: `run-distill:${id}`,
-        thread_id: `run:${id}`,
-        from_id: "system",
-        to_id: curator,
-        kind: "system",
-        body: `[记忆蒸馏提醒] Run ${id} 已完结（状态: ${run.state}；候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
-      });
-    } catch {}
+    // No local try/catch: a failed durable write must leave the cursor behind
+    // so the notice is replayed instead of being silently lost.
+    store.sendNotice({
+      dedupe_key: `run-distill:${id}`,
+      thread_id: `run:${id}`,
+      from_id: "system",
+      to_id: curator,
+      kind: "system",
+      body: `[记忆蒸馏提醒] Run ${id} 已完结（状态: ${run.state}；候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
+    });
   }
 
-  const unsubDistill = store.onEvent((ev) => {
-    if (ev?.kind !== "run.finished") return;
-    try {
-      maybeNotifyRunDistill(ev.entity_id);
-    } catch {}
-  });
-
-  const unsubFailure = store.onEvent((ev) => {
-    if (ev?.kind !== "job.failed") return;
-    try {
+  // Failure triage and distillation reminders are replayed from committed
+  // events through a durable cursor. The cursor only advances after the notice
+  // is enqueued, so a failed write or a crash right after COMMIT retries on the
+  // next event, reconcile round, or daemon restart without double-sending.
+  function handleNoticeEvent(ev) {
+    if (ev?.kind === "run.finished") maybeNotifyRunDistill(ev.entity_id);
+    else if (ev?.kind === "job.failed") {
       notifyJobFailure(ev.payload?.job || store.getJob(ev.entity_id), ev.payload?.actor || null);
+    }
+  }
+
+  let noticeSeq = store.getNoticeCursor("notices") ?? store.latestSeq();
+  let noticePumping = false;
+  function pumpNotices() {
+    if (noticePumping) return;
+    noticePumping = true;
+    try {
+      for (;;) {
+        const events = store.listEventsSince(noticeSeq, 200);
+        if (!events.length) break;
+        for (const ev of events) {
+          handleNoticeEvent(ev);
+          noticeSeq = ev.seq;
+          store.setNoticeCursor(noticeSeq, "notices");
+        }
+      }
+    } finally {
+      noticePumping = false;
+    }
+  }
+
+  const unsubNotices = store.onEvent(() => {
+    try {
+      pumpNotices();
     } catch {}
   });
+  try {
+    pumpNotices();
+  } catch {}
 
   function pickMemoryListArgs(src) {
     const out = {};
@@ -2864,6 +2887,10 @@ export async function startDaemon({
     }
     reconciling = true;
     try {
+      // 0. Retry any notice left behind by a failed durable write.
+      try {
+        pumpNotices();
+      } catch {}
       // 0. Two-phase leases: expire stale `assigned` jobs first (same round may re-dispatch).
       store.expireLeases();
 
@@ -4651,11 +4678,9 @@ export async function startDaemon({
       } catch {}
     }
     unsubEvents();
-    unsubDistill();
-    unsubFailure();
+    unsubNotices();
     contextResets.clear();
     memoryHitCache.clear();
-    distillNotified.clear();
     try {
       attention.dispatcher?.stopAll();
     } catch {}
