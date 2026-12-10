@@ -14,6 +14,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { parseAttentionScreen } from "./coord-wait.mjs";
+import { getCli } from "./cli-catalog.mjs";
 
 const PENDING_FILENAME = "pending-approvals.json";
 
@@ -212,7 +213,8 @@ export function executeHumanApprovalAction(item, action) {
   }
 
   if (action === "expand") {
-    const keyArgs = ["ctl", "send-key", "--pane", String(paneId), "--key", "o", "--control"];
+    const key = getCli(provider)?.tui_approval?.expand_key || "o";
+    const keyArgs = ["ctl", "send-key", "--pane", String(paneId), "--key", key, "--control"];
     if (winId != null) keyArgs.push("--window", String(winId));
     const kr = runPebrel(keyArgs, 5000);
     if (!kr?.ok) {
@@ -274,10 +276,11 @@ export function executeHumanApprovalAction(item, action) {
     }
   }
 
+  const replies = getCli(provider)?.tui_approval?.responses;
   let sendRes;
   if (action === "allow") {
-    if (provider === "pi") {
-      const args = ["pane", "send", String(paneId), "y"];
+    if (replies?.allow) {
+      const args = ["pane", "send", String(paneId), replies.allow];
       if (winId != null) args.push("--window", String(winId));
       sendRes = runPebrel(args, 6000);
     } else {
@@ -300,8 +303,8 @@ export function executeHumanApprovalAction(item, action) {
   }
 
   if (action === "deny") {
-    if (provider === "pi") {
-      const args = ["pane", "send", String(paneId), "n"];
+    if (replies?.deny) {
+      const args = ["pane", "send", String(paneId), replies.deny];
       if (winId != null) args.push("--window", String(winId));
       sendRes = runPebrel(args, 6000);
     } else {

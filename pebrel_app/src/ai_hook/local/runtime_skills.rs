@@ -1,5 +1,5 @@
 //! Managed runtime skill assets: install, preserve user edits, and remove.
-use super::{claude_config_dir, codex_config_dir, write_atomic};
+use super::{claude_config_dir, write_atomic};
 use std::path::{Path, PathBuf};
 
 // ─── Runtime skill (Codex + Claude Code) ───────────────────────────────
@@ -28,7 +28,7 @@ pub(super) fn runtime_skill_candidates() -> Vec<(&'static str, PathBuf)> {
     let mut targets = Vec::new();
     if let Some(profile) = crate::platform::dirs::home_dir() {
         targets.push((
-            "codex",
+            "agents",
             PathBuf::from(profile).join(".agents").join("skills").join("pebrel-runtime"),
         ));
     }
@@ -42,11 +42,7 @@ pub(super) fn ensure_runtime_skills()
 -> Vec<(&'static str, PathBuf, std::io::Result<ManagedSkillInstall>)> {
     runtime_skill_candidates()
         .into_iter()
-        .filter(|(agent, _)| match *agent {
-            "codex" => codex_config_dir().is_some_and(|dir| dir.exists()),
-            "claude" => claude_config_dir().is_some_and(|dir| dir.exists()),
-            _ => false,
-        })
+        .filter(|(target, _)| *target == "agents")
         .map(|(agent, path)| {
             let result = ensure_runtime_skill(&path);
             (agent, path, result)
@@ -81,6 +77,12 @@ fn ensure_runtime_skill(dir: &Path) -> std::io::Result<ManagedSkillInstall> {
     let skill_path = dir.join("SKILL.md");
     let metadata_path = dir.join("agents").join("openai.yaml");
     let marker_path = dir.join(RUNTIME_SKILL_MARKER);
+    let root = dir.parent().unwrap_or(dir);
+    let legacy = dir.with_file_name("nebula-runtime");
+    for path in [dir, &skill_path, &metadata_path, &marker_path, &legacy] {
+        crate::skills::validate_skill_destination(root, path)
+            .map_err(std::io::Error::other)?;
+    }
     let expected =
         skill_fingerprint(RUNTIME_SKILL_MD.as_bytes(), RUNTIME_SKILL_OPENAI_YAML.as_bytes());
     let current = read_skill_fingerprint(dir);
@@ -97,7 +99,6 @@ fn ensure_runtime_skill(dir: &Path) -> std::io::Result<ManagedSkillInstall> {
         return Ok(ManagedSkillInstall::Conflict);
     }
 
-    let legacy = dir.with_file_name("nebula-runtime");
     let migrating = legacy != dir && legacy.exists();
     if migrating {
         let legacy_owned = read_skill_fingerprint(&legacy)

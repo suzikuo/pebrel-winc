@@ -18,6 +18,10 @@ export const DEFAULT_RECOVERY_POLICY = Object.freeze({
   tail_lines: 25,
   max_attempts_per_job: 3,
   backoff_sec: [15, 30, 60],
+  resident_roles: Object.freeze(["pm"]),
+  resident_auto_restart: true,
+  resident_backoff_sec: Object.freeze([15, 30, 60]),
+  resident_max_restarts: 3,
   transient_prompt: "continue",
   on_circuit_open: "notify",
   disabled_members: [],
@@ -90,14 +94,19 @@ function mergePolicy(input) {
     tail_lines: DEFAULT_RECOVERY_POLICY.tail_lines,
     max_attempts_per_job: DEFAULT_RECOVERY_POLICY.max_attempts_per_job,
     backoff_sec: [...DEFAULT_RECOVERY_POLICY.backoff_sec],
+    resident_roles: [...DEFAULT_RECOVERY_POLICY.resident_roles],
+    resident_auto_restart: DEFAULT_RECOVERY_POLICY.resident_auto_restart,
+    resident_backoff_sec: [...DEFAULT_RECOVERY_POLICY.resident_backoff_sec],
+    resident_max_restarts: DEFAULT_RECOVERY_POLICY.resident_max_restarts,
     transient_prompt: DEFAULT_RECOVERY_POLICY.transient_prompt,
     on_circuit_open: DEFAULT_RECOVERY_POLICY.on_circuit_open,
     disabled_members: [],
     extra_rules: [],
   };
-  if ("enabled" in src) {
-    if (typeof src.enabled !== "boolean") throw policyError("enabled must be a boolean");
-    out.enabled = src.enabled;
+  for (const key of ["enabled", "resident_auto_restart"]) {
+    if (!(key in src)) continue;
+    if (typeof src[key] !== "boolean") throw policyError(`${key} must be a boolean`);
+    out[key] = src[key];
   }
   for (const [key, min, max] of [
     ["debounce_sec", 5, 60],
@@ -105,19 +114,28 @@ function mergePolicy(input) {
     ["unknown_grace_sec", 5, 3600],
     ["tail_lines", 15, 50],
     ["max_attempts_per_job", 1, 10],
+    ["resident_max_restarts", 1, 10],
   ]) {
     if (key in src) {
       if (!isIntIn(src[key], min, max)) throw policyError(`${key} must be an integer in [${min},${max}]`);
       out[key] = Number(src[key]);
     }
   }
-  if ("backoff_sec" in src) {
-    const arr = src.backoff_sec;
+  for (const key of ["backoff_sec", "resident_backoff_sec"]) {
+    if (!(key in src)) continue;
+    const arr = src[key];
     if (!Array.isArray(arr) || arr.length < 1 || arr.length > 8) {
-      throw policyError("backoff_sec must be an array of 1..8 integers");
+      throw policyError(`${key} must be an array of 1..8 integers`);
     }
-    for (const v of arr) if (!isIntIn(v, 1, 3600)) throw policyError("backoff_sec items must be integers in [1,3600]");
-    out.backoff_sec = arr.map(Number);
+    for (const v of arr) if (!isIntIn(v, 1, 3600)) throw policyError(`${key} items must be integers in [1,3600]`);
+    out[key] = arr.map(Number);
+  }
+  if ("resident_roles" in src) {
+    const roles = src.resident_roles;
+    if (!Array.isArray(roles) || roles.length > 64 || roles.some((role) => typeof role !== "string" || !role.trim() || role.length > 64)) {
+      throw policyError("resident_roles must be an array of up to 64 non-empty strings of at most 64 characters");
+    }
+    out.resident_roles = [...new Set(roles.map((role) => role.trim().toLowerCase()))];
   }
   if ("transient_prompt" in src) {
     if (typeof src.transient_prompt !== "string" || src.transient_prompt.length === 0 || src.transient_prompt.length > 200) {
@@ -148,6 +166,19 @@ export function validateRecoveryPolicy(input) {
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+const RESIDENT_RESTART_WINDOW_MS = 10 * 60_000;
+
+export function planResidentRestart(incident, policy, now) {
+  const attempts = incident.attempts.filter((at) => at > now - RESIDENT_RESTART_WINDOW_MS);
+  if (attempts.length >= policy.resident_max_restarts) {
+    return { action: incident.circuit_open ? "wait" : "circuit_open", attempts, retry_at: attempts[0] + RESIDENT_RESTART_WINDOW_MS };
+  }
+  const backoff = policy.resident_backoff_sec;
+  const delay = backoff[Math.min(attempts.length, backoff.length - 1)] * 1000;
+  const retryAt = Math.max(incident.lost_at, attempts.at(-1) ?? 0) + delay;
+  return now < retryAt ? { action: "wait" } : { action: "restart", attempts: [...attempts, now] };
 }
 
 // ---------------- tail normalization ----------------

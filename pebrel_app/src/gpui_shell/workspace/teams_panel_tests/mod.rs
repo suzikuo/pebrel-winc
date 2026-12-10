@@ -1,5 +1,7 @@
 //! Teams panel: injected hub snapshots, member focus events and poll lifetime.
 
+mod rpc_stream;
+
 use super::*;
 use crate::teams::{
     Approval, ApprovalDecision, DisbandPaneError, DisbandResult, HubEndpoint, Job, Member,
@@ -79,6 +81,8 @@ fn snapshot() -> TeamsSnapshot {
             window_id: Some(1),
             current_job_id: Some("job1".to_owned()),
             is_coordinator: false,
+            on_leave: false,
+            rpc: false,
         }],
         jobs: vec![job("job1", "Ship it", "running")],
         runs: Vec::new(),
@@ -384,21 +388,6 @@ fn active_run_falls_back_to_the_freshest_finished_run() {
     let tied = vec![run_job("run-a", "done", 90, None), run_job("run-b", "done", 10, None)];
     assert_eq!(select_active_run(&tied, &[]).as_deref(), Some("run-b"));
     assert_eq!(select_active_run(&[], &[]), None);
-}
-
-#[gpui::test]
-fn offline_hub_offers_start_hub_and_the_copy_hint(cx: &mut TestAppContext) {
-    let (panel, window) = open(cx);
-    let calls = Arc::new(AtomicUsize::new(0));
-    panel.update(window, |panel, _| panel.fetch = offline_fetch(calls.clone()));
-    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
-    draw(window);
-    assert!(window.debug_bounds("teams-panel-content").is_some());
-    assert!(window.debug_bounds("teams-empty").is_some());
-    assert!(window.debug_bounds("teams-start-hub").is_some());
-    assert!(window.debug_bounds("teams-copy-start").is_some());
-    assert!(window.debug_bounds("teams-members-empty").is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[gpui::test]
@@ -1564,6 +1553,8 @@ fn member(id: &str, state: &str, coordinator: bool, pane: Option<i64>) -> Member
         window_id: Some(1),
         current_job_id: None,
         is_coordinator: coordinator,
+        on_leave: false,
+        rpc: false,
     }
 }
 
@@ -1991,6 +1982,9 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
 
 
 mod board;
+mod command_center;
+mod create;
+mod overview;
 
 mod watchers;
 

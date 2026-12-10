@@ -276,7 +276,7 @@ impl Processor {
                     "ratio": ratio
                 }))
             },
-            RuntimeCommand::Prompt { window_id, pane_id, text, submit } => {
+            RuntimeCommand::Prompt { window_id, pane_id, text, submit, .. } => {
                 let id = self.runtime_target_window(*window_id, Some(*pane_id))?;
                 self.windows.get_mut(&id).expect("resolved runtime window exists").runtime_prompt(
                     *pane_id,

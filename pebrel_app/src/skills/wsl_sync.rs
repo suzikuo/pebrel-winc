@@ -385,12 +385,24 @@ const P=JSON.parse(Buffer.from("__PAYLOAD__","base64").toString("utf8"));
 const sha=b=>crypto.createHash("sha256").update(b).digest("hex");
 const ver=v=>{if(typeof v!=="string")return null;const p=v.trim().replace(/^v/,"").split(".");if(p.length!==3)return null;const n=p.map(Number);return n.every(Number.isFinite)?n:null;};
 const newer=(a,b)=>{const c=ver(a);if(!c)return false;const i=ver(b);if(!i)return true;for(let k=0;k<3;k++)if(c[k]!==i[k])return c[k]>i[k];return false;};
-const home=process.env.HOME;
-if(!home||home[0]!=="/"){process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"HOME is not absolute"})+"\n");process.exit(0);}
+const guestHome=process.env.HOME;
+if(!guestHome||guestHome[0]!=="/"){process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"HOME is not absolute"})+"\n");process.exit(0);}
+const home=path.resolve(guestHome);
 const report={installed:[],updated:[],up_to_date:[],backups:[]};
+const root=path.join(home,".agents","skills");
+const rejectLinks=(file)=>{
+  for(let current=file;current!==home;current=path.dirname(current)){
+    try { if(fs.lstatSync(current).isSymbolicLink()) {
+      process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"linked skill path: "+current})+"\n");
+      process.exit(0);
+    } }
+    catch(error) { if(error.code!=="ENOENT") throw error; }
+  }
+};
 const atomic=(file,data)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=path.join(path.dirname(file),"."+path.basename(file)+".pebrel-tmp-"+process.pid+"-"+Math.random().toString(36).slice(2));fs.writeFileSync(tmp,data);fs.renameSync(tmp,file);};
 for(const skill of P.manifest.skills){
-  const name=skill.name,target=path.join(home,".agents","skills",name);
+  const name=skill.name,target=path.join(root,name);
+  rejectLinks(path.join(target,".pebrel-managed"));
   let marker=null;try{marker=JSON.parse(fs.readFileSync(path.join(target,".pebrel-managed"),"utf8"));}catch{}
   const exists=fs.existsSync(target);
   if(!P.force&&exists&&!newer(skill.version,marker&&marker.version?marker.version:"")){report.up_to_date.push(name);continue;}
@@ -398,12 +410,17 @@ for(const skill of P.manifest.skills){
   for(const rel of Object.keys(files)){
     if(rel.startsWith("/")||rel.includes("\\")||rel.includes(":")||rel.split("/").some(p=>!p||p==="."||p===".."))throw new Error("unsafe path "+rel);
     const abs=path.join(target,rel),data=Buffer.from(files[rel],"base64");
+    rejectLinks(abs);
     if(fs.existsSync(abs)){
       const current=sha(fs.readFileSync(abs));
       if(!(marker&&marker.files&&marker.files[rel]===current)){
         const stamp=Math.floor(Date.now()/1000);let backup=abs+".bak-"+stamp,n=0;
-        while(fs.existsSync(backup)){n++;backup=abs+".bak-"+stamp+"-"+n;}
-        fs.copyFileSync(abs,backup);report.backups.push(backup);
+        for (;;) {
+          try { fs.copyFileSync(abs,backup,fs.constants.COPYFILE_EXCL); break; }
+          catch(error) { if(error.code!=="EEXIST") throw error; }
+          n++;backup=abs+".bak-"+stamp+"-"+n;
+        }
+        report.backups.push(backup);
       }
     }
     atomic(abs,data);markerFiles[rel]=sha(data);
@@ -438,9 +455,16 @@ def report_error(message):
     sys.exit(0)
 home = os.environ.get("HOME", "")
 if not home.startswith("/"): report_error("HOME is not absolute")
+home = os.path.normpath(home)
+root = os.path.join(home, ".agents", "skills")
+def reject_links(path):
+    while path != home:
+        if os.path.islink(path): report_error("linked skill path: " + path)
+        path = os.path.dirname(path)
 report = {"installed": [], "updated": [], "up_to_date": [], "backups": []}
 for skill in P["manifest"]["skills"]:
-    name = skill["name"]; target = os.path.join(home, ".agents", "skills", name)
+    name = skill["name"]; target = os.path.join(root, name)
+    reject_links(os.path.join(target, ".pebrel-managed"))
     marker = {}
     try:
         with open(os.path.join(target, ".pebrel-managed"), "r", encoding="utf-8") as f: marker = json.load(f)
@@ -454,13 +478,17 @@ for skill in P["manifest"]["skills"]:
         if rel.startswith("/") or "\\" in rel or ":" in rel or any(p in ("", ".", "..") for p in parts):
             raise SystemExit("unsafe path " + rel)
         abs_path = os.path.join(target, *parts); data = base64.b64decode(encoded)
+        reject_links(abs_path)
         if os.path.isfile(abs_path):
             with open(abs_path, "rb") as f: current = hashlib.sha256(f.read()).hexdigest()
             if (marker.get("files") or {}).get(rel) != current:
                 stamp = int(time.time()); backup = abs_path + ".bak-" + str(stamp); n = 0
-                while os.path.exists(backup):
-                    n += 1; backup = abs_path + ".bak-" + str(stamp) + "-" + str(n)
-                with open(abs_path, "rb") as src, open(backup, "wb") as dst: dst.write(src.read())
+                while True:
+                    try:
+                        with open(abs_path, "rb") as src, open(backup, "xb") as dst: dst.write(src.read())
+                        break
+                    except FileExistsError:
+                        n += 1; backup = abs_path + ".bak-" + str(stamp) + "-" + str(n)
                 report["backups"].append(backup)
         atomic(abs_path, data); marker_files[rel] = hashlib.sha256(data).hexdigest()
     atomic(os.path.join(target, ".pebrel-managed"), (json.dumps({"version": skill["version"], "files": marker_files}, indent=2) + "\n").encode("utf-8"))

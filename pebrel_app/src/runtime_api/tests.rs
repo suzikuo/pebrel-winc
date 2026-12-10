@@ -1140,7 +1140,7 @@ fn explicit_pane_exit_precedes_the_following_ui_close() {
     hub.publish(snapshot(RuntimeTaskState::Running));
     let (_, _, receiver) = hub.subscribe();
 
-    hub.record_pane_exited(7, 3);
+    hub.record_pane_exited(7, 3, Some(1234), Some(17));
     let exited = receiver.recv_timeout(Duration::from_millis(50)).unwrap();
     assert_eq!(exited.revision, 2);
     assert_eq!(exited.pane_lifecycles[0].event, RuntimePaneLifecycleKind::Exited);
@@ -1184,7 +1184,7 @@ fn pane_lifecycle_closes_managed_agents_with_the_same_cause() {
     running.windows[0].tabs[0].panes[0].agent = Some(detected_agent("codex", Some("thread-1")));
     hub.publish(running);
 
-    hub.record_pane_exited(7, 3);
+    hub.record_pane_exited(7, 3, Some(1234), Some(17));
     let closed = hub.managed_agent(&agent.agent_id, None, false).unwrap();
     assert!(!closed.active);
     assert_eq!(closed.closed_reason.as_deref(), Some("pane_exited"));
@@ -1198,7 +1198,7 @@ fn pane_lifecycle_closes_managed_agents_with_the_same_cause() {
 fn pane_lifecycle_identity_is_window_local() {
     let hub = RuntimeHub::new();
     hub.record_pane_closed(7, 3);
-    hub.record_pane_exited(8, 3);
+    hub.record_pane_exited(8, 3, None, Some(0));
     assert_eq!(hub.pane_lifecycle_error(Some(7), 3).unwrap().code, "pane_closed");
     assert_eq!(hub.pane_lifecycle_error(Some(8), 3).unwrap().code, "pane_exited");
     assert_eq!(hub.pane_lifecycle_error(None, 3).unwrap().code, "ambiguous_target");

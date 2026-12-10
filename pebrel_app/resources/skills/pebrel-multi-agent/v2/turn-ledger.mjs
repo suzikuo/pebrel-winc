@@ -1,0 +1,183 @@
+import { randomUUID } from "node:crypto";
+
+export const TURN_SCHEMA = `
+CREATE TABLE IF NOT EXISTS turns (
+  turn_epoch INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL,
+  pane_id INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  start_seq INTEGER NOT NULL,
+  running_seq INTEGER,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  end_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_open_member ON turns(member_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_turns_context ON turns(member_id, turn_epoch DESC);
+CREATE TABLE IF NOT EXISTS obligations (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  actions_json TEXT NOT NULL,
+  escalation_target TEXT,
+  turn_epoch INTEGER REFERENCES turns(turn_epoch) ON DELETE SET NULL,
+  state TEXT NOT NULL DEFAULT 'open',
+  failed_turns INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  result_json TEXT,
+  UNIQUE(kind, subject_id, generation, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_obligations_open ON obligations(member_id, thread_id, created_at) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_obligations_turn ON obligations(turn_epoch) WHERE state = 'open';
+`;
+
+export function collaborationError(code, status = 409) {
+  return Object.assign(new Error(code), { code, status });
+}
+
+export class TurnLedger {
+  constructor(store, { escalate, now = Date.now } = {}) {
+    this.store = store;
+    this.db = store.db;
+    this.escalate = escalate ?? (() => null);
+    this.now = now;
+  }
+
+  open(emit, { thread_id, member_id, kind, subject_id, generation, actions, escalation_target = null }) {
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO obligations
+      (id, thread_id, member_id, kind, subject_id, generation, actions_json, escalation_target, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(randomUUID(), thread_id, member_id, kind, subject_id, generation, JSON.stringify(actions), escalation_target, this.now());
+    if (inserted.changes) {
+      const row = this.db.prepare("SELECT * FROM obligations WHERE rowid = ?").get(inserted.lastInsertRowid);
+      emit("obligation.opened", "obligation", row.id, row);
+      return row;
+    }
+    return this.db.prepare("SELECT * FROM obligations WHERE kind = ? AND subject_id = ? AND generation = ? AND member_id = ?")
+      .get(kind, subject_id, generation, member_id);
+  }
+
+  active(memberId) {
+    return this.db.prepare("SELECT * FROM turns WHERE member_id = ? AND ended_at IS NULL").get(memberId);
+  }
+
+  lastThread(memberId, sessionId) {
+    return this.db.prepare("SELECT thread_id FROM turns WHERE member_id = ? AND session_id = ? ORDER BY turn_epoch DESC LIMIT 1")
+      .get(memberId, sessionId)?.thread_id;
+  }
+
+  start(memberId, threadId, pane, obligationIds) {
+    const session = pane?.agent?.session_id;
+    const seq = pane?.state_change_seq;
+    if (!session || !Number.isSafeInteger(seq) || seq < 0) return null;
+    return this.store.withTx((emit) => {
+      if (this.active(memberId)) throw collaborationError("turn_already_active");
+      const receipt = this.db.prepare(`INSERT INTO turns (thread_id, member_id, pane_id, session_id, start_seq, started_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(threadId, memberId, Number(pane.pane_id), session, seq, this.now());
+      const epoch = Number(receipt.lastInsertRowid);
+      const bind = this.db.prepare(`UPDATE obligations SET turn_epoch = ? WHERE id = ? AND member_id = ? AND thread_id = ?
+        AND state = 'open' AND turn_epoch IS NULL`);
+      for (const id of obligationIds) bind.run(epoch, id, memberId, threadId);
+      emit("turn.started", "turn", epoch, { turn_epoch: epoch, member_id: memberId, thread_id: threadId });
+      return epoch;
+    }).result;
+  }
+
+  observe(panes, { completeSnapshot = false } = {}) {
+    for (const turn of this.db.prepare("SELECT * FROM turns WHERE ended_at IS NULL").all()) {
+      const pane = panes.get(turn.pane_id);
+      if (!pane) {
+        if (completeSnapshot) this.end(turn.member_id, turn.turn_epoch, "pane_closed");
+        continue;
+      }
+      const identity = pane.agent?.session_id;
+      const seq = pane.state_change_seq;
+      const state = String(pane.task_state ?? "").toLowerCase();
+      if ((identity && identity !== turn.session_id) || pane.exited === true || state === "exited") {
+        this.end(turn.member_id, turn.turn_epoch, "process_exit");
+      } else if (identity === turn.session_id && Number.isSafeInteger(seq) && seq > turn.start_seq) {
+        if (["running", "attention", "waiting-input"].includes(state)) {
+          this.db.prepare(`UPDATE turns SET running_seq = COALESCE(running_seq, ?)
+            WHERE turn_epoch = ? AND ended_at IS NULL`).run(seq, turn.turn_epoch);
+        } else if (["idle", "finished"].includes(state)
+            && (turn.running_seq != null ? seq > turn.running_seq : state === "finished" && seq > turn.start_seq + 1)) {
+          this.end(turn.member_id, turn.turn_epoch, "turn_end");
+        }
+      }
+    }
+  }
+
+  end(memberId, epoch, reason) {
+    return this.store.withTx((emit) => {
+      const changed = this.db.prepare(`UPDATE turns SET ended_at = ?, end_reason = ?
+        WHERE turn_epoch = ? AND member_id = ? AND ended_at IS NULL`).run(this.now(), reason, epoch, memberId);
+      if (!changed.changes) return false;
+      emit("turn.ended", "turn", epoch, { turn_epoch: epoch, member_id: memberId, reason });
+      if (reason === "not_submitted") {
+        this.db.prepare("UPDATE obligations SET turn_epoch = NULL WHERE state = 'open' AND turn_epoch = ?").run(epoch);
+        return true;
+      }
+      const retry = this.db.prepare("UPDATE obligations SET failed_turns = ?, state = ?, turn_epoch = NULL WHERE id = ?");
+      for (const row of this.db.prepare("SELECT * FROM obligations WHERE state = 'open' AND turn_epoch = ?").all(epoch)) {
+        const attempts = row.failed_turns + 1;
+        const escalated = attempts >= 3;
+        retry.run(attempts, escalated ? "escalated" : "open", row.id);
+        emit(escalated ? "obligation.escalated" : "obligation.correction_due", "obligation", row.id,
+          { ...row, failed_turns: attempts, reason });
+        if (escalated) this.notifyEscalation(emit, row, `Obligation ${row.id} (${row.kind}: ${row.subject_id}) remains unresolved after ${attempts} ended turns for ${memberId}.`);
+      }
+      return true;
+    }).result;
+  }
+
+  notifyEscalation(emit, row, body) {
+    const to = this.escalate(row.escalation_target);
+    if (!to || !this.store.getMember(to)) return;
+    this.message(emit, { thread_id: row.thread_id, from_id: "scheduler:obligations", to_id: to, kind: "alert", body });
+  }
+
+  message(emit, args) {
+    return this.store._insertMessage(emit, { msgId: `msg_${randomUUID()}`, ts: this.store._nowIso(), ...args });
+  }
+
+  pending(memberId, threadId = null) {
+    const rows = this.db.prepare(`SELECT * FROM obligations WHERE member_id = ? AND state = 'open'
+      ${threadId ? "AND thread_id = ?" : ""} ORDER BY created_at, id`).all(memberId, ...(threadId ? [threadId] : []));
+    const pending_obligations = rows.map(({ actions_json, result_json: _, ...row }) => ({ ...row, actions: JSON.parse(actions_json) }));
+    const next_allowed_actions = [...new Set(pending_obligations.filter((row) => row.turn_epoch !== null).flatMap((row) => row.actions))];
+    return { pending_obligations, next_allowed_actions };
+  }
+
+  check(memberId, verb, input) {
+    const row = this.db.prepare("SELECT * FROM obligations WHERE id = ? AND member_id = ?").get(input.obligation_id ?? "", memberId);
+    if (!row) throw collaborationError("obligation_not_found", 404);
+    if (!Number.isSafeInteger(input.turn_epoch) || row.turn_epoch !== input.turn_epoch) throw collaborationError("stale_turn_epoch");
+    if (row.state === "fulfilled") {
+      if (!row.result_json || JSON.parse(row.result_json).verb !== verb) throw collaborationError("obligation_already_fulfilled");
+    } else {
+      if (row.state !== "open" || this.active(memberId)?.turn_epoch !== row.turn_epoch) throw collaborationError("turn_not_active");
+      if (!JSON.parse(row.actions_json).includes(verb)) throw collaborationError("action_not_allowed", 403);
+    }
+    return row;
+  }
+
+  perform(memberId, verb, input, execute) {
+    return this.store.withTx((emit) => {
+      const row = this.check(memberId, verb, input);
+      if (row.state === "fulfilled") return JSON.parse(row.result_json).result;
+      const result = execute(emit, row);
+      if (result.keep_open) {
+        const { keep_open: _, ...output } = result;
+        return output;
+      }
+      this.db.prepare("UPDATE obligations SET state = 'fulfilled', result_json = ? WHERE id = ?")
+        .run(JSON.stringify({ verb, result }), row.id);
+      emit("obligation.fulfilled", "obligation", row.id, { verb, turn_epoch: row.turn_epoch });
+      return result;
+    }).result;
+  }
+}

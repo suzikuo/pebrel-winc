@@ -210,7 +210,10 @@ pub enum TerminalViewEvent {
     /// Newly confirmed native recovery metadata must reach a checkpoint promptly.
     SessionIdentityChanged,
     /// 会话结束（子进程退出或 PTY 故障），只发一次。
-    Exited,
+    Exited {
+        pid: Option<u32>,
+        exit_code: Option<i32>,
+    },
     /// 用户在本视图内按下鼠标：分屏宿主据此更新聚焦 pane（键盘焦点已由
     /// 视图自己 `window.focus` 拿走，这里只同步宿主的 pane 级焦点记账）。
     FocusRequested,
@@ -766,20 +769,20 @@ impl TerminalView {
                     crate::i18n::Message::TerminalProcessExited,
                     &[("code", &format!("{code:?}"))],
                 );
-                self.mark_exited(message, cx);
+                self.mark_exited(message, code.code(), cx);
             },
             TermEvent::PtyFailure(reason) => {
                 self.pty_failed = true;
                 self.retain_failed_session |= self.ssh_destination.is_none();
                 let message = crate::gpui_shell::config::ui_language(cx)
                     .format(crate::i18n::Message::TerminalPtyFailure, &[("error", &reason)]);
-                self.mark_exited(message, cx);
+                self.mark_exited(message, None, cx);
             },
             TermEvent::Exit => {
                 let message = crate::gpui_shell::config::ui_language(cx)
                     .text(crate::i18n::Message::TerminalSessionEnded)
                     .to_owned();
-                self.mark_exited(message, cx);
+                self.mark_exited(message, None, cx);
             },
             TermEvent::CwdReport(_) => {
                 // 标准 OSC 7 / 9;9 的目录上报。只动 cwd，`NEBULA|` 标题带来的
@@ -908,7 +911,7 @@ impl TerminalView {
     }
 
     /// `Exited` 只对宿主发一次；重复的退出信号（ChildExit 之后必然跟 Exit）只更新文案。
-    fn mark_exited(&mut self, message: String, cx: &mut Context<Self>) {
+    fn mark_exited(&mut self, message: String, exit_code: Option<i32>, cx: &mut Context<Self>) {
         self.shell_pointer.revoke();
         self.application_mouse = None;
         self.cancel_pointer_gesture();
@@ -929,7 +932,9 @@ impl TerminalView {
         self.suggest.pending_command_prompt = None;
         if self.exited.is_none() {
             self.exited = Some(message);
-            cx.emit(TerminalViewEvent::Exited);
+            let pid =
+                self.session.as_ref().map(|session| session.shell_pid).filter(|pid| *pid != 0);
+            cx.emit(TerminalViewEvent::Exited { pid, exit_code });
         }
         self.sync_program_progress(cx);
         cx.notify();

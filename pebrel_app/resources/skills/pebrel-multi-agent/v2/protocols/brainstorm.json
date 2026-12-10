@@ -1,0 +1,25 @@
+{
+  "id": "brainstorm",
+  "context_mode": "snapshot",
+  "initial": "propose",
+  "terminals": ["done", "aborted"],
+  "states": {
+    "propose": {
+      "owner": "parallel:participants",
+      "quorum": "all",
+      "allowed_actions": ["submit_proposal"],
+      "transitions": { "submit_proposal": "critique" }
+    },
+    "critique": {
+      "owner": "parallel:participants",
+      "quorum": "all",
+      "allowed_actions": ["submit_critique"],
+      "transitions": { "submit_critique": "synthesize" }
+    },
+    "synthesize": {
+      "owner": "moderator",
+      "allowed_actions": ["submit_synthesis"],
+      "transitions": { "submit_synthesis": "done" }
+    }
+  }
+}

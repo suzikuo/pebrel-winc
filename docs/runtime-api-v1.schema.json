@@ -58,6 +58,8 @@
             "runtime.describe",
             "runtime.snapshot",
             "runtime.orchestrate",
+            "runtime.connect",
+            "agent.send_turn",
             "events.subscribe",
             "agents.list",
             "agent.start",
@@ -116,6 +118,14 @@
       },
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": { "properties": { "method": { "const": "runtime.connect" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/connect_params" } } }
+        },
+        {
+          "if": { "properties": { "method": { "const": "agent.send_turn" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/send_turn_params" } } }
+        },
         {
           "if": {
             "properties": {
@@ -2287,8 +2297,84 @@
     "event": {
       "oneOf": [
         { "$ref": "#/$defs/snapshot_event" },
-        { "$ref": "#/$defs/screen_event" }
+        { "$ref": "#/$defs/screen_event" },
+        { "$ref": "#/$defs/connection_event" }
       ]
+    },
+    "connect_params": {
+      "type": "object",
+      "properties": { "since_revision": { "type": ["integer", "null"], "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "send_turn_params": {
+      "type": "object",
+      "required": ["window_id", "pane_id", "text", "expected"],
+      "properties": {
+        "window_id": { "type": "integer", "minimum": 1 },
+        "pane_id": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string" },
+        "expected": {
+          "type": "object",
+          "required": ["kind", "state_change_seq"],
+          "properties": {
+            "kind": { "type": "string" },
+            "session_id": { "type": ["string", "null"] },
+            "state_change_seq": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "connection_event": {
+      "type": "object",
+      "required": ["protocol", "version", "revision", "event", "data"],
+      "properties": {
+        "protocol": { "const": "nebula.runtime" },
+        "version": { "const": 1 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "event": { "enum": ["runtime.synced", "runtime.heartbeat", "pane_state_changed", "process_exited"] },
+        "data": {}
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "event": { "enum": ["runtime.synced", "runtime.heartbeat"] } } },
+          "then": { "properties": { "data": { "type": "null" } } }
+        },
+        {
+          "if": { "properties": { "event": { "const": "pane_state_changed" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/connection_pane_state" } } }
+        },
+        {
+          "if": { "properties": { "event": { "const": "process_exited" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/connection_process_exit" } } }
+        }
+      ]
+    },
+    "connection_pane_state": {
+      "type": "object",
+      "required": ["window_id", "pane_id", "task_state", "state_change_seq", "agent"],
+      "properties": {
+        "window_id": { "type": "integer", "minimum": 0 },
+        "pane_id": { "type": "integer", "minimum": 0 },
+        "task_state": { "enum": ["idle", "running", "waiting_input", "attention", "finished", "failed"] },
+        "state_change_seq": { "type": "integer", "minimum": 0 },
+        "agent": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/agent" }] }
+      },
+      "additionalProperties": false
+    },
+    "connection_process_exit": {
+      "type": "object",
+      "required": ["window_id", "pane_id", "sequence", "pid", "exit_code"],
+      "properties": {
+        "window_id": { "type": "integer", "minimum": 0 },
+        "pane_id": { "type": "integer", "minimum": 0 },
+        "sequence": { "type": "integer", "minimum": 1 },
+        "pid": { "type": ["integer", "null"], "minimum": 1 },
+        "exit_code": { "type": ["integer", "null"] }
+      },
+      "additionalProperties": false
     },
     "screen_control_params": {
       "type": "object",
@@ -2864,6 +2950,8 @@
           "type": "integer",
           "minimum": 0
         },
+        "exit_code": { "type": "integer" },
+        "pid": { "type": "integer", "minimum": 1 },
         "event": {
           "enum": [
             "closed",

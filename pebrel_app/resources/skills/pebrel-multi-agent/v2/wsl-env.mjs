@@ -7,7 +7,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export const NODE_MIN_MAJOR = 24;
 export const WSL_UNC_PREFIX = "\\\\wsl.localhost\\";
@@ -15,15 +18,31 @@ export const WSL_UNC_PREFIX = "\\\\wsl.localhost\\";
 // Login-shell wrapper: restores nvm/fnm/volta hand-installed bins for CLIs whose
 // PATH bootstrap lives in interactive ~/.bashrc, publishes OSC 7 so Pebrel learns
 // view.cwd, then execs the real command with positional args (zero escaping).
-const LOGIN_WRAP_SCRIPT = [
-  'for _d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.nvm/current/bin"; do',
+const LOGIN_PATH_SCRIPT = [
+  'for _d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.nvm/current/bin" "${PEBREL_WSL_BIN_DIR:-}"; do',
   '  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac;',
   "done",
   "export PATH",
+].join("\n");
+const LOGIN_WRAP_SCRIPT = [
+  LOGIN_PATH_SCRIPT,
   `printf '\\033]7;file://%s%s\\007' "\${HOSTNAME:-wsl}" "$PWD"`,
   'exec "$@"',
 ].join("\n");
+export const CLI_LOGIN_SCRIPT = `${LOGIN_PATH_SCRIPT}\nexec "$@"`;
 export { LOGIN_WRAP_SCRIPT };
+
+export function guestLoginArgv(argv, script = CLI_LOGIN_SCRIPT) {
+  const selectShell = [
+    'shell=$(getent passwd "$(id -u)" | cut -d: -f7)',
+    'case "${shell##*/}" in',
+    `fish) exec "$shell" -lc 'exec /bin/bash -c $argv[1] orch-cli $argv[2..-1]' "$@" ;;`,
+    `bash|sh|dash|zsh|ksh) exec "$shell" -lc 'script=$1; shift; exec /bin/bash -c "$script" orch-cli "$@"' orch-login "$@" ;;`,
+    '*) printf "Unsupported WSL login shell: %s\\n" "$shell" >&2; exit 126 ;;',
+    'esac',
+  ].join("\n");
+  return ["/bin/sh", "-c", selectShell, "orch-login", script, ...argv];
+}
 
 function wslError(code, message) {
   const err = new Error(message || code);
@@ -36,7 +55,7 @@ export function isWsl(env = process.env, opts = {}) {
   if (platform !== "linux") return false;
   if (env && (env.WSL_DISTRO_NAME || env.WSL_INTEROP)) return true;
   try {
-    return /microsoft/i.test(fs.readFileSync("/proc/version", "utf8"));
+    return /microsoft/i.test(opts.procVersion ?? fs.readFileSync("/proc/version", "utf8"));
   } catch {
     return false;
   }
@@ -91,11 +110,11 @@ export function resolvePebrelCli(env = process.env, opts = {}) {
   const platform = opts.platform || process.platform;
   const wsl = opts.wsl != null ? Boolean(opts.wsl) : isWsl(env, { platform });
   const explicit = env?.PEBREL_CLI;
-  if (explicit) return explicit;
+  if (explicit) return wsl ? translateWslCli(explicit) : explicit;
 
   if (wsl) {
     const alt = env.PEBREL_CLI_NEBULA || env.NEBULA_CLI;
-    if (alt) return alt;
+    if (alt) return translateWslCli(alt);
     if (env.PEBREL_BIN_DIR) {
       const candidate = path.join(String(env.PEBREL_BIN_DIR), "pebrel.exe");
       try {
@@ -112,6 +131,12 @@ export function resolvePebrelCli(env = process.env, opts = {}) {
     if (fromPath) return fromPath;
   }
   return "pebrel";
+}
+
+function translateWslCli(value) {
+  if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(value)) return value;
+  const result = spawnSync("wslpath", ["-u", value], { encoding: "utf8", timeout: 1000 });
+  return result.status === 0 && result.stdout.trim().startsWith("/") ? result.stdout.trim() : value;
 }
 
 function scanPathForPebrelExe(env) {
@@ -155,7 +180,7 @@ export function winToWslMount(winPath) {
 // Wraps a command argv into a WSL-native Pebrel tab launch (spec §2.3).
 // Returns `argv` (the `--command` payload), `tabArgs` (full `tab new` argv),
 // and `tabCwd` (null when the cwd had to travel as a positional argument).
-export function wrapWslTabCommand(cmdArgv, { distro, cwd = process.cwd(), envVars = null } = {}) {
+export function wrapWslTabCommand(cmdArgv, { distro, cwd = process.cwd(), envVars = null, user = wslUser() } = {}) {
   const argvIn = Array.isArray(cmdArgv) ? cmdArgv.map(String) : [];
   if (argvIn.length === 0) throw wslError("empty_command", "wrapWslTabCommand requires a non-empty argv");
   const d = String(distro || "").trim();
@@ -176,10 +201,9 @@ export function wrapWslTabCommand(cmdArgv, { distro, cwd = process.cwd(), envVar
   const script = needsCwdArg ? `cd -- "$1" && shift\n${LOGIN_WRAP_SCRIPT}` : LOGIN_WRAP_SCRIPT;
 
   const argv = ["wsl.exe", "-d", d];
+  if (user) argv.push("-u", user);
   if (!needsCwdArg) argv.push("--cd", targetCwd);
-  argv.push("--", "bash", "-lc", script, "_");
-  if (needsCwdArg) argv.push(targetCwd);
-  argv.push(...execTarget);
+  argv.push("--exec", ...guestLoginArgv(needsCwdArg ? [targetCwd, ...execTarget] : execTarget, script));
 
   const tabCwd = needsCwdArg ? null : targetCwd;
   const tabArgs = ["tab", "new", ...(tabCwd ? ["--cwd", tabCwd] : []), "--command", ...argv];
@@ -233,4 +257,62 @@ export function nodeVersionError(version = process.versions.node) {
     actual: String(version),
     message: `Node.js ${version} 过旧（需要 >= ${NODE_MIN_MAJOR}，node:sqlite 依赖）。请升级 WSL/宿主 Node 后重试。`,
   };
+}
+
+const WSL_NODE_FIX = '. "$HOME/.nvm/nvm.sh" && nvm install 24 && nvm alias default 24';
+const WSL_NODE_PROBE = `
+${LOGIN_PATH_SCRIPT}
+probe_node() {
+  "$1" -e '
+    if (process.platform !== "linux") process.exit(1);
+    try { require("node:sqlite"); } catch { process.exit(1); }
+    if (Number(process.versions.node.split(".")[0]) < ${NODE_MIN_MAJOR}) process.exit(1);
+    console.log("PEBREL_WSL_NODE=" + JSON.stringify({ path: process.execPath, version: process.versions.node }));
+  ' 2>/dev/null
+}
+current=$(command -v node || :)
+if [ -n "$current" ] && probe_node "$current"; then exit 0; fi
+for candidate in "$HOME"/.nvm/versions/node/v*/bin/node; do
+  if [ -x "$candidate" ] && [ "$candidate" != "$current" ] && probe_node "$candidate"; then exit 0; fi
+done
+if [ -n "$current" ]; then
+  "$current" -e 'console.log("PEBREL_WSL_NODE=" + JSON.stringify({ version: process.versions.node }))' 2>/dev/null
+fi
+`;
+
+export function wslNodeFailure(code, distro, actual = null) {
+  return {
+    ok: false, code, distro, required: `>=${NODE_MIN_MAJOR}`, actual,
+    message: `WSL ${distro || "来宾"} 需要 Linux Node ${NODE_MIN_MAJOR}+（含 node:sqlite）。请在该发行版内通过 nvm 安装或升级 Node，再重新启动团队。`,
+    fix_command: WSL_NODE_FIX,
+    install_url: "https://nodejs.org/en/download",
+  };
+}
+
+export function localWslNodeError() {
+  if (!isWsl()) return null;
+  const old = nodeVersionError();
+  if (old) return wslNodeFailure(old.code, wslDistro(), old.actual);
+  try {
+    if (process.getBuiltinModule("node:sqlite")) return null;
+  } catch {}
+  return wslNodeFailure("wsl_node_sqlite_unavailable", wslDistro(), process.versions.node);
+}
+
+export async function probeWslNode({ distro, user, run = execFileAsync }) {
+  const args = ["-d", distro];
+  if (user) args.push("-u", user);
+  args.push("--exec", "bash", "-lc", WSL_NODE_PROBE);
+  try {
+    const { stdout } = await run("wsl.exe", args, { encoding: "utf8", timeout: 8000, windowsHide: true });
+    const marker = "PEBREL_WSL_NODE=";
+    const line = stdout.split(/\r?\n/).findLast((value) => value.startsWith(marker));
+    if (!line) return wslNodeFailure("wsl_node_missing", distro);
+    const result = JSON.parse(line.slice(marker.length));
+    if (!nodeVersionOk(result.version)) return wslNodeFailure("node_version_unsupported", distro, result.version);
+    if (!result.path?.startsWith("/")) return wslNodeFailure("wsl_node_sqlite_unavailable", distro, result.version);
+    return { ok: true, path: result.path, version: result.version };
+  } catch {
+    return wslNodeFailure("wsl_node_preflight_failed", distro);
+  }
 }

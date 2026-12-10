@@ -1,0 +1,174 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { randomBytes, createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { isMain } from "../scripts/is-main.mjs";
+import { PiAgentSession } from "./pi-agent-session.mjs";
+import { writeMcpConfigFile } from "./orch.mjs";
+
+const pendingHosts = new Map();
+const script = fileURLToPath(import.meta.url);
+
+const json = (res, status, body) => {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+};
+
+async function bodyOf(req) {
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > 128 * 1024) throw new Error("request_too_large");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks));
+}
+
+function launchOptions(member, dir, project, env) {
+  const args = ["--session-dir", dir];
+  if (fs.existsSync(path.join(project, "v2", "daemon.json"))) {
+    args.push("--extension", writeMcpConfigFile(project, member.id, { transport: "stdio", registration: "extension" }));
+  }
+  if (member.model && member.model !== "default") args.push("--model", member.model);
+  const bundled = path.join(path.dirname(process.execPath), "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
+  const configured = env.ORCH_PI_RPC_CLI || (fs.existsSync(bundled) ? bundled : null);
+  if (configured) return { executable: process.execPath, prefixArgs: [configured], args, env };
+  return { executable: process.platform === "win32" ? "pi.exe" : "pi", args, env };
+}
+
+export async function startPiRuntimeHost({ dir, env = process.env, createSession = (options) => new PiAgentSession(options) }) {
+  const token = randomBytes(24).toString("hex");
+  const projects = new Map();
+  const server = http.createServer(async (req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, { ok: false, error: "unauthorized" });
+    if (req.url !== "/sessions" && req.url !== "/health") return json(res, 404, { ok: false, error: "not_found" });
+    try {
+      if (req.url === "/health" && req.method === "GET") return json(res, 200, { ok: true, pid: process.pid });
+      if (req.method !== "POST") return json(res, 404, { ok: false, error: "not_found" });
+      const { project, member, action, target, cwd, since, id, text, context, ...input } = await bodyOf(req);
+      if (typeof project !== "string" || !path.isAbsolute(project)) throw new Error("invalid_project_identity");
+      let sessions = projects.get(project);
+      if (action === "list") {
+        const data = [...(sessions?.values() ?? [])].filter((entry) => entry.session)
+          .map(({ session }) => session.snapshot(Number.MAX_SAFE_INTEGER));
+        return json(res, 200, { ok: true, sessions: data });
+      }
+      if (!member || typeof member.id !== "string" || !member.id) throw new Error("invalid_member_identity");
+      if (action === "start") {
+        if (!target || !Number.isSafeInteger(target.pane_id) || !target.pebrel_generation) throw new Error("invalid_pane_binding");
+        if (!sessions) projects.set(project, sessions = new Map());
+        let entry = sessions.get(member.id);
+        if (entry) {
+          const current = await entry.ready;
+          if (current.state !== "exited") {
+            if (current.target.pane_id !== target.pane_id || current.target.pebrel_generation !== target.pebrel_generation) {
+              return json(res, 409, { ok: false, error: "rpc_session_already_bound" });
+            }
+            return json(res, 200, { ok: true, session: current.snapshot() });
+          }
+        }
+        const storage = createHash("sha256").update(JSON.stringify([project, member.id])).digest("hex");
+        const sessionDir = path.join(dir, "sessions", storage);
+        fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+        const session = createSession({ target, cwd, ...launchOptions(member, sessionDir, project, env) });
+        entry = { ready: session.ready().then(() => (entry.session = session)) };
+        sessions.set(member.id, entry);
+        try {
+          await entry.ready;
+          return json(res, 200, { ok: true, session: session.snapshot() });
+        } catch (error) {
+          if (sessions.get(member.id) === entry) sessions.delete(member.id);
+          await session.close();
+          throw error;
+        }
+      }
+      const entry = sessions?.get(member.id);
+      const session = entry && await entry.ready;
+      if (!session) return json(res, 404, { ok: false, error: "rpc_session_not_found" });
+      if (id !== session.id && action !== "snapshot") return json(res, 409, { ok: false, error: "stale_agent_session" });
+      if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since) });
+      if (action === "close") {
+        await session.close();
+        return json(res, 200, { ok: true });
+      }
+      if (action === "send_turn") await session.send_turn(text, context);
+      else await session.control(action, { text, ...input });
+      return json(res, 200, { ok: true, session: session.snapshot(Number.MAX_SAFE_INTEGER) });
+    } catch (error) {
+      return json(res, error.status ?? 400, { ok: false, error: error.code ?? error.message,
+        uncertain: ["PI_RPC_TIMEOUT", "PI_RPC_TRANSPORT"].includes(error.code) });
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return { meta: { token, url: `http://127.0.0.1:${server.address().port}` }, async stop() {
+    await Promise.allSettled([...projects.values()].flatMap((sessions) => [...sessions.values()].map(async (entry) => (await entry.ready).close())));
+    await new Promise((resolve) => server.close(resolve));
+  } };
+}
+
+async function metadata(dir) {
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, "host.json"), "utf8"));
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(meta.url) || !/^[0-9a-f]{48}$/.test(meta.token)) return null;
+    const response = await fetch(`${meta.url}/health`, { headers: { Authorization: `Bearer ${meta.token}` }, signal: AbortSignal.timeout(300) });
+    return response.ok ? meta : null;
+  } catch { return null; }
+}
+
+async function ensure(dir) {
+  const active = await metadata(dir);
+  if (active) return active;
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const child = spawn(process.execPath, [script, dir], { detached: true, stdio: "ignore", windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const started = await metadata(dir);
+    if (started) return started;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("pi_runtime_host_unavailable");
+}
+
+export class PiRuntimeHostClient {
+  constructor(dir, project) { this.dir = dir; this.project = project; }
+
+  async command(action, fields = {}) {
+    let meta = this.meta ?? await metadata(this.dir);
+    if (!meta && action === "list") return { ok: true, sessions: [] };
+    if (!meta && action === "start") {
+      if (!pendingHosts.has(this.dir)) pendingHosts.set(this.dir, ensure(this.dir).finally(() => pendingHosts.delete(this.dir)));
+      meta = await pendingHosts.get(this.dir);
+    }
+    if (!meta) return { ok: false, error: "pi_runtime_host_unavailable" };
+    this.meta = meta;
+    try {
+      const response = await fetch(`${meta.url}/sessions`, { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${meta.token}` },
+        body: JSON.stringify({ ...fields, project: this.project, action }), signal: AbortSignal.timeout(35_000),
+      });
+      return await response.json();
+    } catch {
+      this.meta = null;
+      return { ok: false, error: "pi_runtime_host_unreachable", uncertain: true };
+    }
+  }
+}
+
+if (isMain(import.meta.url)) {
+  const dir = process.argv[2];
+  const host = await startPiRuntimeHost({ dir });
+  const temp = path.join(dir, `host-${process.pid}.tmp`);
+  fs.writeFileSync(temp, JSON.stringify(host.meta), { mode: 0o600 });
+  fs.renameSync(temp, path.join(dir, "host.json"));
+  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, async () => {
+    await host.stop();
+    process.exit(0);
+  });
+}

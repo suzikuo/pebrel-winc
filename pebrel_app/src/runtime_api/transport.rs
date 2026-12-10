@@ -4,24 +4,34 @@ pub(super) fn serve(listener: TcpListener, token: String, sink: EventSink, hub: 
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            continue;
-        }
-        let active = active.clone();
+        let Some(guard) = ActiveClient::try_acquire(&active) else { continue };
         let token = token.clone();
         let sink = sink.clone();
         let hub = hub.clone();
-        let _ = std::thread::Builder::new().name("nebula-runtime-client".into()).spawn(move || {
-            let _guard = ActiveClient(active);
-            if let Err(error) = handle_connection(stream, &token, &sink, &hub) {
-                log::debug!("Runtime API client disconnected: {error}");
-            }
-        });
+        // The closure owns the slot before spawning. A failed spawn drops the
+        // closure and releases capacity just like a disconnected client does.
+        if let Err(error) =
+            std::thread::Builder::new().name("nebula-runtime-client".into()).spawn(move || {
+                let _guard = guard;
+                if let Err(error) = handle_connection(stream, &token, &sink, &hub) {
+                    log::debug!("Runtime API client disconnected: {error}");
+                }
+            })
+        {
+            log::warn!("Runtime API client worker could not start: {error}");
+        }
     }
 }
 
 struct ActiveClient(Arc<AtomicUsize>);
+
+impl ActiveClient {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let previous = active.fetch_add(1, Ordering::AcqRel);
+        let guard = Self(active.clone());
+        (previous < MAX_CLIENTS).then_some(guard)
+    }
+}
 
 impl Drop for ActiveClient {
     fn drop(&mut self) {
@@ -64,50 +74,16 @@ pub(super) fn handle_connection(
         return handle_legacy(&mut stream, &line, token, sink);
     }
 
-    let raw: Value = match serde_json::from_str(&line) {
-        Ok(raw) => raw,
-        Err(error) => {
-            return write_response(
-                &mut stream,
-                &ApiResponse::failure(
-                    "unknown",
-                    ApiError::new("invalid_request", format!("invalid JSON: {error}")),
-                ),
-            );
-        },
+    let request = match decode_request(&line, token) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
+        Err(response) => return write_response(&mut stream, &response),
     };
-    // Authentication precedes detailed validation so an unauthenticated local
-    // process cannot use parse errors as a protocol oracle.
-    if !crate::bearer_token::matches(token, raw.get("token").and_then(Value::as_str)) {
-        return Ok(());
-    }
-    let id = raw.get("id").and_then(Value::as_str).unwrap_or("unknown").to_owned();
-    let request: ApiRequest = match serde_json::from_value(raw) {
-        Ok(request) => request,
-        Err(error) => {
-            return write_response(
-                &mut stream,
-                &ApiResponse::failure(
-                    id,
-                    ApiError::new("invalid_request", format!("invalid request envelope: {error}")),
-                ),
-            );
-        },
-    };
-
-    if request.protocol != PROTOCOL_NAME || request.version != PROTOCOL_VERSION {
-        let error = ApiError::new(
-            "protocol_version_mismatch",
-            format!(
-                "requested protocol {:?} v{}; this runtime supports {} v{}",
-                request.protocol, request.version, PROTOCOL_NAME, PROTOCOL_VERSION
-            ),
-        )
-        .details(json!({ "supported_versions": SUPPORTED_VERSIONS }));
-        return write_response(&mut stream, &ApiResponse::failure(request.id, error));
-    }
 
     match request.method.as_str() {
+        "runtime.connect" if cfg!(feature = "gpui-shell") => {
+            persistent::serve(stream, limited.into_inner(), request, token, sink, hub)
+        },
         "runtime.describe" => {
             write_response(&mut stream, &ApiResponse::success(request.id, runtime_description()))
         },
@@ -128,6 +104,37 @@ pub(super) fn handle_connection(
         },
         _ => dispatch_connection(&mut stream, request, sink, hub),
     }
+}
+
+pub(super) fn decode_request(line: &str, token: &str) -> Result<Option<ApiRequest>, ApiResponse> {
+    let raw: Value = serde_json::from_str(line).map_err(|error| {
+        ApiResponse::failure(
+            "unknown",
+            ApiError::new("invalid_request", format!("invalid JSON: {error}")),
+        )
+    })?;
+    if !crate::bearer_token::matches(token, raw.get("token").and_then(Value::as_str)) {
+        return Ok(None);
+    }
+    let id = raw.get("id").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+    let request: ApiRequest = serde_json::from_value(raw).map_err(|error| {
+        ApiResponse::failure(
+            id,
+            ApiError::new("invalid_request", format!("invalid request envelope: {error}")),
+        )
+    })?;
+    if request.protocol != PROTOCOL_NAME || request.version != PROTOCOL_VERSION {
+        let error = ApiError::new(
+            "protocol_version_mismatch",
+            format!(
+                "requested protocol {:?} v{}; this runtime supports {} v{}",
+                request.protocol, request.version, PROTOCOL_NAME, PROTOCOL_VERSION
+            ),
+        )
+        .details(json!({ "supported_versions": SUPPORTED_VERSIONS }));
+        return Err(ApiResponse::failure(request.id, error));
+    }
+    Ok(Some(request))
 }
 
 pub(super) fn handle_legacy(
@@ -247,13 +254,15 @@ pub(super) fn runtime_description() -> Value {
                 "conversation.send",
                 "conversation.choose",
                 "conversation.key",
+                "runtime.connect",
+                "agent.send_turn",
             ]
             .map(|method| json!(method)),
         );
         description["features"]
             .as_array_mut()
             .expect("features array")
-            .push(json!("tab.identity_and_read"));
+            .extend([json!("tab.identity_and_read"), json!("runtime.connect.pane_events.v1")]);
     }
     if cfg!(feature = "gpui-shell") {
         let capabilities = description["capabilities"].as_array_mut().unwrap();
@@ -598,6 +607,70 @@ pub(super) fn write_json_line<T: Serialize>(
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    #[test]
+    fn rejected_worker_releases_its_slot_before_the_next_connection() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut running = std::iter::repeat_with(|| ActiveClient::try_acquire(&active).unwrap())
+            .take(MAX_CLIENTS - 1)
+            .collect::<Vec<_>>();
+        let guard = ActiveClient::try_acquire(&active).unwrap();
+        let worker_not_started = move || drop(guard);
+        assert!(ActiveClient::try_acquire(&active).is_none());
+        assert_eq!(active.load(Ordering::Acquire), MAX_CLIENTS);
+
+        // Builder::spawn drops the closure if it cannot launch the worker.
+        drop(worker_not_started);
+        running.push(ActiveClient::try_acquire(&active).unwrap());
+        assert_eq!(active.load(Ordering::Acquire), MAX_CLIENTS);
+        drop(running);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn runtime_listener_recovers_capacity_after_concurrent_subscribers_disconnect() {
+        let hub = RuntimeHub::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sink = EventSink::Callback(Arc::new(|_| panic!("unexpected UI command")));
+        let listener_hub = hub.clone();
+        let token = "wire-test-token";
+        std::thread::spawn(move || serve(listener, token.into(), sink, listener_hub));
+
+        let request = |method| -> Result<(BufReader<TcpStream>, String), IoError> {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            write_json_line(&mut stream, &ApiRequest::new(token.into(), method, json!({})))?;
+            let mut reader = BufReader::new(stream);
+            let mut reply = String::new();
+            reader.read_line(&mut reply)?;
+            Ok((reader, reply))
+        };
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            let (client, reply) = request("events.subscribe").unwrap();
+            assert!(reply.contains("\"ok\":true"));
+            clients.push(client);
+        }
+        match request("runtime.describe") {
+            Ok((_, reply)) => assert!(reply.is_empty(), "saturated listener replied: {reply}"),
+            Err(error) => {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ));
+                eprintln!("saturated listener closed a new request: {error}");
+            },
+        }
+        hub.lock().subscribers.clear();
+        for mut client in clients {
+            assert_eq!(client.read_line(&mut String::new()).unwrap(), 0);
+        }
+        let (_, reply) = request("runtime.describe").unwrap();
+        assert!(reply.contains("\"ok\":true"));
+    }
 
     #[test]
     fn prediction_http_and_runtime_control_keep_separate_tokens_on_the_same_listener() {

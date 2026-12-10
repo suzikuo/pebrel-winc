@@ -396,37 +396,14 @@ impl TeamsPanel {
         row.into_any_element()
     }
 
-    /// "Run progress": counts of the active run's jobs plus a proportional bar.
-    /// Hidden entirely when there is no business run to summarize.
+    /// Delivery progress and the independent backlog count for this project.
     fn render_run_progress(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let theme = cx.theme();
-        let archived_runs: std::collections::HashSet<&str> = self
-            .data
-            .runs
-            .iter()
-            .filter(|run| run.state == "archived")
-            .map(|run| run.id.as_str())
-            .collect();
-        let all_jobs: Vec<&Job> = self
-            .data
-            .jobs
-            .iter()
-            .filter(|job| job.state != "cancelled" && !archived_runs.contains(job.run_id.as_str()))
-            .collect();
-        if all_jobs.is_empty() {
+        let progress = format::run_progress(&self.data.jobs, &self.data.runs);
+        if progress.total == 0 && progress.backlog == 0 {
             return None;
         }
-        let total = all_jobs.len();
-        let done =
-            all_jobs.iter().filter(|job| matches!(job.state.as_str(), "done" | "completed")).count();
-        let failed =
-            all_jobs.iter().filter(|job| matches!(job.state.as_str(), "failed" | "error")).count();
-        let running = all_jobs.iter().filter(|job| is_active_state(&job.state)).count();
-        let queued = all_jobs.iter().filter(|job| job.state == "queued").count();
-        let percent = done * 100 / total;
-        let label: Option<String> = None;
-
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
         let mut bar = h_flex()
             .h(px(6.0))
             .w_full()
@@ -435,10 +412,13 @@ impl TeamsPanel {
             .bg(theme.border)
             .debug_selector(|| "teams-run-progress-bar".to_owned());
         for (count, color) in [
-            (done, theme.success),
-            (running, theme.primary),
-            (queued, theme.warning),
-            (failed, theme.danger),
+            (progress.done, theme.success),
+            (progress.running, theme.primary),
+            (progress.review, theme.muted_foreground),
+            (progress.failed, theme.danger),
+            (progress.queued, theme.warning),
+            (progress.assigned, theme.primary),
+            (progress.other, theme.border),
         ] {
             if count > 0 {
                 bar = bar.child(div().h_full().flex_grow(count as f32).bg(color));
@@ -451,17 +431,21 @@ impl TeamsPanel {
             .flex_wrap()
             .debug_selector(|| "teams-run-progress-metrics".to_owned());
         for (count, color, message) in [
-            (done, theme.success, Message::WorkspaceTeamsProgressDone),
-            (running, theme.primary, Message::WorkspaceTeamsProgressRunning),
-            (queued, theme.warning, Message::WorkspaceTeamsProgressQueued),
-            (failed, theme.danger, Message::WorkspaceTeamsProgressFailed),
+            (progress.queued, theme.warning, Message::WorkspaceTeamsProgressQueued),
+            (progress.assigned, theme.primary, Message::WorkspaceTeamsProgressAssigned),
+            (progress.running, theme.primary, Message::WorkspaceTeamsProgressRunning),
+            (progress.done, theme.success, Message::WorkspaceTeamsProgressDone),
+            (progress.failed, theme.danger, Message::WorkspaceTeamsProgressFailed),
+            (progress.review, theme.muted_foreground, Message::WorkspaceTeamsProgressReview),
         ] {
-            metrics = metrics.child(
-                div()
-                    .text_xs()
-                    .text_color(color)
-                    .child(language.format(message, &[("count", &count.to_string())])),
-            );
+            if count > 0 || message == Message::WorkspaceTeamsProgressQueued {
+                metrics = metrics.child(
+                    div()
+                        .text_xs()
+                        .text_color(color)
+                        .child(language.format(message, &[("count", &count.to_string())])),
+                );
+            }
         }
 
         Some(
@@ -471,38 +455,40 @@ impl TeamsPanel {
                 .rounded_md()
                 .bg(theme.secondary)
                 .debug_selector(|| "teams-run-progress".to_owned())
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(language.text(Message::WorkspaceTeamsRunProgress)),
-                        )
-                        .when_some(label, |row, label| {
-                            row.child(
+                .when(progress.total > 0, |card| {
+                    card.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
                                     .text_xs()
-                                    .child(label),
+                                    .text_color(theme.muted_foreground)
+                                    .child(language.text(Message::WorkspaceTeamsRunProgress)),
                             )
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(format!("{done}/{total} · {percent}%")),
-                        ),
-                )
-                .child(bar)
+                            .child(div().flex_1())
+                            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).child(
+                                format!(
+                                    "{}/{} · {}%",
+                                    progress.done,
+                                    progress.total,
+                                    progress.percent()
+                                ),
+                            )),
+                    )
+                    .child(bar)
+                })
                 .child(metrics)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(|| "teams-backlog-count".to_owned())
+                        .child(language.format(
+                            Message::WorkspaceTeamsProgressBacklog,
+                            &[("count", &progress.backlog.to_string())],
+                        )),
+                )
                 .into_any_element(),
         )
     }
@@ -741,6 +727,7 @@ impl TeamsPanel {
         let hover_group = SharedString::from(format!("teams-member-hover-{}", member.id));
         let member_for_menu = member.clone();
         let member_for_button = member.clone();
+        let stream_member = member.id.clone();
         let row = h_flex()
             .id(SharedString::from(format!("teams-member-row-{}", member.id)))
             .debug_selector({
@@ -862,6 +849,15 @@ impl TeamsPanel {
                         .text_color(if on_leave { theme.warning } else { theme.danger })
                         .child(badge_text),
                 )
+            })
+            .when_some(pane_id.filter(|_| member.rpc && !offline), |row, pane| {
+                let selector = format!("teams-agent-stream-{stream_member}");
+                row.child(Button::new(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone()).small().label(language.text(Message::WorkspaceTeamsAgentStream))
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        cx.stop_propagation();
+                        panel.open_agent_stream(stream_member.clone(), pane, window, cx);
+                    })))
             })
             .child(
                 // Hover-only ghost `⋯`; it keeps its 20px slot so rows never

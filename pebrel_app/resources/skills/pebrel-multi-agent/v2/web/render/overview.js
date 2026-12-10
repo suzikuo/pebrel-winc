@@ -56,12 +56,12 @@ function similarActions(a, projectId, approvalId) {
       title="本会话放行: ${esc(label)}（仍受 5 条硬红线约束）">${icon("check")}放行同类</button>`;
 }
 
-function approvalItem(a, { compact = false } = {}) {
+export function approvalItem(a, { compact = false } = {}) {
   const title = a.summary_zh || a.command || a.target_path || a.tool_name || "(无描述)";
   const projectId = esc(a.project_id);
   const approvalId = esc(a.id);
   return `
-    <article class="approval-item${compact ? " approval-item-compact" : ""}" data-risk="${esc(a.risk || "medium")}">
+    <article class="approval-item${compact ? " approval-item-compact" : ""}" data-key="${projectId}:${approvalId}" data-risk="${esc(a.risk || "medium")}">
       <div class="approval-main">
         <div class="approval-title-line">
           ${compact ? "" : projectTag(a)}
@@ -95,33 +95,18 @@ export function renderOvernightBanner(projects) {
     </div>`;
 }
 
-export function renderApprovalBar(approvals, { collapsed = false } = {}) {
-  const list = Array.isArray(approvals) ? approvals : [];
-  if (list.length === 0) return "";
-  if (collapsed) {
-    const first = list[0];
-    const title = first.summary_zh || first.command || first.target_path || first.tool_name || "(无描述)";
-    const who = first.project_name || first.project_id || "未知项目";
-    return `
-      <section class="approval-bar approval-bar-compact glass" aria-label="全局待审批队列">
-        <button type="button" class="approval-compact-main" data-action="open-approvals">
-          ${icon("alert")}
-          <span class="approval-compact-text"><b>${list.length} 条待审批事项</b><span class="muted small"> · ${esc(who)}: ${esc(title)}</span></span>
-          <span class="approval-compact-cta">立即处理 →</span>
-        </button>
-        <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-approval-bar" aria-expanded="false">展开 ▾</button>
-      </section>`;
-  }
+export function renderApprovalBar(approvals) {
+  if (!approvals?.length) return "";
+  const first = approvals[0];
+  const title = first.summary_zh || first.command || first.target_path || first.tool_name || "(无描述)";
+  const who = first.project_name || first.project_id || "未知项目";
   return `
-    <section class="approval-bar glass" aria-label="全局待审批队列">
-      <header class="approval-bar-head">
-        <h2>${icon("alert")} 全局待审批 <span class="count-badge hot">${list.length}</span></h2>
-        <div class="approval-bar-tools">
-          <span class="muted small">跨项目聚合 · 一键批准 / 拒绝 / 忽略</span>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="toggle-approval-bar" aria-expanded="true">收起 ▴</button>
-        </div>
-      </header>
-      ${list.map((a) => approvalItem(a)).join("")}
+    <section class="approval-bar approval-bar-compact glass" aria-label="全局待审批队列">
+      <button type="button" class="approval-compact-main" data-action="open-approvals">
+        ${icon("alert")}
+        <span class="approval-compact-text"><b>${approvals.length} 条待审批</b><span class="muted small"> · ${esc(who)} · ${esc(title)}</span></span>
+        <span class="approval-compact-cta">查看审批 →</span>
+      </button>
     </section>`;
 }
 
@@ -196,7 +181,7 @@ export function renderApprovalsDrawer({ approvals, projects = [], loaded = true,
       const project = (Array.isArray(projects) ? projects : []).find((p) => p.id === projectId);
       const name = items[0]?.project_name || project?.name || projectId || "未知项目";
       return `
-        <section class="approval-group" aria-label="${esc(name)} 待审批">
+        <section class="approval-group" data-key="${esc(projectId)}" aria-label="${esc(name)} 待审批">
           <header class="approval-group-head">
             <span class="tag tag-project">${icon("folder")}${esc(name)}</span>
             <span class="count-badge">${items.length}</span>
@@ -263,45 +248,32 @@ function runSegments(run) {
 
 function runLegend(run) {
   const order = ["queued", "assigned", "running", "done", "failed", "review"];
-  return (
-    order
-      .filter((key) => Number(run?.[key] || 0) > 0)
-      .map(
-        (key) =>
-          `<span class="legend-item ${JOB_STATE[key]?.cls || ""}"><i></i>${JOB_STATE[key]?.label || key} ${fmtNum(run[key])}</span>`
-      )
-      .join("") || `<span class="legend-item st-idle"><i></i>暂无任务</span>`
-  );
+  return order
+    .filter((key) => key === "queued" || run[key] > 0)
+    .map(
+      (key) =>
+        `<span class="legend-item ${JOB_STATE[key].cls}"><i></i>${JOB_STATE[key].label} ${fmtNum(run[key])}</span>`
+    )
+    .join("");
 }
 
-function renderRunBlock(run) {
-  if (!run) {
-    return `
-      <div class="card-progress is-empty">
-        <div class="progress-top">
-          <span class="run-name muted">${icon("zap")}暂无活跃 Run</span>
-          <span class="muted">—</span>
-        </div>
-        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="活跃 Run 进度"></div>
-      </div>`;
-  }
+function renderRunBlock(run, jobs) {
+  const hasDelivery = run?.total > 0;
   return `
-    <div class="card-progress">
+    <div class="card-progress${hasDelivery ? "" : " is-empty"}">
       <div class="progress-top">
-        <span class="run-name" title="${esc(run.label)}">${icon("zap")}<span class="run-label">${esc(run.title || run.runId)}</span></span>
-        <span class="muted">${fmtNum(run.done)}/${fmtNum(run.total)} · ${run.pct}%</span>
+        ${hasDelivery
+          ? `<span class="run-name" title="${esc(run.label)}">${icon("zap")}<span class="run-label">运行进度</span></span>
+             <span class="muted">${fmtNum(run.done)}/${fmtNum(run.total)} · ${run.pct}%</span>`
+          : `<span class="run-name muted">${icon("zap")}暂无活跃 Run</span>`}
       </div>
-      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${run.pct}" aria-label="活跃 Run 进度">
-        ${runSegments(run)}
-      </div>
-      <div class="legend">${runLegend(run)}</div>
+      ${hasDelivery ? `<div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${run.pct}" aria-label="运行进度">${runSegments(run)}</div>` : ""}
+      ${run ? `<div class="legend">${runLegend(run)}<span class="legend-item">待办 ${fmtNum(run.backlog)}</span></div>` : jobs ? `<div class="muted small">排队 ${fmtNum(jobs.queued)}</div>` : ""}
     </div>`;
 }
 
 export function renderProjectCard(project, activeRun = null) {
   const st = projectState(project);
-  const jobs = project.jobs || {};
-  const live = Number(jobs.running || 0) + Number(jobs.assigned || 0);
   const pending = Number(project.pending_approvals || 0);
   const running = project.state === "running";
   const id = esc(project.id);
@@ -311,7 +283,7 @@ export function renderProjectCard(project, activeRun = null) {
   const multiRepo = roots.length > 1;
 
   return `
-    <article class="project-card glass" data-state="${esc(project.state || "unknown")}">
+    <article class="project-card glass" data-id="${id}" data-state="${esc(project.state || "unknown")}">
       <header class="card-head">
         <div class="card-title">
           <h3 title="${esc(project.name || project.id)}">${esc(project.name || project.id)}</h3>
@@ -327,25 +299,10 @@ export function renderProjectCard(project, activeRun = null) {
       </header>
       ${multiRepo ? `<pre class="roots-code project-roots" title="多仓 roots">${roots.map(esc).join("\n")}</pre>` : ""}
 
-      <div class="card-stats">
-        <div class="stat">
-          <span class="stat-value">${fmtNum(project.members_active)}<span class="stat-sub">/${fmtNum(project.members_total)}</span></span>
-          <span class="stat-label">${icon("users")}成员活跃</span>
-        </div>
-        <div class="stat">
-          <span class="stat-value ${pending ? "warn" : ""}">${fmtNum(pending)}</span>
-          <span class="stat-label">${icon("alert")}待审批</span>
-        </div>
-        <div class="stat">
-          <span class="stat-value ${live ? "live" : ""}">${fmtNum(live)}</span>
-          <span class="stat-label">${icon("zap")}活跃任务</span>
-        </div>
-      </div>
-
-      ${renderRunBlock(activeRun)}
+      ${renderRunBlock(activeRun, project.jobs)}
 
       <footer class="card-foot">
-        <span class="muted small">${project.last_activity_at ? `最近活动 ${fmtTime(project.last_activity_at)}` : "暂无活动记录"}</span>
+        <span class="muted small">${pending ? `${icon("alert")}待审批 ${fmtNum(pending)}` : project.last_activity_at ? `最近活动 ${fmtTime(project.last_activity_at)}` : "暂无活动记录"}</span>
         <div class="card-actions">
           <button type="button" class="btn btn-sm btn-ghost card-more" data-action="card-menu" data-id="${id}" aria-haspopup="menu" aria-expanded="false" title="更多操作" aria-label="更多操作">⋯</button>
           ${
@@ -426,7 +383,6 @@ export function renderOverview({
   workspacesError = "",
   filter = { q: "", status: "all" },
   activeRuns = {},
-  approvalCollapsed = false,
 }) {
   const list = Array.isArray(projects) ? projects : [];
   const wsList = Array.isArray(workspaces) ? workspaces : [];
@@ -457,7 +413,7 @@ export function renderOverview({
   return `
     <div class="overview">
       <div id="overnight-slot">${renderOvernightBanner(list)}</div>
-      <div id="approval-slot">${renderApprovalBar(approvals, { collapsed: approvalCollapsed })}</div>
+      <div id="approval-slot">${renderApprovalBar(approvals)}</div>
       ${toolbar}
       <section class="overview-section">
         <div id="overview-list">${renderOverviewList({

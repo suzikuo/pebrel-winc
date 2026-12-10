@@ -1,0 +1,23 @@
+{
+  "id": "pipeline",
+  "context_mode": "snapshot",
+  "initial": "plan",
+  "terminals": ["done", "aborted"],
+  "states": {
+    "plan": {
+      "owner": "role:planner",
+      "allowed_actions": ["submit_plan"],
+      "transitions": { "submit_plan": "execute" }
+    },
+    "execute": {
+      "executor": "task_pool_dag",
+      "quorum": "dag_drained",
+      "transitions": { "dag_drained": "accept" }
+    },
+    "accept": {
+      "owner": "role:review",
+      "allowed_actions": ["approve_delivery", "request_changes"],
+      "transitions": { "approve_delivery": "done", "request_changes": "plan" }
+    }
+  }
+}

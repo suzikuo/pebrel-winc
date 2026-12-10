@@ -96,7 +96,7 @@ export function renderMemberMenu(member, projectId) {
   const items = [];
   if (pane != null) {
     items.push(
-      `<button type="button" class="menu-item" role="menuitem" data-action="member-focus" data-pane="${pane}">${icon(
+      `<button type="button" class="menu-item" role="menuitem" data-action="member-focus" data-pane="${pane}" data-member="${id}">${icon(
         "external"
       )}聚焦 Pebrel 窗格</button>`
     );

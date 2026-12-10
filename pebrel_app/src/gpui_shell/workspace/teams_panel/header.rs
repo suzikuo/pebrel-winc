@@ -44,6 +44,7 @@ impl TeamsPanel {
                         language.text(Message::MobileOffline).to_owned()
                     }),
             )
+            .child(self.create_team_button("teams-create-header", cx))
             .child(
                 Button::new("teams-refresh")
                     .xsmall()
@@ -560,10 +561,10 @@ impl TeamsPanel {
         Some(strip.into_any_element())
     }
 
-    fn render_approval(&self, approval: Approval, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_approval(&self, approval: Approval, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let busy = self.deciding.contains(&approval.id);
+        let busy = self.deciding.contains(&(approval.project_id.clone(), approval.id.clone()));
         let project_id = approval.project_id.clone();
         let approval_id = approval.id.clone();
         let allow_project = project_id.clone();
@@ -896,5 +897,169 @@ impl TeamsPanel {
                 })
         });
         cancel_focus.focus(window, cx);
+    }
+}
+
+impl Render for TeamsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        if self.agent_stream.is_some() {
+            return v_flex().id("teams-panel").size_full().gap_2().text_sm()
+                .child(self.render_status_bar(cx)).child(self.render_agent_stream(cx)).into_any_element();
+        }
+        // A hub-proxied report takes over the body until it is closed; the
+        // chrome (status bar) stays so the user can still see the endpoint.
+        if self.report_preview.is_some() {
+            let status = self.render_status_bar(cx);
+            return v_flex()
+                .id("teams-panel")
+                .debug_selector(|| "teams-panel-content".to_owned())
+                .size_full()
+                .gap_2()
+                .text_sm()
+                .child(status)
+                .child(self.command_center_button(cx))
+                .child(self.render_report_preview(cx))
+                .into_any_element();
+        }
+        // Built before `cx.theme()` so the theme borrow does not overlap the
+        // mutable context the click listeners need. The rendered chrome captures
+        // `cx`, so copy the few colors this body needs first.
+        let muted = cx.theme().muted_foreground;
+        let secondary = cx.theme().secondary;
+        let capsules = self.render_project_capsules(cx);
+        let feedback = self.render_feedback_banner(cx);
+        let status = self.render_status_bar(cx);
+        let mut root = v_flex()
+            .id("teams-panel")
+            .debug_selector(|| "teams-panel-content".to_owned())
+            .size_full()
+            .gap_2()
+            .text_sm();
+
+        root = root.child(status).child(self.command_center_button(cx));
+        if let Some(label) = self.report_loading.clone() {
+            root = root.child(
+                div()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(secondary)
+                    .text_xs()
+                    .text_color(muted)
+                    .debug_selector(|| "teams-report-loading".to_owned())
+                    .child(format!(
+                        "{} · {label}",
+                        language.pick("正在通过 Hub 加载报告…", "Loading report via Hub…")
+                    )),
+            );
+        }
+        if let Some(feedback) = feedback {
+            root = root.child(feedback);
+        }
+
+        if let Some(form) = self.render_create_team() {
+            return root.child(form).into_any_element();
+        }
+        if self.command_center.is_some() {
+            return root.child(self.render_command_center(cx)).into_any_element();
+        }
+
+        if !self.online {
+            let hub_label = if self.hub_starting {
+                Message::WorkspaceTeamsHubStarting
+            } else {
+                Message::WorkspaceTeamsStartHub
+            };
+            return root
+                .child(
+                    div()
+                        .px_2()
+                        .debug_selector(|| "teams-empty".to_owned())
+                        .text_color(muted)
+                        .child(language.text(Message::WorkspaceTeamsEmptyHint)),
+                )
+                .child(
+                    h_flex()
+                        .px_2()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("teams-start-hub")
+                                .small()
+                                .debug_selector(|| "teams-start-hub".to_owned())
+                                .label(language.text(hub_label))
+                                .disabled(self.hub_starting)
+                                .on_click(cx.listener(|panel, _, _, cx| panel.start_hub(cx))),
+                        )
+                        .child(
+                            Button::new("teams-copy-start")
+                                .small()
+                                .ghost()
+                                .debug_selector(|| "teams-copy-start".to_owned())
+                                .label(if self.copied {
+                                    language.text(Message::MobileCopied)
+                                } else {
+                                    language.text(Message::WorkspaceTeamsCopyCommand)
+                                })
+                                .on_click(
+                                    cx.listener(|panel, _, _, cx| panel.copy_start_command(cx)),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        // Several repos above one cwd: let the user pick which team to inspect.
+        if let Some(capsules) = capsules {
+            root = root.child(capsules);
+        }
+
+        // No registered project above this cwd: say so instead of guessing.
+        let Some(project) = self.data.project.clone() else {
+            let hint = if self.loading {
+                div()
+                    .px_2()
+                    .debug_selector(|| "teams-loading".to_owned())
+                    .text_color(muted)
+                    .child(language.text(Message::CommonLoading))
+            } else {
+                div()
+                    .px_2()
+                    .debug_selector(|| "teams-empty".to_owned())
+                    .text_color(muted)
+                    .child(language.text(Message::WorkspaceTeamsNotConfigured))
+            };
+            return root.child(hint)
+                .child(div().px_2().child(self.create_team_button("teams-create-empty", cx)))
+                .into_any_element();
+        };
+
+        root = root.child(self.render_hero_card(&project, cx));
+        if let Some(strip) = self.render_pending_approvals(&project, cx) {
+            root = root.child(strip);
+        }
+        root = root.child(self.render_segment_row(cx));
+        root = root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .debug_selector(|| "teams-panel-body".to_owned())
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px_2()
+                        .pb_2()
+                        .gap_2()
+                        .child(self.render_active_view(cx)),
+                ),
+        );
+        if let Some(menu) = self.render_member_menu() {
+            root = root.child(menu);
+        }
+        root.into_any_element()
     }
 }

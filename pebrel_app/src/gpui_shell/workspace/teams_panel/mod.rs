@@ -31,6 +31,9 @@ use std::time::Duration;
 mod tests;
 #[path = "../teams_views.rs"]
 mod views;
+mod agent_stream;
+mod command_center;
+mod create;
 mod feedback;
 mod fetch;
 mod format;
@@ -48,7 +51,7 @@ use fetch::{
     default_stop_member, default_toggle_recovery, default_toggle_script, is_wsl_unc,
 };
 use format::{
-    is_active_state, is_terminal_state, risk_state, script_state_key, script_toggle_action,
+    disband_partial_detail, disband_success_detail, is_active_state, is_terminal_state, risk_state, script_state_key, script_toggle_action,
     select_active_run, short_time, state_color, watchers_expanded,
 };
 
@@ -108,13 +111,16 @@ pub(super) struct TeamsPanel {
     pub(super) data: TeamsSnapshot,
     pub(super) endpoint: Option<HubEndpoint>,
     pub(super) online: bool,
+    create_team: Option<create::CreateTeamPanel>,
+    agent_stream: Option<agent_stream::AgentStream>,
+    command_center: Option<command_center::CommandCenter>,
     pub(super) loading: bool,
     pub(super) active: bool,
     pub(super) generation: u64,
     pub(super) cwd: Option<PathBuf>,
     pub(super) poll_task: Option<Task<()>>,
     pub(super) fetch_task: Option<Task<()>>,
-    pub(super) deciding: std::collections::HashSet<String>,
+    pub(super) deciding: std::collections::HashSet<(String, String)>,
     /// Member ids whose restart request is in flight (re-entry guard).
     pub(super) restarting: std::collections::HashSet<String>,
     /// Member ids whose bind request is in flight (re-entry guard).
@@ -194,6 +200,9 @@ impl TeamsPanel {
             data: TeamsSnapshot::default(),
             endpoint: None,
             online: false,
+            create_team: None,
+            agent_stream: None,
+            command_center: None,
             loading: false,
             active: false,
             generation: 0,
@@ -290,6 +299,8 @@ impl TeamsPanel {
             self.reports_loading = false;
             self.loading = false;
             self.member_menu = None;
+            self.create_team = None;
+            if let Some(center) = &mut self.command_center { center.fetching = false; }
         }
     }
 
@@ -321,6 +332,7 @@ impl TeamsPanel {
     }
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
+        if self.command_center.is_some() { self.fetch_command_center(cx); return; }
         let fetch = self.fetch.clone();
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
@@ -765,11 +777,12 @@ impl TeamsPanel {
         decision: ApprovalDecision,
         cx: &mut Context<Self>,
     ) {
-        if !self.deciding.insert(approval_id.clone()) {
+        let lookup = (project_id.clone(), approval_id.clone());
+        if !self.deciding.insert(lookup.clone()) {
             return;
         }
         let Some(endpoint) = self.endpoint.clone() else {
-            self.deciding.remove(&approval_id);
+            self.deciding.remove(&lookup);
             return;
         };
         if self
@@ -781,7 +794,6 @@ impl TeamsPanel {
         }
         let decide_fn = self.decide_fn.clone();
         let generation = self.generation;
-        let lookup = approval_id.clone();
         let task = cx.background_executor().spawn(async move {
             (decide_fn)(&endpoint, &project_id, &approval_id, decision)
         });
@@ -1504,6 +1516,10 @@ impl TeamsPanel {
         if !self.matches.iter().any(|matched| matched.project_id == project_id) {
             return;
         }
+        self.show_project(project_id, cx);
+    }
+
+    fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.selected_project = Some(project_id);
         self.data = TeamsSnapshot::default();
         self.reports.clear();
@@ -1824,198 +1840,6 @@ fn default_disband(
     HubClient::new(endpoint.clone())
         .disband_project(project_id, options)
         .map_err(|error| error.to_string())
-}
-
-fn disband_success_detail(
-    language: crate::display::UiLanguage,
-    name: &str,
-    report: &DisbandResult,
-) -> String {
-    let mut detail = language.format(Message::WorkspaceTeamsDisbandDone, &[("name", name)]);
-    let closed = report.steps.panes.as_ref().map(|panes| panes.closed.len()).unwrap_or(0);
-    detail.push_str(" · ");
-    detail.push_str(&language.format(
-        Message::WorkspaceTeamsDisbandSteps,
-        &[("closed", &closed.to_string())],
-    ));
-    if report.orphan_risk {
-        detail.push_str(" · ");
-        detail.push_str(language.text(Message::WorkspaceTeamsDisbandOrphan));
-    }
-    for warning in &report.warnings {
-        detail.push_str(&format!(" · {warning}"));
-    }
-    detail
-}
-
-fn disband_partial_detail(
-    language: crate::display::UiLanguage,
-    report: &DisbandResult,
-) -> String {
-    let errors = if report.close_errors.is_empty() {
-        report.steps.panes.as_ref().map(|panes| panes.errors.clone()).unwrap_or_default()
-    } else {
-        report.close_errors.clone()
-    };
-    let detail = errors
-        .iter()
-        .map(|error| format!("#{}: {}", error.pane_id, error.error))
-        .collect::<Vec<_>>()
-        .join("; ");
-    language.format(
-        Message::WorkspaceTeamsDisbandPartial,
-        &[("count", &errors.len().to_string()), ("detail", &detail)],
-    )
-}
-
-impl Render for TeamsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        // A hub-proxied report takes over the body until it is closed; the
-        // chrome (status bar) stays so the user can still see the endpoint.
-        if self.report_preview.is_some() {
-            let status = self.render_status_bar(cx);
-            return v_flex()
-                .id("teams-panel")
-                .debug_selector(|| "teams-panel-content".to_owned())
-                .size_full()
-                .gap_2()
-                .text_sm()
-                .child(status)
-                .child(self.render_report_preview(cx))
-                .into_any_element();
-        }
-        // Built before `cx.theme()` so the theme borrow does not overlap the
-        // mutable context the click listeners need. The rendered chrome captures
-        // `cx`, so copy the few colors this body needs first.
-        let muted = cx.theme().muted_foreground;
-        let secondary = cx.theme().secondary;
-        let capsules = self.render_project_capsules(cx);
-        let feedback = self.render_feedback_banner(cx);
-        let status = self.render_status_bar(cx);
-        let mut root = v_flex()
-            .id("teams-panel")
-            .debug_selector(|| "teams-panel-content".to_owned())
-            .size_full()
-            .gap_2()
-            .text_sm();
-
-        root = root.child(status);
-        if let Some(label) = self.report_loading.clone() {
-            root = root.child(
-                div()
-                    .mx_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(secondary)
-                    .text_xs()
-                    .text_color(muted)
-                    .debug_selector(|| "teams-report-loading".to_owned())
-                    .child(format!(
-                        "{} · {label}",
-                        language.pick("正在通过 Hub 加载报告…", "Loading report via Hub…")
-                    )),
-            );
-        }
-        if let Some(feedback) = feedback {
-            root = root.child(feedback);
-        }
-
-        if !self.online {
-            let hub_label = if self.hub_starting {
-                Message::WorkspaceTeamsHubStarting
-            } else {
-                Message::WorkspaceTeamsStartHub
-            };
-            return root
-                .child(
-                    div()
-                        .px_2()
-                        .debug_selector(|| "teams-empty".to_owned())
-                        .text_color(muted)
-                        .child(language.text(Message::WorkspaceTeamsEmptyHint)),
-                )
-                .child(
-                    h_flex()
-                        .px_2()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Button::new("teams-start-hub")
-                                .small()
-                                .debug_selector(|| "teams-start-hub".to_owned())
-                                .label(language.text(hub_label))
-                                .disabled(self.hub_starting)
-                                .on_click(cx.listener(|panel, _, _, cx| panel.start_hub(cx))),
-                        )
-                        .child(
-                            Button::new("teams-copy-start")
-                                .small()
-                                .ghost()
-                                .debug_selector(|| "teams-copy-start".to_owned())
-                                .label(if self.copied {
-                                    language.text(Message::MobileCopied)
-                                } else {
-                                    language.text(Message::WorkspaceTeamsCopyCommand)
-                                })
-                                .on_click(
-                                    cx.listener(|panel, _, _, cx| panel.copy_start_command(cx)),
-                                ),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        // Several repos above one cwd: let the user pick which team to inspect.
-        if let Some(capsules) = capsules {
-            root = root.child(capsules);
-        }
-
-        // No registered project above this cwd: say so instead of guessing.
-        let Some(project) = self.data.project.clone() else {
-            let hint = if self.loading {
-                div()
-                    .px_2()
-                    .debug_selector(|| "teams-loading".to_owned())
-                    .text_color(muted)
-                    .child(language.text(Message::CommonLoading))
-            } else {
-                div()
-                    .px_2()
-                    .debug_selector(|| "teams-empty".to_owned())
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsNotConfigured))
-            };
-            return root.child(hint).into_any_element();
-        };
-
-        root = root.child(self.render_hero_card(&project, cx));
-        if let Some(strip) = self.render_pending_approvals(&project, cx) {
-            root = root.child(strip);
-        }
-        root = root.child(self.render_segment_row(cx));
-        root = root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scrollbar()
-                .debug_selector(|| "teams-panel-body".to_owned())
-                .child(
-                    v_flex()
-                        .w_full()
-                        .px_2()
-                        .pb_2()
-                        .gap_2()
-                        .child(self.render_active_view(cx)),
-                ),
-        );
-        if let Some(menu) = self.render_member_menu() {
-            root = root.child(menu);
-        }
-        root.into_any_element()
-    }
 }
 
 // `state_color`/`is_active_state`/`is_terminal_state`/`risk_state`/`short_time`

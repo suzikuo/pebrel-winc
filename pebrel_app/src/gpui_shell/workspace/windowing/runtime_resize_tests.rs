@@ -103,6 +103,7 @@ fn resize_reply_commits_both_pty_sizes_before_the_next_input(cx: &mut TestAppCon
                 pane_id,
                 text: "x".into(),
                 submit: false,
+                expected: None,
             });
             dispatch_runtime(dispatch, cx);
             assert!(reply.try_recv().unwrap().is_ok());

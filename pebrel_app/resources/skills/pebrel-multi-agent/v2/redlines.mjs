@@ -9,8 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseCommand } from "./shell-parser.mjs";
 
-const DEFAULT_PROTECTED_CLEANUP = [".", ".git", ".agent-bus", "target"];
-const DEFAULT_PROTECTED_BRANCHES = ["main", "master", "release/*", "prod", "production"];
+import { DEFAULT_POLICY } from "./orch-config.mjs";
 const CD_HEADS = new Set(["cd", "set-location", "sl", "pushd", "popd"]);
 const DELETE_HEADS = new Set(["rm", "remove-item", "ri", "rd", "rmdir", "del", "erase"]);
 const READ_SEARCH_HEADS = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
@@ -191,10 +190,10 @@ function buildCtx(req, ctx) {
     tempRoot: realpathDeep(path.resolve(String(ctx.tempRoot || os.tmpdir()))),
     protectedBranches: Array.isArray(ctx.protectedBranches) && ctx.protectedBranches.length
       ? ctx.protectedBranches
-      : DEFAULT_PROTECTED_BRANCHES,
+      : DEFAULT_POLICY.approval.protected_branches,
     protectedCleanupPaths: Array.isArray(ctx.protectedCleanupPaths)
       ? ctx.protectedCleanupPaths
-      : DEFAULT_PROTECTED_CLEANUP,
+      : DEFAULT_POLICY.approval.protected_cleanup_paths,
     blockAllGitPush: ctx.blockAllGitPush !== false,
   };
 }

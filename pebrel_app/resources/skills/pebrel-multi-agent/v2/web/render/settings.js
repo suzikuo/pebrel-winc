@@ -23,8 +23,10 @@ function countdownText(expiresMs) {
   return `剩余 ${m}:${s}`;
 }
 
-function pairSection(pair) {
+function pairSection(pair, remote = {}) {
   const p = pair || {};
+  const busy = remote.loading || remote.saving || p.loading;
+  const hasAddress = remote.mode === "public" ? remote.publicUrl : remote.lanUrl;
   let body;
   if (p.loading) {
     body = `<div class="skeleton" style="height:180px"></div>`;
@@ -51,7 +53,7 @@ function pairSection(pair) {
         </div>
       </div>`;
   } else {
-    body = `<p class="muted small">生成一次性配对码，用手机扫描二维码或在浏览器打开配对链接，即可让该设备获得远程访问权限。配对码约 10 分钟内有效。</p>`;
+    body = `<p class="muted small">用手机扫描二维码或打开配对链接。配对码一次有效，2 分钟后过期。</p>`;
   }
   const error = p.error && !p.notLocal ? `<div class="form-error">${icon("alert")}${esc(p.error)}</div>` : "";
   return `
@@ -60,8 +62,26 @@ function pairSection(pair) {
         <h3 id="settings-pair-title">${icon("qr")}手机扫码配对</h3>
         <span class="pill">远程访问</span>
       </div>
+      <form id="settings-remote" class="field">
+        <label class="field">
+          <span>公网访问地址（Cloudflare Tunnel / 反向代理）</span>
+          <input class="input" name="public_url" type="url" value="${esc(remote.draft || "")}" placeholder="https://hub.example.com" autocomplete="off" spellcheck="false"${busy ? " disabled" : ""}>
+        </label>
+        <div class="settings-pair-actions">
+          <button type="submit" class="btn btn-ghost btn-sm"${busy ? " disabled" : ""}>${remote.saving ? "保存中…" : "保存地址"}</button>
+          <span class="muted small">留空并保存可清除地址</span>
+        </div>
+        ${remote.error ? `<div class="form-error" role="alert">${esc(remote.error)}</div>` : ""}
+      </form>
+      <label class="field">
+        <span>二维码使用的地址</span>
+        <select class="input" id="pair-address"${busy || !remote.lanUrl ? " disabled" : ""}>
+          <option value="lan"${remote.mode === "public" ? "" : " selected"}>使用局域网</option>
+          <option value="public"${remote.mode === "public" ? " selected" : ""}${remote.publicUrl ? "" : " disabled"}>使用公网</option>
+        </select>
+      </label>
       <div class="settings-pair-actions">
-        <button type="button" class="btn btn-primary btn-sm" data-action="gen-pair"${p.loading ? " disabled" : ""}>${icon("refresh")}${p.loading ? "生成中…" : "生成配对码"}</button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="gen-pair"${busy || !hasAddress ? " disabled" : ""}>${icon("refresh")}${p.loading ? "生成中…" : "生成配对码"}</button>
         <button type="button" class="btn btn-danger btn-sm" data-action="revoke-remote">${icon("ban")}撤销所有远程设备</button>
       </div>
       ${error}
@@ -219,7 +239,7 @@ export function renderSettingsDrawer(model) {
         <button type="button" class="btn btn-ghost icon-btn" data-action="close-settings" aria-label="关闭设置">${icon("x")}</button>
       </header>
       <div class="drawer-body settings-body">
-        ${pairSection(s.pair)}
+        ${pairSection(s.pair, s.remote)}
         ${notificationsSection(s)}
       </div>
     </aside>`;

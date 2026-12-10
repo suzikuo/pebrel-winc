@@ -14,6 +14,7 @@ mod handover;
 pub(crate) mod mobile_bridge;
 mod mobile_screen;
 mod orchestrate;
+mod persistent;
 mod screen_stream;
 mod server;
 pub(crate) mod tabs;
@@ -239,7 +240,7 @@ pub enum RuntimeTaskState {
 }
 
 impl RuntimeTaskState {
-    fn ensure_delegation_ready(self) -> Result<(), ApiError> {
+    pub(crate) fn ensure_delegation_ready(self) -> Result<(), ApiError> {
         match self {
             Self::Idle | Self::Finished => Ok(()),
             _ => Err(ApiError::new("target_busy", "the target Agent has an unfinished turn")
@@ -382,6 +383,10 @@ pub struct RuntimePaneLifecycle {
     pub window_id: u64,
     pub pane_id: u64,
     pub event: RuntimePaneLifecycleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -395,6 +400,8 @@ pub enum RuntimeSplitDirection {
 pub struct RuntimeSnapshot {
     pub revision: u64,
     pub process_id: u32,
+    #[serde(default)]
+    pub instance_generation: String,
     pub app_version: String,
     pub protocol_version: u16,
     pub detached_windows: usize,
@@ -405,9 +412,17 @@ pub struct RuntimeSnapshot {
 
 impl RuntimeSnapshot {
     pub(crate) fn new(detached_windows: usize, windows: Vec<RuntimeWindow>) -> Self {
+        static GENERATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         Self {
             revision: 0,
             process_id: std::process::id(),
+            instance_generation: GENERATION
+                .get_or_init(|| {
+                    let mut bytes = [0_u8; 16];
+                    getrandom::fill(&mut bytes).expect("runtime instance generation needs system randomness");
+                    format!("{:032x}", u128::from_be_bytes(bytes))
+                })
+                .clone(),
             app_version: env!("VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
             detached_windows,
@@ -907,6 +922,7 @@ fn stamp_state_change_seq(
 #[derive(Default)]
 struct HubState {
     current: Option<RuntimeSnapshot>,
+    recent_snapshots: std::collections::VecDeque<RuntimeSnapshot>,
     next_subscription: u64,
     subscribers: Vec<(u64, SyncSender<RuntimeSnapshot>)>,
     next_pane_lifecycle: u64,
@@ -959,6 +975,10 @@ impl RuntimeHub {
         }
 
         state.current = Some(snapshot.clone());
+        state.recent_snapshots.push_back(snapshot.clone());
+        if state.recent_snapshots.len() > persistent::REPLAY_LIMIT {
+            state.recent_snapshots.pop_front();
+        }
         notify_snapshot_subscribers(&mut state, &snapshot);
         snapshot
     }
@@ -982,12 +1002,28 @@ impl RuntimeHub {
     }
 
     pub(crate) fn record_pane_closed(&self, window_id: u64, pane_id: u64) {
-        self.record_pane_lifecycle(window_id, pane_id, RuntimePaneLifecycleKind::Closed);
+        self.record_pane_lifecycle(
+            window_id,
+            pane_id,
+            RuntimePaneLifecycleKind::Closed,
+            (None, None),
+        );
         self.record_screen_changed(window_id, pane_id);
     }
 
-    pub(crate) fn record_pane_exited(&self, window_id: u64, pane_id: u64) {
-        self.record_pane_lifecycle(window_id, pane_id, RuntimePaneLifecycleKind::Exited);
+    pub(crate) fn record_pane_exited(
+        &self,
+        window_id: u64,
+        pane_id: u64,
+        pid: Option<u32>,
+        exit_code: Option<i32>,
+    ) {
+        self.record_pane_lifecycle(
+            window_id,
+            pane_id,
+            RuntimePaneLifecycleKind::Exited,
+            (pid, exit_code),
+        );
         self.record_screen_changed(window_id, pane_id);
     }
 
@@ -1028,10 +1064,16 @@ impl RuntimeHub {
         }
     }
 
-    fn record_pane_lifecycle(&self, window_id: u64, pane_id: u64, event: RuntimePaneLifecycleKind) {
+    fn record_pane_lifecycle(
+        &self,
+        window_id: u64,
+        pane_id: u64,
+        event: RuntimePaneLifecycleKind,
+        process: (Option<u32>, Option<i32>),
+    ) {
         let republish = {
             let mut state = self.lock();
-            record_pane_lifecycle_locked(&mut state, window_id, pane_id, event)
+            record_pane_lifecycle_locked(&mut state, window_id, pane_id, event, process)
                 .then(|| state.current.clone())
                 .flatten()
         };
@@ -1607,7 +1649,13 @@ fn observe_removed_panes(
         .filter(|target| !live.contains(target) && !relocations.by_source.contains_key(target))
         .collect();
     for (window_id, pane_id) in removed {
-        record_pane_lifecycle_locked(state, window_id, pane_id, RuntimePaneLifecycleKind::Closed);
+        record_pane_lifecycle_locked(
+            state,
+            window_id,
+            pane_id,
+            RuntimePaneLifecycleKind::Closed,
+            (None, None),
+        );
     }
 }
 
@@ -1616,6 +1664,7 @@ fn record_pane_lifecycle_locked(
     window_id: u64,
     pane_id: u64,
     event: RuntimePaneLifecycleKind,
+    (pid, exit_code): (Option<u32>, Option<i32>),
 ) -> bool {
     // The first terminal event is the cause. A real PTY exit must not be
     // overwritten by the shutdown/close that the UI performs immediately
@@ -1633,6 +1682,8 @@ fn record_pane_lifecycle_locked(
         window_id,
         pane_id,
         event,
+        exit_code,
+        pid,
     });
     while state.pane_lifecycles.len() > PANE_LIFECYCLE_CACHE {
         state.pane_lifecycles.pop_front();

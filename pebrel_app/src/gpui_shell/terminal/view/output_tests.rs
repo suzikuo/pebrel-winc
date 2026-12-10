@@ -188,7 +188,7 @@ fn hidden_terminals_keep_title_progress_bell_and_exit_events(cx: &mut TestAppCon
                 TerminalViewEvent::TitleChanged => "title",
                 TerminalViewEvent::ProgressChanged(_) => "progress",
                 TerminalViewEvent::Bell => "bell",
-                TerminalViewEvent::Exited => "exit",
+                TerminalViewEvent::Exited { .. } => "exit",
                 _ => return,
             };
             received.borrow_mut().push(label);

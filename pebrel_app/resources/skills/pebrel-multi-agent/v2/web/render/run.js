@@ -26,14 +26,13 @@ function runSegments(run) {
 
 export function renderActiveRunStrip(d) {
   const run = d.snapshot ? runProgress(d.snapshot) : null;
-  if (!run) {
+  if (!run?.total) {
     return `
       <a id="hero-run" class="hero-run is-empty" href="${heroHref(d)}" data-action="detail-tab" data-tab="jobs" title="暂无活跃 Run，点击查看任务池">
         <span class="hero-run-main">
           <span class="run-name muted">${icon("zap")}暂无活跃 Run</span>
-          <span class="muted small">点击查看任务池</span>
+          <span class="muted small">${run ? `排队 ${fmtNum(run.queued)} · 待办 ${fmtNum(run.backlog)}` : "点击查看任务池"}</span>
         </span>
-        <span class="progress-track slim" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="活跃 Run 进度"></span>
       </a>`;
   }
   const live = Number(run.live || 0);
@@ -44,7 +43,7 @@ export function renderActiveRunStrip(d) {
       <span class="hero-run-main">
         <span class="run-name">${icon("zap")}<span class="run-label">任务总进度</span>
           <code class="run-id">${fmtNum(run.done)}/${fmtNum(run.total)} · ${run.pct}%</code></span>
-        <span class="muted small">完成 ${fmtNum(run.done)} · 进行 ${fmtNum(live)} · 排队 ${fmtNum(queued)} · 失败 ${fmtNum(failed)}</span>
+        <span class="muted small">完成 ${fmtNum(run.done)} · 进行 ${fmtNum(live)} · 排队 ${fmtNum(queued)} · 失败 ${fmtNum(failed)} · 待办 ${fmtNum(run.backlog)}</span>
       </span>
       <span class="progress-track slim" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${run.pct}" aria-label="全部任务进度">${runSegments(
         run
@@ -55,10 +54,6 @@ export function renderActiveRunStrip(d) {
 function heroMain(d) {
   const p = d.project;
   const running = p.state === "running";
-  const jobs = p.jobs || {};
-  const pending = Array.isArray(d.snapshot?.pending_approvals)
-    ? d.snapshot.pending_approvals.length
-    : Number(p.pending_approvals || 0);
   const roots = (Array.isArray(p.roots) ? p.roots : []).filter((root) => typeof root === "string" && root.trim());
   const id = esc(p.id);
   const root = String(p.root || "");
@@ -98,9 +93,7 @@ function heroMain(d) {
       </div>
       <div class="detail-stats">
         ${statePill(p.state)}
-        <span class="ds-item">${icon("users")}成员 <b>${fmtNum(p.members_active)}</b>/${fmtNum(p.members_total)} 活跃</span>
-        <span class="ds-item">${icon("list")}任务 <b>${fmtNum(jobs.done)}</b>/${fmtNum(jobs.total)} 完成</span>
-        <span class="ds-item ${pending ? "warn" : ""}">${icon("alert")}待审批 <b>${fmtNum(pending)}</b></span>
+        <span class="ds-item">${icon("users")}在线成员 <b>${fmtNum(p.members_active)}</b>/${fmtNum(p.members_total)}</span>
         ${root ? `<span class="ds-item ds-path" title="${esc(root)}">${icon("folder")}${esc(root)}</span>` : ""}
       </div>
       ${root ? `<details class="hero-path-mobile"><summary>${icon("folder")}项目路径</summary><code>${esc(root)}</code></details>` : ""}

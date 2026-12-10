@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { test } from "node:test";
+import { startHub } from "./orch-hub.mjs";
+import { ProjectMounts } from "./project-mounts.mjs";
+import { startWslHost } from "./wsl-host.mjs";
+
+const send = (url, data, token) => fetch(url, {
+  method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+});
+const roster = [{ id: "lead", role: "lead", cli: "pi", is_coordinator: true }, { id: "other", role: "worker", cli: "pi", on_leave: true }];
+
+async function project(dir, id, team = JSON.stringify({ members: roster })) {
+  const root = path.join(dir, id);
+  const bus = path.join(root, ".agent-bus");
+  await mkdir(bus, { recursive: true });
+  await writeFile(path.join(bus, "team.json"), team);
+  return { id, root, bus, name: id, group: id };
+}
+
+test("unified HTTP, SSE and project databases isolate data and degraded mounts", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-unified-"));
+  let hub;
+  t.after(async () => {
+    await hub?.stop();
+    await rm(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  const registryPath = path.join(dir, "registry.json");
+  const projects = await Promise.all([project(dir, "alpha"), project(dir, "beta"), project(dir, "broken", "{")]);
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects }));
+  const options = { port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false } };
+  hub = await startHub(options);
+  const url = (id, route) => `${hub.meta.url}/api/projects/${id}/${route}`;
+  const [alpha, beta, broken] = await Promise.all(projects.map((p) => send(url(p.id, "mount")).then(async (res) => ({ status: res.status, data: await res.json() }))));
+  assert.equal(alpha.data.daemon.pid, process.pid);
+  assert.equal(beta.data.daemon.port, alpha.data.daemon.port);
+  assert.equal(broken.status, 422);
+  assert.equal((await hub.buildSummary(projects[2], { force: true })).state, "degraded");
+
+  const events = new AbortController();
+  try {
+    const stream = await fetch(`${hub.meta.url}/api/events`, { signal: events.signal });
+    const reader = stream.body.getReader();
+    assert.equal((await send(url("alpha", "members"), { id: "alpha-only" })).status, 200);
+    assert.equal((await send(url("beta", "members"), { id: "beta-only" })).status, 200);
+    let frames = "";
+    while (!frames.includes('"entity_id":"beta-only"')) {
+      const chunk = await Promise.race([reader.read(), new Promise((_, reject) => setTimeout(() => reject(new Error("missing SSE")), 2000).unref())]);
+      frames += Buffer.from(chunk.value ?? []).toString();
+      assert.equal(chunk.done, false);
+    }
+    for (const id of ["alpha", "beta"]) {
+      const frame = frames.split("\n").find((line) => line.startsWith("data: ") && line.includes(`\"entity_id\":\"${id}-only\"`));
+      assert.equal(JSON.parse(frame.slice(6)).project_id, id);
+      const result = await fetch(url(id, "members")).then((res) => res.json());
+      assert.deepEqual(result.members.map((member) => member.id), [`${id}-only`]);
+    }
+  } finally { events.abort(); }
+
+  await hub.stop();
+  hub = await startHub(options);
+  const members = await fetch(url("alpha", "members")).then((res) => res.json());
+  assert.equal(members.members[0].id, "alpha-only");
+  assert.equal(await send(url("alpha", "unmount")).then((res) => res.status), 200);
+  assert.equal(await fetch(url("beta", "members")).then((res) => res.status), 200);
+});
+
+test("explicit bind and launchSeat share pane ownership across projects and generations", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-pane-owner-"));
+  let hub;
+  t.after(async () => {
+    await hub?.stop();
+    await rm(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  const registryPath = path.join(dir, "registry.json");
+  const projects = await Promise.all([project(dir, "alpha"), project(dir, "beta")]);
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects }));
+  let instance = { process_id: 123, instance_generation: "before" };
+  const pane = { id: 7, pane_id: 7, window_id: 1, task_state: "idle", active: true, agent: { kind: "pi" } };
+  const pebrelRunner = (argv) => ({ ok: true, result: argv.includes("snapshot")
+    ? { ...instance, windows: [{ id: 1, tabs: [{ index: 0, panes: [pane] }] }] }
+    : { ...instance, panes: [pane] } });
+  hub = await startHub({ port: 0, quiet: true, registryPath, pebrelRunner, projectOptions: {
+    enablePebrel: false, pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [pane] } }),
+  } });
+  const url = (id, route) => `${hub.meta.url}/api/projects/${id}/${route}`;
+  const requests = ["alpha", "beta"].map((id) => send(url(id, "mount")));
+  assert.deepEqual((await Promise.all(requests)).map((res) => res.status), [200, 200]);
+  const teamStart = send(url("alpha", "start"), { coordinator_pane_id: 7, spawn_coordinator: false });
+  const same = send(url("alpha", "members/other/bind"), { pane_id: 7 });
+  const other = send(url("beta", "members/lead/bind"), { pane_id: 7 });
+  const [started, direct, across] = await Promise.all([teamStart, same, other]);
+  const launch = await started.json();
+  assert.equal(launch.ok, true, JSON.stringify(launch));
+  assert.equal(Number(launch.coordinator.bound) + Number(direct.ok) + Number(across.ok), 1);
+  const members = async () => (await Promise.all(projects.map(({ id }) => fetch(url(id, "members")).then((res) => res.json())))).flatMap((r) => r.members);
+  const firstOwners = (await members()).filter((m) => m.pane_id === 7);
+  assert.equal(firstOwners.length, 1);
+  assert.equal(firstOwners[0].pebrel_process_id, 123);
+  assert.equal(firstOwners[0].pebrel_generation, "before");
+  instance = { process_id: 456, instance_generation: "after" };
+  const stale = await send(url("alpha", "members"), { id: "stale", pane_id: 7, pebrel_process_id: 123, pebrel_generation: "before" });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error, "stale_pebrel_instance");
+  assert.equal((await members()).filter((m) => m.pane_id === 7).length, 0);
+  assert.equal((await send(url("beta", "members/lead/bind"), { pane_id: 7 })).status, 200);
+  const newOwners = (await members()).filter((m) => m.pane_id === 7);
+  assert.equal(newOwners.length, 1);
+  assert.equal(newOwners[0].pebrel_process_id, 456);
+  assert.equal(newOwners[0].pebrel_generation, "after");
+});
+
+test("shared claims prevent collisions across independent runtime hosts", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-shared-"));
+  const claimsDir = path.join(dir, "owners");
+  const mounts = [new ProjectMounts({ claimsDir }), new ProjectMounts({ claimsDir })];
+  t.after(async () => {
+    await Promise.all(mounts.map((mount) => mount.stop()));
+    await rm(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  const contexts = await Promise.all(mounts.map(async (mount, index) => {
+    const id = `project-${index}`;
+    const info = await project(dir, id);
+    return mount.mount(id, { ...info, origin: "http://127.0.0.1:33333", options: { enablePebrel: false,
+      pebrelListFn: () => ({ ok: true, result: { process_id: 1, instance_generation: "test", panes: [] } }),
+    } });
+  }));
+  for (const { store } of contexts) store.paneOwnership.observe({ process_id: 1, instance_generation: "test" });
+  contexts[0].store.upsertMember({ id: "one", pane_id: 8 });
+  assert.throws(() => contexts[1].store.upsertMember({ id: "two", pane_id: 8 }), { code: "pane_already_bound" });
+  contexts[0].store.stopMember("one");
+  assert.equal(contexts[1].store.upsertMember({ id: "two", pane_id: 8 }).pane_id, 8);
+});
+
+test("one guest Host mounts two Linux SQLite databases and survives client reattachment", { skip: process.platform !== "linux" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-wsl-host-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const host = await startWslHost({ options: { enablePebrel: false } });
+  t.after(() => host.stop());
+  const { url, token } = host.meta;
+  const projects = await Promise.all([project(dir, "a"), project(dir, "b")]);
+  await Promise.all(projects.map(async (item) => {
+    const mount = () => send(`${url}/host/mount`, item, token).then((res) => res.json());
+    const first = await mount();
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.pid, process.pid);
+    assert.match(first.db_path, /state\.sqlite$/);
+    await send(`${first.url}/members`, { id: item.id }, first.token);
+    const attached = await mount();
+    assert.equal(attached.already_running, true);
+    const response = await fetch(`${attached.url}/members`, { headers: { Authorization: `Bearer ${attached.token}` } }).then((res) => res.json());
+    assert.deepEqual(response.members.map((member) => member.id), [item.id]);
+  }));
+  const invalid = await send(`${url}/host/mount`, { id: "foreign", root: "C:\\repo", bus: "C:\\repo\\bus" }, token);
+  assert.equal(invalid.status, 400);
+});

@@ -1,7 +1,9 @@
-// Shared "active run" selection, ported from Pebrel's Rust teams_panel/format.rs.
-// Runs that must never claim the progress slot even when they carry the newest
-// queued jobs (the backlog lane is a parking lot, not a delivery run).
+// Keep the delivery-job filters in sync with Pebrel's Rust teams_panel/format.rs.
 const BACKLOG_RUN = "backlog-roadmap";
+
+function isBacklog(job) {
+  return job?.run_id === BACKLOG_RUN || job?.role === "backlog";
+}
 
 const FINISHED_STATES = new Set(["done", "completed", "failed", "error", "cancelled"]);
 
@@ -16,7 +18,7 @@ export function selectActiveRun(jobs) {
   const perRun = new Map();
   for (const job of Array.isArray(jobs) ? jobs : []) {
     const runId = String(job?.run_id || "");
-    if (!runId || runId === BACKLOG_RUN) continue;
+    if (!runId || isBacklog(job)) continue;
     let entry = perRun.get(runId);
     if (!entry) {
       entry = { runId, pending: false, activity: "" };
@@ -43,21 +45,20 @@ function emptyCounts() {
   return { total: 0, done: 0, running: 0, assigned: 0, queued: 0, review: 0, failed: 0, other: 0 };
 }
 
-// Aggregate ALL non-cancelled, non-archived jobs in the task pool into the
-// buckets the overview and detail progress bars render.
+// Count delivery work across eligible runs. Backlog stays visible even when
+// its run is archived and has no effect on the completion percentage.
 export function runProgress(snapshot) {
-  const archivedRuns = new Set(
-    (Array.isArray(snapshot?.runs) ? snapshot.runs : [])
-      .filter((r) => String(r?.state || "") === "archived")
-      .map((r) => String(r.id || ""))
+  const runs = Array.isArray(snapshot?.runs) ? snapshot.runs : [];
+  const excludedRuns = new Set(
+    runs.filter((run) => run?.state === "archived" || run?.state === "cancelled").map((run) => run.id)
   );
-  const jobs = (Array.isArray(snapshot?.jobs) ? snapshot.jobs : []).filter(
-    (job) => String(job?.state || "") !== "cancelled" && !archivedRuns.has(String(job?.run_id || ""))
-  );
-  if (jobs.length === 0) return null;
-  const runId = selectActiveRun(jobs);
+  const jobs = Array.isArray(snapshot?.jobs) ? snapshot.jobs : [];
+  const deliveryJobs = jobs.filter((job) => job && job.state !== "cancelled" && !isBacklog(job) && !excludedRuns.has(job.run_id));
+  const backlog = jobs.filter((job) => isBacklog(job) && job.state === "queued").length;
+  if (deliveryJobs.length === 0 && backlog === 0) return null;
+  const runId = selectActiveRun(deliveryJobs);
   const counts = emptyCounts();
-  for (const job of jobs) {
+  for (const job of deliveryJobs) {
     const state = String(job?.state || "");
     if (state === "done" || state === "completed") counts.done += 1;
     else if (state === "running") counts.running += 1;
@@ -67,17 +68,18 @@ export function runProgress(snapshot) {
     else if (state === "failed" || state === "error") counts.failed += 1;
     else counts.other += 1;
   }
-  counts.total = counts.done + counts.running + counts.assigned + counts.queued + counts.review + counts.failed + counts.other;
-  const run = runId ? (Array.isArray(snapshot?.runs) ? snapshot.runs : []).find((item) => item?.id === runId) : null;
+  counts.total = deliveryJobs.length;
+  const run = runs.find((item) => item?.id === runId);
   const title = String(run?.title || "");
   const pct = counts.total > 0 ? Math.round((counts.done / counts.total) * 100) : 0;
   return {
     runId: runId || "all",
-    title: "全部任务",
+    title: "运行进度",
     activeRunTitle: title,
     ...counts,
+    backlog,
     pct,
     live: counts.running + counts.assigned,
-    label: title ? `全部任务 · 当前 ${runId} (${title})` : "全部任务",
+    label: title ? `业务任务 · 当前 ${runId} (${title})` : "业务任务",
   };
 }

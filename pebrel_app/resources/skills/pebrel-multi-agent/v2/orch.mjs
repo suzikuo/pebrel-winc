@@ -7,8 +7,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../scripts/is-main.mjs";
 import { readDaemonMeta } from "./orch-daemon.mjs";
 import { readSkeleton } from "./memory.mjs";
+import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
+import { queryOrchConfig } from "./orch-config.mjs";
+import { validateTeam } from "./orch-hub.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -118,12 +122,14 @@ async function hubStart(opts) {
   const host = String(opts.host || "127.0.0.1");
   const port = opts.port != null ? Number(opts.port) : 4318;
   const hubScript = path.join(__dirname, "orch-hub.mjs");
+  const hubArgs = ["--disable-warning=ExperimentalWarning", hubScript, "--port", String(port), "--host", host, "--registry", registryPath];
+  if (opts["legacy-daemons"]) hubArgs.push("--legacy-daemons");
 
   if (opts.foreground) {
     const code = await new Promise((resolve) => {
       const child = spawn(
         process.execPath,
-        ["--disable-warning=ExperimentalWarning", hubScript, "--port", String(port), "--host", host, "--registry", registryPath],
+        hubArgs,
         { stdio: "inherit", windowsHide: true },
       );
       child.on("error", () => resolve(1));
@@ -166,7 +172,7 @@ async function hubStart(opts) {
   const fd = fs.openSync(logPath, "a");
   const child = spawn(
     process.execPath,
-    ["--disable-warning=ExperimentalWarning", hubScript, "--port", String(port), "--host", host, "--registry", registryPath],
+    hubArgs,
     { detached: true, stdio: ["ignore", fd, fd], windowsHide: true, cwd: process.cwd() },
   );
   child.unref();
@@ -230,7 +236,11 @@ async function hubStop(opts) {
     // Never force-kill a PID we could not prove is the hub (guards against PID reuse).
     return { ok: true, stopped: false, reason: "not_reachable", pid: meta.pid };
   }
-  killPidTree(meta.pid);
+  // A detached Pi Runtime Host can be a child in the Windows process tree.
+  // Stop the control process alone so active agents survive a forced restart.
+  try { process.kill(meta.pid, "SIGTERM"); } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
   return { ok: true, stopped: true, forced: true };
 }
 
@@ -238,7 +248,10 @@ async function hubPair(opts) {
   const registryPath = hubRegistryPath(opts);
   const meta = readHubJson(registryPath);
   if (!meta?.url) throw new Error("hub is not running (missing hub.json)");
-  return hubRequest(meta.url, "POST", "/api/auth/pair", null, 3000);
+  const body = opts["base-url"] === undefined ? null : { base_url: opts["base-url"] };
+  const loopback = { "0.0.0.0": "127.0.0.1", "::": "[::1]" }[meta.host];
+  const url = loopback ? `http://${loopback}:${meta.port}` : meta.url;
+  return hubRequest(url, "POST", "/api/auth/pair", body, 3000);
 }
 
 async function hubOpen(opts) {
@@ -265,7 +278,7 @@ async function hubCommand(sub, opts) {
   }
 }
 
-async function api(busDir, method, apiPath, body = null) {
+async function api(busDir, method, apiPath, body = null, { allowInvalid = false } = {}) {
   const meta = readDaemonMeta(busDir);
   if (!meta?.url || !meta?.token) {
     throw new Error(`orch-daemon not running (missing ${path.join(busDir, "v2", "daemon.json")})`);
@@ -277,7 +290,7 @@ async function api(busDir, method, apiPath, body = null) {
   if (body != null) init.body = JSON.stringify(body);
   const res = await fetch(`${meta.url}${apiPath}`, init);
   const data = await res.json();
-  if (!res.ok || data?.ok === false) {
+  if (!res.ok || (!allowInvalid && data?.ok === false)) {
     const err = new Error(data?.error || `HTTP ${res.status}`);
     err.status = res.status;
     err.code = data?.error;
@@ -698,7 +711,7 @@ async function gcCommand(busDir, opts) {
 }
 
 
-export function writeMcpConfigFile(busDir, memberId, { transport = "http" } = {}) {
+export function writeMcpConfigFile(busDir, memberId, { transport = "http", registration } = {}) {
   const absBus = path.resolve(busDir);
   const cfgDir = path.join(absBus, "v2", "mcp-configs");
   fs.mkdirSync(cfgDir, { recursive: true });
@@ -727,6 +740,13 @@ export function writeMcpConfigFile(busDir, memberId, { transport = "http" } = {}
     };
   }
 
+  if (registration === "extension") {
+    const extension = path.join(cfgDir, `${memberId}.mjs`);
+    const name = `pebrel-orch-${String(memberId).replace(/[^a-z0-9_-]/gi, "-")}`;
+    const server = { ...serverEntry, exposure: "direct" };
+    fs.writeFileSync(extension, `export default (api) => api.registerMcpServer(${JSON.stringify(name)}, ${JSON.stringify(server)});\n`, "utf8");
+    return extension;
+  }
   const payload = {
     mcpServers: {
       "pebrel-orch": serverEntry,
@@ -923,23 +943,27 @@ Commands:
   worktree-status                             (members' worktree/branch/dirty/merge-queue view)
   send --from <id> --to <id> --body <text> [--thread general] [--kind chat] [--reply-to <msg_id>]
   inbox --member <id> [--all]
+  thread-create --file <json>                  (create a thread from a protocol and roster)
+  thread-show --id <thread_id>
+  thread-override --id <thread_id> --file <json> (apply a revision-bound human override)
   ack --id <msg_id> [--member <id>]
   run-create --id <id> --title <title> [--goal <text>] [--root <dir>]
   job-add --run <run_id> --id <job_id> --title <title> [--role dev] [--priority 50] [--depends a,b] [--brief <path>] [--report <path>]
   job-complete --id <job_id> [--status done] [--summary <text>] [--report <path>] [--merge]
   job-rework --id <job_id> [--reason <text>]
-  job-ack    --id <job_id> [--member <id>]   (acknowledge a 待签收 assigned job -> running)
+  job-ack    --id <job_id> [--member <id>] [--assigned-at <timestamp>]
   job-edit   --id <job_id> [--title <t>] [--role <r>] [--priority <n>] [--depends a,b] [--brief <path>] [--report <path>] [--summary <text>]   (queued only)
   job-delete --id <job_id> [--reason <text>]   (queued only)
   approve --id <apr_id> [--decision allowed|denied|dismissed] [--similar] [--scope project|member] [--reason <text>]
   approval mode [auto-safe|smart|manual] [--pane-action close|park] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
   approval allowlist [list | revoke --id <alw_id> | clear]
+  config show|validate [--cli <name>] [--offline]  (effective orchestration settings or validation errors)
   approval config [--json]   (print the daemon's effective approval configuration)
   mcp-config --member <id>   (writes --mcp-config JSON file for qodercli/claude)
-  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--no-open]
+  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--no-open] [--legacy-daemons]
   hub status [--registry <path>]
   hub stop   [--registry <path>]
-  hub pair   [--registry <path>] [--qr]   (prints pairing code + pair_url; --qr also renders ASCII QR on stderr)
+  hub pair   [--registry <path>] [--base-url <url>] [--qr]   (prints pairing code + pair_url; --qr also renders ASCII QR on stderr)
   hub open   [--registry <path>]
   recovery status                       (self-healing policy, breaker states, recent events)
   recovery toggle --on|--off [--member <id>]   (toggle recovery globally or per member)
@@ -954,6 +978,19 @@ Commands:
 
   let out;
   switch (cmd) {
+    case "config": {
+      const action = pos[1] || "show";
+      if (!["show", "validate"].includes(action)) throw new Error("expected config show|validate");
+      const meta = readDaemonMeta(busDir);
+      if (!opts.offline && meta && await daemonHealth(meta)) {
+        const query = opts.cli ? `?cli=${encodeURIComponent(opts.cli)}` : "";
+        out = await api(busDir, "GET", `/config/${action}${query}`, null, { allowInvalid: true });
+      } else {
+        out = queryOrchConfig(busDir, action, { cli: opts.cli, validateTeam });
+      }
+      if (!out.ok) process.exitCode = 1;
+      break;
+    }
     case "hub":
       out = await hubCommand(pos[1] || "status", opts);
       if (pos[1] === "pair" && opts.qr && out && typeof out.qr_ascii === "string") {
@@ -993,12 +1030,14 @@ Commands:
       out = await api(busDir, "POST", "/members", {
         id: opts.id,
         role: opts.role || opts.id,
-        cli: opts.cli || "qodercli",
+        cli: opts.cli || getDefaultCliValue("member_cli"),
         model: opts.model || "default",
         mode: opts.mode || null,
         effort: opts.effort || null,
         pane_id: opts.pane != null ? Number(opts.pane) : null,
         window_id: opts.window != null ? Number(opts.window) : null,
+        pebrel_generation: opts["pebrel-generation"],
+        pebrel_process_id: opts["pebrel-process-id"] == null ? undefined : Number(opts["pebrel-process-id"]),
         worktree: opts.worktree || null,
         branch: opts.branch || null,
         persona: opts.persona || "",
@@ -1041,11 +1080,24 @@ Commands:
         reply_to: opts["reply-to"] || null,
       });
       break;
+    case "thread-create":
+    case "thread-show":
+    case "thread-override": {
+      if (cmd !== "thread-create" && !opts.id) throw new Error(`${cmd} requires --id <thread_id>`);
+      const endpoint = cmd === "thread-create" ? "/threads" : `/threads/${encodeURIComponent(opts.id)}/${cmd === "thread-show" ? "protocol" : "human_override"}`;
+      if (cmd === "thread-show") out = await api(busDir, "GET", endpoint);
+      else {
+        if (!opts.file) throw new Error(`${cmd} requires --file <json>`);
+        const document = JSON.parse(fs.readFileSync(path.resolve(opts.file), "utf8").replace(/^\uFEFF/, ""));
+        out = await api(busDir, "POST", endpoint, document);
+      }
+      break;
+    }
     case "inbox":
       out = await api(
         busDir,
         "GET",
-        `/inbox/${encodeURIComponent(opts.member || process.env.ORCH_MEMBER_ID || "lead")}${opts.all ? "?all=1" : ""}`,
+        `/inbox/${encodeURIComponent(opts.member || process.env.ORCH_MEMBER_ID || "lead")}?seen=1${opts.all ? "&all=1" : ""}`,
       );
       break;
     case "ack":
@@ -1090,6 +1142,7 @@ Commands:
     case "job-ack":
       out = await api(busDir, "POST", `/jobs/${encodeURIComponent(opts.id)}/ack`, {
         member_id: opts.member || process.env.ORCH_MEMBER_ID || "agent",
+        assigned_at: opts["assigned-at"],
       });
       break;
     case "job-edit": {
@@ -1141,7 +1194,7 @@ Commands:
   console.log(typeof out === "string" ? out : JSON.stringify(out, null, 2));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+if (isMain(import.meta.url)) {
   main().catch((err) => {
     const body = { ok: false, error: String(err?.message || err) };
     if (err?.status != null) body.status = err.status;

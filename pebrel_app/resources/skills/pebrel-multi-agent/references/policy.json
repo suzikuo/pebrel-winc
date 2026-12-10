@@ -1,0 +1,39 @@
+{
+  "$schema": "./policy.schema.json",
+  "schema_version": 1,
+  "approval_mode": "auto-safe",
+  "approval": {
+    "protected_branches": ["main", "master", "release/*", "prod", "production"],
+    "block_all_git_push": true,
+    "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
+    "extra_write_roots": [],
+    "extra_redline_patterns": [],
+    "allow_session_rules_in_manual": true,
+    "audit_file_mirror": true,
+    "unattended_mode": false,
+    "escalation_timeout_sec": 0,
+    "timeout_action": "deny",
+    "max_consecutive_denies_per_job": 3,
+    "optional_http_review": false
+  },
+  "approval_layers": {
+    "llm_cache_ms": 600000,
+    "unattended_timeout_sec": 180,
+    "conpty_timeout_ms": 18000,
+    "preauth_single_readonly": true,
+    "preauth_worktree_build": true,
+    "readonly_commands": ["cd", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr", "sed", "find", "echo", "printf", "cut", "tr", "diff", "cmp", "which", "where", "test", "git", "select-string", "get-content", "get-childitem", "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object", "sort-object", "format-table", "get-process", "get-itemproperty", "get-ciminstance", "get-command", "get-module", "measure-object", "group-object", "compare-object", "convertto-json", "out-string", "format-list", "format-wide", "write-output"],
+    "preauth_commands": ["git", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr", "sed", "find", "unzip", "command", "which", "where", "test", "echo", "printf", "cut", "tr", "diff", "cmp", "select-string", "get-content", "get-childitem", "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object", "sort-object", "measure-object", "format-table", "format-list", "out-string"],
+    "readonly_git_subcommands": ["status", "diff", "log", "show", "rev-parse", "ls-tree", "ls-files", "blame", "describe", "cat-file", "show-ref", "for-each-ref"]
+  },
+  "session_reset": {"cache_ttl_ms": 300000, "cross_run": true, "on_expiry": true, "approver_turns": 20},
+  "keepalive": {"enabled": true, "interval_ms": 240000, "max_count": 3},
+  "recovery": {
+    "resident_roles": ["pm"],
+    "resident_auto_restart": true,
+    "resident_backoff_sec": [15, 30, 60],
+    "resident_max_restarts": 3
+  },
+  "temporary_workers": {"max_concurrent": 2, "id_prefix": "temp-", "same_model_tier": true},
+  "role_templates": "team-templates.json"
+}

@@ -9,7 +9,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
+import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
+import { DELIVERY_SCHEMA, dispatchMessage } from "./delivery.mjs";
+import { TURN_SCHEMA } from "./turn-ledger.mjs";
+import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import {
   MAX_SKELETON_LINES,
   buildFtsQuery,
@@ -243,6 +247,17 @@ CREATE TABLE IF NOT EXISTS members (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS resident_recovery (
+  member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+  loss_id TEXT,
+  reason TEXT,
+  lost_at INTEGER,
+  pane_id INTEGER,
+  window_id INTEGER,
+  attempts_json TEXT NOT NULL DEFAULT '[]',
+  circuit_open INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -272,6 +287,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_to_status ON messages(to_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
+CREATE INDEX IF NOT EXISTS idx_messages_created_id ON messages(created_at, id);
 
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
@@ -512,15 +528,22 @@ export class OrchStore {
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
+    // Load SQLite after the CLI has reported any unsupported runtime.
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     this.db = new DatabaseSync(dbPath);
     this.db.exec(SCHEMA_SQL);
     // Safe idempotent migrations for existing V2 SQLite DBs
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
+    if (!memberCols.has("pebrel_process_id")) this.db.exec("ALTER TABLE members ADD COLUMN pebrel_process_id INTEGER");
+    if (!memberCols.has("pebrel_generation")) this.db.exec("ALTER TABLE members ADD COLUMN pebrel_generation TEXT");
     if (!memberCols.has("last_active_at")) this.db.exec("ALTER TABLE members ADD COLUMN last_active_at TEXT");
     const jobCols = new Set(this.db.prepare("PRAGMA table_info(jobs)").all().map((c) => c.name));
     if (!jobCols.has("assigned_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN assigned_at TEXT");
     if (!jobCols.has("lease_expires_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT");
+    this.db.exec(TURN_SCHEMA);
+    this.db.exec(PROTOCOL_SCHEMA);
+    this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
     const runCols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => c.name));
     if (!runCols.has("distilled_at")) this.db.exec("ALTER TABLE runs ADD COLUMN distilled_at TEXT");
     const auditCols = new Set(this.db.prepare("PRAGMA table_info(audit_log)").all().map((c) => c.name));
@@ -618,7 +641,7 @@ export class OrchStore {
     return () => this._listeners.delete(fn);
   }
 
-  withTx(fn) {
+  withTx(fn, onRollback = null) {
     this.db.exec("BEGIN IMMEDIATE");
     const pendingEvents = [];
     const emit = (kind, entityType, entityId, payload) => {
@@ -650,6 +673,7 @@ export class OrchStore {
     } catch (err) {
       try {
         this.db.exec("ROLLBACK");
+        onRollback?.();
       } catch {}
       throw err;
     }
@@ -678,16 +702,18 @@ export class OrchStore {
 
   // ---------------- Domain 1: Team & Members ----------------
 
-  upsertMember(member) {
+  upsertMember(member, { residentLoss = null } = {}) {
     const id = String(member.id || "").trim();
     if (!id) throw new Error("member.id is required");
     const ts = nowIso();
+    let binding;
     return this.withTx((emit) => {
       const existing = this.getMember(id);
+      const previousState = existing?.state === "offline" && member.pane_id != null ? "idle" : existing?.state;
       const next = {
         id,
         role: member.role ?? existing?.role ?? id,
-        cli: member.cli ?? existing?.cli ?? "qodercli",
+        cli: member.cli ?? existing?.cli ?? getDefaultCliValue("member_cli"),
         model: member.model ?? existing?.model ?? "default",
         mode: member.mode !== undefined ? member.mode : (existing?.mode ?? null),
         effort: member.effort !== undefined ? member.effort : (existing?.effort ?? null),
@@ -695,12 +721,14 @@ export class OrchStore {
         window_id: member.window_id !== undefined ? (member.window_id == null ? null : Number(member.window_id)) : (existing?.window_id ?? null),
         worktree: member.worktree !== undefined ? member.worktree : (existing?.worktree ?? null),
         branch: member.branch !== undefined ? member.branch : (existing?.branch ?? null),
-        state: member.state ?? existing?.state ?? "idle",
+        state: member.state ?? previousState ?? "idle",
         current_job_id: member.current_job_id !== undefined ? member.current_job_id : (existing?.current_job_id ?? null),
         persona: member.persona ?? existing?.persona ?? "",
         is_coordinator: member.is_coordinator !== undefined ? (member.is_coordinator ? 1 : 0) : (existing?.is_coordinator ? 1 : 0),
         updated_at: ts,
       };
+      binding = member.pane_id == null ? null : this.paneOwnership?.authorize(this, next,
+        member.pebrel_generation ? member : null);
       this.db
         .prepare(
           `INSERT INTO members (id, role, cli, model, mode, effort, pane_id, window_id, worktree, branch, state, current_job_id, persona, is_coordinator, updated_at)
@@ -717,9 +745,24 @@ export class OrchStore {
           next.pane_id, next.window_id, next.worktree, next.branch,
           next.state, next.current_job_id, next.persona, next.is_coordinator, next.updated_at,
         );
+      if (member.pane_id === null || binding) {
+        this.db.prepare("UPDATE members SET pebrel_process_id = ?, pebrel_generation = ? WHERE id = ?")
+          .run(binding?.pebrel_process_id ?? null, binding?.pebrel_generation ?? null, id);
+      }
+      if (residentLoss) {
+        this.db.prepare(`INSERT INTO resident_recovery (member_id, loss_id, reason, lost_at, pane_id, window_id)
+          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(member_id) DO UPDATE SET
+            loss_id = excluded.loss_id, reason = excluded.reason, lost_at = excluded.lost_at,
+            pane_id = excluded.pane_id, window_id = excluded.window_id`)
+          .run(id, newId("loss"), residentLoss.reason, this._now(), residentLoss.pane_id, residentLoss.window_id);
+      } else if (next.pane_id != null && next.state !== "offline") {
+        this.cancelResidentRecovery(id);
+      }
       const saved = this.getMember(id);
       emit("member.updated", "member", id, saved);
       return saved;
+    }, () => {
+      if (binding?.acquired) this.paneOwnership.release(this, binding);
     }).result;
   }
 
@@ -738,6 +781,27 @@ export class OrchStore {
       .prepare("SELECT * FROM members ORDER BY is_coordinator DESC, id ASC")
       .all()
       .map((r) => ({ ...r, is_coordinator: Boolean(r.is_coordinator) }));
+  }
+
+  listResidentLosses() {
+    return this.db.prepare("SELECT * FROM resident_recovery WHERE loss_id IS NOT NULL").all().map((row) => ({
+      ...row,
+      attempts: safeJsonParse(row.attempts_json, []),
+    }));
+  }
+
+  hasResidentLoss(memberId, lossId) {
+    return Boolean(this.db.prepare("SELECT 1 FROM resident_recovery WHERE member_id = ? AND loss_id = ?").get(memberId, lossId));
+  }
+
+  saveResidentAttempt(memberId, lossId, attempts, circuitOpen = false) {
+    return this.db.prepare(`UPDATE resident_recovery SET attempts_json = ?, circuit_open = ?
+      WHERE member_id = ? AND loss_id = ?`).run(JSON.stringify(attempts), Number(circuitOpen), memberId, lossId).changes > 0;
+  }
+
+  cancelResidentRecovery(memberId = null) {
+    this.db.prepare(`UPDATE resident_recovery SET loss_id = NULL, reason = NULL, lost_at = NULL, pane_id = NULL, window_id = NULL
+      WHERE loss_id IS NOT NULL AND member_id = COALESCE(?, member_id)`).run(memberId);
   }
 
   removeMember(id, { requeueRunningJobs = true } = {}) {
@@ -776,6 +840,7 @@ export class OrchStore {
     return this.withTx((emit) => {
       const existing = this.getMember(mid);
       if (!existing) return { stopped: false, member: null, requeued_jobs: [] };
+      this.cancelResidentRecovery(mid);
       const running = this.db
         .prepare("SELECT id FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running')")
         .all(mid);
@@ -794,7 +859,7 @@ export class OrchStore {
         emit("job.requeued", "job", r.id, { job_id: r.id, reason: `member_stopped:${mid}` });
       }
       this.db
-        .prepare("UPDATE members SET state = 'offline', pane_id = NULL, window_id = NULL, current_job_id = NULL, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE members SET state = 'offline', pane_id = NULL, window_id = NULL, pebrel_process_id = NULL, pebrel_generation = NULL, current_job_id = NULL, updated_at = ? WHERE id = ?")
         .run(ts, mid);
       const saved = this.getMember(mid);
       emit("member.updated", "member", mid, saved);
@@ -805,18 +870,19 @@ export class OrchStore {
   // ---------------- Domain 1: Threads & Reliable Messages ----------------
 
   ensureThread({ id, title, kind = "team", run_id = null, created_by = "lead" }) {
+    const existing = id ? this.getThread(id) : null;
+    return existing ?? this.withTx((emit) => this._ensureThread(emit, { id, title, kind, run_id, created_by })).result;
+  }
+
+  _ensureThread(emit, { id, title, kind = "team", run_id = null, created_by }) {
     const tid = id || newId("thr");
     const existing = this.getThread(tid);
     if (existing) return existing;
-    const ts = nowIso();
-    return this.withTx((emit) => {
-      this.db
-        .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(tid, title || tid, kind, run_id, created_by, ts, ts);
-      const saved = this.getThread(tid);
-      emit("thread.created", "thread", tid, saved);
-      return saved;
-    }).result;
+    this.db.prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(tid, title || tid, kind, run_id, created_by, this._nowIso(), this._nowIso());
+    const saved = this.getThread(tid);
+    emit("thread.created", "thread", tid, saved);
+    return saved;
   }
 
   getThread(id) {
@@ -830,26 +896,29 @@ export class OrchStore {
   sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
     if (!body || !String(body).trim()) throw new Error("message body is required");
-    const msgId = newId("msg");
-    const ts = nowIso();
-    return this.withTx((emit) => {
-      if (!this.getThread(thread_id)) {
-        this.db
-          .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
-          .run(thread_id, thread_id === "general" ? "团队协作频道" : thread_id, from_id, ts, ts);
-      } else {
-        this.db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(ts, thread_id);
-      }
+    const ts = this._nowIso();
+    return this.withTx((emit) => this._insertMessage(emit, {
+      msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
+    })).result;
+  }
+
+  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }) {
+    if (!this.getThread(thread_id)) {
       this.db
-        .prepare(
-          `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
-        )
-        .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
-      const saved = this.getMessage(msgId);
-      emit("message.queued", "message", msgId, saved);
-      return saved;
-    }).result;
+        .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
+        .run(thread_id, thread_id === "general" ? "团队协作频道" : thread_id, from_id, ts, ts);
+    } else {
+      this.db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(ts, thread_id);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
+      )
+      .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
+    const saved = this.getMessage(msgId);
+    emit("message.queued", "message", msgId, saved);
+    return saved;
   }
 
   getMessage(id) {
@@ -857,13 +926,14 @@ export class OrchStore {
     return r ? { ...r, attachments: safeJsonParse(r.attachments_json, []) } : null;
   }
 
-  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50 } = {}) {
+  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null } = {}) {
     const placeholders = statuses.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages WHERE to_id = ? AND status IN (${placeholders}) ORDER BY created_at ASC LIMIT ?`,
+        `SELECT * FROM messages WHERE to_id = ? AND status IN (${placeholders})
+         ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, id ASC LIMIT ?`,
       )
-      .all(String(memberId), ...statuses, limit);
+      .all(String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
     return rows.map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
   }
 
@@ -875,11 +945,23 @@ export class OrchStore {
   }
 
   listRecentMessages(limit = 50) {
-    return this.db
-      .prepare("SELECT * FROM messages ORDER BY created_at DESC LIMIT ?")
-      .all(limit)
-      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }))
-      .reverse();
+    return this.listMessagePage({ limit }).messages;
+  }
+
+  listMessagePage({ limit = 50, beforeId = null } = {}) {
+    const cursor = beforeId === null
+      ? null
+      : this.db.prepare("SELECT created_at, id FROM messages WHERE id = ?").get(beforeId);
+    if (beforeId !== null && !cursor) return null;
+    const filter = cursor ? "WHERE (created_at, id) < (?, ?)" : "";
+    const params = cursor ? [cursor.created_at, cursor.id] : [];
+    const rows = this.db
+      .prepare(`SELECT * FROM messages ${filter} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...params, limit + 1);
+    const has_more = rows.length > limit;
+    if (has_more) rows.pop();
+    const messages = rows.reverse().map((row) => ({ ...row, attachments: safeJsonParse(row.attachments_json, []) }));
+    return { messages, has_more, next_before_id: has_more ? messages[0]?.id ?? null : null };
   }
 
   listRepliesTo(msgId) {
@@ -890,38 +972,54 @@ export class OrchStore {
   }
 
   markMessageDelivered(msgId) {
-    const ts = nowIso();
-    return this.withTx((emit) => {
-      this.db
-        .prepare("UPDATE messages SET status = 'delivered', delivered_at = ?, retry_count = retry_count + 1 WHERE id = ? AND status = 'queued'")
-        .run(ts, String(msgId));
-      const saved = this.getMessage(msgId);
-      if (saved) emit("message.delivered", "message", msgId, saved);
-      return saved;
-    }).result;
+    return this._recordMessageDelivery(msgId, "queued", "message.delivered");
   }
 
   bumpMessageRetry(msgId) {
-    const ts = nowIso();
+    return this._recordMessageDelivery(msgId, "delivered", "message.retried");
+  }
+
+  _recordMessageDelivery(msgId, expectedStatus, event) {
+    const ts = this._nowIso();
     return this.withTx((emit) => {
-      this.db
-        .prepare("UPDATE messages SET delivered_at = ?, retry_count = retry_count + 1 WHERE id = ? AND status IN ('queued','delivered')")
-        .run(ts, String(msgId));
+      const { changes } = this.db.prepare(`
+        UPDATE messages SET status = 'delivered', delivered_at = ?, retry_count = retry_count + 1
+         WHERE id = ? AND status = ? AND acked_at IS NULL
+      `).run(ts, String(msgId), expectedStatus);
       const saved = this.getMessage(msgId);
-      if (saved) emit("message.retried", "message", msgId, saved);
+      if (changes) emit(event, "message", msgId, saved);
       return saved;
     }).result;
   }
 
   ackMessage(msgId, actorId = null) {
-    const ts = nowIso();
+    const ts = this._nowIso();
+    return this.withTx((emit) => this._ackMessage(emit, msgId, actorId, ts)).result;
+  }
+
+  _ackMessage(emit, msgId, actorId, ts) {
+    const { changes } = this.db
+      .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND acked_at IS NULL")
+      .run(ts, String(msgId));
+    const saved = this.getMessage(msgId);
+    if (changes) emit("message.acked", "message", msgId, { ...saved, acked_by: actorId });
+    return saved;
+  }
+
+  replyAndAckInbox(original, body, msgId, recipient = original.from_id) {
+    const ts = this._nowIso();
     return this.withTx((emit) => {
-      this.db
-        .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND status != 'acked'")
-        .run(ts, String(msgId));
-      const saved = this.getMessage(msgId);
-      if (saved) emit("message.acked", "message", msgId, { ...saved, acked_by: actorId });
-      return saved;
+      const message = this.getMessage(msgId) ?? this._insertMessage(emit, {
+        msgId, thread_id: original.thread_id, from_id: original.to_id, to_id: recipient,
+        kind: "reply", body, reply_to: original.id, ts,
+      });
+      const acknowledged = this._ackMessage(emit, original.id, original.to_id, ts);
+      if (original.kind === "ask") {
+        const fulfilled = this.db.prepare(`UPDATE obligations SET state = 'fulfilled'
+          WHERE kind = 'ask' AND subject_id = ? AND state IN ('open','escalated') RETURNING id`).all(original.id);
+        for (const row of fulfilled) emit("obligation.fulfilled", "obligation", row.id, { verb: "human_reply" });
+      }
+      return { message, acknowledged };
     }).result;
   }
 
@@ -941,19 +1039,6 @@ export class OrchStore {
       }
       return { acked_count };
     }).result;
-  }
-
-  listUndeliveredMessages(staleMs = 20_000) {
-    const cutoff = new Date(Date.now() - staleMs).toISOString();
-    return this.db
-      .prepare(
-        `SELECT * FROM messages
-         WHERE status = 'queued'
-            OR (status = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ? AND retry_count < 3)
-         ORDER BY created_at ASC`,
-      )
-      .all(cutoff)
-      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
   }
 
   // ---------------- Domain 2: Task Pool (Runs, Jobs DAG, Merge Queue) ----------------
@@ -1111,7 +1196,7 @@ export class OrchStore {
     }).result;
   }
 
-  assignJob(jobId, memberId) {
+  assignJob(jobId, memberId, { dispatchBody = null } = {}) {
     const nowMs = this._now();
     const ts = this._nowIso(nowMs);
     const leaseExpiresAt = this._nowIso(nowMs + this.leaseTtlMs);
@@ -1129,6 +1214,10 @@ export class OrchStore {
         .run(jobId, job.run_id, ts, ts, memberId);
       const updatedJob = this.getJob(jobId);
       emit("job.assigned", "job", jobId, updatedJob);
+      if (dispatchBody) {
+        const message = dispatchMessage(job, memberId, dispatchBody, ts);
+        if (!this.getMessage(message.msgId)) this._insertMessage(emit, message);
+      }
       return updatedJob;
     }).result;
   }
@@ -1143,15 +1232,20 @@ export class OrchStore {
     return this.getMember(id);
   }
 
-  ackJob(jobId, memberId) {
+  ackJob(jobId, memberId, assignedAt = null) {
     const nowMs = this._now();
     const ts = this._nowIso(nowMs);
     return this.withTx((emit) => {
       const job = this.getJob(jobId);
       if (!job) throw jobEditError("job_not_found", { status: 404 });
-      if (job.state !== "assigned" || job.assigned_to !== String(memberId)) {
+      if (job.assigned_to !== String(memberId) || !["assigned", "running"].includes(job.state)) {
         throw jobEditError("job_not_assigned", { status: 409, state: job.state });
       }
+      if (assignedAt != null && job.assigned_at !== assignedAt) {
+        throw jobEditError("lease_expired", { status: 409, state: job.state });
+      }
+      if (job.state === "running" && job.assigned_at) return job;
+      if (job.state !== "assigned") throw jobEditError("job_not_assigned", { status: 409, state: job.state });
       if (job.lease_expires_at && Date.parse(job.lease_expires_at) < nowMs) {
         throw jobEditError("lease_expired", { status: 409, state: "assigned" });
       }
@@ -1193,14 +1287,15 @@ export class OrchStore {
     }).result;
   }
 
-  packageInbox(memberId, { statuses = ["queued", "delivered"], include_acked = false } = {}) {
+  packageInbox(memberId, { statuses = ["queued", "delivered"], include_acked = false, mark_seen = false, thread_id = null } = {}) {
     const mid = String(memberId);
     const assigned = this.db
-      .prepare("SELECT id FROM jobs WHERE state = 'assigned' AND assigned_to = ?")
+      .prepare("SELECT id, assigned_at FROM jobs WHERE state = 'assigned' AND assigned_to = ?")
       .all(mid);
     for (const row of assigned) {
+      if (thread_id && thread_id !== `run:${this.getJob(row.id)?.run_id}`) continue;
       try {
-        this.ackJob(row.id, mid);
+        this.ackJob(row.id, mid, row.assigned_at);
       } catch {
         // expired between read and ack: leave for expireLeases
       }
@@ -1213,11 +1308,17 @@ export class OrchStore {
       )
       .all(mid)
       .map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
-    const inboxStatuses = include_acked ? ["queued", "delivered", "acked"] : statuses;
-    return {
-      jobs,
-      messages: this.listInbox(mid, { statuses: inboxStatuses }),
-    };
+    const inboxStatuses = include_acked ? ["queued", "delivered", "seen", "acked"] : statuses;
+    const read = () => this.listInbox(mid, { statuses: inboxStatuses, thread_id });
+    const messages = mark_seen ? this.withTx((emit) => read().map((message) => {
+      const saved = this.db.prepare("UPDATE messages SET status = 'seen' WHERE id = ? AND status IN ('queued','delivered')")
+        .run(message.id);
+      if (!saved.changes) return message;
+      const seen = { ...message, status: "seen" };
+      emit("message.seen", "message", message.id, seen);
+      return seen;
+    })).result : read();
+    return { jobs: thread_id ? jobs.filter((job) => thread_id === `run:${job.run_id}`) : jobs, messages };
   }
 
   _runCompletionState(runId) {
@@ -1248,75 +1349,79 @@ export class OrchStore {
     }).result;
   }
 
-  completeJob(jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
+  completeJob(jobId, options = {}) {
+    return this.withTx((emit) => this._completeJob(emit, jobId, options)).result;
+  }
+
+  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
     if (!["done", "failed", "review", "cancelled"].includes(status)) {
       throw new Error(`invalid completion status: ${status}`);
     }
-    const ts = nowIso();
-    return this.withTx((emit) => {
-      const job = this.getJob(jobId);
-      if (!job) throw new Error(`job not found: ${jobId}`);
-      const nextReport = report_path || job.report_path;
-      const completedAt = status === "done" || status === "failed" ? ts : null;
-      this.db
-        .prepare("UPDATE jobs SET state = ?, summary = ?, report_path = ?, updated_at = ?, completed_at = ?, lease_expires_at = NULL WHERE id = ?")
-        .run(status, summary || "", nextReport, ts, completedAt, jobId);
+    const ts = this._nowIso();
+    const job = this.getJob(jobId);
+    if (!job) throw new Error(`job not found: ${jobId}`);
+    const nextReport = report_path || job.report_path;
+    const completedAt = status === "done" || status === "failed" ? ts : null;
+    this.db
+      .prepare("UPDATE jobs SET state = ?, summary = ?, report_path = ?, updated_at = ?, completed_at = ?, lease_expires_at = NULL WHERE id = ?")
+      .run(status, summary || "", nextReport, ts, completedAt, jobId);
 
-      const runState = this._runCompletionState(job.run_id);
-      if (runState) {
-        const res = this.db
-          .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
-          .run(runState, ts, job.run_id);
-        if (res.changes > 0) emit("run.finished", "run", job.run_id, this.getRun(job.run_id));
-      }
+    const runState = this._runCompletionState(job.run_id);
+    if (runState) {
+      const res = this.db
+        .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+        .run(runState, ts, job.run_id);
+      if (res.changes > 0) emit("run.finished", "run", job.run_id, this.getRun(job.run_id));
+    }
 
-      let mergeItem = null;
-      if (job.assigned_to) {
-        const m = this.getMember(job.assigned_to);
-        if (m && m.current_job_id === jobId) {
-          this.db
-            .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, last_active_at = ?, updated_at = ? WHERE id = ?")
-            .run(ts, ts, m.id);
-        }
-        if (enqueue_merge && status === "done" && m?.branch && m?.worktree) {
-          const r = this.db
-            .prepare(
-              `INSERT INTO merge_queue (run_id, job_id, member_id, branch, worktree, diff_stat, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-            )
-            .run(job.run_id, jobId, m.id, m.branch, m.worktree, diff_stat || "", ts, ts);
-          mergeItem = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
-          emit("merge.queued", "merge", mergeItem.id, mergeItem);
-        }
+    let mergeItem = null;
+    if (job.assigned_to) {
+      const m = this.getMember(job.assigned_to);
+      if (m && m.current_job_id === jobId) {
+        this.db
+          .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, last_active_at = ?, updated_at = ? WHERE id = ?")
+          .run(ts, ts, m.id);
       }
-      const updatedJob = this.getJob(jobId);
-      emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
-      return { job: updatedJob, merge: mergeItem };
-    }).result;
+      if (enqueue_merge && status === "done" && m?.branch && m?.worktree) {
+        const r = this.db
+          .prepare(
+            `INSERT INTO merge_queue (run_id, job_id, member_id, branch, worktree, diff_stat, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          )
+          .run(job.run_id, jobId, m.id, m.branch, m.worktree, diff_stat || "", ts, ts);
+        mergeItem = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
+        emit("merge.queued", "merge", mergeItem.id, mergeItem);
+      }
+    }
+    const updatedJob = this.getJob(jobId);
+    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
+    return { job: updatedJob, merge: mergeItem };
   }
 
-  reworkJob(jobId, { reason = "", brief_path = null } = {}) {
+  reworkJob(jobId, options = {}) {
+    return this.withTx((emit) => this._reworkJob(emit, jobId, options)).result;
+  }
+
+  _reworkJob(emit, jobId, { reason = "", brief_path = null } = {}) {
     const ts = nowIso();
-    return this.withTx((emit) => {
-      const job = this.getJob(jobId);
-      if (!job) throw new Error(`job not found: ${jobId}`);
-      if (job.rework_count >= job.max_rework) {
-        throw new Error(`job ${jobId} exceeded max_rework (${job.max_rework}); escalate to coordinator`);
-      }
+    const job = this.getJob(jobId);
+    if (!job) throw new Error(`job not found: ${jobId}`);
+    if (job.rework_count >= job.max_rework) {
+      throw new Error(`job ${jobId} exceeded max_rework (${job.max_rework}); escalate to coordinator`);
+    }
+    this.db
+      .prepare(
+        "UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, rework_count = rework_count + 1, summary = ?, brief_path = ?, updated_at = ?, completed_at = NULL WHERE id = ?",
+      )
+      .run(reason || job.summary, brief_path || job.brief_path, ts, jobId);
+    if (job.assigned_to) {
       this.db
-        .prepare(
-          "UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, rework_count = rework_count + 1, summary = ?, brief_path = ?, updated_at = ?, completed_at = NULL WHERE id = ?",
-        )
-        .run(reason || job.summary, brief_path || job.brief_path, ts, jobId);
-      if (job.assigned_to) {
-        this.db
-          .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")
-          .run(ts, job.assigned_to, jobId);
-      }
-      const updated = this.getJob(jobId);
-      emit("job.reworked", "job", jobId, updated);
-      return updated;
-    }).result;
+        .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")
+        .run(ts, job.assigned_to, jobId);
+    }
+    const updated = this.getJob(jobId);
+    emit("job.reworked", "job", jobId, updated);
+    return updated;
   }
 
   // Queued-only edits: running/done/failed/review/cancelled rows are history-read-only (409).
@@ -1407,7 +1512,11 @@ export class OrchStore {
     return { ...row, conflict_files: safeJsonParse(row.conflict_files_json, []) };
   }
 
-  enqueueMergeItem({
+  enqueueMergeItem(options = {}) {
+    return this.withTx((emit) => this._enqueueMergeItem(emit, options)).result;
+  }
+
+  _enqueueMergeItem(emit, {
     run_id,
     job_id,
     member_id,
@@ -1429,45 +1538,42 @@ export class OrchStore {
     const repo = String(repo_root ?? "");
     const prio = Number.isFinite(Number(priority)) ? Math.floor(Number(priority)) : 50;
     const ts = nowIso();
-    return this.withTx((emit) => {
-      const placeholders = MERGE_ACTIVE_STATUSES.map(() => "?").join(",");
-      const existing = this.db
-        .prepare(
-          `SELECT * FROM merge_queue WHERE repo_root = ? AND job_id = ?
-             AND status IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
-        )
-        .get(repo, jid, ...MERGE_ACTIVE_STATUSES);
-      if (existing) return this._normalizeMergeRow(existing);
-      const r = this.db
-        .prepare(
-          `INSERT INTO merge_queue
-             (run_id, job_id, member_id, repo_root, branch, worktree, base_branch,
-              source_sha, base_sha, diff_stat, verify_cmd, priority, conflict_files_json,
-              status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'queued', ?, ?)`,
-        )
-        .run(
-          rid,
-          jid,
-          String(member_id),
-          repo,
-          String(branch ?? ""),
-          String(worktree ?? ""),
-          String(base_branch || "HEAD"),
-          String(source_sha ?? ""),
-          String(base_sha ?? ""),
-          String(diff_stat ?? ""),
-          String(verify_cmd ?? ""),
-          prio,
-          ts,
-          ts,
-        );
-      const row = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
-      emit("merge.queued", "merge", row.id, row);
-      return this._normalizeMergeRow(row);
-    }).result;
+    const placeholders = MERGE_ACTIVE_STATUSES.map(() => "?").join(",");
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM merge_queue WHERE repo_root = ? AND job_id = ?
+           AND status IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
+      )
+      .get(repo, jid, ...MERGE_ACTIVE_STATUSES);
+    if (existing) return this._normalizeMergeRow(existing);
+    const r = this.db
+      .prepare(
+        `INSERT INTO merge_queue
+           (run_id, job_id, member_id, repo_root, branch, worktree, base_branch,
+            source_sha, base_sha, diff_stat, verify_cmd, priority, conflict_files_json,
+            status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'queued', ?, ?)`,
+      )
+      .run(
+        rid,
+        jid,
+        String(member_id),
+        repo,
+        String(branch ?? ""),
+        String(worktree ?? ""),
+        String(base_branch || "HEAD"),
+        String(source_sha ?? ""),
+        String(base_sha ?? ""),
+        String(diff_stat ?? ""),
+        String(verify_cmd ?? ""),
+        prio,
+        ts,
+        ts,
+      );
+    const row = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
+    emit("merge.queued", "merge", row.id, row);
+    return this._normalizeMergeRow(row);
   }
-
   claimNextMergeItem(repoRoot = null) {
     const repo = repoRoot == null ? null : String(repoRoot);
     const ts = nowIso();

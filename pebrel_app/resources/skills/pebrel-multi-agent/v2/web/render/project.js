@@ -1,8 +1,10 @@
-import { esc, icon, fmtTime, fmtFullTime, fmtBytes, fmtNum, JOB_STATE, isWslProject } from "./dom.js";
+import { esc, icon, fmtTime, fmtFullTime, fmtBytes, fmtNum, isWslProject } from "./dom.js";
 import { renderHero } from "./run.js";
 import { renderMembers } from "./members.js";
 import { renderMarkdown } from "./markdown.js";
-import { renderJobs, activeSort } from "./jobs.js";
+import { renderJobs } from "./jobs.js";
+import { approvalItem } from "./overview.js";
+import { cleanTerminalText } from "../terminal-text.mjs";
 import { watchersPanel, watcherCounts } from "./watchers.js";
 import { mergePanel, mergeCount } from "./merge.js";
 import { renderMemoryInner } from "./memory.js";
@@ -21,9 +23,9 @@ export function renderOfflineBanner(d) {
     <div class="offline-banner glass" role="status">
       <span class="offline-icon">${icon("alert")}</span>
       <div class="offline-text">
-        <b>daemon 当前离线</b>
-        <span class="muted">成员与任务数据可能已过期；团队编辑、报告与启停仍可用。</span>
-        ${wsl ? `<span class="muted offline-wsl">检测到 WSL 团队守护离线，请确认发行版已启动且 localhostForwarding / mirrored 网络正常。</span>` : ""}
+        <b>${d.offline ? "daemon 当前离线" : "项目数据读取失败"}</b>
+        <span class="muted">${d.offline ? "成员与任务数据可能已过期；团队编辑、报告与启停仍可用。" : esc(d.snapshotError)}</span>
+        ${wsl && d.offline ? `<span class="muted offline-wsl">检测到 WSL 团队守护离线，请确认发行版已启动且 localhostForwarding / mirrored 网络正常。</span>` : ""}
       </div>
       <button type="button" class="btn btn-sm btn-ghost" data-action="retry-snapshot">${icon("refresh")}重试</button>
     </div>`;
@@ -148,7 +150,7 @@ export function renderMessages(snapshot, opts = {}) {
         const ack = ACK_LABELS[m.status] || { text: m.status || "", cls: "pending" };
         const human = m.from_id === "human";
         return `
-        <article class="msg${human ? " msg-human" : ""}" data-status="${esc(m.status || "")}">
+        <article class="msg${human ? " msg-human" : ""}" data-id="${esc(m.id)}" data-status="${esc(m.status || "")}">
           <header class="msg-head">
             <span class="msg-from">${esc(m.from_id)}</span>
             <span class="msg-arrow" aria-hidden="true">→</span>
@@ -191,7 +193,7 @@ function composeForm(snapshot, thread = "") {
   const disabled = snapshot ? "" : " disabled";
   const selected = thread && thread !== "all" ? thread : "";
   return `
-    <form id="compose-form" class="compose" autocomplete="off">
+    <form id="compose-form" class="compose" autocomplete="off"${snapshot ? " data-ready" : ""}>
       <div class="compose-row">
         <label class="field field-inline">
           <span>频道</span>
@@ -463,32 +465,44 @@ export function renderReportDrawer(report) {
     </aside>`;
 }
 
+export function renderTerminalStatus(term) {
+  if (term.loading) return "正在连接…";
+  if (term.error) return term.hasSnapshot ? "连接中断 · 正在重试" : "终端读取失败 · 正在重试";
+  if (term.exited) return "进程已退出";
+  return `已连接 · ${term.task_state || "idle"}`;
+}
+
 export function renderConversationBody(term) {
-  if (term.loading && !term.raw_text && (!term.blocks || term.blocks.length === 0)) {
-    return `<div class="skeleton" style="height:280px"></div>`;
-  }
-  if (term.error && !term.raw_text) {
+  if (term.loading) return `<div class="skeleton" style="height:180px"></div>`;
+  if (term.error && !term.hasSnapshot) {
     return `<div class="form-error">${icon("alert")}${esc(term.error)}</div>`;
   }
-  if (term.view === "raw") {
-    return `<pre id="term-screen" class="term-screen">${esc(term.raw_text || "（终端暂无输出）")}</pre>`;
+  const blocks = term.blocks || [];
+  if (term.view === "raw" || blocks.length === 0) {
+    const lines = term.lines || cleanTerminalText(term.raw_text).split("\n");
+    if (lines.length === 1 && !lines[0]) return `<div class="empty-inline">终端暂无输出</div>`;
+    return `<pre id="term-screen" class="term-screen">${lines.map((line, i) =>
+      `<span data-key="${(term.lineOffset || 0) + i}">${esc(line)}</span>`
+    ).join("")}</pre>`;
   }
-  const blocks = Array.isArray(term.blocks) ? term.blocks : [];
-  if (blocks.length === 0) {
-    return `<pre id="term-screen" class="term-screen">${esc(term.raw_text || "（暂无对话内容）")}</pre>`;
-  }
+  const counts = new Map();
   return `<div id="conv-list" class="conv-list">${blocks
     .map((b) => {
+      const start = b.text.split("\n", 1)[0];
+      const base = JSON.stringify([b.role, start]);
+      const occurrence = counts.get(base) || 0;
+      counts.set(base, occurrence + 1);
+      const key = `data-key="${esc(`${base}:${occurrence}`)}"`;
       if (b.role === "user") {
-        return `<div class="conv-bubble conv-user"><div class="conv-bubble-body">${esc(b.text)}</div></div>`;
+        return `<div ${key} class="conv-bubble conv-user"><div class="conv-bubble-body">${esc(b.text)}</div></div>`;
       }
       if (b.role === "thinking") {
-        return `<details class="conv-fold conv-thinking"><summary>💭 ${esc(b.title || "思考过程")}</summary><pre>${esc(b.text)}</pre></details>`;
+        return `<details ${key} class="conv-fold conv-thinking"><summary>💭 ${esc(b.title || "思考过程")}</summary><pre>${esc(b.text)}</pre></details>`;
       }
       if (b.role === "tool") {
-        return `<details class="conv-fold conv-tool"><summary>⚡ ${esc(b.title || "工具调用")}</summary><pre>${esc(b.text)}</pre></details>`;
+        return `<details ${key} class="conv-fold conv-tool"><summary>⚡ ${esc(b.title || "工具调用")}</summary><pre>${esc(b.text)}</pre></details>`;
       }
-      return `<div class="conv-bubble conv-assistant"><div class="markdown">${renderMarkdown(b.text)}</div></div>`;
+      return `<div ${key} class="conv-bubble conv-assistant"><div class="markdown">${renderMarkdown(b.text)}</div></div>`;
     })
     .join("")}</div>`;
 }
@@ -515,26 +529,26 @@ export function renderPromptCard(prompt) {
 
 export function renderTerminalDrawer(term) {
   if (!term) return "";
-  const st = term.task_state || "idle";
-  const view = term.view || "chat";
+  const view = term.view || "raw";
   return `
     <div class="drawer-backdrop" data-action="close-drawer"></div>
     <aside class="drawer drawer-term glass" role="dialog" aria-modal="true" aria-label="成员会话与终端">
       <header class="drawer-head">
         <div class="drawer-title">
-          <span class="muted small">Pane #${esc(term.pane_id)} · <span id="term-state">${esc(st)}</span>${term.exited ? " · 已退出" : " · 实时同步"}</span>
+          <span class="muted small">Pane #${esc(term.pane_id)} · <span id="term-state" role="status">${esc(renderTerminalStatus(term))}</span></span>
           <h2>${icon("users")}${esc(term.member_id)}${term.role ? ` <span class="muted small">(${esc(term.role)})</span>` : ""}</h2>
         </div>
         <div class="drawer-actions">
-          <div class="seg-ctrl" role="tablist" aria-label="视图切换">
-            <button type="button" class="seg-btn ${view === "chat" ? "active" : ""}" data-action="term-view" data-view="chat">对话</button>
-            <button type="button" class="seg-btn ${view === "raw" ? "active" : ""}" data-action="term-view" data-view="raw">终端</button>
+          <div class="seg-ctrl" role="group" aria-label="视图切换">
+            <button type="button" class="seg-btn ${view === "chat" ? "active" : ""}" data-action="term-view" data-view="chat" aria-pressed="${view === "chat"}">对话</button>
+            <button type="button" class="seg-btn ${view === "raw" ? "active" : ""}" data-action="term-view" data-view="raw" aria-pressed="${view === "raw"}">终端</button>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="term-retry" data-action="refresh-terminal" hidden>重试</button>
           <button type="button" class="btn btn-ghost btn-sm" data-action="focus" data-pane="${esc(term.pane_id)}" title="切换 Pebrel 桌面窗口焦点到此 Pane">Pebrel ↗</button>
           <button type="button" class="btn btn-ghost icon-btn" data-action="close-drawer" aria-label="关闭">${icon("x")}</button>
         </div>
       </header>
-      <div id="term-body" class="drawer-body drawer-body-term">${renderConversationBody(term)}</div>
+      <div id="term-body" class="drawer-body drawer-body-term" tabindex="0" aria-label="终端输出">${renderConversationBody(term)}</div>
       <div id="term-prompt-slot">${renderPromptCard(term.prompt)}</div>
       <div id="term-keys-drawer" class="term-keys ${term.showKeys ? "" : "hidden"}" aria-label="终端特殊按键">
         <button type="button" class="btn btn-primary btn-xs" data-action="term-key" data-key="enter">⏎ Enter</button>
@@ -544,6 +558,7 @@ export function renderTerminalDrawer(term) {
         <button type="button" class="btn btn-ghost btn-xs" data-action="term-key" data-key="down">↓</button>
         <button type="button" class="btn btn-danger btn-xs" data-action="term-key" data-key="c" data-ctrl="1">Ctrl+C</button>
       </div>
+      <div id="term-feedback" class="term-feedback muted small" role="status" hidden></div>
       <form id="term-send-form" class="drawer-foot drawer-foot-chat" autocomplete="off">
         <button type="button" class="btn btn-ghost icon-btn" data-action="toggle-term-keys" title="展开/收起特殊按键 (Esc / Tab / Ctrl+C / 方向键)">⌨</button>
         <textarea name="body" rows="1" placeholder="直接输入回复或指令（Enter 发送，Shift+Enter 换行）…" required></textarea>
@@ -560,68 +575,32 @@ function memberNote(d) {
     : renderMembers(null);
 }
 
-function quickJobRow(job) {
-  const st = JOB_STATE[job.state] || { label: job.state || "未知", cls: "st-idle" };
-  return `<button type="button" class="quick-row" data-action="detail-tab" data-tab="jobs" title="打开任务池">
-    <span class="job-state ${st.cls}">${esc(st.label)}</span>
-    <span class="quick-main">
-      <span class="quick-title">${esc(job.title || job.id)}</span>
-      <span class="quick-meta">${esc(job.assigned_to || "未分配")} · P${fmtNum(job.priority)}</span>
-    </span>
-  </button>`;
-}
-
-function quickMsgRow(msg) {
-  return `<button type="button" class="quick-row" data-action="detail-tab" data-tab="messages" title="打开消息流">
-    <span class="quick-msg-route">${esc(msg.from_id)} → ${esc(msg.to_id)}</span>
-    <span class="quick-main">
-      <span class="quick-title">${esc(msg.body || "")}</span>
-      <span class="quick-meta">${fmtTime(msg.created_at)} · ${esc(msg.status || "")}</span>
-    </span>
-  </button>`;
-}
-
 function overviewPanel(d) {
-  const snap = d.snapshot;
-  const jobs = Array.isArray(snap?.jobs) ? snap.jobs : [];
-  const activeJobs = jobs
-    .filter((j) => j.state === "assigned" || j.state === "running")
-    .sort(activeSort)
-    .slice(0, 6);
-  const recent = [...(snap?.recent_messages || [])]
-    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
-    .slice(-4)
-    .reverse();
   return `
-    <div class="overview-split">
-      <section class="panel glass" aria-labelledby="members-title">
-        <header class="panel-head">
-          <h2 id="members-title">${icon("users")}成员花名册</h2>
-          <span class="muted small">中文角色名优先 · 点卡片看终端 · ⋯ / 右键更多操作</span>
-        </header>
-        <div id="members-inner" class="members-grid">${memberNote(d)}</div>
-      </section>
-      <aside class="overview-side">
-        <section class="panel glass quick-panel" aria-label="执行中任务">
-          <header class="panel-head">
-            <h2>${icon("zap")}执行中任务</h2>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="detail-tab" data-tab="jobs">全部 →</button>
-          </header>
-          <div class="quick-list">${
-            activeJobs.length ? activeJobs.map(quickJobRow).join("") : `<div class="empty-inline">暂无执行中任务</div>`
-          }</div>
-        </section>
-        <section class="panel glass quick-panel" aria-label="最近消息">
-          <header class="panel-head">
-            <h2>${icon("message")}最近消息</h2>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="detail-tab" data-tab="messages">全部 →</button>
-          </header>
-          <div class="quick-list">${
-            recent.length ? recent.map(quickMsgRow).join("") : `<div class="empty-inline">暂无消息</div>`
-          }</div>
-        </section>
-      </aside>
-    </div>`;
+    <section class="panel glass" aria-labelledby="members-title">
+      <header class="panel-head">
+        <h2 id="members-title">${icon("users")}团队成员</h2>
+        <span class="muted small">点击成员卡片打开终端</span>
+      </header>
+      <div id="members-inner" class="members-grid">${memberNote(d)}</div>
+    </section>`;
+}
+
+export function renderProjectApprovals(d) {
+  const approvals = d.approvals ?? d.snapshot?.pending_approvals;
+  if (approvals?.length) return approvals.map((a) => approvalItem({ ...a, project_id: d.id }, { compact: true })).join("");
+  if (d.offline) return `<div class="empty-inline">审批不可用（daemon 离线）</div>`;
+  if (d.approvalsError) return `<div class="form-error">${esc(d.approvalsError)} <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-approvals">重试</button></div>`;
+  return approvals ? `<div class="empty-inline">暂无待审批事项</div>` : `<div class="skeleton" style="height:72px"></div>`;
+}
+
+function approvalsPanel(d) {
+  return `
+    <section class="panel glass project-approvals" aria-labelledby="approvals-title">
+      <header class="panel-head"><h2 id="approvals-title">${icon("alert")}项目待审批</h2></header>
+      <div id="project-approvals-inner">${renderProjectApprovals(d)}</div>
+      <div id="approval-mode-slot">${renderApprovalModeBar(d)}</div>
+    </section>`;
 }
 
 function jobsPanel(d) {
@@ -665,8 +644,7 @@ function messagesPanel(d) {
       </aside>
       <section class="panel glass messages-main" aria-labelledby="messages-title">
         <header class="panel-head">
-          <h2 id="messages-title">${icon("message")}实时消息</h2>
-          <span class="muted small">最近消息 · SSE 实时推送</span>
+          <h2 id="messages-title">${icon("message")}消息</h2>
         </header>
         <div class="messages-mobile-channel" id="msg-mobile-slot">${
           snap ? renderChannelMobile(snap, thread) : ""
@@ -737,7 +715,7 @@ function memoryPanel(d) {
 }
 
 export function renderDetailPage(d) {
-  const active = ["overview", "jobs", "messages", "team", "reports", "watchers", "merge", "memory"].includes(d.tab)
+  const active = ["overview", "jobs", "messages", "approvals", "team", "reports", "watchers", "merge", "memory"].includes(d.tab)
     ? d.tab
     : "overview";
   const snap = d.snapshot;
@@ -765,12 +743,12 @@ export function renderDetailPage(d) {
   return `
     <div class="detail">
       ${renderHero(d)}
-      <div id="offline-slot">${d.offline ? renderOfflineBanner(d) : ""}</div>
-      <div id="approval-mode-slot">${renderApprovalModeBar(d)}</div>
+      <div id="offline-slot">${d.offline || d.snapshotError ? renderOfflineBanner(d) : ""}</div>
       <nav class="workbench-tabs" role="tablist" aria-label="项目工作台">
-        ${tabBtn("overview", "概览与成员", Array.isArray(snap?.members) ? snap.members.length : 0)}
+        ${tabBtn("overview", "成员", Array.isArray(snap?.members) ? snap.members.length : 0)}
         ${tabBtn("jobs", "任务池", jobCount)}
-        ${tabBtn("messages", "消息流", msgCount)}
+        ${tabBtn("messages", "消息", msgCount)}
+        ${tabBtn("approvals", "审批", (d.approvals ?? snap?.pending_approvals)?.length || 0)}
         ${tabBtn("team", "团队配置", teamCount)}
         ${tabBtn("reports", "报告库", reportCount(d))}
         ${tabBtn("merge", "合并队列", mergeCount(snap))}
@@ -781,6 +759,7 @@ export function renderDetailPage(d) {
         ${panel("overview", overviewPanel(d))}
         ${panel("jobs", jobsPanel(d))}
         ${panel("messages", messagesPanel(d))}
+        ${panel("approvals", approvalsPanel(d))}
         ${panel("team", teamPanel(d))}
         ${panel("reports", reportsPanel(d))}
         ${panel("merge", mergePanel(d))}

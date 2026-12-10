@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
 
 const HELP = `Pebrel Cross-Process Build Lock
 
@@ -173,10 +173,6 @@ function runMain() {
   process.exit(r.status ?? 1);
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   runMain();
 }

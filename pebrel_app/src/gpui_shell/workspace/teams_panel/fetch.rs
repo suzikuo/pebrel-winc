@@ -9,7 +9,7 @@ use crate::teams::{
     discover_hub, HubClient, RecoverySummary, ScriptsSummary, TeamSnapshot,
 };
 
-const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
+pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
 
 /// Snapshot returned by one hub poll. `project` is the single team bound to the
 /// active pane cwd; `None` means the cwd has no registered project.
@@ -152,8 +152,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                         .map(|index| projects[index].clone())
                 }),
         };
-        if matches.is_empty() {
-            if let Some(project) = &project {
+        if let Some(project) = &project {
+            if !matches.iter().any(|matched| matched.project_id == project.id) {
                 matches.push(ProjectMatch {
                     project_id: project.id.clone(),
                     name: project.name.clone(),

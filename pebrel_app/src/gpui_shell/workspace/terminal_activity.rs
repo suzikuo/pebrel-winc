@@ -46,7 +46,8 @@ impl NebulaWorkspace {
         }
         match event {
             TerminalViewEvent::ScreenChanged => {
-                self.runtime_hub.record_screen_changed(self.runtime_window_id, view.read(cx).pane_id);
+                self.runtime_hub
+                    .record_screen_changed(self.runtime_window_id, view.read(cx).pane_id);
             },
             TerminalViewEvent::SessionIdentityChanged => {
                 if let Err(error) = windowing::save_current_window_session(
@@ -72,9 +73,14 @@ impl NebulaWorkspace {
                 }
                 cx.notify();
             },
-            TerminalViewEvent::Exited => {
+            TerminalViewEvent::Exited { pid, exit_code } => {
                 if let Some((tab_ix, pane_id)) = self.locate_pane(view.entity_id()) {
-                    self.runtime_hub.record_pane_exited(self.runtime_window_id, pane_id);
+                    self.runtime_hub.record_pane_exited(
+                        self.runtime_window_id,
+                        pane_id,
+                        *pid,
+                        *exit_code,
+                    );
                     if view.read(cx).retain_on_exit() {
                         cx.notify();
                     } else {

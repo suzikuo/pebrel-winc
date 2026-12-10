@@ -15,7 +15,12 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../scripts/is-main.mjs";
 import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
+import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
+import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
+import { collaborationError } from "./turn-ledger.mjs";
+import { formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
 import {
   MAX_SKELETON_LINES,
   MAX_INJECTION_CHARS,
@@ -36,7 +41,11 @@ import {
   AttentionDispatcher,
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
+import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
+import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import {
   isWsl,
@@ -45,21 +54,20 @@ import {
   resolvePebrelCli,
   wrapWslTabCommand,
   nodeVersionError,
+  localWslNodeError,
   resolveWindowsHubDir,
   linuxToWslUnc,
   sha256_8,
 } from "./wsl-env.mjs";
 import { resolveTargetRepo, syncWorktreeToBase, reclaimWorktree } from "./worktree.mjs";
 import { MergeWorker, recoverStaleMergeItems } from "./merge-worker.mjs";
-import { RecoveryEngine, validateRecoveryPolicy } from "./recovery-engine.mjs";
+import { RecoveryEngine, planResidentRestart, validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { ScriptSupervisor } from "./script-runner.mjs";
 import { TEMPLATES as SCRIPT_TEMPLATES } from "./script-templates.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-const KEEPALIVE_DEFAULT_INTERVAL_MS = 4 * 60_000;
-const KEEPALIVE_DEFAULT_MAX_COUNT = 3;
-const CACHE_TTL_DEFAULT_MS = 5 * 60_000;
+const DEFAULT_RESIDENT_GUARD = getDefaultCliValue("resident_guard_spec");
 
 // Extract a concrete run id from a thread id (`run:<id>`); anything else (e.g. `general`)
 // yields null so message wakes cannot be mistaken for a cross-run switch.
@@ -68,42 +76,9 @@ export function runIdFromThread(threadId) {
   return m ? m[1] : null;
 }
 
-// Pure cache-guard decision shared by the reconcile loop and tests.
-// crossRun requires a known previous run and a concrete new run (null new run never counts).
-// Missing/invalid last_active_at is treated as not expired, preserving prior behavior.
-export function planCacheReset({ prevRunId = null, newRunId = null, lastActiveAt = null, now = Date.now(), cacheTtlMs = CACHE_TTL_DEFAULT_MS } = {}) {
-  const prevActiveAt = typeof lastActiveAt === "number"
-    ? lastActiveAt
-    : lastActiveAt
-      ? Date.parse(String(lastActiveAt)) || 0
-      : 0;
-  const prevRun = prevRunId ? String(prevRunId) : null;
-  const nextRun = newRunId ? String(newRunId) : null;
-  const crossRun = Boolean(prevRun && nextRun && prevRun !== nextRun);
-  const cacheExpired = Boolean(prevActiveAt && Number(now) - prevActiveAt > cacheTtlMs);
-  if (!crossRun && !cacheExpired) {
-    return { reset: false, command: null, reason: null, crossRun, cacheExpired };
-  }
-  const reason = crossRun
-    ? `cross_run:${prevRun}->${nextRun}`
-    : `cache_expired>${Math.round(cacheTtlMs / 1000)}s`;
-  return { reset: true, command: "/clear", reason, crossRun, cacheExpired };
-}
-
 function parseBoolFlag(value) {
   if (value == null) return null;
   return !/^(0|off|false|no)$/i.test(String(value).trim());
-}
-
-function parseKeepaliveEnabledEnv() {
-  const v = parseBoolFlag(process.env.ORCH_KEEPALIVE);
-  return v == null ? true : v;
-}
-
-function clampPositiveInt(value, fallback, min) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.floor(n));
 }
 
 function getPebrelCli() {
@@ -139,15 +114,14 @@ function runPebrelJsonAsync(args, timeoutMs = 8000) {
       args,
       { encoding: "utf8", windowsHide: true, timeout: timeoutMs },
       (err, stdout, stderr) => {
-        if (err) {
-          const detail = String(stderr || stdout || "").trim().slice(0, 200);
-          return resolve({ ok: false, error: String(err.message || detail || "exec_failed").slice(0, 300) });
-        }
         try {
-          resolve(JSON.parse(stdout));
+          const response = JSON.parse(stdout);
+          if (!err || response?.ok === false) return resolve(response);
         } catch (e) {
-          resolve({ ok: false, error: `parse:${e.message}` });
+          if (!err) return resolve({ ok: false, error: `parse:${e.message}` });
         }
+        const detail = String(stderr || stdout || err?.code || "exec_failed").trim().slice(0, 300);
+        resolve({ ok: false, error: detail, code: err?.code });
       },
     );
   });
@@ -434,13 +408,16 @@ export async function startDaemon({
   pebrelSendFn = null,
   pebrelReadFn = null,
   pebrelListFn = null,
+  pebrelPaneCloseFn = null,
+  teamSpawnScript = path.join(path.dirname(SCRIPT_PATH), "..", "scripts", "team.mjs"),
   pebrelSendKeyFn = null,
   pebrelWaitFn = null,
   leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || 30_000,
-  cacheTtlMs = Number(process.env.ORCH_CACHE_TTL_MS || CACHE_TTL_DEFAULT_MS),
-  keepaliveEnabled = parseKeepaliveEnabledEnv(),
-  keepaliveIntervalMs = process.env.ORCH_KEEPALIVE_INTERVAL_MS,
-  keepaliveMaxCount = process.env.ORCH_KEEPALIVE_MAX_COUNT,
+  wakeMaxDelayMs = Number(process.env.ORCH_WAKE_MAX_DELAY_MS),
+  cacheTtlMs,
+  keepaliveEnabled,
+  keepaliveIntervalMs,
+  keepaliveMaxCount,
   nowFn = Date.now,
   hubUrl = process.env.ORCH_HUB_URL || null,
   hubToken = process.env.ORCH_HUB_TOKEN || null,
@@ -458,23 +435,34 @@ export async function startDaemon({
   pebrelSnapshotFn = null,
   pebrelTabCloseFn = null,
   pebrelSubscribeFn = null,
+  pebrelRuntimeClient = null,
   attentionStaleMs = null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (h) => clearTimeout(h),
   jitterFn = null,
+  mount = null,
 } = {}) {
   const absBus = path.resolve(busDir || path.join(projectRoot || process.cwd(), ".agent-bus"));
   const absRoot = path.resolve(projectRoot || path.dirname(absBus));
+  const configOverrides = { approvalMode, escalationTimeoutSec, unattended, cacheTtlMs, keepaliveEnabled, keepaliveIntervalMs, keepaliveMaxCount };
+  const config = loadOrchConfig(absBus);
+  if (mount && config.errors.length) {
+    throw Object.assign(new Error(config.errors.map(({ path, message }) => `${path}: ${message}`).join("; ")), { code: "invalid_project_config", status: 422 });
+  }
+  const startupConfig = effectiveOrchConfig(config, configOverrides);
   const wslRuntime = isWsl();
+  const injectedRuntime = pebrelSubscribeFn || pebrelSendFn || pebrelListFn || pebrelSnapshotFn;
+  const ipc = enablePebrel && (!injectedRuntime || pebrelRuntimeClient)
+    ? new PebrelAgentSession({ client: pebrelRuntimeClient ?? undefined, allowLegacy: wslRuntime }) : null;
   const wslDistroName = wslRuntime ? wslDistro() : null;
   const v2Dir = path.join(absBus, "v2");
   fs.mkdirSync(v2Dir, { recursive: true });
 
   // Zero-config hub discovery: explicit URL/token always win; otherwise fall back to
   // `~/.pebrel-orch/hub.json` + `hub-token`. Missing hub metadata just means standalone.
-  let effectiveHubUrl = hubUrl ? String(hubUrl).replace(/\/+$/, "") : null;
+  let effectiveHubUrl = !mount && hubUrl ? String(hubUrl).replace(/\/+$/, "") : null;
   let effectiveHubToken = hubToken || null;
-  if (!effectiveHubUrl && (hubMetaDir || process.env.ORCH_HUB_DISCOVERY !== "0")) {
+  if (!mount && !effectiveHubUrl && (hubMetaDir || process.env.ORCH_HUB_DISCOVERY !== "0")) {
     const metaDir = hubMetaDir || path.join(os.homedir(), ".pebrel-orch");
     try {
       const meta = JSON.parse(fs.readFileSync(path.join(metaDir, "hub.json"), "utf8"));
@@ -493,6 +481,27 @@ export async function startDaemon({
 
   const dbPath = path.join(v2Dir, "state.sqlite");
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
+  const paneOwnership = mount?.paneOwnership;
+  const unmountPanes = paneOwnership?.attach(store, mount.id);
+  const rpcSessions = mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null;
+  const refreshPaneOwnership = async () => {
+    if (!paneOwnership) return;
+    const response = await (ipc?.list() ?? invokePaneFn(pebrelListFn || defaultListPanes));
+    if (response?.ok && response.result?.instance_generation) {
+      paneOwnership.observe(response.result);
+    } else if (!pebrelListFn) {
+      const snapshot = await runPebrelJsonAsync(["ctl", "snapshot"], 4000);
+      if (snapshot?.ok && snapshot.result?.instance_generation) paneOwnership.observe(snapshot.result);
+      else paneOwnership.offline();
+    } else paneOwnership.offline();
+  };
+  if (paneOwnership && ipc) ipc.on("instance", (instance) => paneOwnership.observe(instance));
+  const maxWakeDelay = wakeBackoff(wakeMaxDelayMs);
+  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit });
+  const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
+  const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
+  const { ledger, protocol } = collaboration;
+  const reviewRoute = () => route("review");
   const token = crypto.randomBytes(24).toString("hex");
 
   // P22: members.repo_root was added by the P22-2 migration but upsertMember()
@@ -549,8 +558,8 @@ export async function startDaemon({
       if (guard) return guard;
     } catch {}
     const seed = approverSeed();
-    if (seed) return `${seed.cli || "agy"}:${seed.model || "default"}:${seed.effort || "low"}`;
-    return "agy:gemini-4-hydrogen-low:low";
+    if (seed) return `${seed.cli || parseGuardSpec().cli}:${seed.model || "default"}:${seed.effort || parseGuardSpec().effort}`;
+    return DEFAULT_RESIDENT_GUARD;
   }
 
   function approverRestartGroup() {
@@ -567,7 +576,7 @@ export async function startDaemon({
     return {
       id,
       role: seed.role || "approver",
-      cli: seed.cli || "agy",
+      cli: seed.cli || parseGuardSpec().cli,
       model: seed.model || "default",
       persona: seed.persona || "resident approver",
       pane_id: paneId,
@@ -596,8 +605,8 @@ export async function startDaemon({
           branch: m.branch ?? null,
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
-          ...(m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
-          ...(m.window_id != null ? { window_id: Number(m.window_id) } : {}),
+          ...(!mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
+          ...(!mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
       } catch {}
     }
@@ -609,7 +618,7 @@ export async function startDaemon({
     setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
   }
 
-  let approverPaneId = readApproverPaneId();
+  let approverPaneId = mount ? null : readApproverPaneId();
   if (approverPaneId != null) {
     try {
       store.upsertMember(approverMemberFields(approverPaneId, null));
@@ -621,33 +630,30 @@ export async function startDaemon({
     try {
       return await Promise.resolve(fn(...args));
     } catch (err) {
-      return { ok: false, error: String(err?.message || err || "pane_call_failed") };
+      return { ok: false, error: String(err?.message || err || "pane_call_failed"), code: err?.code };
     }
   }
-  const defaultSendToPane = (paneId, windowId, text) => {
-    const a = ["pane", "send", String(paneId), text];
-    if (windowId != null) a.push("--window", String(windowId));
-    return runPebrelJsonAsync(a, 8000);
-  };
-  const defaultReadPane = (paneId, windowId, lines = 80) => {
-    const a = ["pane", "read", String(paneId), "--lines", String(lines)];
-    if (windowId != null) a.push("--window", String(windowId));
-    return runPebrelJsonAsync(a, 6000);
-  };
-  const defaultListPanes = () => runPebrelJsonAsync(["pane", "list"], 6000);
-  const defaultSendKeyToPane = (paneId, windowId, key) => {
-    const a = ["ctl", "send-key", "--pane", String(paneId), "--key", key];
-    if (windowId != null) a.push("--window", String(windowId));
-    return runPebrelJsonAsync(a, 5000);
-  };
-  const defaultWaitPaneAdvance = (paneId, windowId, afterSeq, timeoutMs) => {
-    const a = ["pane", "wait", String(paneId), "--after-seq", String(afterSeq), "--timeout-ms", String(timeoutMs)];
-    if (windowId != null) a.push("--window", String(windowId));
-    return runPebrelJsonAsync(a, timeoutMs + 2000);
-  };
+  const { viaRuntime, defaultSendToPane, defaultReadPane, defaultListPanes, defaultSendKeyToPane,
+    defaultWaitPaneAdvance } = createPebrelPaneOperations(ipc, runPebrelJsonAsync);
   const sendToPane = (paneId, windowId, text) => invokePaneFn(pebrelSendFn || defaultSendToPane, paneId, windowId, text);
-  const readPane = (paneId, windowId, lines = 80) => invokePaneFn(pebrelReadFn || defaultReadPane, paneId, windowId, lines);
-  const listPanes = () => invokePaneFn(pebrelListFn || defaultListPanes);
+  const sendTurn = async (pane, text) => {
+    if (pane?.rpc_session) {
+      const result = await rpcSessions.command(pane.member_id, "send_turn", { id: pane.rpc_session, text, context: pane.agent.session_id });
+      return result.ok ? result : { ok: false, error: { code: result.error, uncertain: Boolean(result.uncertain) } };
+    }
+    return viaRuntime(() => ipc.send_turn(pane, text), () => sendToPane(pane.pane_id, pane.window_id, text));
+  };
+  const readPane = (paneId, windowId, lines = 80) => retryPaneTransport(() =>
+    invokePaneFn(pebrelReadFn || defaultReadPane, paneId, windowId, lines));
+  const fetchPanes = async () => {
+    const response = await invokePaneFn(pebrelListFn || defaultListPanes);
+    if (response?.ok) {
+      paneOwnership?.observe(response.result);
+      if (rpcSessions && response.result?.panes) response.result.panes = await rpcSessions.decorate(response.result.panes);
+    }
+    return response;
+  };
+  const listPanes = () => retryPaneTransport(fetchPanes);
   const sendKeyToPane = (paneId, windowId, key) => invokePaneFn(pebrelSendKeyFn || defaultSendKeyToPane, paneId, windowId, key);
   const waitPaneAdvance = (paneId, windowId, afterSeq, timeoutMs) =>
     invokePaneFn(pebrelWaitFn || defaultWaitPaneAdvance, paneId, windowId, afterSeq, timeoutMs);
@@ -693,38 +699,54 @@ export async function startDaemon({
 
   // Limited-window cache keepalive: per-member counters, reset on inactivity/message wake.
   const keepalive = {
-    enabled: keepaliveEnabled !== false,
-    intervalMs: clampPositiveInt(keepaliveIntervalMs, KEEPALIVE_DEFAULT_INTERVAL_MS, 1000),
-    maxCount: clampPositiveInt(keepaliveMaxCount, KEEPALIVE_DEFAULT_MAX_COUNT, 1),
+    enabled: startupConfig.keepalive.enabled,
+    intervalMs: startupConfig.keepalive.interval_ms,
+    maxCount: startupConfig.keepalive.max_count,
     counts: new Map(),
   };
   const isKeepaliveTarget = (m) => {
     if (!m || m.state !== "idle" || m.current_job_id || m.pane_id == null) return false;
-    const role = String(m.role || "");
-    const roleOk = m.id === "pm" || /产研主管|产品经理|(^|\W)pm(\W|$)/i.test(role);
-    if (!roleOk) return false;
-    if (m.is_coordinator || m.id === "lead") return false;
-    return !/CEO|主控|审批/i.test(role);
+    return m.id === reviewRoute() && !m.is_coordinator && !ledger.active(m.id);
   };
 
-  // Resident ConPTY Approver Tab judge (0 black-window flashes; /clear every 20 judgments to balance context vs session history)
+  function auditSkippedSessionReset(actor, target, cli, reason) {
+    store.recordAudit({
+      actor,
+      action: "cache_reset_skipped",
+      target,
+      decision: "skipped",
+      rule: "no_tui_clear_command",
+      detail: `cli=${cli || "unknown"} reason=${reason}`,
+    });
+  }
+
+  // Reset the resident ConPTY approver after its configured turn budget.
   let conptyTurns = 0;
   let conptyInFlight = 0;
-  async function defaultConptyJudge(conptyPaneId, req) {
+  async function defaultConptyJudge(conptyPaneId, req, guardSpec) {
     conptyInFlight += 1;
     try {
-      return await conptyJudgeInner(conptyPaneId, req);
+      return await conptyJudgeInner(conptyPaneId, req, guardSpec);
     } finally {
       conptyInFlight = Math.max(0, conptyInFlight - 1);
     }
   }
 
-  async function conptyJudgeInner(conptyPaneId, req) {
+  async function conptyJudgeInner(conptyPaneId, req, guardSpec) {
     const reqTag = crypto.randomBytes(3).toString("hex");
-    if (conptyTurns > 0 && conptyTurns % 20 === 0) {
-      const seq = await readPaneSeqFromList(conptyPaneId);
-      await sendToPane(conptyPaneId, null, "/clear");
-      await waitPaneSeq(conptyPaneId, null, seq, 5000);
+    if (conptyTurns > 0 && conptyTurns % startupConfig.session_reset.approver_turns === 0) {
+      // The persisted guard spec describes the actual pane even after a roster change.
+      const fallbackSpec = String(approverSpec || "").trim();
+      const spec = guardSpec || (fallbackSpec === "off" ? "" : fallbackSpec);
+      const cli = spec.split(":", 1)[0] || approverSeed()?.cli;
+      const command = getTuiCommand(cli, "clear");
+      if (command) {
+        const seq = await readPaneSeqFromList(conptyPaneId);
+        await sendToPane(conptyPaneId, null, command);
+        await waitPaneSeq(conptyPaneId, null, seq, 5000);
+      } else {
+        auditSkippedSessionReset("approver:conpty", String(conptyPaneId), cli, "periodic_reset");
+      }
     }
     conptyTurns += 1;
     const cmdOneLine = String(req.command || req.target_path || "").replace(/\s+/g, " ").slice(0, 420);
@@ -733,7 +755,7 @@ export async function startDaemon({
     const sent = await sendToPane(conptyPaneId, null, prompt);
     if (!sent?.ok) return { ok: false, error: sent?.error || "conpty_send_failed" };
 
-    const deadline = Date.now() + 18_000;
+    const deadline = Date.now() + startupConfig.approval_layers.conpty_timeout_ms;
     const tagRe = new RegExp(`\\{[^{}]*"tag"\\s*:\\s*"${reqTag}"[^{}]*"decision"\\s*:\\s*"(?:allow|escalate)"[^{}]*\\}`, "i");
     while (Date.now() < deadline) {
       const r = await readPane(conptyPaneId, null, 30);
@@ -812,13 +834,13 @@ export async function startDaemon({
   async function notifyMergePm(payload) {
     const body = String(payload?.message || "").trim();
     if (!body) return;
-    const pm = store.getMember("pm");
-    if (!pm) return;
+    const reviewer = reviewRoute();
+    if (!reviewer) return;
     try {
       store.sendMessage({
         thread_id: `run:${payload?.run_id || "general"}`,
         from_id: "merge-worker",
-        to_id: "pm",
+        to_id: reviewer,
         kind: "wake",
         body,
       });
@@ -1011,55 +1033,43 @@ export async function startDaemon({
     return policy.auto_merge === true && body.enqueue_merge !== false;
   }
 
-  // Single completion path for HTTP and MCP: Preflight (E1) -> completeJob ->
-  // idempotent enqueue -> kick. completeJob itself is called with
-  // enqueue_merge:false so db.mjs never writes the legacy "pending" row.
+  async function prepareCompletion(job, body) {
+    if (!wantsMergeOnComplete(job, body, mergePolicy())) return null;
+    const member = job.assigned_to ? store.getMember(job.assigned_to) : null;
+    return preflightMergeEnqueue({ job, member, body });
+  }
+
+  function applyCompletion(emit, job, body, pre) {
+    const comp = store._completeJob(emit, job.id, {
+      status: body.status || "done", summary: body.summary || "", report_path: body.report_path || null,
+      enqueue_merge: Boolean(pre?.legacy_enqueue), diff_stat: String(body.diff_stat || pre?.payload?.diff_stat || ""),
+    });
+    const merge = pre?.payload ? store._enqueueMergeItem(emit, pre.payload) : comp.merge;
+    return { ...comp, merge, ...(pre?.skipped ? { merge_skipped: pre.skipped } : {}) };
+  }
+
+  function afterCompletion(result, pre) {
+    if (pre?.payload) kickMerge(pre.repo_root);
+    clearRecoveryForJob(result.job.id);
+  }
+
   async function completeJobWithPreflight(jobId, body = {}) {
     const job = store.getJob(jobId);
     if (!job) throw new Error(`job not found: ${jobId}`);
-    const policy = mergePolicy();
-    const member = job.assigned_to ? store.getMember(job.assigned_to) : null;
-    let pre = null;
-    if (wantsMergeOnComplete(job, body, policy)) {
-      pre = await preflightMergeEnqueue({ job, member, body });
-    }
-    const diffStat = String(body.diff_stat || pre?.payload?.diff_stat || "");
-    // Pre-P22 members may not have a real worktree on disk; keep the historical
-    // "pending" queue row so PM still sees the job in the review queue.
-    const comp = store.completeJob(jobId, {
-      status: body.status || "done",
-      summary: body.summary || "",
-      report_path: body.report_path || null,
-      enqueue_merge: Boolean(pre?.legacy_enqueue),
-      diff_stat: diffStat,
-    });
-    let mergeItem = comp.merge || null;
-    if (pre?.payload) {
-      mergeItem = store.enqueueMergeItem(pre.payload);
-      kickMerge(pre.repo_root);
-    }
-    clearRecoveryForJob(jobId);
-    return {
-      ...comp,
-      merge: mergeItem,
-      ...(pre?.skipped ? { merge_skipped: pre.skipped } : {}),
-    };
+    const pre = await prepareCompletion(job, body);
+    const result = store.withTx((emit) => applyCompletion(emit, job, body, pre)).result;
+    afterCompletion(result, pre);
+    return result;
   }
 
-
-  function resolveModeSource() {
-    const cliMode = String(approvalMode ?? "").trim();
-    const envMode = String(process.env.ORCH_APPROVAL_MODE ?? "").trim();
-    const teamMode = String(readTeamJson()?.approval_mode ?? "").trim();
-    for (const [src, val] of [["cli", cliMode], ["env", envMode], ["team.json", teamMode]]) {
-      if (val && APPROVAL_MODES.has(val)) return { mode: val, source: src };
-    }
-    // P16 sunset: no implicit smart. Stale approver specs/pane bindings never upgrade
-    // the mode; smart must come from an explicit cli/env/team.json/hot-switch source.
-    return { mode: "auto-safe", source: "default" };
+  function notifyJobCompletion(job, actor = "scheduler") {
+    const reviewer = collaboration.reviewer(job);
+    if (!reviewer || job.state === "review") return;
+    store.sendMessage({ thread_id: `run:${job.run_id}`, from_id: job.assigned_to || actor, to_id: reviewer, kind: "wake",
+      body: `Job ${job.id} (${job.title}) finished with status=${job.state}. ${job.report_path ? `Report: ${job.report_path}` : ""} ${job.summary || ""}`.trim() });
   }
 
-  const modeInit = resolveModeSource();
+  const modeInit = { mode: startupConfig.mode, source: startupConfig.mode_source };
   const sessId = String(sessionId || newId("sess"));
   try {
     store.resetAllowlistExcept(sessId);
@@ -1071,17 +1081,16 @@ export async function startDaemon({
     conptyJudgeFn: defaultConptyJudge,
     fetchImpl,
     mode: modeInit.mode,
-    policy: readTeamJson()?.approval_policy || {},
+    policy: startupConfig.approval,
+    layers: startupConfig.approval_layers,
     busDir: absBus,
     projectRoot: absRoot,
   });
 
   // ---------------- Approval glue: session allowlist, audit dual-write, escalation ----------------
-  let hotApprovalPolicy = {}; // last PUT /approval/config policy patch (hot > CLI > env > team.json)
-  const teamPolicy = () => {
-    const p = readTeamJson()?.approval_policy;
-    return p && typeof p === "object" ? p : {};
-  };
+  let hotMode = false;
+  let hotApprovalPolicy = {};
+  const teamPolicy = () => effectiveOrchConfig(loadOrchConfig(absBus), configOverrides).approval;
   const currentMode = () => {
     try {
       return approver.getConfig().mode;
@@ -1099,28 +1108,19 @@ export async function startDaemon({
   }
 
   function effectiveUnattended() {
-    if (hotApprovalPolicy.unattended_mode !== undefined) return hotApprovalPolicy.unattended_mode === true;
-    if (unattended != null) return unattended === true;
-    const env = process.env.ORCH_UNATTENDED;
-    if (env != null) return /^(1|true|yes|on)$/i.test(String(env));
-    const p = teamPolicy();
-    return (p.unattended_mode ?? p.unattended) === true;
+    return (hotApprovalPolicy.unattended_mode ?? teamPolicy().unattended_mode) === true;
   }
 
   function effectiveTimeoutSec() {
-    let t = parseTimeoutSec(hotApprovalPolicy.escalation_timeout_sec);
-    if (t == null) t = parseTimeoutSec(escalationTimeoutSec);
-    if (t == null) t = parseTimeoutSec(process.env.ORCH_ESCALATION_TIMEOUT_SEC);
-    if (t == null) t = parseTimeoutSec(teamPolicy().escalation_timeout_sec);
-    if (t == null) t = 0;
-    if (t === 0 && effectiveUnattended()) t = 180;
-    return t;
+    const seconds = hotApprovalPolicy.escalation_timeout_sec ?? teamPolicy().escalation_timeout_sec;
+    if (seconds === 0 && effectiveUnattended()) return startupConfig.approval_layers.unattended_timeout_sec;
+    return seconds;
   }
 
   function policyMaxConsecutiveDenies() {
     const raw = hotApprovalPolicy.max_consecutive_denies_per_job ?? teamPolicy().max_consecutive_denies_per_job;
     const n = Number(raw);
-    return Number.isInteger(n) && n >= 1 && n <= 10 ? n : 3;
+    return Number.isInteger(n) && n >= 1 && n <= 10 ? n : DEFAULT_POLICY.approval.max_consecutive_denies_per_job;
   }
 
   function auditMirrorEnabled() {
@@ -1233,7 +1233,7 @@ export async function startDaemon({
       store.sendMessage({
         thread_id: "approvals",
         from_id: "approver",
-        to_id: "pm",
+        to_id: reviewRoute(),
         kind: "wake",
         body: `[审批熔断] 成员 ${memberId} 在任务 ${jobId} 上连续 ${count} 次被自动拒绝（${redlineId || "unknown"}），已置 review 并释放工位，请人工介入。`,
       });
@@ -1299,7 +1299,7 @@ export async function startDaemon({
           body:
             `[审批自动拒绝 · ${redlineId || "approval"}] 命令 "${cmdPreview}" 已被本地安全红线拦截` +
             `（原因：${reason || "policy"}；触发：${trigger}）。请勿重试该高危命令。` +
-            `推荐安全替代方案：${suggestion}。若任务确实依赖人工授权，请 team_send pm 报告阻塞并 job_complete(status="review") 释放工位。`,
+            `推荐安全替代方案：${suggestion}。若任务确实依赖人工授权，请向工作流验收负责人报告阻塞，再用 submit_turn_artifact 提交阻塞记录。`,
         });
       } catch {}
     }
@@ -1482,6 +1482,25 @@ export async function startDaemon({
     return ids;
   }
 
+  const configResult = (action, cli) => queryOrchConfig(absBus, action, { cli, validateTeam });
+  function queryConfig(action, cli) {
+    if (action === "validate") return configResult(action, cli);
+    const { mode, policy } = approver.getConfig();
+    const effective = {
+      ...startupConfig,
+      mode,
+      mode_source: hotMode ? "hot" : modeInit.source,
+      approval: {
+        ...policy,
+        unattended_mode: effectiveUnattended(),
+        escalation_timeout_sec: effectiveTimeoutSec(),
+        audit_file_mirror: auditMirrorEnabled(),
+        max_consecutive_denies_per_job: policyMaxConsecutiveDenies(),
+      },
+    };
+    return queryOrchConfig(absBus, action, { cli, effective, validateTeam });
+  }
+
   function approvalConfigPayload() {
     const cfg = approver.getConfig();
     const timeout = effectiveTimeoutSec();
@@ -1662,16 +1681,21 @@ export async function startDaemon({
       clearTimer,
       nowFn,
     });
-    attention.bridge = new PebrelEventBridge({
+    let observation = 0;
+    async function observePanes(paneMap, completeSnapshot = false) {
+      const revision = ++observation;
+      const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
+      if (revision !== observation) return;
+      rememberPaneSnapshot(panes);
+      collaboration.syncJobs();
+      ledger.observe(latestPaneById, { completeSnapshot });
+      attention.dispatcher.onPaneSnapshot(latestPaneById);
+      try { engine?.onPaneSnapshot(latestPaneById); } catch {}
+    }
+    const legacyBridge = new PebrelEventBridge({
       spawnFn: pebrelSubscribeFn || spawn,
       getPebrelCli,
-      onPaneSnapshot: (paneMap) => {
-        rememberPaneSnapshot(paneMap);
-        attention.dispatcher.onPaneSnapshot(paneMap);
-        try {
-          engine?.onPaneSnapshot(paneMap);
-        } catch {}
-      },
+      onPaneSnapshot: (panes, complete) => { void observePanes(panes, complete).catch(() => {}); },
       onScheduleReconcile: () => {
         setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
       },
@@ -1684,6 +1708,10 @@ export async function startDaemon({
       nowFn,
       ...(jitterFn ? { jitterFn } : {}),
     });
+    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed }) => {
+      void observePanes(panes, true).catch(() => {});
+      if (changed) setImmediate(() => reconcile({ scanPanes: true }).catch(() => {}));
+    }) ?? legacyBridge;
     attention.bridge_status = () => attention.bridge.status;
   }
 
@@ -1699,20 +1727,7 @@ export async function startDaemon({
         : Array.isArray(paneMap.panes)
           ? paneMap.panes
           : Object.values(paneMap);
-    const next = new Map();
-    for (const p of panes) {
-      const pid = Number(p?.pane_id);
-      if (Number.isFinite(pid)) next.set(pid, p);
-    }
-    if (next.size > 0) latestPaneById = next;
-  }
-
-  function readTeamFile() {
-    try {
-      return JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
-    } catch {
-      return null;
-    }
+    latestPaneById = uniquePaneIds(panes);
   }
 
   function emitDaemonEvent(kind, entityType, entityId, payload) {
@@ -1735,7 +1750,7 @@ export async function startDaemon({
   }
 
   function recoveryAlertTargets() {
-    return ["pm", "lead"].filter((id) => Boolean(store.getMember(id)));
+    return [...new Set([reviewRoute(), route("escalation")].filter(Boolean))];
   }
 
   async function handleRecoveryCircuit(info) {
@@ -1792,11 +1807,8 @@ export async function startDaemon({
 
   let engine = null;
   {
-    const fromTeam = readTeamFile()?.recovery_policy;
-    const checked = validateRecoveryPolicy(fromTeam || {});
-    const policy = checked.ok ? checked.policy : validateRecoveryPolicy({}).policy;
     engine = new RecoveryEngine({
-      policy,
+      policy: startupConfig.recovery,
       readPane: async (paneId, windowId, lines) => {
         const r = await readPane(paneId, windowId, lines);
         return r?.result?.text || "";
@@ -1843,6 +1855,154 @@ export async function startDaemon({
     });
   }
 
+  const residentRecoveryInFlight = new Map();
+  let residentRecoveryPaused = false;
+  let shuttingDown = false;
+
+  function residentSeed(member, team) {
+    const policy = engine.policy;
+    if (!member || !policy.enabled || !policy.resident_auto_restart || member.is_coordinator || member.id === "lead") return null;
+    if (policy.disabled_members.includes(member.id)) return null;
+    const seed = (Array.isArray(team?.members) ? team.members : []).find((entry) => entry?.id === member.id);
+    if (!seed || seed.on_leave === true || seed.is_coordinator || seed.is_approver || member.id === "approver" || member.id === approverId()) return null;
+    const matches = [member.id, seed.role].some((value) => policy.resident_roles.includes(String(value ?? "").trim().toLowerCase()));
+    return matches ? seed : null;
+  }
+
+  function residentNeedsRecovery(memberId) {
+    return Boolean(store.db.prepare("SELECT 1 FROM runs WHERE state = 'running' LIMIT 1").get()) ||
+      store.listInbox(memberId, { limit: 1 }).length > 0;
+  }
+
+  function currentResidentSeed(incident) {
+    if (residentRecoveryPaused || shuttingDown || !store.hasResidentLoss(incident.member_id, incident.loss_id)) return null;
+    const member = store.getMember(incident.member_id);
+    if (member?.state !== "offline" || member.pane_id != null) return null;
+    return residentSeed(member, readTeamJson());
+  }
+
+  function announceResident(action, incident, detail) {
+    const memberId = incident.member_id;
+    const payload = { member_id: memberId, reason: incident.reason, rule_id: "resident_auto_restart", ...detail };
+    const circuit = action === "resident_circuit_open";
+    store.recordAudit({
+      actor: "daemon:recovery", action, target: memberId,
+      decision: circuit ? "notify" : "restarted", rule: incident.reason, meta: payload,
+    });
+    emitDaemonEvent(circuit ? "recovery.circuit_open" : "recovery.resident_restarted", "member", memberId, payload);
+    const leadId = store.getMember("lead")?.id || store.listMembers().find((member) => member.is_coordinator)?.id || "lead";
+    const body = circuit
+      ? `[常驻自愈熔断] ${memberId} 在 10 分钟内已重试 ${detail.attempts} 次，自动重启暂停至 ${detail.retry_at}。请人工检查 CLI。`
+      : `[常驻自愈] ${memberId} 已重启并绑定窗格 ${detail.pane_id}。`;
+    store.sendMessage({ thread_id: "general", from_id: "daemon:recovery", to_id: leadId, kind: "alert", body });
+  }
+
+  function isBareShell(pane) {
+    return (!ipc || ipc.legacy) && pane && !pane.exited && pane.agent == null && /^shell$/i.test(String(pane.title || "").trim());
+  }
+
+  function closeRecoveryPane(paneId, windowId, { force = false } = {}) {
+    const args = ["pane", "close", String(paneId)];
+    if (windowId != null) args.push("--window", String(windowId));
+    if (force) args.push("--force");
+    return pebrelPaneCloseFn ? invokePaneFn(pebrelPaneCloseFn, args, 6000)
+      : viaRuntime(() => ipc.client.request("pane.close", {
+        pane_id: paneId, window_id: windowId ?? null, force,
+      }, { mutation: true }), () => runPebrelJsonAsync(args, 6000));
+  }
+
+  async function restartResident(incident) {
+    const paneScan = await listPanes();
+    if (!paneScan?.ok || !Array.isArray(paneScan.result?.panes) || !currentResidentSeed(incident)) return;
+    const oldPane = incident.pane_id == null ? null : paneScan.result.panes.find((pane) => Number(pane.pane_id) === incident.pane_id);
+    let cleanup = "not_needed";
+    if (isBareShell(oldPane) &&
+        (incident.window_id == null || Number(oldPane.window_id) === incident.window_id) && !store.getMemberByPane(incident.pane_id)) {
+      const closed = await closeRecoveryPane(incident.pane_id, oldPane.window_id ?? incident.window_id);
+      cleanup = closed?.ok ? "closed" : "close_failed";
+    }
+    const seed = currentResidentSeed(incident);
+    if (!seed || !residentNeedsRecovery(incident.member_id)) return;
+    const plan = planResidentRestart(incident, engine.policy, nowFn());
+    if (plan.action !== "restart" || !store.saveResidentAttempt(incident.member_id, incident.loss_id, plan.attempts)) return;
+    try {
+      const receipt = await spawnResidentSeat(seed.id, readTeamJson());
+      const current = currentResidentSeed(incident);
+      if (!current) {
+        if (!store.getMemberByPane(receipt.pane_id)) {
+          await closeRecoveryPane(receipt.pane_id, receipt.window_id, { force: true });
+        }
+        return;
+      }
+      const saved = bindSpawnedSeat(current, receipt);
+      announceResident("resident_auto_restarted", incident, { pane_id: saved.pane_id, attempts: plan.attempts.length, cleanup });
+      setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+    } catch (err) {
+      if (!store.hasResidentLoss(incident.member_id, incident.loss_id)) return;
+      store.recordAudit({ actor: "daemon:recovery", action: "resident_restart_failed", target: incident.member_id,
+        decision: "retry", rule: incident.reason, detail: String(err?.message || err).slice(0, 300) });
+    }
+  }
+
+  function tickResidentRecovery() {
+    if (!enablePebrel || residentRecoveryPaused || shuttingDown || !engine.policy.enabled || !engine.policy.resident_auto_restart) return;
+    for (const incident of store.listResidentLosses()) {
+      const memberId = incident.member_id;
+      if (residentRecoveryInFlight.has(memberId) || !currentResidentSeed(incident) || !residentNeedsRecovery(memberId)) continue;
+      const plan = planResidentRestart(incident, engine.policy, nowFn());
+      if (plan.action === "circuit_open") {
+        if (store.saveResidentAttempt(memberId, incident.loss_id, plan.attempts, true)) {
+          announceResident("resident_circuit_open", incident, {
+            attempts: plan.attempts.length,
+            retry_at: new Date(plan.retry_at).toISOString(),
+            tripped_reason: "resident_max_restarts",
+          });
+        }
+      } else if (plan.action === "restart") {
+        const operation = restartResident(incident).catch(() => {}).finally(() => residentRecoveryInFlight.delete(memberId));
+        residentRecoveryInFlight.set(memberId, operation);
+      }
+    }
+  }
+
+  function spawnResidentSeat(memberId, team, groupOverride = null) {
+    const teamRoot = path.basename(absBus) === ".agent-bus" ? path.dirname(absBus) : absRoot;
+    const workRoot = Array.isArray(team?.roots) && team.roots.length ? String(team.roots[0]) : absRoot;
+    const groupName = String(groupOverride || team?.group || group || path.basename(teamRoot));
+    const args = [
+      "--disable-warning=ExperimentalWarning", teamSpawnScript, "spawn", "--root", teamRoot, "--bus", absBus,
+      "--cwd", workRoot, "--role", memberId, "--group", groupName, "--no-register",
+    ];
+    // Let the parent own registration so a completed child cannot undo a concurrent stop/remove.
+    return new Promise((resolve, reject) => {
+      execFile(process.execPath, args, { cwd: workRoot, windowsHide: true, timeout: 90_000 }, (err, stdout, stderr) => {
+        const receipt = lastJsonObject(stdout);
+        const paneId = Number(receipt?.pane_id);
+        if (err || receipt?.ok !== true || !Number.isSafeInteger(paneId) || paneId <= 0) {
+          const detail = String(stderr || stdout || err?.message || "spawn_failed").trim();
+          reject(new Error(detail.slice(-300)));
+          return;
+        }
+        resolve({ ...receipt, pane_id: paneId, window_id: receipt.window_id == null ? null : Number(receipt.window_id) });
+      });
+    });
+  }
+
+  function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
+    const saved = store.upsertMember({
+      ...seed,
+      pebrel_process_id: receipt.pebrel_process_id,
+      pebrel_generation: receipt.pebrel_generation,
+      pane_id: Number(receipt.pane_id),
+      window_id: receipt.window_id == null ? null : Number(receipt.window_id),
+      worktree: receipt.worktree ?? seed.worktree ?? null,
+      branch: receipt.branch ?? seed.branch ?? null,
+      state,
+    });
+    persistMemberRepoRoot(saved.id, receipt.repo_root);
+    return saved;
+  }
+
   // Fallback signal source: 5s tick over the last daemon pane snapshot. When the
   // P16 bridge is down/stale we refresh the snapshot ourselves so recovery stays live.
   async function recoveryTick() {
@@ -1850,12 +2010,14 @@ export async function startDaemon({
     const stat = attention.bridge?.status;
     if (!stat || !stat.connected || stat.stale) {
       try {
+        await refreshPaneOwnership();
         const pr = await listPanes();
         if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || []);
       } catch {}
     }
     try {
       engine?.tick(latestPaneById);
+      tickResidentRecovery();
     } catch {}
   }
   const recoveryTimer = setInterval(() => {
@@ -1895,10 +2057,10 @@ export async function startDaemon({
     }
   }
 
-  function persistRecoveryPolicy(policy) {
-    let doc = readTeamFile();
+  function persistRecoveryPolicy(patch) {
+    let doc = readTeamJson();
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) doc = {};
-    doc.recovery_policy = policy;
+    doc.recovery_policy = { ...doc.recovery_policy, ...patch };
     doc.updated_at = new Date(nowFn()).toISOString();
     writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(doc, null, 2) + "\n", 0o644);
   }
@@ -1919,6 +2081,20 @@ export async function startDaemon({
         members_override: engine.policy.disabled_members,
       });
     }
+    if (req.method === "PUT" && p === "/recovery/resident/lifecycle") {
+      const body = await readJsonBody(req);
+      if (typeof body?.member_id === "string" && body.member_id) {
+        store.cancelResidentRecovery(body.member_id);
+        await residentRecoveryInFlight.get(body.member_id);
+      } else if (typeof body?.paused === "boolean") {
+        residentRecoveryPaused = body.paused;
+        if (body.paused && body.cancel === true) store.cancelResidentRecovery();
+        if (body.paused) await Promise.allSettled(residentRecoveryInFlight.values());
+      } else {
+        return sendJson(res, 400, { ok: false, error: "invalid_resident_lifecycle" });
+      }
+      return sendJson(res, 200, { ok: true, paused: residentRecoveryPaused });
+    }
     if ((req.method === "PUT" && p === "/recovery/config") || (req.method === "POST" && p === "/recovery/toggle")) {
       const body = await readJsonBody(req);
       const patch = p === "/recovery/toggle" ? { enabled: asEnabledFlag(body.enabled) } : body || {};
@@ -1926,8 +2102,9 @@ export async function startDaemon({
       if (!checked.ok) {
         return sendJson(res, 400, { ok: false, error: "invalid_recovery_policy", detail: checked.error });
       }
+      persistRecoveryPolicy(Object.fromEntries(Object.keys(patch)
+        .filter((key) => Object.hasOwn(checked.policy, key)).map((key) => [key, checked.policy[key]])));
       engine.configure(checked.policy);
-      persistRecoveryPolicy(engine.policy);
       emitDaemonEvent("recovery.config_updated", "recovery", "config", {
         policy: engine.policy,
         at: new Date(nowFn()).toISOString(),
@@ -1945,8 +2122,8 @@ export async function startDaemon({
       else disabled.add(mid);
       const checked = validateRecoveryPolicy({ ...engine.policy, disabled_members: [...disabled] });
       if (!checked.ok) return sendJson(res, 400, { ok: false, error: "invalid_recovery_policy", detail: checked.error });
+      persistRecoveryPolicy({ disabled_members: checked.policy.disabled_members });
       engine.configure(checked.policy);
-      persistRecoveryPolicy(engine.policy);
       emitDaemonEvent("recovery.config_updated", "recovery", mid, {
         policy: engine.policy,
         member_id: mid,
@@ -2179,12 +2356,7 @@ export async function startDaemon({
   function isCurator(actorId) {
     const id = String(actorId || "").trim();
     if (!id) return false;
-    const lower = id.toLowerCase();
-    if (lower === "pm" || lower === "lead" || lower === "ceo") return true;
-    const member = store.getMember(id);
-    if (!member) return false;
-    if (member.is_coordinator) return true;
-    return /^(?:pm|ceo|lead|主控|产研主管|产品经理)$/i.test(String(member.role || "").trim());
+    return id === route("curation") || id === route("escalation") || Boolean(store.getMember(id)?.is_coordinator);
   }
 
   function memoryForbidden(action, actorId, target = "") {
@@ -2339,7 +2511,7 @@ export async function startDaemon({
     }
   }
 
-  // run.finished => one distillation reminder to pm per run (idempotent in-process).
+  // run.finished => one distillation reminder to the curator per run (idempotent in-process).
   const distillNotified = new Set();
   function maybeNotifyRunDistill(runId) {
     const id = String(runId || "").trim();
@@ -2362,12 +2534,14 @@ export async function startDaemon({
       distillNotified.add(id);
       return;
     }
+    const curator = route("curation");
+    if (!curator) return;
     distillNotified.add(id);
     try {
       store.sendMessage({
         thread_id: `run:${id}`,
         from_id: "system",
-        to_id: "pm",
+        to_id: curator,
         kind: "system",
         body: `[记忆蒸馏提醒] Run ${id} 已完结（候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
       });
@@ -2419,11 +2593,9 @@ export async function startDaemon({
       await sendKeyToPane(paneId, member.window_id, "c");
     } catch {}
     await new Promise((r) => setTimeout(r, 700));
-    const args = ["pane", "close", String(paneId)];
-    if (member.window_id != null) args.push("--window", String(member.window_id));
     let closed;
     try {
-      closed = await runPebrelJsonAsync(args, 6000);
+      closed = await closeRecoveryPane(paneId, member.window_id);
     } catch (err) {
       closed = { ok: false, error: String(err?.message || err) };
     }
@@ -2600,7 +2772,7 @@ export async function startDaemon({
         store.sendMessage({
           thread_id: "general",
           from_id: "scheduler",
-          to_id: "pm",
+          to_id: reviewRoute(),
           kind: "wake",
           body: res.dirty
             ? `[工作区脏告警] 成员 ${member.id} 的 worktree (${wt}) 存在未提交改动（${dirtyFiles.slice(0, 5).join(", ") || "untracked"}），已暂停派发新任务 ${job.id}。请确认后提交或清理，绝不会自动 reset/clean。`
@@ -2613,7 +2785,16 @@ export async function startDaemon({
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   let reconciling = false;
+  const contextResets = new Map();
+  function isWakeIdle(member, pane) {
+    return enablePebrel
+      ? pane && !pane.exited && !pane.rpc_paused && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase())
+      : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
+  }
+
+  let stopping = false;
   let reconcilePending = false;
+  let pendingPaneScan = false;
   let reconcileQueued = false;
   let reconcileIdleWaiters = [];
   function drainReconcileWaiters() {
@@ -2623,14 +2804,17 @@ export async function startDaemon({
     for (const resolve of waiters) resolve();
   }
   async function reconcile({ scanPanes = true } = {}) {
+    if (stopping) return;
     if (reconciling) {
       reconcilePending = true; // Bug B: an event during a running round must not be dropped
+      pendingPaneScan ||= scanPanes;
       // Explicit callers (tests / CLI) await a fully settled round instead of
       // returning before the in-flight round (which may be awaiting git) dispatches.
       await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
       return;
     }
     if (reconcileQueued) {
+      pendingPaneScan ||= scanPanes;
       await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
       return;
     }
@@ -2639,15 +2823,13 @@ export async function startDaemon({
       // 0. Two-phase leases: expire stale `assigned` jobs first (same round may re-dispatch).
       store.expireLeases();
 
-      const paneById = new Map();
+      let paneById = new Map(!scanPanes ? latestPaneById : undefined);
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
         const pr = await listPanes();
-        if (pr?.ok) {
+        if (pr?.ok && Array.isArray(pr.result?.panes)) {
           paneScanOk = true;
-          for (const p of pr.result?.panes || []) {
-            paneById.set(Number(p.pane_id), p);
-          }
+          paneById = uniquePaneIds(pr.result.panes);
           rememberPaneSnapshot(paneById);
           try {
             engine?.tick(paneById);
@@ -2655,23 +2837,26 @@ export async function startDaemon({
         }
       }
 
+      collaboration.backfillAsks();
+      collaboration.syncJobs();
+      ledger.observe(paneById, { completeSnapshot: paneScanOk });
+      protocol.tick();
       const members = store.listMembers();
       const memberById = new Map(members.map((m) => [m.id, m]));
 
-      // 0a. Rebind the approver when `approver.json` points at a new pane, or recover
-      //     it when its bound pane is alive with an active agent while marked offline.
-      if (enablePebrel && scanPanes && paneScanOk) {
+      // 0a. Sync the approver binding when the config changes or its pane returns
+      //     after the binding was cleared by reclamation.
+      if (!mount && enablePebrel && scanPanes && paneScanOk) {
         const cfgPane = readApproverPaneId();
         const aid = approverId();
         const curApprover = memberById.get(aid) || memberById.get("approver") || null;
         const cfgPaneObj = cfgPane != null ? paneById.get(Number(cfgPane)) : null;
-        const approverAliveButOffline =
-          cfgPane != null &&
+        const approverNeedsRebind =
           cfgPaneObj &&
           !cfgPaneObj.exited &&
           cfgPaneObj.agent != null &&
-          (!curApprover || curApprover.state === "offline" || Number(curApprover.pane_id) !== cfgPane);
-        if (cfgPane !== approverPaneId || approverAliveButOffline) {
+          curApprover?.pane_id !== cfgPane;
+        if (cfgPane !== approverPaneId || approverNeedsRebind) {
           approverPaneId = cfgPane;
           try {
             if (cfgPane != null) {
@@ -2693,27 +2878,42 @@ export async function startDaemon({
         }
       }
 
-      // 0b. Pane-lost reclamation: members whose Pane vanished/exited — or whose Pane
-      //     fell back to a bare shell (agent null + title "shell") — go offline.
-      //     The coordinator is bound to the user's own terminal, which may be a plain
-      //     shell on purpose: a bare shell is not "agent lost" for that seat, so it
-      //     survives until the pane itself disappears (paneLost still reclaims it).
+      // 0b. Reconcile member state with the live pane scan. The coordinator can
+      //     use a plain shell. Other members need an agent to recover from offline.
       if (enablePebrel && scanPanes && paneScanOk) {
+        const team = readTeamJson();
         for (const m of members) {
           if (m.pane_id == null) continue;
           const pane = paneById.get(Number(m.pane_id));
-          const paneLost = !pane || pane.exited === true;
-          const agentLost =
-            !paneLost && pane.agent == null && /^shell$/i.test(String(pane.title || "").trim());
-          if (!paneLost && !agentLost) continue;
+          if (pane?.ambiguous) continue;
+          const paneLost = !pane || pane.exited;
           const isCoordinator = m.is_coordinator === true || m.id === "lead";
-          if (!paneLost && agentLost && isCoordinator) continue;
+          if (!paneLost && (isCoordinator || pane.agent != null) && m.state === "offline") {
+            const state = m.current_job_id ? "running" : "idle";
+            m.state = store.upsertMember({ id: m.id, state }).state;
+            try {
+              store.recordAudit({
+                actor: "daemon:reconcile",
+                action: "member_pane_recovered",
+                target: m.id,
+                decision: state,
+                detail: `pane_id=${m.pane_id}`,
+              });
+            } catch {}
+            continue;
+          }
+          const agentLost = isBareShell(pane);
+          if (!paneLost && (!agentLost || isCoordinator)) continue;
           const oldPaneId = m.pane_id;
-          const saved = store.upsertMember({ id: m.id, state: "offline", pane_id: null, window_id: null });
+          const reason = paneLost ? "member_pane_lost" : "member_agent_lost";
+          const residentLoss = !residentRecoveryPaused && !shuttingDown && residentSeed(m, team)
+            ? { reason, pane_id: agentLost ? oldPaneId : null, window_id: pane?.window_id ?? m.window_id ?? null }
+            : null;
+          const saved = store.upsertMember({ id: m.id, state: "offline", pane_id: null, window_id: null }, { residentLoss });
           try {
             store.recordAudit({
               actor: "daemon:reconcile",
-              action: paneLost ? "member_pane_lost" : "member_agent_lost",
+              action: reason,
               target: m.id,
               decision: "offline",
               detail: `pane_id=${oldPaneId}`,
@@ -2723,6 +2923,7 @@ export async function startDaemon({
           m.pane_id = saved.pane_id;
           m.window_id = saved.window_id;
         }
+        tickResidentRecovery();
       }
 
       // 1. Screen-fallback approval scan for non-hook panes in `attention`.
@@ -2736,7 +2937,7 @@ export async function startDaemon({
         const activeAttentionPanes = new Set();
         for (const m of members) {
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) continue;
-          if (/^(qodercli|claude)$/i.test(String(m.cli || ""))) continue;
+          if (hasNativeHooks(m.cli)) continue;
           if (m.pane_id == null) continue;
           const p = paneById.get(Number(m.pane_id));
           if (!p || p.exited) continue;
@@ -2760,7 +2961,7 @@ export async function startDaemon({
             target_path: parsed.targetPath || "",
             worktree: m.worktree || null,
             policy: m.worktree ? "worktree" : "mailbox",
-            is_pm: m.id === "pm" || /主管|产品|pm/i.test(m.role),
+            is_pm: m.id === reviewRoute(),
           };
           const fp = computeFingerprint(req);
           const evalRes = await evaluateRequest(req);
@@ -2802,21 +3003,12 @@ export async function startDaemon({
         }
       }
 
-      // 2. Collect undelivered messages per recipient (no send yet).
-      const pendingMsgs = store.listUndeliveredMessages(20_000);
-      const msgsByRecipient = new Map();
-      for (const msg of pendingMsgs) {
-        if (!msgsByRecipient.has(msg.to_id)) msgsByRecipient.set(msg.to_id, []);
-        msgsByRecipient.get(msg.to_id).push(msg);
-      }
-
-      // 3. Reserve at most ONE dispatchable job per idle eligible member (priority order preserved).
-      const readyJobs = store.selectDispatchableJobs();
+      // 2. Reserve one dispatchable job per eligible member in priority order.
+      const readyJobs = store.selectDispatchableJobs().filter((job) => protocol.canDispatch(job.run_id));
       const jobByMember = new Map();
       for (const job of readyJobs) {
         const candidate = members.find((m) => {
-          if (jobByMember.has(m.id)) return false;
-          if (isMemberCooling(m.id)) return false;
+          if (jobByMember.has(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) return false;
           if (m.pane_id == null || m.current_job_id) return false;
           const roleMatch =
@@ -2824,151 +3016,125 @@ export async function startDaemon({
             String(m.role).toLowerCase() === String(job.role).toLowerCase() ||
             (job.role === "dev" && /dev|研发/i.test(`${m.id} ${m.role}`)) ||
             (job.role === "qa" && /qa|测试/i.test(`${m.id} ${m.role}`));
-          if (!roleMatch) return false;
-          if (!enablePebrel) return m.state === "idle";
-          const pane = paneById.get(Number(m.pane_id));
-          return pane && !pane.exited && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase());
+          return roleMatch && isWakeIdle(m, paneById.get(Number(m.pane_id)));
         });
-        if (!candidate) continue;
-        jobByMember.set(candidate.id, job);
+        if (candidate) jobByMember.set(candidate.id, job);
       }
 
-      // 4. Single-flight doorbell: at most one Pane line per member per reconcile round.
-      const targetIds = new Set([...msgsByRecipient.keys(), ...jobByMember.keys()]);
+      // 3. Send one doorbell per member for all its currently due work.
+      const targetIds = new Set([...dueWakes().map((item) => item.member_id), ...jobByMember.keys()]);
       for (const toId of targetIds) {
-        const target = memberById.get(toId);
-        if (!target || target.pane_id == null) continue;
-        const list = msgsByRecipient.get(toId) || [];
-        let job = jobByMember.get(toId) || null;
-        if (list.length === 0 && !job) continue;
-        const pane = paneById.get(Number(target.pane_id));
-        const isIdle = !enablePebrel
-          ? target.state === "idle"
-          : pane && !pane.exited && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase());
-        if (!isIdle) continue;
+        if (stopping) break;
+        const target = store.getMember(toId);
+        if (!target || target.pane_id == null || ledger.active(toId)) continue;
+        const paneId = Number(target.pane_id);
+        const pane = paneById.get(paneId);
+        if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
+          && Number(target.window_id) !== Number(pane.window_id))) continue;
         const winId = target.window_id ?? pane?.window_id;
-
-        // P22-3: worktree members get a baseline re-sync before every new job; a
-        // dirty workspace suspends this dispatch (PM alerted once) but message
-        // delivery still proceeds below.
+        const stillBound = () => Number(store.getMember(toId)?.pane_id) === paneId;
+        const refreshPane = async () => {
+          const result = await listPanes();
+          return result?.ok ? uniquePaneIds(result.result?.panes || []).get(paneId) : null;
+        };
+        let expectedPane = pane;
+        let job = target.current_job_id ? null : jobByMember.get(toId);
+        const next = dueWakes(toId)[0];
+        if (next?.kind === "obligation" || (next && job && next.thread_id !== `run:${job.run_id}`)) job = null;
         let jobSync = null;
         if (job && target.worktree) {
           jobSync = await preJobSyncFor(target, job);
-          if (!jobSync.ok) {
-            job = null;
-            if (list.length === 0) continue;
-          }
+          if (!jobSync.ok) job = null;
         }
-
-        // Cache-guard applies to both dispatch and message-only wake paths; a hit
-        // always resets via `/clear` (never `/compact`, which keeps stale context).
-        const msgRunId = list.map((m) => runIdFromThread(m.thread_id)).find(Boolean) || null;
-        const plan = job
-          ? planCacheReset({
-              prevRunId: target.last_run_id || null,
-              newRunId: job.run_id,
-              lastActiveAt: target.last_active_at,
-              now: nowFn(),
-              cacheTtlMs,
-            })
-          : list.length > 0
-            ? planCacheReset({
-                prevRunId: target.last_run_id || null,
-                newRunId: msgRunId,
-                lastActiveAt: target.last_active_at,
-                now: nowFn(),
-                cacheTtlMs,
-              })
-            : null;
-        if (plan?.reset) {
-          const seqBefore = paneStateChangeSeq(pane);
-          await sendToPane(target.pane_id, winId, plan.command);
-          store.recordAudit({
-            actor: "scheduler:cache-guard",
-            action: "cache_reset",
-            target: target.id,
-            decision: plan.command,
-            rule: plan.reason,
-            detail: job ? `job=${job.id}` : `msg=${list[0].id}`,
-          });
-          await waitPaneSeq(target.pane_id, winId, seqBefore, 5000);
-          if (!job) {
-            // Message-path reset must refresh the activity clock, otherwise the same
-            // stale last_active_at keeps re-triggering cacheExpired on every wake.
-            const ts = new Date(nowFn()).toISOString();
-            try {
-              store.touchMemberActivity(target.id, ts);
-              target.last_active_at = ts;
-            } catch {}
-          }
+        if (enablePebrel) {
+          expectedPane = await refreshPane();
+          if (!isWakeIdle(target, expectedPane) || !stillBound() || (winId != null && expectedPane.window_id !== winId)) continue;
         }
-
-        let line;
-        if (job && list.length > 0) {
-          const preview = list[0].body.replace(/\s+/g, " ").slice(0, 70);
-          line = `[orch · inbox(${list.length})+job ${job.id}] ${preview} + job "${job.title}" — Call MCP tool team_inbox to read messages and claim the job together (一并签收/读取).`;
-        } else if (job) {
-          line = `[orch · job ${job.id}] ${job.title} — 待签收：调用 MCP team_inbox 签收并读取 Brief。`;
-        } else {
-          const ids = list.map((x) => x.id).join(",");
-          const preview = list[0].body.replace(/\s+/g, " ").slice(0, 90);
-          line = `[orch · inbox(${list.length})] New message(s) [${ids}] from ${list[0].from_id}: "${preview}" — Call MCP tool team_inbox (or run orch inbox) to read and ack.`;
+        if (job && !store.getMember(toId)?.current_job_id) {
+          try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
-
-        // Two-phase dispatch: job -> assigned (+ dispatch message into inbox), NEVER claim directly.
-        if (job) {
-          try {
-            store.assignJob(job.id, target.id);
-          } catch {
+        const items = dueWakes(toId);
+        const threadId = items[0]?.thread_id;
+        if (!threadId || !stillBound() || stopping) continue;
+        const context = protocol.context(threadId);
+        const session = expectedPane?.agent?.session_id;
+        const previous = session ? ledger.lastThread(toId, session) : null;
+        const switchThread = Boolean(previous && previous !== threadId);
+        const inFlightReset = contextResets.get(toId);
+        const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
+        const explicit = Boolean(protocol.get(threadId));
+        const resetRequired = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
+          || (explicit && !previous && expectedPane?.task_state === "finished");
+        if (enablePebrel && !resetFinished && resetRequired) {
+          if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
+          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
+          if ((!command && !expectedPane?.rpc_session) || !session) {
+            contextResets.set(toId, { paneId, session });
+            auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
             continue;
           }
-          const body = [
-            `Assigned job ${job.id}: ${job.title}`,
-            jobSync?.ok && jobSync.worktree
-              ? `Worktree: ${jobSync.worktree} | Branch: ${jobSync.branch || "-"}${jobSync.baseSha ? ` | Base: ${jobSync.baseBranch || "-"}@${String(jobSync.baseSha).slice(0, 8)}` : ""}${jobSync.preserved ? " (rework: workspace preserved)" : ""}`
-              : "",
-            job.brief_path ? `Brief: ${job.brief_path}` : "",
-            job.report_path ? `Report: ${job.report_path}` : "",
-            "Call MCP tool team_inbox to ack/claim this job, then job_complete when done.",
-          ]
-            .filter(Boolean)
-            .join(" | ");
-          const dispatchMsg = store.sendMessage({
-            thread_id: `run:${job.run_id}`,
-            from_id: "scheduler",
-            to_id: target.id,
-            kind: "dispatch",
-            body,
-          });
-          store.markMessageDelivered(dispatchMsg.id);
+          contextResets.set(toId, { paneId, session });
+          const reset = expectedPane.rpc_session
+            ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
+            : await sendToPane(paneId, winId, command);
+          if (!reset?.ok) continue;
+          if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
+          expectedPane = await refreshPane();
+          if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
+              || expectedPane.agent.session_id === session) continue;
         }
-
-        const sent = await sendToPane(target.pane_id, winId, line);
-        if (!sent?.ok) continue;
-        keepalive.counts.delete(toId); // a real delivery resets the idle-wait window
-        for (const msg of list) {
-          if (msg.status === "queued") store.markMessageDelivered(msg.id);
-          else store.bumpMessageRetry(msg.id);
+        contextResets.delete(toId);
+        if (!stillBound() || stopping) continue;
+        const work = dueWakes(toId).filter((item) => item.thread_id === threadId);
+        if (!work.length) continue;
+        const protectedWork = work.some((item) => item.kind === "obligation");
+        const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
+        store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
+        const epoch = enablePebrel ? ledger.start(toId, threadId, expectedPane, pending) : null;
+        if (protectedWork && !epoch) {
+          if (enablePebrel) {
+            store.recordAudit({ actor: "scheduler", action: "turn_lifecycle_unavailable", target: toId,
+              decision: "deferred", detail: `pane=${paneId} thread=${threadId}` });
+            recordWakeAttempt(store, work.filter((item) => item.kind === "obligation"), { sent: false,
+              now: nowFn(), maxDelayMs: maxWakeDelay, rejected: true });
+          }
+          continue;
         }
+        const prompt = formatWake(work, { epoch, context: context.mode,
+          snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "" });
+        const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
+        const rejected = !sent?.ok && (sent?.error?.uncertain === false || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
+          "cannot_target_remote_pane", "input_in_progress"].includes(sent?.error?.code));
+        if (epoch && rejected) ledger.end(toId, epoch, "not_submitted");
+        recordWakeAttempt(store, work, { sent: Boolean(sent?.ok), now: nowFn(), maxDelayMs: maxWakeDelay, rejected });
+        if (epoch && !sent?.ok && !rejected) {
+          store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
+            decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
+        }
+        if (sent?.ok) keepalive.counts.delete(toId);
       }
     } finally {
       reconciling = false;
-      if (reconcilePending) {
+      if (reconcilePending && !stopping) {
         reconcilePending = false;
         reconcileQueued = true;
         setImmediate(() => {
+          const scan = pendingPaneScan;
+          pendingPaneScan = false;
           reconcileQueued = false;
-          reconcile({ scanPanes }).catch(() => {});
+          if (stopping) drainReconcileWaiters();
+          else reconcile({ scanPanes: scan }).catch(() => {});
         });
       } else {
+        reconcilePending = false;
         drainReconcileWaiters();
       }
     }
   }
 
   // HTTP Server
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  const handleRequest = async (req, res, routedUrl = req.url) => {
+    const url = new URL(routedUrl || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const pathname = url.pathname;
 
     if (req.method === "GET" && pathname === "/health") {
@@ -2997,13 +3163,17 @@ export async function startDaemon({
       }
 
       // Snapshot & SSE
+      if (req.method === "GET" && ["/config/show", "/config/validate"].includes(pathname)) {
+        return sendJson(res, 200, queryConfig(pathname.split("/").pop(), url.searchParams.get("cli")));
+      }
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"));
         try {
           const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
-          const onLeave = new Set((teamDoc?.members || []).filter((m) => m && m.on_leave === true).map((m) => m.id));
+          const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
+          const onLeave = new Set(roster.filter((m) => m?.on_leave === true).map((m) => m.id));
           if (Array.isArray(snap.members)) {
-            snap.members = snap.members.map((m) => ({ ...m, on_leave: onLeave.has(m.id) }));
+            snap.members = snap.members.map((m) => ({ ...m, on_leave: onLeave.has(m.id), rpc: Boolean(rpcSessions?.wantsRpc(m.id)) }));
           }
         } catch {}
         return sendJson(res, 200, { ok: true, ...snap });
@@ -3024,22 +3194,35 @@ export async function startDaemon({
         return;
       }
 
+      const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
+      if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
+        const memberId = decodeURIComponent(agentRoute[1]);
+        const input = req.method === "POST" ? await readJsonBody(req) : { since: Number(url.searchParams.get("since") ?? 0) };
+        const action = req.method === "GET" ? "snapshot" : input.action;
+        if (!["snapshot", "pause", "resume", "inject", "permission"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
+        const result = await rpcSessions.command(memberId, action, { since: input.since, id: input.id,
+          text: input.text, method: input.method, confirmed: input.confirmed });
+        return sendJson(res, result.ok ? 200 : 409, result);
+      }
+
       // Members
       if (req.method === "GET" && pathname === "/members") {
         return sendJson(res, 200, { ok: true, members: store.listMembers() });
       }
       if (req.method === "POST" && pathname === "/members") {
         const body = await readJsonBody(req);
+        if (body.pane_id != null) await refreshPaneOwnership();
         const existed = body.id ? Boolean(store.getMember(body.id)) : false;
         const member = store.upsertMember(body);
         persistMemberRepoRoot(member.id, body.repo_root);
-        if (!existed && member.id !== "pm" && !member.is_coordinator) {
-          const pm = store.getMember("pm");
-          if (pm) {
+        if (body.pane_id != null) await rpcSessions?.start(member, member.worktree || absRoot);
+        {
+          const reviewer = reviewRoute();
+          if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
             store.sendMessage({
               thread_id: "general",
               from_id: "system",
-              to_id: "pm",
+              to_id: reviewer,
               kind: "system",
               body: `[团队变动] 新增成员 ${member.id} (${member.role}, ${member.cli}/${member.model})${member.persona ? ` — 职责: ${member.persona}` : ""}`,
             });
@@ -3068,6 +3251,7 @@ export async function startDaemon({
           if (paneId == null) {
             return sendJson(res, 502, { ok: false, error: "approver_restart_failed" });
           }
+          await refreshPaneOwnership();
           approverPaneId = paneId;
           const member = store.upsertMember(approverMemberFields(paneId, null, wanted === mid ? mid : "approver"));
           return sendJson(res, 200, { ok: true, member });
@@ -3078,6 +3262,25 @@ export async function startDaemon({
             detail: String(err?.message || err).slice(0, 300),
           });
         }
+      }
+      if (req.method === "POST" && pathname === "/members/stop-team") {
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body?.closed_pane_ids) || body.closed_pane_ids.some((id) => !Number.isInteger(id))) {
+          return sendJson(res, 400, { ok: false, error: "invalid_closed_panes" });
+        }
+        const closed = new Set(body.closed_pane_ids);
+        const remaining = [];
+        const requeuedJobs = [];
+        for (const member of store.listMembers()) {
+          if (member.is_coordinator || member.id === "lead" || /^(?:ceo|主控)$/i.test(String(member.role || ""))) continue;
+          store.cancelResidentRecovery(member.id);
+          if (member.pane_id != null && !closed.has(member.pane_id)) {
+            remaining.push({ member_id: member.id, pane_id: member.pane_id });
+            continue;
+          }
+          requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
+        }
+        return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs });
       }
       // Take one member offline in place: clear its pane binding and requeue
       // its running jobs. The members row and team.json roster stay intact so
@@ -3093,9 +3296,12 @@ export async function startDaemon({
         if (mid === "approver" || mid === approverId()) {
           return sendJson(res, 409, { ok: false, error: "approver_protected" });
         }
+        await rpcSessions?.close(mid);
         const result = store.stopMember(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, ...result });
+        return sendJson(res, 200, {
+          ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },
+        });
       }
       const delMemberMatch = pathname.match(/^\/members\/([^/]+)$/);
       if (req.method === "DELETE" && delMemberMatch) {
@@ -3111,9 +3317,9 @@ export async function startDaemon({
             worktree = { removed: false, preserved: true, reason: "reclaim_error", error: String(err?.message || err).slice(0, 300) };
           }
         }
-        if (resObj.removed && mid !== "pm") {
-          const pm = store.getMember("pm");
-          if (pm) {
+        {
+          const reviewer = reviewRoute();
+          if (reviewer && resObj.removed && mid !== reviewer) {
             const rqNote = resObj.requeued_jobs.length ? `；已自动释放并重新入队任务: ${resObj.requeued_jobs.join(",")}` : "";
             const wtNote = worktree
               ? worktree.removed
@@ -3123,7 +3329,7 @@ export async function startDaemon({
             store.sendMessage({
               thread_id: "general",
               from_id: "system",
-              to_id: "pm",
+              to_id: reviewer,
               kind: "system",
               body: `[团队变动] 移除成员 ${mid} (${resObj.member?.role || mid})${rqNote}${wtNote}`,
             });
@@ -3150,6 +3356,10 @@ export async function startDaemon({
         if (errors.length > 0) return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
         const next = { ...teamDoc, updated_at: new Date().toISOString() };
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
+        engine.configure(loadOrchConfig(absBus).recovery);
+        for (const member of next.members || []) {
+          if (member?.on_leave === true) store.cancelResidentRecovery(member.id);
+        }
         syncTeamMembers(next);
         return sendJson(res, 200, { ok: true, team: next });
       }
@@ -3165,6 +3375,7 @@ export async function startDaemon({
         return sendJson(res, 200, { ok: true, run_id: runId, name, ...rep });
       }
       if (req.method === "POST" && pathname === "/admin/shutdown") {
+        if (mount) return sendJson(res, 409, { ok: false, error: "use_control_plane_unmount" });
         sendJson(res, 200, { ok: true, shutting_down: true });
         setImmediate(() => {
           Promise.resolve()
@@ -3185,41 +3396,19 @@ export async function startDaemon({
         const mid = decodeURIComponent(spawnMemberMatch[1]);
         let body = {};
         try { body = await readJsonBody(req); } catch {}
-        let teamDoc = null;
-        try { teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, "")); } catch {}
-        const seed = Array.isArray(teamDoc?.members) ? teamDoc.members.find((m) => m && m.id === mid) : null;
+        store.cancelResidentRecovery(mid);
+        await residentRecoveryInFlight.get(mid);
+        const team = readTeamJson();
+        const seed = Array.isArray(team?.members) ? team.members.find((member) => member?.id === mid) : null;
         if (!seed) return sendJson(res, 404, { ok: false, error: "member_not_found" });
-        const teamScript = path.join(path.dirname(SCRIPT_PATH), "..", "scripts", "team.mjs");
-        const workRoot =
-          Array.isArray(teamDoc?.roots) && teamDoc.roots.length ? String(teamDoc.roots[0]) : absRoot;
-        const groupName = String(body.group || teamDoc?.group || group || path.basename(absRoot));
         try {
-          const r = spawnSync(
-            process.execPath,
-            [
-              "--disable-warning=ExperimentalWarning", teamScript, "spawn",
-              "--root", absRoot, "--cwd", workRoot, "--role", mid, "--group", groupName,
-            ],
-            { cwd: workRoot, encoding: "utf8", windowsHide: true, timeout: 90_000, env: { ...process.env } },
-          );
-          const json = lastJsonObject(String(r.stdout || ""));
-          if (r.status !== 0 || !json || json.ok !== true || json.pane_id == null) {
-            const detail = String(r.stderr || "").trim() || String(r.stdout || "").trim();
-            return sendJson(res, 502, { ok: false, error: "spawn_failed", detail: (detail || `exit_${r.status}`).slice(-300) });
-          }
-          const saved = store.upsertMember({
-            ...seed,
-            pane_id: Number(json.pane_id),
-            window_id: json.window_id != null ? Number(json.window_id) : null,
-            worktree: json.worktree ?? seed?.worktree ?? null,
-            branch: json.branch ?? seed?.branch ?? null,
-            state: "idle",
-          });
-          persistMemberRepoRoot(saved.id, json.repo_root);
+          const receipt = await spawnResidentSeat(mid, team, body.group);
+          await refreshPaneOwnership();
+          const saved = bindSpawnedSeat(seed, receipt, "idle");
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-          return sendJson(res, 200, { ok: true, member: saved, pane_id: Number(json.pane_id), window_id: json.window_id ?? null });
+          return sendJson(res, 200, { ok: true, member: saved, pane_id: Number(receipt.pane_id), window_id: receipt.window_id ?? null });
         } catch (err) {
-          return sendJson(res, 502, { ok: false, error: "spawn_failed", detail: String(err?.message || err).slice(-300) });
+          return sendJson(res, err.status ?? 502, { ok: false, error: err.code || "spawn_failed", detail: String(err?.message || err).slice(-300) });
         }
       }
 
@@ -3229,7 +3418,28 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/threads") {
         const body = await readJsonBody(req);
+        if (body.protocol !== undefined) {
+          const actor = body.created_by || route("escalation");
+          if (!isCurator(actor)) throw collaborationError("protocol_forbidden", 403);
+          const protocolThread = protocol.create(body, actor);
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, thread: store.getThread(protocolThread.thread_id), protocol: protocolThread });
+        }
         return sendJson(res, 200, { ok: true, thread: store.ensureThread(body) });
+      }
+      const overrideMatch = pathname.match(/^\/threads\/([^/]+)\/human_override$/);
+      if (req.method === "POST" && overrideMatch) {
+        const body = await readJsonBody(req);
+        if (!isCurator(body.actor_id || route("escalation"))) throw collaborationError("protocol_forbidden", 403);
+        const overridden = protocol.override(decodeURIComponent(overrideMatch[1]), body);
+        setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+        return sendJson(res, 200, { ok: true, protocol: overridden });
+      }
+      const protocolMatch = pathname.match(/^\/threads\/([^/]+)\/protocol$/);
+      if (req.method === "GET" && protocolMatch) {
+        const row = protocol.get(decodeURIComponent(protocolMatch[1]));
+        if (!row) throw collaborationError("protocol_thread_not_found", 404);
+        return sendJson(res, 200, { ok: true, protocol: protocol.describe(row) });
       }
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
@@ -3239,13 +3449,43 @@ export async function startDaemon({
       if (req.method === "GET" && inboxMatch) {
         const includeAcked = url.searchParams.get("all") === "1";
         const member = decodeURIComponent(inboxMatch[1]);
-        const pkg = store.packageInbox(member, { include_acked: includeAcked });
+        const pkg = url.searchParams.get("seen") === "1"
+          ? collaboration.inbox(member, { include_acked: includeAcked })
+          : store.packageInbox(member, { include_acked: includeAcked });
         const enriched = enrichInboxWithMemories(member, pkg);
-        return sendJson(res, 200, { ok: true, jobs: pkg.jobs, messages: pkg.messages, ...enriched });
+        return sendJson(res, 200, { ok: true, ...pkg, ...enriched });
+      }
+      if (req.method === "GET" && pathname === "/inbox-page") {
+        try {
+          return sendJson(res, 200, { ok: true, messages: daemonInboxPage(store.db, url.searchParams) });
+        } catch (error) {
+          return sendJson(res, error.status || 500, { ok: false, error: error.message });
+        }
+      }
+      if (req.method === "POST" && pathname === "/inbox-reply") {
+        try {
+          const result = replyToInbox(store, (await readJsonBody(req)) ?? {}, reviewRoute());
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.message });
+        }
+      }
+      if (req.method === "GET" && pathname === "/messages") {
+        const rawLimit = url.searchParams.get("limit");
+        const beforeId = url.searchParams.get("before_id") ?? url.searchParams.get("before");
+        if ((rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1)) || beforeId === "") {
+          return sendJson(res, 400, { ok: false, error: "invalid_pagination" });
+        }
+        const limit = rawLimit === null ? 50 : Math.min(Number(rawLimit), 200);
+        const page = store.listMessagePage({ limit, beforeId });
+        if (!page) return sendJson(res, 404, { ok: false, error: "message_cursor_not_found" });
+        return sendJson(res, 200, { ok: true, ...page });
       }
       if (req.method === "POST" && pathname === "/messages") {
         const body = await readJsonBody(req);
-        const message = store.sendMessage(body);
+        const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
+          thread_id: body.thread_id }).message : store.sendMessage(body);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message });
       }
@@ -3278,7 +3518,7 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/memory/skeleton/init") {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         if (!isCurator(actor)) throw memoryForbidden("memory_skeleton_init", actor);
         const out = initSkeleton(absBus, body.project_name || path.basename(absRoot));
         try {
@@ -3288,7 +3528,7 @@ export async function startDaemon({
       }
       if (req.method === "PUT" && pathname === "/memory/skeleton") {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         if (!isCurator(actor)) throw memoryForbidden("memory_skeleton_update", actor);
         const written = writeSkeletonAtomic(absBus, body.content, { secrets: [token] });
         try {
@@ -3330,7 +3570,7 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/memories/extract") {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         if (!isCurator(actor)) throw memoryForbidden("memory_extract", actor, String(body.run_id || ""));
         const runId = String(body.run_id || "").trim();
         if (!runId) throw Object.assign(new Error("run_id_required"), { code: "run_id_required", status: 400 });
@@ -3430,7 +3670,7 @@ export async function startDaemon({
       const memoryCurateMatch = pathname.match(/^\/memories\/([^/]+)\/curate$/);
       if (req.method === "POST" && memoryCurateMatch) {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         if (!isCurator(actor)) throw memoryForbidden("memory_curate", actor, decodeURIComponent(memoryCurateMatch[1]));
         const out = store.curateMemory(decodeURIComponent(memoryCurateMatch[1]), {
           action: body.action,
@@ -3446,7 +3686,7 @@ export async function startDaemon({
       const distillMatch = pathname.match(/^\/runs\/([^/]+)\/distill$/);
       if (req.method === "POST" && distillMatch) {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         const runId = decodeURIComponent(distillMatch[1]);
         if (!isCurator(actor)) throw memoryForbidden("run_distill", actor, runId);
         const run = store.markRunDistilled(runId);
@@ -3461,7 +3701,7 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/gc") {
         const body = await readJsonBody(req);
-        const actor = body.actor_id || "pm";
+        const actor = body.actor_id || route("curation");
         if (!isCurator(actor)) throw memoryForbidden("bus_gc", actor);
         const dryRun = body.dry_run !== false;
         const policy = { ...pickGcPolicy(body.policy || body), offline: true };
@@ -3520,24 +3760,14 @@ export async function startDaemon({
       const jobAckMatch = pathname.match(/^\/jobs\/([^/]+)\/ack$/);
       if (req.method === "POST" && jobAckMatch) {
         const body = await readJsonBody(req);
-        const job = store.ackJob(decodeURIComponent(jobAckMatch[1]), body.member_id);
+        const job = store.ackJob(decodeURIComponent(jobAckMatch[1]), body.member_id, body.assigned_at);
         return sendJson(res, 200, { ok: true, job });
       }
       const compMatch = pathname.match(/^\/jobs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch) {
         const body = await readJsonBody(req);
         const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body);
-        // Notify PM via reliable message inbox
-        const pm = store.getMember("pm");
-        if (pm) {
-          store.sendMessage({
-            thread_id: `run:${resObj.job.run_id}`,
-            from_id: resObj.job.assigned_to || "scheduler",
-            to_id: "pm",
-            kind: "wake",
-            body: `Job ${resObj.job.id} (${resObj.job.title}) finished with status=${resObj.job.state}. ${resObj.job.report_path ? `Report: ${resObj.job.report_path}` : ""} ${resObj.job.summary || ""}`.trim(),
-          });
-        }
+        notifyJobCompletion(resObj.job);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, ...resObj });
       }
@@ -3610,6 +3840,7 @@ export async function startDaemon({
           policyPatch = validateApprovalPolicyInput(body.policy ?? body.approval_policy);
         }
         const prev = approver.getConfig();
+        if (nextMode) hotMode = true;
         const targetMode = nextMode || prev.mode;
         if (policyPatch) hotApprovalPolicy = { ...hotApprovalPolicy, ...policyPatch };
         if (nextMode || policyPatch) {
@@ -3735,7 +3966,7 @@ export async function startDaemon({
           target_path: body.target_path || "",
           worktree: body.worktree || member?.worktree || null,
           policy: body.policy || (member?.worktree ? "worktree" : "mailbox"),
-          is_pm: (body.member_id || member?.id) === "pm",
+          is_pm: (body.member_id || member?.id) === reviewRoute(),
         };
         const evalRes = await evaluateRequest(evalReq);
         if (evalRes.decision === "allow") {
@@ -3883,16 +4114,15 @@ export async function startDaemon({
           return res.end();
         }
         const MCP_TOOLS = [
+          ...CONFIG_TOOLS,
+          ...COLLABORATION_TOOLS,
           { name: "team_members", description: "List all team members, roles, live states, worktrees, and current jobs.", inputSchema: { type: "object", properties: {} } },
-          { name: "team_send", description: "Send a reliable, ACK-tracked message to another team member.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, attachments: { type: "array", items: { type: "string" } }, from: { type: "string" } } } },
-          { name: "team_inbox", description: "Read your inbox: auto-claims assigned jobs, returns { jobs, messages }.", inputSchema: { type: "object", properties: { member_id: { type: "string" }, include_acked: { type: "boolean" } } } },
-          { name: "team_ack", description: "Acknowledge receipt/processing of a message by id.", inputSchema: { type: "object", required: ["message_id"], properties: { message_id: { type: "string" } } } },
-          { name: "team_ask", description: "Ask a blocking question to another member and wait for reply.", inputSchema: { type: "object", required: ["to", "question"], properties: { to: { type: "string" }, question: { type: "string" }, thread_id: { type: "string" }, timeout_sec: { type: "number" } } } },
+          { name: "team_send", description: "Send a message to another team member.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, attachments: { type: "array", items: { type: "string" } } } } },
           { name: "job_enqueue", description: "Enqueue a new DAG job into the Task Pool.", inputSchema: { type: "object", required: ["run_id", "title"], properties: { id: { type: "string" }, run_id: { type: "string" }, title: { type: "string" }, role: { type: "string" }, priority: { type: "number" }, depends_on: { type: "array", items: { type: "string" } }, brief_path: { type: "string" }, report_path: { type: "string" }, max_rework: { type: "number" } } } },
           { name: "job_list", description: "List jobs in the Task Pool.", inputSchema: { type: "object", properties: { run_id: { type: "string" } } } },
           { name: "job_claim", description: "Claim a queued job (queued -> running).", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, member_id: { type: "string" } } } },
-          { name: "job_ack", description: "Acknowledge an assigned (待签收) job -> running. Errors: lease_expired / job_not_assigned.", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, member_id: { type: "string" } } } },
-          { name: "job_complete", description: "Mark a job done/failed/review and notify PM.", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, status: { type: "string" }, summary: { type: "string" }, report_path: { type: "string" }, enqueue_merge: { type: "boolean" }, diff_stat: { type: "string" } } } },
+          { name: "job_ack", description: "Acknowledge an assigned job. Pass assigned_at from the assignment to bind the ACK to its lease.", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, member_id: { type: "string" }, assigned_at: { type: "string" } } } },
+          { name: "job_complete", description: "Legacy job completion. Use submit_turn_artifact for a pending turn obligation.", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, status: { type: "string" }, summary: { type: "string" }, report_path: { type: "string" }, enqueue_merge: { type: "boolean" }, diff_stat: { type: "string" } } } },
           { name: "job_rework", description: "Send a job back to queued for rework.", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, reason: { type: "string" }, brief_path: { type: "string" } } } },
           { name: "job_update", description: "Edit a queued job (only state=queued; otherwise 409).", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, title: { type: "string" }, role: { type: "string" }, priority: { type: "number" }, depends_on: { type: "array", items: { type: "string" } }, brief_path: { type: "string" }, report_path: { type: "string" }, summary: { type: "string" } } } },
           { name: "job_delete", description: "Delete a queued job (only state=queued; otherwise 409).", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, reason: { type: "string" } } } },
@@ -3930,31 +4160,30 @@ export async function startDaemon({
               result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: "curation_forbidden" }) }], isError: true },
             });
           };
-          if (tn === "team_members") resultObj = { ok: true, members: store.listMembers() };
+          if (tn === "config_show") resultObj = queryConfig("show", ta.cli);
+          else if (tn === "config_validate") resultObj = queryConfig("validate");
+          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers() };
           else if (tn === "team_send") {
-            resultObj = { ok: true, message: store.sendMessage({ from_id: ta.from || memberId, to_id: ta.to, body: ta.body, thread_id: ta.thread_id || "general", kind: ta.kind || (ta.reply_to ? "reply" : "chat"), reply_to: ta.reply_to || null, attachments: ta.attachments || [] }) };
-            setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-          } else if (tn === "team_inbox") {
-            const inboxMember = ta.member_id || memberId;
-            const pkg = store.packageInbox(inboxMember, { include_acked: Boolean(ta.include_acked) });
-            const enriched = enrichInboxWithMemories(inboxMember, pkg);
-            resultObj = { ok: true, jobs: pkg.jobs, messages: pkg.messages, ...enriched };
-          } else if (tn === "team_ack") {
-            resultObj = { ok: true, message: store.ackMessage(ta.message_id, memberId) };
-          } else if (tn === "team_ask") {
-            const qMsg = store.sendMessage({ from_id: memberId, to_id: ta.to, body: ta.question, thread_id: ta.thread_id || "general", kind: "ask" });
-            setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-            const deadline = Date.now() + Math.min(300, Math.max(2, Number(ta.timeout_sec ?? 60))) * 1000;
-            let reply = null;
-            while (Date.now() < deadline) {
-              const reps = store.listRepliesTo(qMsg.id);
-              if (reps.length > 0) {
-                reply = reps[reps.length - 1];
-                break;
-              }
-              await new Promise((r) => setTimeout(r, 350));
+            try {
+              resultObj = { ok: true, message: collaboration.send(memberId, ta) };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              resultObj = { ok: false, error: error?.code || error.message };
             }
-            resultObj = { ok: true, question_id: qMsg.id, answered: Boolean(reply), reply };
+          } else if (tn === "team_inbox") {
+            const pkg = collaboration.inbox(memberId, ta);
+            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg) };
+          } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
+            try {
+              const outcome = tn === "team_ask"
+                ? { ...collaboration.ask(memberId, ta), ...collaboration.pending(memberId, ledger.active(memberId)?.thread_id) }
+                : await collaboration.act(memberId, tn, ta);
+              resultObj = { ok: true, ...outcome };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code, ...collaboration.pending(memberId, ledger.active(memberId)?.thread_id) };
+            }
           } else if (tn === "job_enqueue") {
             resultObj = { ok: true, job: store.enqueueJob(ta) };
             setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
@@ -3967,7 +4196,7 @@ export async function startDaemon({
             resultObj = { ok: true, job: claimedJob, ...enriched };
           } else if (tn === "job_ack") {
             try {
-              resultObj = { ok: true, job: store.ackJob(ta.job_id, ta.member_id || memberId) };
+              resultObj = { ok: true, job: store.ackJob(ta.job_id, ta.member_id || memberId, ta.assigned_at) };
             } catch (err) {
               if (!err?.code) throw err;
               const errBody = { ok: false, error: err.code };
@@ -3977,6 +4206,7 @@ export async function startDaemon({
           } else if (tn === "job_complete") {
             let comp;
             try {
+              collaboration.legacyJobAction(memberId, ta.job_id);
               comp = await completeJobWithPreflight(ta.job_id, ta);
             } catch (err) {
               if (!err?.code) throw err;
@@ -3986,10 +4216,7 @@ export async function startDaemon({
               }
               return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(errBody) }], isError: true } });
             }
-            const pm = store.getMember("pm");
-            if (pm) {
-              store.sendMessage({ thread_id: `run:${comp.job.run_id}`, from_id: comp.job.assigned_to || memberId, to_id: "pm", kind: "wake", body: `Job ${comp.job.id} (${comp.job.title}) finished with status=${comp.job.state}. ${comp.job.report_path ? `Report: ${comp.job.report_path}` : ""} ${comp.job.summary || ""}`.trim() });
-            }
+            notifyJobCompletion(comp.job, memberId);
             setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
             resultObj = { ok: true, ...comp };
           } else if (tn === "merge_enqueue") {
@@ -4015,10 +4242,16 @@ export async function startDaemon({
               return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(errBody) }], isError: true } });
             }
           } else if (tn === "job_rework") {
-            const reworkedJob = store.reworkJob(ta.job_id, { reason: ta.reason || "", brief_path: ta.brief_path || null });
-            const captured = captureReworkMemory(reworkedJob, ta.reason || "", ta.auto_memory);
-            setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-            resultObj = { ok: true, job: reworkedJob, ...captured };
+            try {
+              collaboration.legacyJobAction(memberId, ta.job_id);
+              const reworkedJob = store.reworkJob(ta.job_id, { reason: ta.reason || "", brief_path: ta.brief_path || null });
+              const captured = captureReworkMemory(reworkedJob, ta.reason || "", ta.auto_memory);
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+              resultObj = { ok: true, job: reworkedJob, ...captured };
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code, ...collaboration.pending(memberId, ledger.active(memberId)?.thread_id) };
+            }
           } else if (tn === "job_update" || tn === "job_delete") {
             // Business errors (404/409/400) must stay a JSON-RPC 200 with result.isError,
             // never fall through to the HTTP catch which would drop the JSON-RPC envelope.
@@ -4102,7 +4335,7 @@ export async function startDaemon({
           } else {
             return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: `unknown tool: ${tn}` }) }], isError: true } });
           }
-          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(resultObj, null, 2) }], isError: false } });
+          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(resultObj, null, 2) }], isError: resultObj?.ok === false } });
         }
         return sendJson(res, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
@@ -4116,20 +4349,22 @@ export async function startDaemon({
       }
       return sendJson(res, status, body);
     }
-  });
+  };
 
-  await new Promise((resolve, reject) => {
+  const server = mount ? null : http.createServer(handleRequest);
+  if (server) await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, resolve);
   });
 
-  const addr = server.address();
-  const baseUrl = `http://${host}:${addr.port}`;
+  const addr = server?.address() ?? new URL(mount.url);
+  const baseUrl = mount?.url ?? `http://${host}:${addr.port}`;
   const meta = {
     pid: process.pid,
     url: baseUrl,
-    port: addr.port,
-    host,
+    port: Number(addr.port),
+    host: mount ? addr.hostname : host,
+    mounted: Boolean(mount),
     token,
     db_path: dbPath,
     bus_dir: absBus,
@@ -4141,7 +4376,7 @@ export async function startDaemon({
     session_id: sessId,
     approval_mode: currentMode(),
   };
-  fs.writeFileSync(daemonMetaPath(absBus), JSON.stringify(meta, null, 2), { mode: 0o600 });
+  writeFileAtomicMode(daemonMetaPath(absBus), JSON.stringify(meta, null, 2));
 
   // P26: companion script supervisor (loads scripts.json, auto-starts `auto_start` entries).
   scriptSupervisor = new ScriptSupervisor({
@@ -4213,7 +4448,7 @@ export async function startDaemon({
 
   // Mechanism A (DrvFs beacon): WSL-only, zero effect on Windows daemons.
   let wslBeacon = null;
-  if (wslRuntime) {
+  if (wslRuntime && !mount) {
     try {
       const beaconHubDir = hubDir || resolveWindowsHubDir();
       if (beaconHubDir) {
@@ -4245,17 +4480,35 @@ export async function startDaemon({
   // Disconnected -> bridge keeps a 2s `pane list` fallback; reconcile itself still runs at 30s.
   const bridgeCli = getPebrelCli();
   const bridgeCliReady =
-    Boolean(pebrelSubscribeFn) || wslRuntime || (path.isAbsolute(bridgeCli) && fs.existsSync(bridgeCli));
+    Boolean(ipc || pebrelSubscribeFn) || wslRuntime || (path.isAbsolute(bridgeCli) && fs.existsSync(bridgeCli));
   if (enablePebrel && attention.bridge && bridgeCliReady) {
     try {
       attention.bridge.start();
     } catch {}
   }
 
+  // Keep the 30s full safety scan. Check the SQLite due work every 5s so an
+  // assigned job can be nudged during its normal lease even without pane events.
+  let fallbackTicks = 0;
   const fallbackTimer = setInterval(() => {
-    reconcile({ scanPanes: enablePebrel }).catch(() => {});
-  }, 30_000);
+    fallbackTicks += 1;
+    const fullScan = fallbackTicks % 6 === 0;
+    try {
+      if (fullScan) pruneClosedWakes(store);
+      const activeTurns = store.db.prepare("SELECT 1 FROM turns WHERE ended_at IS NULL LIMIT 1").get();
+      const activeProtocols = store.db.prepare("SELECT 1 FROM thread_protocols WHERE paused = 0 LIMIT 1").get();
+      if (fullScan || activeTurns || activeProtocols || dueWakes(null, 1).length) reconcile({ scanPanes: enablePebrel }).catch(() => {});
+    } catch (err) {
+      console.warn(`[orch-daemon] delivery sweep failed: ${err?.message || err}`);
+    }
+  }, 5000);
   fallbackTimer.unref();
+  const rpcTimer = rpcSessions && setInterval(() => {
+    if (!reconciling && store.listMembers().some((member) => member.pane_id != null && rpcSessions.wantsRpc(member.id))) {
+      void reconcile({ scanPanes: true }).catch(() => {});
+    }
+  }, 250);
+  rpcTimer?.unref?.();
 
   // Unattended / escalation timeout sweeper (10s + immediate first pass for restarts).
   let sweepTimer = null;
@@ -4330,11 +4583,15 @@ export async function startDaemon({
   }
 
   async function stop() {
+    stopping = true;
+    shuttingDown = true;
     clearInterval(fallbackTimer);
+    if (rpcTimer) clearInterval(rpcTimer);
     clearInterval(recoveryTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (hubTimer) clearInterval(hubTimer);
+    await Promise.allSettled(residentRecoveryInFlight.values());
     try {
       engine?.stop();
     } catch {}
@@ -4351,6 +4608,7 @@ export async function startDaemon({
     }
     unsubEvents();
     unsubDistill();
+    contextResets.clear();
     memoryHitCache.clear();
     distillNotified.clear();
     try {
@@ -4365,8 +4623,11 @@ export async function startDaemon({
       } catch {}
     }
     sseClients.clear();
-    await new Promise((r) => server.close(r));
+    if (server) await new Promise((r) => server.close(r));
+    if (reconciling || reconcileQueued) await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
+    unmountPanes?.();
     store.close();
+    if (mount && readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
   }
 
   // P22-4b startup recovery (spec §5.4 / E6): reset rows that were mid-flight
@@ -4385,8 +4646,10 @@ export async function startDaemon({
     mergeLog({ level: "warn", msg: "merge_startup_kick_failed", error: String(e?.message || e) });
   }
 
+  if (mount) setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
   return {
     server,
+    handleRequest,
     store,
     approver,
     meta,
@@ -4434,13 +4697,10 @@ function parseCliArgs(argv) {
 }
 
 function parseGuardSpec(raw) {
-  const s = String(raw || "agy:gemini-4-hydrogen-low:low").trim();
-  const parts = s.split(":");
-  return {
-    cli: parts[0] || "agy",
-    model: parts[1] || "gemini-4-hydrogen-low",
-    effort: parts[2] || "low",
-  };
+  const [defaultCli, defaultModel, defaultEffort] = DEFAULT_RESIDENT_GUARD.split(":");
+  const [rawCli, model, effort] = String(raw || DEFAULT_RESIDENT_GUARD).trim().split(":");
+  const cli = normalizeCliName(rawCli || defaultCli);
+  return { cli, model: model || (cli === defaultCli ? defaultModel : defaultApproverModel(cli)), effort: effort || defaultEffort };
 }
 
 function approvalError(code, detail = null) {
@@ -4459,44 +4719,13 @@ function parseTimeoutSec(value) {
 function validateApprovalPolicyInput(input) {
   if (input == null) return {};
   if (typeof input !== "object" || Array.isArray(input)) throw approvalError("invalid_approval_policy");
-  const out = { ...input };
-  if (out.unattended !== undefined) {
-    out.unattended_mode = out.unattended === true;
-    delete out.unattended;
+  const policy = { ...input };
+  for (const key of ["escalation_timeout_sec", "max_consecutive_denies_per_job"]) {
+    if (policy[key] !== undefined) policy[key] = Number(policy[key]);
   }
-  if (out.timeout_action !== undefined && String(out.timeout_action) !== "deny") {
-    throw approvalError("invalid_approval_policy", "timeout_action");
-  }
-  if (out.escalation_timeout_sec !== undefined) {
-    const n = Number(out.escalation_timeout_sec);
-    if (!Number.isInteger(n) || n < 0 || n > 86400) throw approvalError("invalid_approval_policy", "escalation_timeout_sec");
-    out.escalation_timeout_sec = n;
-  }
-  if (out.max_consecutive_denies_per_job !== undefined) {
-    const n = Number(out.max_consecutive_denies_per_job);
-    if (!Number.isInteger(n) || n < 1 || n > 10) {
-      throw approvalError("invalid_approval_policy", "max_consecutive_denies_per_job");
-    }
-  }
-  for (const key of ["unattended_mode", "allow_session_rules_in_manual", "audit_file_mirror", "block_all_git_push", "optional_http_review"]) {
-    if (out[key] !== undefined && typeof out[key] !== "boolean") throw approvalError("invalid_approval_policy", key);
-  }
-  for (const key of ["protected_branches", "protected_cleanup_paths", "extra_write_roots", "extra_redline_patterns"]) {
-    if (out[key] !== undefined && (!Array.isArray(out[key]) || out[key].some((v) => typeof v !== "string"))) {
-      throw approvalError("invalid_approval_policy", key);
-    }
-  }
-  if (out.extra_redline_patterns) {
-    for (const p of out.extra_redline_patterns) {
-      if (p.length > 200) throw approvalError("invalid_approval_policy", "extra_redline_patterns");
-      try {
-        new RegExp(p);
-      } catch {
-        throw approvalError("invalid_approval_policy", "extra_redline_patterns");
-      }
-    }
-  }
-  return out;
+  const errors = approvalPolicyErrors(policy);
+  if (errors.length) throw approvalError("invalid_approval_policy", errors[0].path.replace(/^approval_policy\./, ""));
+  return normalizeApprovalPolicy(policy);
 }
 
 function paneIsLive(runCli, paneId) {
@@ -4511,10 +4740,8 @@ function paneIsLive(runCli, paneId) {
 
 function createApproverTab({ root, group, spec, label = null, windowId = null, runCli = runPebrelJson }) {
   const parsed = parseGuardSpec(spec);
-  const cmd = [parsed.cli, "--model", parsed.model];
-  if (parsed.effort) cmd.push(parsed.cli === "qodercli" ? "--reasoning-effort" : "--effort", parsed.effort);
-  if (parsed.cli === "agy") cmd.push("--mode", "plan", "--project", "_pebrel-approver");
-  if (parsed.cli === "qodercli") cmd.push("--no-session-persistence");
+  prepareWorkerAgent(parsed.cli, "approver");
+  const cmd = buildResidentGuardArgs(parsed);
   let wslWrap = null;
   if (isWsl()) {
     try {
@@ -4557,7 +4784,7 @@ function createApproverTab({ root, group, spec, label = null, windowId = null, r
 export function ensureApproverTab({ root, bus, group, spec, label = "v2/审批员", runCli = runPebrelJson } = {}) {
   const rawSpec = String(spec || "").trim();
   if (rawSpec === "off") return null;
-  const effective = rawSpec || "agy:gemini-4-hydrogen-low:low";
+  const effective = rawSpec || DEFAULT_RESIDENT_GUARD;
   const v2Dir = path.join(bus, "v2");
   fs.mkdirSync(v2Dir, { recursive: true });
   const aprCfgPath = path.join(v2Dir, "approver.json");
@@ -4642,7 +4869,7 @@ function launchDaemonTab(args) {
       root,
       bus,
       group: targetGroup,
-      spec: args["approver-spec"] || "agy:gemini-4-hydrogen-low:low",
+      spec: args["approver-spec"] || DEFAULT_RESIDENT_GUARD,
       label: `${slug}/审批员`,
       runCli: runPebrelJson,
     });
@@ -4682,8 +4909,8 @@ function launchDaemonTab(args) {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SCRIPT_PATH)) {
-  const nodeErr = nodeVersionError();
+if (isMain(import.meta.url)) {
+  const nodeErr = localWslNodeError() || nodeVersionError();
   if (nodeErr) {
     console.error(JSON.stringify(nodeErr));
     process.exit(1);
@@ -4723,17 +4950,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SCRIPT_PAT
   const unattended =
     args.unattended === true ||
     (args.unattended != null && /^(1|true|yes|on)$/i.test(String(args.unattended)));
-  let teamApprovalMode = null;
-  try {
-    const teamDoc = JSON.parse(fs.readFileSync(path.join(bus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
-    teamApprovalMode = teamDoc?.approval_mode ? String(teamDoc.approval_mode).trim() : null;
-  } catch {}
-  const requestedMode =
-    approvalModeRaw || String(process.env.ORCH_APPROVAL_MODE || "").trim() || teamApprovalMode || null;
-  // Only `smart` may own a resident approver Tab / LLM judge.
-  const mayLaunchApprover = requestedMode ? requestedMode === "smart" : true;
-
-  if (enablePebrel && approverSpec && mayLaunchApprover) {
+  const requestedMode = effectiveOrchConfig(loadOrchConfig(bus), { approvalMode: approvalModeRaw }).mode;
+  if (enablePebrel && approverSpec && requestedMode === "smart") {
     try {
       ensureApproverTab({ root, bus, group, spec: approverSpec });
     } catch (err) {

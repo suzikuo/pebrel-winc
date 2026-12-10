@@ -1147,7 +1147,12 @@ impl TerminalView {
     /// 快照收敛。同一时刻至多一条在途探测，结果按命令身份丢弃陈旧批次
     /// （见 [`Self::apply_activity_evidence`]）。
     pub(super) fn reconcile_shell_activity(&mut self, cx: &mut Context<Self>) {
-        if !self.suggest.suggest_env.is_this_machine() {
+        // With direct argv the PTY child is the program itself. An empty
+        // descendant tree cannot end its session. ChildExit owns that boundary.
+        let direct_process = matches!(&self.session_launch,
+            crate::session::LaunchSession::Command { program, .. }
+                if !crate::process_tree::is_shell_executable(program));
+        if direct_process || !self.suggest.suggest_env.is_this_machine() {
             return;
         }
         if self.pending_runtime_submit.is_some()

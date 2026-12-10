@@ -1017,7 +1017,7 @@ pub fn wsl_cwd_report_env(
     // Runtime submit barrier 会拒绝把它错配给尚未真正提交的新命令。
     // 首个提示符撤掉只给 zsh 的接管（验证后来宾又 `chsh` 的兜底），规则同
     // [`strip_wsl_zsh_takeover`]。
-    const REPORT: &str = r#"__nebula_status=$?; if [ -z "${__pebrel_shell_token:-}" ]; then __pebrel_shell_token=$(printf '%s' "wsl|${WSL_DISTRO_NAME:-}|bash:${HOSTNAME:-wsl}:${BASHPID:-$$}:$RANDOM" | base64 | tr -d '\r\n');
+    const REPORT: &str = r#"__nebula_status=$?; if [ -n "${PEBREL_WSL_BIN_DIR:-}" ]; then case ":$PATH:" in *":$PEBREL_WSL_BIN_DIR:"*) ;; *) export PATH="$PEBREL_WSL_BIN_DIR:$PATH" ;; esac; fi; if [ -z "${__pebrel_shell_token:-}" ]; then __pebrel_shell_token=$(printf '%s' "wsl|${WSL_DISTRO_NAME:-}|bash:${HOSTNAME:-wsl}:${BASHPID:-$$}:$RANDOM" | base64 | tr -d '\r\n');
 if [ -n "${NEBULA_ZSH_INTEGRATION:-}" ]; then [ "${ZDOTDIR-}" = "$NEBULA_ZSH_INTEGRATION" ] && unset ZDOTDIR; unset NEBULA_ZSH_INTEGRATION; __nebula_keep=; for __nebula_entry in ${WSLENV//:/ }; do case ${__nebula_entry%%/*} in ZDOTDIR|NEBULA_ZSH_INTEGRATION) ;; *) __nebula_keep=${__nebula_keep:+$__nebula_keep:}$__nebula_entry ;; esac; done; WSLENV=$__nebula_keep; unset __nebula_keep __nebula_entry; fi
 __PEBREL_CONNECTION_HOOK__
 fi; printf '\033]1337;SetUserVar=pebrel_shell=%s\007' "$__pebrel_shell_token"; if typeset -f __pebrel_editor_ready_report >/dev/null; then __pebrel_editor_ready_report; fi; printf '\033]133;D;%s\007\033]7;file://%s%s\007\033]133;A\007' "$__nebula_status" "${HOSTNAME:-wsl}" "$PWD""#;
@@ -1659,6 +1659,7 @@ mod tests {
             let mut child = Command::new(&bash)
                 .args(["--noprofile", "--norc", "-s"])
                 .env("BASH_ENV", "/dev/null")
+                .env("PEBREL_WSL_BIN_DIR", "/mnt/c/Pebrel shim")
                 .env("PROMPT_COMMAND", prompt)
                 .env_remove("__pebrel_shell_token")
                 // A bash guest must drop the zsh-only bootstrap variables.
@@ -1672,13 +1673,16 @@ mod tests {
                 .expect("Bash is required for the shell injection regression");
             let script = format!(
                 r#"{user_function}
+original_path=$PATH
 (exit 7); eval "$PROMPT_COMMAND" || exit 91
+test "$PATH" = "$PEBREL_WSL_BIN_DIR:$original_path" || exit 99
 typeset -f __pebrel_connection >/dev/null || exit 92
 test -z "${{ZDOTDIR+x}}${{NEBULA_ZSH_INTEGRATION+x}}" && test "$WSLENV" = KEEP/u || exit 98
 typeset -f ssh >/dev/null || exit 93
 token=$__pebrel_shell_token
 test -n "$token" || exit 94
 (exit 23); eval "$PROMPT_COMMAND" || exit 95
+test "$PATH" = "$PEBREL_WSL_BIN_DIR:$original_path" || exit 100
 test "$token" = "$__pebrel_shell_token" || exit 96
 {user_check}
 "#

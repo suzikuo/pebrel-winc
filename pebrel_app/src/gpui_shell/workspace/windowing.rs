@@ -1689,6 +1689,7 @@ mod tests {
                 pane_id: 2,
                 text: "prompt".to_owned(),
                 submit: true,
+                expected: None,
             },
             RuntimeCommand::Paste {
                 window_id: Some(1),

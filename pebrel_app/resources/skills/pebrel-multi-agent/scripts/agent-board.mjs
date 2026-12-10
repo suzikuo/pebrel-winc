@@ -9,8 +9,10 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
 import { executeHumanApprovalAction, readPendingApprovals } from "./approvals-store.mjs";
 import { dispatchInboxToTarget, listIntakeTargets } from "./inbox-intake.mjs";
+import { getCli, normalizeCliName } from "./cli-catalog.mjs";
 
 const ESC = "\x1b";
 const ANSI = {
@@ -1368,7 +1370,7 @@ export function getApprovalActionButtons(ap) {
     { id: "allow", label: "放行" },
     { id: "deny", label: "拒绝" },
   ];
-  if (ap?.truncated || String(ap?.provider || "").toLowerCase() === "pi") {
+  if (ap?.truncated || getCli(ap?.provider)?.tui_approval?.expand_key) {
     btns.push({ id: "expand", label: "展开" });
   }
   btns.push({ id: "focus", label: "切屏" });
@@ -1705,15 +1707,7 @@ export function buildNavRows(model, state) {
 
 function shortKindTag(kind) {
   if (!kind) return "";
-  const map = {
-    antigravity: "agy",
-    qodercli: "qoder",
-    qoderclicn: "qoder",
-    opencode: "ocode",
-    claude: "claude",
-    codex: "codex",
-  };
-  return map[String(kind).toLowerCase()] || String(kind);
+  return getCli(kind)?.launch?.display_name || (getCli(kind) ? normalizeCliName(kind) : String(kind));
 }
 
 function shortModelTag(model) {
@@ -4088,11 +4082,7 @@ async function runMain() {
   }, 140);
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   runMain().catch((error) => {
     process.stderr.write(`agent-board error: ${error?.stack || error}\n`);
     process.exit(1);

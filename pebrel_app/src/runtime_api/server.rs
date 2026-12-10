@@ -10,6 +10,7 @@ pub(super) struct Endpoint {
 
 pub(crate) const ENDPOINT_ENV: &str = "PEBREL_RUNTIME_ENDPOINT";
 const RESIDENT_ENDPOINT: &str = "resident";
+const PORT_FILE_ENV: &str = "PEBREL_RUNTIME_PORT_FILE";
 
 struct HostedEndpoint {
     endpoint: Endpoint,
@@ -23,7 +24,7 @@ static CHILD_ENDPOINT: Mutex<Option<HostedEndpoint>> = Mutex::new(None);
 /// own address. An explicit mode also replaces a nested launch's inherited pin.
 pub(crate) fn apply_child_endpoint(env: &mut std::collections::HashMap<String, String>) {
     env.retain(|key, _| {
-        ![ENDPOINT_ENV, "PEBREL_PREDICTION_ENDPOINT", "PEBREL_PREDICTION_TOKEN"]
+        ![ENDPOINT_ENV, PORT_FILE_ENV, "PEBREL_PREDICTION_ENDPOINT", "PEBREL_PREDICTION_TOKEN"]
             .iter()
             .any(|name| key.eq_ignore_ascii_case(name))
     });
@@ -35,6 +36,9 @@ pub(crate) fn apply_child_endpoint(env: &mut std::collections::HashMap<String, S
                 format!("http://127.0.0.1:{}", hosted.endpoint.port),
             );
             env.insert("PEBREL_PREDICTION_TOKEN".into(), hosted.prediction_token.clone());
+        }
+        if hosted.shared_discovery {
+            env.insert(PORT_FILE_ENV.to_owned(), port_file().display().to_string());
         }
         env.insert(
             ENDPOINT_ENV.to_owned(),
@@ -115,6 +119,7 @@ pub fn dispatch_prompt(proxy: &EventLoopProxy<Event>, pane_id: u64, text: String
         pane_id,
         text,
         submit: false,
+        expected: None,
     });
     if proxy.send_event(Event::new(EventType::RuntimeControl(dispatch), None)).is_err() {
         warn!("prompt dispatch failed: event loop is gone");
@@ -428,8 +433,10 @@ mod tests {
         // including differently cased Windows environment keys.
         env.insert(ENDPOINT_ENV.to_ascii_lowercase(), "old private endpoint".into());
         apply_child_endpoint(&mut env);
-        assert_eq!(env.len(), 3);
+        assert_eq!(env.len(), 4);
+        assert!(!env.contains_key(&ENDPOINT_ENV.to_ascii_lowercase()));
         assert_eq!(env[ENDPOINT_ENV], RESIDENT_ENDPOINT);
+        assert_eq!(std::path::Path::new(&env[PORT_FILE_ENV]), port_file());
         let discovered =
             read_inherited_endpoint(Some(env[ENDPOINT_ENV].as_ref()), || path.clone()).unwrap();
         assert_eq!(discovered, resident.endpoint);

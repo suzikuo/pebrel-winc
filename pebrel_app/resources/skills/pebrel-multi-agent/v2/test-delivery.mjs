@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { startDaemon } from "./orch-daemon.mjs";
+import { panesFromSnapshot } from "./attention-dispatcher.mjs";
+
+const reset = { ok: false, error: { code: "cli_transport_error", message: "os error 10054" } };
+const success = { ok: true };
+
+async function fixture(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-delivery-"));
+  const panes = new Map();
+  const sends = [];
+  let now = Date.now();
+  let daemon;
+  const controls = {
+    advance: (ms) => { now += ms; },
+    sends,
+    panes,
+    root,
+    send: () => success,
+    list: () => ({ ok: true, result: { panes: [...panes.values()] } }),
+    bind(id, paneId, role = id, lifecycle = true) {
+      panes.set(paneId, { pane_id: paneId, task_state: "idle", state_change_seq: 1,
+        agent: lifecycle ? { session_id: `session-${paneId}` } : {} });
+      daemon.store.upsertMember({ id, role, cli: "pi", pane_id: paneId });
+    },
+    paneState(paneId, state) {
+      const pane = panes.get(paneId);
+      pane.task_state = state;
+      pane.state_change_seq += 1;
+    },
+    async end(paneId) {
+      controls.paneState(paneId, "running");
+      await daemon.reconcile();
+      controls.paneState(paneId, "finished");
+      await daemon.reconcile();
+    },
+    async http(api, body) {
+      const res = await fetch(`${daemon.meta.url}${api}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return res.json();
+    },
+    async mcp(member, name, args = {}) {
+      const res = await fetch(`${daemon.meta.url}/mcp?member=${member}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      const rpc = await res.json();
+      return JSON.parse(rpc.result.content[0].text);
+    },
+    async restart() {
+      await daemon.stop();
+      await start();
+    },
+    get daemon() { return daemon; },
+  };
+  const start = async () => {
+    daemon = await startDaemon({
+      projectRoot: root,
+      hubUrl: "",
+      hubMetaDir: path.join(root, "no-hub"),
+      keepaliveEnabled: false,
+      nowFn: () => now,
+      pebrelListFn: () => controls.list(),
+      pebrelSendFn: (paneId, _windowId, text) => {
+        sends.push({ paneId, text });
+        if (text === "/new") {
+          const pane = panes.get(paneId);
+          pane.agent.session_id += "-new";
+          controls.paneState(paneId, "idle");
+          return success;
+        }
+        return controls.send(paneId, text);
+      },
+      pebrelReadFn: () => success,
+      pebrelWaitFn: () => success,
+      ...options,
+    });
+  };
+  t.after(async () => {
+    await daemon?.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await start();
+  return controls;
+}
+
+function message(store, to_id = "dev", body = "Please check the build") {
+  return store.sendMessage({ from_id: "lead", to_id, body });
+}
+
+function job(store, id, fields = {}) {
+  return store.enqueueJob({ id, run_id: "run", title: id, role: "dev", ...fields });
+}
+
+function audit(store, action) {
+  return store.db.prepare("SELECT * FROM audit_log WHERE action = ? ORDER BY id").all(action);
+}
+
+// Keep isolated invocations from discovering the user's real Pebrel CLI or Hub.
+process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
+process.env.ORCH_HUB_DISCOVERY = "0";
+
+test("Pebrel event envelopes expose the authoritative pane lifecycle snapshot", () => {
+  const pane = { id: 10, task_state: "finished", state_change_seq: 7, agent: { session_id: "session-10", state_source: "osc7501" } };
+  const frame = { event: "runtime.snapshot", revision: 42,
+    data: { windows: [{ id: 1, tabs: [{ panes: [pane] }] }] } };
+  const observed = panesFromSnapshot(frame).get(10);
+  assert.equal(observed.state_change_seq, 7);
+  assert.equal(observed.task_state, "finished");
+  assert.equal(observed.agent.session_id, "session-10");
+});
+
+test("pane list retries transport errors and a confirmed send delivers the original message", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10);
+  const { store, reconcile } = f.daemon;
+  const msg = message(store);
+  const idle = f.list;
+  let listFailures = 2;
+  f.list = () => listFailures-- > 0 ? reset : idle();
+  await reconcile();
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, new RegExp(msg.id));
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(store.getMessage(msg.id).retry_count, 1);
+});
+
+test("pane read can retry a thrown EPIPE on the normal approval fallback", async (t) => {
+  let reads = 0;
+  const f = await fixture(t, {
+    pebrelReadFn: () => {
+      reads += 1;
+      if (reads === 1) throw Object.assign(new Error("pipe closed"), { code: "EPIPE" });
+      return { ok: true, result: { text: "" } };
+    },
+  });
+  f.bind("dev", 10);
+  f.daemon.store.upsertMember({ id: "dev", cli: "agy" });
+  f.panes.get(10).task_state = "attention";
+  await f.daemon.reconcile();
+  assert.equal(reads, 2);
+  assert.deepEqual(f.sends, []);
+});
+
+test("previously delivered ordinary messages stay available without replay after restart", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10);
+  const msg = message(f.daemon.store);
+  f.daemon.store.db.prepare(`UPDATE messages SET status = 'delivered', retry_count = 3 WHERE id = ?`).run(msg.id);
+  await f.restart();
+  await f.daemon.reconcile();
+  assert.equal(f.sends.length, 0);
+  const seen = await f.mcp("dev", "team_inbox");
+  assert.equal(seen.messages[0].status, "seen");
+  assert.deepEqual((await f.mcp("dev", "team_inbox")).messages, []);
+});
+
+test("an ambiguous send does not repeat while the original turn may be running", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10);
+  const { store, reconcile } = f.daemon;
+  const msg = message(store);
+  f.send = () => reset;
+  await reconcile();
+  f.advance(120_000);
+  await reconcile();
+  assert.equal(f.sends.length, 1);
+  assert.equal(audit(store, "turn_delivery_uncertain").length, 1);
+  assert.equal((await f.mcp("dev", "team_inbox")).messages[0].id, msg.id);
+  await f.end(10);
+  assert.equal(f.sends.length, 1);
+  assert.equal(store.getMessage(msg.id).status, "seen");
+  assert.match((await f.mcp("dev", "team_ack", { message_id: msg.id })).error, /unknown tool/);
+});
+
+function obligation(receipt, kind) {
+  const row = receipt.pending_obligations.find((candidate) => candidate.kind === kind);
+  assert.ok(row?.turn_epoch, JSON.stringify(receipt));
+  return { obligation_id: row.id, turn_epoch: row.turn_epoch };
+}
+
+test("async ask, seen, restart, stale epoch, correction and callback are independent", async (t) => {
+  const f = await fixture(t);
+  f.bind("author", 10);
+  f.bind("reviewer", 11, "review");
+  const asked = await f.mcp("author", "team_ask", { to: "reviewer", question: "Check this result", thread_id: "check" });
+  assert.equal(asked.state, "pending");
+  await f.daemon.reconcile();
+  const inbox = await f.mcp("reviewer", "team_inbox");
+  const first = obligation(inbox, "ask");
+  assert.equal(inbox.messages[0].status, "seen");
+  assert.deepEqual(inbox.next_allowed_actions, ["reply_ask"]);
+  await f.restart();
+  f.advance(40_000);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.length, 1);
+  await f.end(11);
+  assert.match(f.sends.at(-1).text, /correction\(1\)/);
+  const next = obligation(await f.mcp("reviewer", "team_inbox"), "ask");
+  assert.equal(next.obligation_id, first.obligation_id);
+  assert.ok(next.turn_epoch > first.turn_epoch);
+  assert.equal((await f.mcp("reviewer", "reply_ask", { ...first, body: "stale" })).error, "stale_turn_epoch");
+  assert.equal((await f.mcp("author", "reply_ask", { ...next, body: "foreign" })).error, "obligation_not_found");
+  const accepted = await f.mcp("reviewer", "reply_ask", { ...next, body: "Verified" });
+  assert.equal(accepted.reply.reply_to, asked.question_id);
+  assert.equal(accepted.reply.to_id, "author");
+  assert.deepEqual(accepted.pending_obligations, []);
+  assert.equal((await f.mcp("reviewer", "reply_ask", { ...next, body: "duplicate" })).reply.id, accepted.reply.id);
+  await f.end(11);
+  assert.equal(f.daemon.store.listRepliesTo(asked.question_id).length, 1);
+  assert.equal((await f.mcp("author", "team_inbox")).messages[0].id, accepted.reply.id);
+  const corrections = f.daemon.store.listEventsSince().filter((event) => event.kind === "obligation.correction_due");
+  assert.equal(corrections.length, 1);
+});
+
+test("three ended review turns escalate to the configured coordinator and keep the DAG dependency gated", async (t) => {
+  const f = await fixture(t);
+  f.bind("case-owner", 11, "review");
+  f.bind("director", 12, "CEO");
+  f.bind("dev", 13);
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Review" });
+  job(store, "for-review");
+  store.completeJob("for-review", { status: "review" });
+  job(store, "dependent", { depends_on: ["for-review"] });
+  await f.daemon.reconcile();
+  let last;
+  for (let n = 0; n < 3; n += 1) {
+    const pending = await f.mcp("case-owner", "team_inbox");
+    last = obligation(pending, "job_review");
+    await f.end(11);
+  }
+  const wakes = f.sends.filter(({ paneId }) => paneId === 11);
+  assert.equal(wakes.length, 3);
+  assert.match(wakes[1].text, /correction/);
+  assert.match(wakes[2].text, /correction/);
+  const escalated = store.db.prepare("SELECT state, failed_turns FROM obligations WHERE id = ?").get(last.obligation_id);
+  assert.deepEqual({ ...escalated }, { state: "escalated", failed_turns: 3 });
+  const alert = (await f.mcp("director", "team_inbox")).messages[0];
+  assert.match(alert.body, /remains unresolved after 3 ended turns/);
+  assert.equal(store.getJob("dependent").state, "queued");
+});
+
+test("a failed dispatch is queued, retries during its lease, and an old generation cannot ACK a replacement lease", async (t) => {
+  const f = await fixture(t, { leaseTtlMs: 15_000 });
+  f.bind("dev", 10, "dev", false);
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "run", title: "Wake tests" });
+  job(store, "assigned-work");
+  f.send = () => ({ ok: false, error: { code: "pane_not_found" } });
+  await reconcile();
+  assert.equal(f.sends.length, 1, "business errors do not use short transport retries");
+  const original = store.getJob("assigned-work");
+  const [dispatch] = store.listInbox("dev");
+  assert.equal(dispatch.status, "queued");
+  f.advance(10_000);
+  f.send = () => success;
+  await reconcile();
+  assert.equal(f.sends.length, 2);
+  assert.equal(store.getMessage(dispatch.id).status, "delivered");
+  assert.equal(store.getJob(original.id).assigned_at, original.assigned_at);
+
+  f.advance(5_001);
+  const expired = await f.mcp("dev", "job_ack", { job_id: original.id, assigned_at: original.assigned_at });
+  assert.equal(expired.error, "lease_expired");
+  await reconcile();
+  const current = store.getJob(original.id);
+  assert.notEqual(current.assigned_at, original.assigned_at);
+  const stale = await f.mcp("dev", "job_ack", { job_id: original.id, assigned_at: original.assigned_at });
+  assert.equal(stale.error, "lease_expired");
+  assert.equal(store.getJob(original.id).state, "assigned");
+  assert.deepEqual(store.listInbox("dev").map(({ id }) => id), [dispatch.id]);
+  const args = { job_id: current.id, assigned_at: current.assigned_at };
+  const first = await f.mcp("dev", "job_ack", args);
+  const replayed = await f.mcp("dev", "job_ack", args);
+  assert.deepEqual(replayed.job, first.job);
+  assert.equal(first.job.state, "running");
+  assert.equal(store.listEventsSince(0, 100).filter((event) => event.kind === "job.acknowledged").length, 1);
+});
+
+test("the periodic reconcile recovers after pane-list failure without an external kick", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10);
+  const idle = f.list;
+  f.list = () => reset;
+  const { store, reconcile } = f.daemon;
+  const msg = message(store);
+  await reconcile();
+  assert.equal(f.sends.length, 0);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+  f.list = idle;
+  for (let i = 0; i < 65 && store.getMessage(msg.id).status === "queued"; i += 1) await sleep(100);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.length, 1);
+});
+
+test("job artifact, rework and approval update the Task Pool atomically", async (t) => {
+  const f = await fixture(t);
+  f.bind("builder", 10, "dev");
+  f.bind("reviewer", 11, "review");
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "run", title: "Delivery" });
+  job(store, "feature");
+  await reconcile();
+  const artifact = obligation(await f.mcp("builder", "team_inbox"), "job_artifact");
+  assert.equal((await f.mcp("builder", "job_complete", { job_id: "feature" })).error, "use_compound_job_action");
+  const delivery = await f.mcp("builder", "submit_turn_artifact", { ...artifact, report_path: "report.md" });
+  assert.equal(delivery.job.state, "review");
+  assert.equal(delivery.job.report_path, "report.md");
+  await f.end(10);
+  const review = obligation(await f.mcp("reviewer", "team_inbox"), "job_review");
+  const restarted = await f.mcp("reviewer", "request_rework", { ...review, body: "Please revise" });
+  assert.equal(restarted.job.rework_count, 1);
+  assert.equal((await f.mcp("reviewer", "request_rework", { ...review, body: "retry" })).job.rework_count, 1);
+  await f.end(11);
+  const revised = obligation(await f.mcp("builder", "team_inbox"), "job_artifact");
+  assert.notEqual(revised.obligation_id, artifact.obligation_id);
+  await f.mcp("builder", "submit_turn_artifact", { ...revised, body: "Revised" });
+  await f.end(10);
+  const second = obligation(await f.mcp("reviewer", "team_inbox"), "job_review");
+  const approved = await f.mcp("reviewer", "approve_review", second);
+  assert.equal(approved.job.state, "done");
+  assert.equal(store.getRun("run").state, "done");
+  assert.equal((await f.mcp("reviewer", "approve_review", second)).job.state, "done");
+});
+
+async function contribution(f, member, tool, body, action) {
+  const inbox = await f.mcp(member, "team_inbox");
+  return f.mcp(member, tool, { ...obligation(inbox, "protocol"), body, action });
+}
+
+test("two-member review-pair keeps artifacts and routes repeated review without a PM seat", async (t) => {
+  const f = await fixture(t);
+  f.bind("writer", 10, "CEO");
+  f.bind("reader", 11);
+  const thread = await f.http("/threads", { id: "peer", protocol: "review-pair", participants: { writer: "impl", reader: "review" } });
+  assert.equal(thread.protocol.state, "implementing");
+  await f.daemon.reconcile();
+  assert.equal((await contribution(f, "writer", "submit_turn_artifact", "Draft one")).state, "reviewing");
+  await f.end(10);
+  assert.equal((await contribution(f, "reader", "request_rework", "Clarify details")).state, "implementing");
+  await f.end(11);
+  assert.equal((await contribution(f, "writer", "submit_turn_artifact", "Draft two")).state, "reviewing");
+  await f.end(10);
+  const inbox = await f.mcp("reader", "team_inbox");
+  assert.match(inbox.working_snapshot, /Draft one[\s\S]*Clarify details[\s\S]*Draft two/);
+  assert.equal((await f.mcp("reader", "approve_review", obligation(inbox, "protocol"))).state, "approved");
+  assert.equal(f.sends.filter(({ text }) => text === "/new").length, 0);
+  assert.equal((await f.http("/threads/peer/protocol")).protocol.state, "approved");
+});
+
+test("brainstorm dispatches three parallel turns, waits for all and gives synthesis to its moderator", async (t) => {
+  const f = await fixture(t);
+  f.bind("a", 10, "CEO");
+  f.bind("b", 11);
+  f.bind("c", 12);
+  const members = ["a", "b", "c"];
+  const thread = await f.http("/threads", { id: "ideas", protocol: "brainstorm", participants: { a: "member", b: "member", c: "member" }, moderator: "a" });
+  assert.equal(thread.ok, true);
+  await f.daemon.reconcile();
+  assert.deepEqual(f.sends.map((send) => send.paneId).sort(), [10, 11, 12]);
+  for (const [i, member] of members.entries()) {
+    const outcome = await contribution(f, member, "submit_turn_artifact", `Idea ${member}`);
+    assert.equal(outcome.state, i === 2 ? "critique" : "propose");
+  }
+  for (const pane of [10, 11, 12]) await f.end(pane);
+  for (const [i, member] of members.entries()) {
+    const outcome = await contribution(f, member, "submit_turn_artifact", `Critique ${member}`);
+    assert.equal(outcome.state, i === 2 ? "synthesize" : "critique");
+  }
+  for (const pane of [10, 11, 12]) await f.end(pane);
+  assert.equal((await contribution(f, "a", "submit_turn_artifact", "Combined result")).state, "done");
+  assert.ok(f.sends.some(({ text }) => text === "/new"));
+  const stored = f.daemon.store.db.prepare("SELECT content FROM working_snapshots WHERE thread_id = 'ideas'").get();
+  assert.match(stored.content, /Idea a[\s\S]*Critique c[\s\S]*Combined result/);
+});
+
+test("pipeline gates the Task Pool and transitions after DAG drain", async (t) => {
+  const f = await fixture(t);
+  f.bind("planner", 10, "CEO");
+  f.bind("reviewer", 11, "review");
+  f.bind("builder", 12, "dev");
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "run", title: "Pipeline" });
+  job(store, "dependency");
+  job(store, "dependent", { depends_on: ["dependency"] });
+  const thread = await f.http("/threads", { id: "pipeline", protocol: "pipeline", run_id: "run",
+    participants: { planner: "planner", reviewer: "review" } });
+  assert.equal(thread.protocol.state, "plan");
+  await reconcile();
+  assert.equal(store.getJob("dependency").state, "queued");
+  assert.equal((await contribution(f, "planner", "submit_turn_artifact", "Implement dependency before dependent")).state, "execute");
+  await f.end(10);
+  assert.equal(store.getJob("dependency").state, "assigned");
+  assert.equal(store.getJob("dependent").state, "queued");
+  store.completeJob("dependency", { status: "done" });
+  await f.end(12);
+  assert.equal(store.getJob("dependent").state, "assigned");
+  store.completeJob("dependent", { status: "done" });
+  await f.end(12);
+  assert.equal((await f.http("/threads/pipeline/protocol")).protocol.state, "accept");
+  assert.equal((await contribution(f, "reviewer", "approve_review", "Accepted pipeline")).state, "done");
+});
+
+test("pair-chat supports explicit actions, a clean custom thread and compare-and-swap human override", async (t) => {
+  const f = await fixture(t);
+  f.bind("first", 10, "CEO");
+  f.bind("second", 11);
+  const thread = await f.http("/threads", { id: "pair", protocol: "pair-chat", participants: { first: "first", second: "second" } });
+  assert.equal(thread.protocol.state, "first");
+  await f.daemon.reconcile();
+  assert.equal((await contribution(f, "first", "submit_turn_artifact", "One")).error, "protocol_action_required");
+  const next = await contribution(f, "first", "submit_turn_artifact", "One", "contribute");
+  assert.equal(next.state, "second");
+  const stale = await f.http("/threads/pair/human_override", { revision: thread.protocol.revision, state: "aborted" });
+  assert.equal(stale.error, "stale_protocol_revision");
+  const forced = await f.http("/threads/pair/human_override", { revision: next.revision, state: "aborted", participants: { first: "first" } });
+  assert.equal(forced.protocol.state, "aborted");
+  const clean = await f.http("/threads", { id: "new", participants: { first: "speaker" }, protocol: {
+    id: "clean", context_mode: "clean", initial: "begin", terminals: ["done"], states: {
+      begin: { owner: "role:speaker", allowed_actions: ["contribute"], transitions: { contribute: "done" } },
+    },
+  } });
+  assert.equal(clean.ok, true);
+  await f.end(10);
+  const inbox = await f.mcp("first", "team_inbox");
+  assert.equal(inbox.active_thread, "new");
+  assert.equal(inbox.working_snapshot, undefined);
+  assert.ok(f.sends.some(({ text }) => text === "/new"));
+  assert.equal((await contribution(f, "first", "submit_turn_artifact", "Fresh material")).state, "done");
+  assert.equal(f.daemon.store.db.prepare("SELECT content FROM working_snapshots WHERE thread_id = 'new'").get(), undefined);
+});
+
+test("stdio exposes the same compound tools and routes an async ask through the daemon", async (t) => {
+  const f = await fixture(t);
+  f.bind("writer", 10);
+  f.bind("reader", 11);
+  const script = fileURLToPath(new URL("./orch-mcp.mjs", import.meta.url));
+  const child = spawn(process.execPath, [script, "--bus", path.join(f.root, ".agent-bus"), "--member", "writer"], { stdio: ["pipe", "pipe", "ignore"] });
+  t.after(() => child.kill());
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const call = async (id, method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    const line = await lines.next();
+    return JSON.parse(line.value).result;
+  };
+  const tools = (await call(1, "tools/list")).tools.map((entry) => entry.name);
+  assert.ok(tools.includes("approve_review") && tools.includes("reply_ask") && !tools.includes("team_ack"));
+  const reply = await call(2, "tools/call", { name: "team_ask", arguments: { to: "reader", question: "Quick check" } });
+  assert.equal(JSON.parse(reply.content[0].text).state, "pending");
+  await f.daemon.reconcile();
+  assert.ok(obligation(await f.mcp("reader", "team_inbox"), "ask"));
+});
+
+
+test("fallback observes a finished turn and corrects it within ten seconds without an MCP callback", { timeout: 11_000 }, async (t) => {
+  const f = await fixture(t);
+  f.bind("asking", 10);
+  f.bind("answering", 11);
+  await f.mcp("asking", "team_ask", { to: "answering", question: "What changed?" });
+  await f.daemon.reconcile();
+  f.paneState(11, "running");
+  f.paneState(11, "finished");
+  const ended = performance.now();
+  while (f.sends.length < 2 && performance.now() - ended < 9000) await sleep(50);
+  assert.match(f.sends[1]?.text ?? "", /correction\(1\)/);
+  assert.ok(performance.now() - ended < 10000);
+});
+
+test("configured timeout hops to a terminal state and human override cancels abandoned obligations", async (t) => {
+  const f = await fixture(t);
+  f.bind("operator", 10, "CEO");
+  const thread = await f.http("/threads", { id: "timed", participants: { operator: "owner" }, protocol: {
+    id: "timed", context_mode: "sticky", initial: "review", terminals: ["done", "timeout"], states: {
+      review: { owner: "role:owner", allowed_actions: ["contribute"], timeout_ms: 1000,
+        on_timeout: { state: "timeout" }, transitions: { contribute: "done" } },
+    },
+  } });
+  assert.equal(thread.protocol.state, "review");
+  await f.daemon.reconcile();
+  const work = obligation(await f.mcp("operator", "team_inbox"), "protocol");
+  f.advance(1001);
+  await f.daemon.reconcile();
+  assert.equal((await f.http("/threads/timed/protocol")).protocol.state, "timeout");
+  const stale = await f.mcp("operator", "submit_turn_artifact", { ...work, body: "Late" });
+  assert.equal(stale.error, "turn_not_active");
+  assert.deepEqual(stale.pending_obligations, []);
+});

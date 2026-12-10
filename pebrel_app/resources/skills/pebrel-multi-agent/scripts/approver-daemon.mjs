@@ -17,10 +17,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
 import { evaluatePreauth, recordAuditAllow } from "./preauth.mjs";
 import { parseAttentionScreen, parseLlmGuardSpec, invokeLlmGuard } from "./coord-wait.mjs";
 import { readProjectTeam, resolveApproverSpec } from "./team.mjs";
-import { defaultGuardSpec } from "./cli-catalog.mjs";
+import { defaultGuardSpec, getCli as getCliCapabilities } from "./cli-catalog.mjs";
+import { DEFAULT_POLICY } from "../v2/orch-config.mjs";
 import {
   computeApprovalFingerprint,
   removePendingApproval,
@@ -32,7 +34,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 // Cache Layer-3 LLM "allow" judgments for repeated identical commands, so the
 // guard CLI is not spawned again for the same inspection/build command.
-const LLM_ALLOW_CACHE_TTL_MS = 10 * 60_000;
+const LLM_ALLOW_CACHE_TTL_MS = DEFAULT_POLICY.approval_layers.llm_cache_ms;
 const LLM_ALLOW_CACHE_MAX = 500;
 const llmAllowCache = new Map();
 
@@ -535,8 +537,7 @@ async function runDaemon(args) {
         }
 
         // Clear escalated hash once pane moves back to running/idle.
-        // Note: `pi` (and non-hook CLIs) stay in `running` while showing `Permission Required`,
-        // so probe their screen tail every cycle when `worker.kind === "pi"` or `!pane.agent?.hook_seen`.
+        // Some CLIs keep the running state while a native permission screen is visible.
         const isNativeAttn =
           pane.task_state === "attention" ||
           pane.task_state === "waiting_input" ||
@@ -544,7 +545,7 @@ async function runDaemon(args) {
         const needsScreenProbe =
           !isNativeAttn &&
           pane.task_state === "running" &&
-          (String(worker.kind || "").toLowerCase() === "pi" || pane.agent?.hook_seen === false);
+          (getCliCapabilities(worker.kind)?.launch?.poll_approval_screen || pane.agent?.hook_seen === false);
 
         if (!isNativeAttn && !needsScreenProbe) {
           if (escalatedHashes.has(paneId)) escalatedHashes.delete(paneId);
@@ -906,10 +907,6 @@ function main() {
   });
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   main();
 }

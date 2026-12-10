@@ -10,6 +10,7 @@ import {
   renderDetailPage,
   renderOfflineBanner,
   renderApprovalModeBar,
+  renderProjectApprovals,
   renderMessages,
   renderChannelList,
   renderChannelMobile,
@@ -21,6 +22,7 @@ import {
   renderReportReader,
   renderReportDrawer,
   renderTerminalDrawer,
+  renderTerminalStatus,
   renderConversationBody,
   renderPromptCard,
   renderTeamRow,
@@ -47,30 +49,23 @@ import { confirmDialog, promptDialog, choiceDialog } from "./render/dialog.js";
 import { renderSettingsDrawer } from "./render/settings.js";
 import { renderMarkdown } from "./render/markdown.js";
 import { esc, icon, safeJsonParse, encodePathPart } from "./render/dom.js";
+import { patchElement, patchMarkup } from "./render/patch.js";
+import { cleanTerminalText, terminalLineOffset } from "./terminal-text.mjs";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-
-const APPROVAL_COLLAPSE_KEY = "orchhub.overview.approvalCollapsed";
-
-function readApprovalCollapsed() {
-  try {
-    return localStorage.getItem(APPROVAL_COLLAPSE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
 
 const state = {
   started: false,
   route: { name: "overview" },
   projects: [],
   approvals: [],
+  approvalsLoaded: false,
+  approvalsError: "",
   overviewLoaded: false,
   overviewError: null,
   overviewView: "projects",
   overviewFilter: { q: "", status: "all" },
-  approvalCollapsed: readApprovalCollapsed(),
   activeRuns: {},
   approvalsDrawer: false,
   approvalAllowlists: null,
@@ -94,11 +89,12 @@ class ApiError extends Error {
   }
 }
 
-async function api(path, { method = "GET", body, gate = true } = {}) {
+async function api(path, { method = "GET", body, gate = true, signal } = {}) {
   let res;
   try {
     res = await fetch(path, {
       method,
+      signal,
       credentials: "same-origin",
       headers: body !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -257,7 +253,7 @@ function currentRoute() {
   return { name: "overview" };
 }
 
-const DETAIL_TABS = ["overview", "jobs", "messages", "team", "reports", "merge", "watchers", "memory"];
+const DETAIL_TABS = ["overview", "jobs", "messages", "approvals", "team", "reports", "merge", "watchers", "memory"];
 const TAB_LABELS = {
   overview: "概览与成员",
   jobs: "任务池",
@@ -443,6 +439,8 @@ async function loadOverview() {
     ]);
     state.projects = Array.isArray(pRes.projects) ? pRes.projects : [];
     state.approvals = Array.isArray(aRes.approvals) ? aRes.approvals : [];
+    state.approvalsLoaded = true;
+    state.approvalsError = "";
     if (wRes) {
       state.workspaces = Array.isArray(wRes.workspaces) ? wRes.workspaces : [];
       state.workspacesError = null;
@@ -453,7 +451,7 @@ async function loadOverview() {
   }
   state.overviewLoaded = true;
   state.workspacesLoaded = true;
-  paintOverview();
+  paintOverviewList();
   paintQuickSwitch();
   syncApprovalBadge();
   annotateWorkspaces();
@@ -474,7 +472,6 @@ function paintOverview() {
     workspacesError: state.workspacesError,
     filter: state.overviewFilter,
     activeRuns: state.activeRuns,
-    approvalCollapsed: state.approvalCollapsed,
   });
   document.title = "Orch Hub · 控制台";
   updateNav(state.route);
@@ -490,11 +487,9 @@ function paintOverviewList() {
     paintOverview();
     return;
   }
-  closeCardMenu();
-  const overnightSlot = document.getElementById("overnight-slot");
-  if (overnightSlot) overnightSlot.innerHTML = renderOvernightBanner(state.projects);
-  approvalSlot.innerHTML = renderApprovalBar(state.approvals, { collapsed: state.approvalCollapsed });
-  listSlot.innerHTML = renderOverviewList({
+  patchMarkup(document.getElementById("overnight-slot"), renderOvernightBanner(state.projects));
+  patchMarkup(approvalSlot, renderApprovalBar(state.approvals));
+  patchMarkup(listSlot, renderOverviewList({
     projects: state.projects,
     workspaces: state.workspaces,
     view: state.overviewView,
@@ -504,7 +499,8 @@ function paintOverviewList() {
     workspacesLoaded: state.workspacesLoaded,
     workspacesError: state.workspacesError,
     activeRuns: state.activeRuns,
-  });
+  }));
+  if (floatMenu.trigger && !floatMenu.trigger.isConnected) closeFloatMenu();
   const projectsCount = document.getElementById("tab-count-projects");
   if (projectsCount) projectsCount.textContent = String(state.projects.length);
   const workspacesCount = document.getElementById("tab-count-workspaces");
@@ -518,14 +514,6 @@ function scheduleOverviewFilter(delay = 140) {
   overviewFilterTimer = setTimeout(() => {
     if (state.route.name === "overview") paintOverviewList();
   }, delay);
-}
-
-function toggleApprovalBar() {
-  state.approvalCollapsed = !state.approvalCollapsed;
-  try {
-    localStorage.setItem(APPROVAL_COLLAPSE_KEY, state.approvalCollapsed ? "1" : "0");
-  } catch {}
-  if (state.route.name === "overview") paintOverviewList();
 }
 
 async function mapLimit(items, limit, worker) {
@@ -655,6 +643,8 @@ async function loadDetail(id) {
     tab: normalizeTab(state.route.tab),
     project: null,
     snapshot: null,
+    approvals: state.approvalsLoaded ? state.approvals.filter((a) => a.project_id === id) : null,
+    approvalsError: state.approvalsError,
     offline: false,
     snapshotError: "",
     team: null,
@@ -720,22 +710,22 @@ function paintDetail() {
   if (d.team && d.teamBaseline == null) d.teamBaseline = teamSignature(d);
   if (d.team) paintTeamDirtyBar(d);
   if (d.team) applyTeamFieldErrors(d);
-  if (!state.approvalsDrawer) paintDrawer(d.report);
+  if (!state.approvalsDrawer && !d.terminal) paintDrawer(d.report);
 }
 
 function patchHero(d) {
   const main = document.getElementById("hero-main");
   if (main) {
-    main.outerHTML = renderHeroMain(d);
+    patchElement(main, renderHeroMain(d));
     return;
   }
   const el = document.getElementById("detail-hero");
-  if (el) el.outerHTML = renderHero(d);
+  if (el) patchElement(el, renderHero(d));
 }
 
 function patchActiveRun(d) {
   const el = document.getElementById("hero-run");
-  if (el) el.outerHTML = renderActiveRunStrip(d);
+  patchElement(el, renderActiveRunStrip(d));
 }
 
 function patchTabs(d) {
@@ -744,6 +734,7 @@ function patchTabs(d) {
     overview: Array.isArray(snap?.members) ? snap.members.length : 0,
     jobs: Array.isArray(snap?.jobs) ? snap.jobs.length : 0,
     messages: Array.isArray(snap?.recent_messages) ? snap.recent_messages.length : 0,
+    approvals: (d.approvals ?? snap?.pending_approvals)?.length || 0,
     team: Array.isArray(d.team?.members) ? d.team.members.length : Array.isArray(snap?.members) ? snap.members.length : 0,
     reports: (Array.isArray(d.reports?.runs) ? d.reports.runs : []).reduce(
       (sum, run) => sum + (Array.isArray(run.reports) ? run.reports.length : 0),
@@ -753,7 +744,7 @@ function patchTabs(d) {
   };
   for (const [key, value] of Object.entries(counts)) {
     const el = document.getElementById(`tab-count-${key}`);
-    if (el) el.textContent = String(value);
+    if (el && el.textContent !== String(value)) el.textContent = String(value);
   }
   const memTab = document.getElementById("tab-memory");
   if (memTab) memTab.classList.toggle("has-alert", Number(snap?.memory_stats?.candidate || 0) > 0);
@@ -784,6 +775,7 @@ function paintActiveTab() {
   else if (tab === "messages") patchMessages(d);
   else if (tab === "reports") paintReportReader(d);
   else if (tab === "merge") paintMerge(d);
+  else if (tab === "approvals") paintProjectApprovals(d);
   else if (tab === "watchers") {
     paintWatchers(d);
     ensureWatchersLoaded(d);
@@ -796,7 +788,7 @@ function paintActiveTab() {
 function paintOfflineBanner(d) {
   const slot = document.getElementById("offline-slot");
   if (!slot) return;
-  slot.innerHTML = d.offline ? renderOfflineBanner(d) : "";
+  patchMarkup(slot, d.offline || d.snapshotError ? renderOfflineBanner(d) : "");
 }
 
 function offlineNote(text) {
@@ -806,11 +798,11 @@ function offlineNote(text) {
 function patchMembers(d) {
   const el = document.getElementById("members-inner");
   if (!el) return;
-  el.innerHTML = d.snapshot
+  patchMarkup(el, d.snapshot
     ? renderMembers(d.snapshot.members || [], d.id)
     : d.offline
     ? offlineNote("成员数据不可用（daemon 离线）")
-    : renderMembers(null);
+    : renderMembers(null));
 }
 
 function jobRenderOpts(d, editId = d.jobEditId) {
@@ -826,52 +818,28 @@ function patchJobs(d, { force = false } = {}) {
   const el = document.getElementById("jobs-inner");
   if (!el) return;
   if (!d.snapshot) {
-    el.innerHTML = d.offline ? offlineNote("任务池不可用（daemon 离线）") : renderJobs(null);
+    patchMarkup(el, d.offline ? offlineNote("任务池不可用（daemon 离线）") : renderJobs(null));
     return;
   }
   if (d.jobsView === "dag") {
-    el.innerHTML = renderDag(d.snapshot, { docs: d.docIndex });
+    patchMarkup(el, renderDag(d.snapshot, { docs: d.docIndex }));
     return;
   }
-  const editId = d.jobEditId;
-  if (editId == null || force) {
-    el.innerHTML = renderJobs(d.snapshot, jobRenderOpts(d, editId));
-    return;
-  }
-  const selector = `.job-row[data-id="${CSS.escape(editId)}"]`;
-  const editingRow = el.querySelector(selector);
-  if (!editingRow) {
-    el.innerHTML = renderJobs(d.snapshot, jobRenderOpts(d, editId));
-    return;
-  }
-  const active = document.activeElement;
-  const focus =
-    editingRow.contains(active) && active && active.name
-      ? {
-          name: active.name,
-          start: typeof active.selectionStart === "number" ? active.selectionStart : null,
-          end: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
-        }
-      : null;
-  editingRow.remove();
-  el.innerHTML = renderJobs(d.snapshot, jobRenderOpts(d, editId));
-  const placeholder = el.querySelector(selector);
-  if (!placeholder) {
+  if (d.jobEditId && !d.snapshot.jobs?.some((job) => job.id === d.jobEditId)) {
     d.jobEditId = null;
-    el.innerHTML = renderJobs(d.snapshot, jobRenderOpts(d, null));
     toast("该任务已不在任务池，编辑已结束", "warn");
-    return;
   }
-  placeholder.replaceWith(editingRow);
-  if (focus) {
-    const field = editingRow.querySelector(`[name="${CSS.escape(focus.name)}"]`);
-    if (field) {
-      field.focus();
-      if (focus.start != null) {
-        try {
-          field.setSelectionRange(focus.start, focus.end);
-        } catch {}
-      }
+  const editor = !force && el.querySelector(".job-edit-form");
+  const focused = editor && editor.contains(document.activeElement) ? document.activeElement : null;
+  patchMarkup(el, renderJobs(d.snapshot, jobRenderOpts(d)), { preserve: force ? undefined : ".job-edit-form" });
+  if (editor && !editor.isConnected) {
+    const replacement = el.querySelector(".job-edit-form");
+    if (replacement && replacement.dataset.jobId === editor.dataset.jobId) {
+      replacement.replaceWith(editor);
+      focused?.focus({ preventScroll: true });
+    } else if (d.jobEditId) {
+      d.jobEditId = null;
+      toast("该任务已不在任务池，编辑已结束", "warn");
     }
   }
 }
@@ -1090,24 +1058,21 @@ function patchMessages(d) {
   const msgEl = document.getElementById("messages-inner");
   if (msgEl) {
     const nearBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 120;
-    msgEl.innerHTML = d.snapshot
+    patchMarkup(msgEl, d.snapshot
       ? renderMessages(d.snapshot, { thread: d.msgThread || "all" })
       : d.offline
       ? offlineNote("消息不可用（daemon 离线）")
-      : renderMessages(null);
+      : renderMessages(null));
     if (nearBottom || !msgEl.dataset.touched) {
       msgEl.scrollTop = msgEl.scrollHeight;
       msgEl.dataset.touched = "1";
     }
   }
-  const channels = document.getElementById("channels-inner");
-  if (channels) {
-    channels.innerHTML = d.snapshot ? renderChannelList(d.snapshot, d.msgThread || "all") : "";
-  }
+  patchMarkup(document.getElementById("channels-inner"), d.snapshot ? renderChannelList(d.snapshot, d.msgThread || "all") : "");
   const mobile = document.getElementById("msg-mobile-slot");
-  if (mobile) {
-    mobile.innerHTML = d.snapshot ? renderChannelMobile(d.snapshot, d.msgThread || "all") : "";
-  }
+  patchMarkup(mobile, d.snapshot ? renderChannelMobile(d.snapshot, d.msgThread || "all") : "");
+  const select = mobile?.querySelector("select");
+  if (select && select.value !== (d.msgThread || "all")) select.value = d.msgThread || "all";
   refreshComposeOptions(d);
 }
 
@@ -1121,7 +1086,7 @@ function paintSnapshotSections(d) {
   if (tab === "overview") patchMembers(d);
   else if (tab === "jobs") patchJobs(d);
   else if (tab === "messages") patchMessages(d);
-  else if (tab === "reports") paintReportReader(d);
+  else if (tab === "approvals") paintProjectApprovals(d);
   else if (tab === "merge") paintMerge(d);
   else if (tab === "watchers") paintWatchers(d);
   refreshComposeOptions(d);
@@ -1131,11 +1096,11 @@ function paintMerge(d) {
   if (state.detail !== d) return;
   const el = document.getElementById("merge-inner");
   if (!el) return;
-  el.innerHTML = renderMergeInner({
+  patchMarkup(el, renderMergeInner({
     snap: d.snapshot,
     offline: d.offline === true,
     busy: d.mergeBusy || "",
-  });
+  }));
 }
 
 async function mergeAction(d, id, action) {
@@ -1216,7 +1181,7 @@ function paintWatchers(d) {
   if (state.detail !== d) return;
   const el = document.getElementById("watchers-inner");
   if (!el) return;
-  el.innerHTML = renderWatchersInner({ w: d.watchers || {}, snap: d.snapshot || null, offline: d.offline === true });
+  patchMarkup(el, renderWatchersInner({ w: d.watchers || {}, snap: d.snapshot || null, offline: d.offline === true }));
   const watchers = watcherCounts(d.snapshot);
   const count = document.getElementById("tab-count-watchers");
   if (count) count.textContent = String(watchers.running);
@@ -1981,7 +1946,7 @@ async function guardTeamDirty(reason) {
 function paintDrawer(report) {
   const root = document.getElementById("drawer-root");
   if (!root) return;
-  if (report) stopTerminalTimer();
+  stopTerminalTimer();
   root.innerHTML = report ? renderReportDrawer(report) : "";
   document.body.classList.toggle("drawer-open", !!report);
   if (report) {
@@ -2019,15 +1984,11 @@ function paintApprovalsDrawer({ focus = false } = {}) {
   if (!state.approvalsDrawer) return;
   const root = document.getElementById("drawer-root");
   if (!root) return;
-  const panel = root.querySelector('[data-role="allowlist-panel"]');
-  const wasOpen = panel ? panel.open : null;
-  root.innerHTML = renderApprovalsDrawer({
+  patchMarkup(root, renderApprovalsDrawer({
     approvals: state.approvals,
     projects: state.projects,
     allowlist: state.approvalAllowlists,
-  });
-  const next = root.querySelector('[data-role="allowlist-panel"]');
-  if (next && wasOpen != null) next.open = wasOpen;
+  }));
   document.body.classList.add("drawer-open");
   if (focus) root.querySelector('[data-action="close-approvals"]')?.focus();
 }
@@ -2347,15 +2308,8 @@ function newSettingsModel() {
     testSummary: null,
     testResults: {},
     saveErrors: [],
-    pair: {
-      loading: false,
-      error: "",
-      notLocal: false,
-      code: "",
-      pairUrl: "",
-      expiresMs: 0,
-      qrDataUrl: "",
-    },
+    remote: { loading: true, saving: false, draft: "", publicUrl: "", lanUrl: "", mode: "lan", error: "" },
+    pair: {},
   };
 }
 
@@ -2374,6 +2328,7 @@ async function openSettings() {
   state.settings = newSettingsModel();
   paintSettings({ focus: true });
   loadNotifications();
+  loadRemoteSettings();
 }
 
 function closeSettings() {
@@ -2605,16 +2560,72 @@ function svgToDataUrl(svg) {
   }
 }
 
+async function loadRemoteSettings() {
+  const s = state.settings;
+  try {
+    const res = await api("/api/settings/remote");
+    if (state.settings !== s) return;
+    s.remote.publicUrl = res.public_url || "";
+    s.remote.draft = s.remote.publicUrl;
+    s.remote.lanUrl = res.lan_url || "";
+    s.remote.mode = s.remote.publicUrl ? "public" : "lan";
+  } catch (err) {
+    if (state.settings === s) s.remote.error = errMessage(err);
+  } finally {
+    if (state.settings === s) {
+      syncChannelsFromDom();
+      s.remote.loading = false;
+      paintSettings();
+    }
+  }
+}
+
+async function saveRemoteSettings() {
+  const s = state.settings;
+  if (!s || s.remote.loading || s.remote.saving || s.pair.loading) return;
+  const remote = s.remote;
+  syncChannelsFromDom();
+  remote.saving = true;
+  remote.error = "";
+  paintSettings();
+  try {
+    const res = await api("/api/settings/remote", { method: "PUT", body: { public_url: remote.draft } });
+    if (state.settings !== s) return;
+    const publicUrl = res.public_url || "";
+    if (publicUrl !== remote.publicUrl) {
+      remote.mode = publicUrl ? "public" : "lan";
+      s.pair = {};
+    }
+    remote.publicUrl = publicUrl;
+    remote.draft = publicUrl;
+    remote.lanUrl = res.lan_url || "";
+    toast("公网访问地址已保存", "ok");
+  } catch (err) {
+    if (state.settings === s) {
+      remote.error = err.data?.error === "invalid_public_url" ? "请输入有效的 HTTP 或 HTTPS 地址。" : errMessage(err);
+    }
+  } finally {
+    if (state.settings === s) {
+      syncChannelsFromDom();
+      remote.saving = false;
+      paintSettings();
+    }
+  }
+}
+
 async function generatePair(btn) {
   const s = state.settings;
-  if (!s || s.pair.loading) return;
+  if (!s || s.pair.loading || s.remote.loading || s.remote.saving) return;
+  const baseUrl = s.remote.mode === "public" ? s.remote.publicUrl : s.remote.lanUrl;
+  if (!baseUrl) return;
+  syncChannelsFromDom();
   s.pair.loading = true;
   s.pair.error = "";
   s.pair.notLocal = false;
   if (btn) btn.disabled = true;
   paintSettings();
   try {
-    const res = await api("/api/auth/pair", { method: "POST", gate: false });
+    const res = await api("/api/auth/pair", { method: "POST", body: { base_url: baseUrl }, gate: false });
     if (state.settings !== s) return;
     const qrDataUrl = svgToDataUrl(res.qr_svg);
     s.pair = {
@@ -2639,7 +2650,10 @@ async function generatePair(btn) {
       error: notLocal ? "请在运行 Hub 的主机上生成配对码。" : errMessage(err),
     };
   } finally {
-    if (state.settings === s) paintSettings();
+    if (state.settings === s) {
+      syncChannelsFromDom();
+      paintSettings();
+    }
     if (btn) btn.disabled = false;
   }
 }
@@ -2689,67 +2703,95 @@ async function copyToClipboard(text, label = "内容") {
 }
 
 let termTimer = null;
+let terminalRead = null;
 function stopTerminalTimer() {
-  if (termTimer) {
-    clearInterval(termTimer);
-    termTimer = null;
-  }
+  clearInterval(termTimer);
+  termTimer = null;
+  terminalRead?.abort();
+  terminalRead = null;
 }
 
-function paintTerminalDrawer(term, { initial = false } = {}) {
+function paintTerminalDrawer(term, { initial = false, follow = false } = {}) {
   const root = document.getElementById("drawer-root");
   if (!root) return;
   if (!term) {
     stopTerminalTimer();
     root.innerHTML = "";
-    document.body.classList.toggle("drawer-open", false);
+    document.body.classList.remove("drawer-open");
     return;
   }
-  const existingBody = !initial ? document.getElementById("term-body") : null;
-  if (existingBody) {
-    const atBottom = existingBody.scrollHeight - existingBody.scrollTop - existingBody.clientHeight < 64;
-    const sig = `${term.view}|${term.raw_text?.length || 0}|${(term.raw_text || "").slice(-160)}|${JSON.stringify(term.prompt || null)}`;
-    if (term._lastSig !== sig) {
-      term._lastSig = sig;
-      existingBody.innerHTML = renderConversationBody(term);
-      const pSlot = document.getElementById("term-prompt-slot");
-      if (pSlot) pSlot.innerHTML = renderPromptCard(term.prompt);
-      if (atBottom) {
-        existingBody.scrollTop = existingBody.scrollHeight;
-        const sc = document.getElementById("term-screen");
-        if (sc) sc.scrollTop = sc.scrollHeight;
-      }
-    }
-    const stEl = document.getElementById("term-state");
-    if (stEl) stEl.textContent = term.task_state || "idle";
-    return;
+  if (initial) {
+    root.innerHTML = renderTerminalDrawer(term);
+    document.body.classList.add("drawer-open");
   }
-  root.innerHTML = renderTerminalDrawer(term);
-  document.body.classList.toggle("drawer-open", true);
-  const bodyEl = document.getElementById("term-body");
-  if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
-  const screen = document.getElementById("term-screen");
-  if (screen) screen.scrollTop = screen.scrollHeight;
+  const body = document.getElementById("term-body");
+  if (!body) return;
+  const atBottom = follow || initial || body.scrollHeight - body.scrollTop - body.clientHeight <= 12;
+  const html = renderConversationBody(term);
+  if (html !== term.bodyHtml) {
+    patchMarkup(body, html);
+    term.bodyHtml = html;
+  }
+  const prompt = renderPromptCard(term.error || term.exited ? null : term.prompt);
+  if (prompt !== term.promptHtml) {
+    patchMarkup(document.getElementById("term-prompt-slot"), prompt);
+    term.promptHtml = prompt;
+  }
+  const status = document.getElementById("term-state");
+  const statusText = renderTerminalStatus(term);
+  if (status.textContent !== statusText) status.textContent = statusText;
+  status.title = term.error;
+  status.classList.toggle("warn", Boolean(term.error));
+  document.getElementById("term-retry").hidden = !term.error;
+  const writable = !term.loading && !term.error && !term.exited && !term.sending;
+  root.querySelectorAll('[data-action="term-key"], #term-send-form button[type="submit"]').forEach((btn) => {
+    btn.disabled = !writable;
+  });
+  const feedback = document.getElementById("term-feedback");
+  if (feedback.textContent !== term.feedback) feedback.textContent = term.feedback;
+  feedback.hidden = !term.feedback;
+  feedback.classList.toggle("warn", Boolean(term.sendError));
+  root.querySelectorAll('[data-action="term-view"]').forEach((btn) => {
+    const active = btn.dataset.view === term.view;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  if (atBottom) body.scrollTop = body.scrollHeight;
 }
 
-async function fetchTerminalOnce(d, term, { initial = false } = {}) {
-  if (!d || !term || state.detail !== d || d.terminal !== term) return;
+function terminalPath(d, term, action) {
+  const params = new URLSearchParams();
+  if (term.window_id != null) params.set("window", term.window_id);
+  if (action === "conversation") params.set("lines", "500");
+  const query = params.size ? `?${params}` : "";
+  return `/api/projects/${encodePathPart(d.id)}/panes/${term.pane_id}/${action}${query}`;
+}
+
+async function fetchTerminalOnce(d, term) {
+  if (!d || !term || state.detail !== d || d.terminal !== term || terminalRead) return;
+  const request = new AbortController();
+  terminalRead = request;
   try {
-    const res = await api(`/api/projects/${encodePathPart(d.id)}/panes/${term.pane_id}/conversation?lines=240`);
-    if (state.detail !== d || d.terminal !== term) return;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    const res = await api(terminalPath(d, term, "conversation"), { signal });
+    if (request.signal.aborted || state.detail !== d || d.terminal !== term) return;
+    const lines = cleanTerminalText(res.raw_text).split("\n");
+    term.lineOffset += terminalLineOffset(term.lines, lines);
+    term.lines = lines;
     term.blocks = Array.isArray(res.blocks) ? res.blocks : [];
     term.prompt = res.prompt || null;
-    term.raw_text = res.raw_text || "";
     term.task_state = res.task_state || "idle";
-    term.exited = !!res.exited;
-    term.loading = false;
+    term.exited = Boolean(res.exited);
+    term.hasSnapshot = true;
     term.error = "";
   } catch (err) {
-    if (state.detail !== d || d.terminal !== term) return;
-    term.loading = false;
+    if (request.signal.aborted || state.detail !== d || d.terminal !== term) return;
     term.error = errMessage(err);
+  } finally {
+    if (terminalRead === request) terminalRead = null;
   }
-  paintTerminalDrawer(term, { initial });
+  term.loading = false;
+  paintTerminalDrawer(term);
 }
 
 async function openTerminal(memberId, paneRaw, role) {
@@ -2771,84 +2813,83 @@ async function openTerminal(memberId, paneRaw, role) {
     member_id: memberId || `pane-${paneId}`,
     role: role || "",
     pane_id: paneId,
-    view: "chat",
+    window_id: detailMember(memberId)?.window_id ?? null,
+    view: "raw",
     showKeys: false,
     blocks: [],
+    lines: [],
+    lineOffset: 0,
     prompt: null,
-    raw_text: "",
-    task_state: "loading",
-    exited: false,
     loading: true,
     error: "",
-    _lastSig: "",
+    feedback: "",
   };
   d.terminal = term;
   paintTerminalDrawer(term, { initial: true });
-  await fetchTerminalOnce(d, term, { initial: true });
-  stopTerminalTimer();
   termTimer = setInterval(() => {
-    if (state.detail === d && d.terminal === term && !document.hidden) {
-      fetchTerminalOnce(d, term, { initial: false });
-    }
-  }, 1800);
+    if (!document.hidden) fetchTerminalOnce(d, term);
+  }, 1500);
+  await fetchTerminalOnce(d, term);
+}
+
+async function submitTerminalInput(d, term, action, body, onSuccess) {
+  if (term.sending || term.loading || term.error || term.exited) return;
+  term.sending = true;
+  term.feedback = "正在发送…";
+  term.sendError = false;
+  paintTerminalDrawer(term);
+  try {
+    await api(terminalPath(d, term, action), { method: "POST", body });
+    onSuccess?.();
+    term.feedback = action === "key" ? "按键已发送" : "输入已发送";
+    setTimeout(() => fetchTerminalOnce(d, term), 250);
+  } catch (err) {
+    term.feedback = `发送失败：${errMessage(err)}`;
+    term.sendError = true;
+  } finally {
+    term.sending = false;
+    if (state.detail === d && d.terminal === term) paintTerminalDrawer(term);
+  }
 }
 
 async function sendTerminalKey(key, control = false) {
   const d = state.detail;
-  const term = d?.terminal;
-  if (!d || !term || !key) return;
-  try {
-    await api(`/api/projects/${encodePathPart(d.id)}/panes/${term.pane_id}/key`, {
-      method: "POST",
-      body: { key, control: !!control },
-    });
-    setTimeout(() => fetchTerminalOnce(d, term, { initial: false }), 250);
-  } catch (err) {
-    toast(`按键失败：${errMessage(err)}`, "error");
-  }
+  if (!d?.terminal || !key) return;
+  await submitTerminalInput(d, d.terminal, "key", { key, control });
 }
 
 async function sendTerminalMsg(form) {
   const d = state.detail;
-  const term = d?.terminal;
-  if (!d || !term) return;
-  const input = form.querySelector('textarea[name="body"], input[name="body"]');
-  const body = String(input?.value || "").trim();
-  if (!body) return;
-  const btn = form.querySelector('button[type="submit"]');
-  if (btn) btn.disabled = true;
-  try {
-    await api(`/api/projects/${encodePathPart(d.id)}/panes/${term.pane_id}/send`, {
-      method: "POST",
-      body: { text: body },
-    });
-    if (input) {
+  const input = form.querySelector('textarea[name="body"]');
+  const text = input?.value || "";
+  if (!d?.terminal || !text.trim()) return;
+  await submitTerminalInput(d, d.terminal, "send", { text }, () => {
+    if (input.value === text) {
       input.value = "";
       input.style.height = "";
     }
-    setTimeout(() => fetchTerminalOnce(d, term, { initial: false }), 350);
-  } catch (err) {
-    toast(`发送失败：${errMessage(err)}`, "error");
-  } finally {
-    if (btn) btn.disabled = false;
-  }
+  });
 }
 
 function refreshComposeOptions(d) {
   const form = document.getElementById("compose-form");
   if (!form || !d.snapshot) return;
+  if (!form.hasAttribute("data-ready")) {
+    form.setAttribute("data-ready", "");
+    for (const control of form.querySelectorAll(":disabled")) control.disabled = false;
+  }
   const threadSel = form.querySelector('select[name="thread_id"]');
   if (threadSel) {
     const cur = threadSel.value;
     const synced = d.msgThread && d.msgThread !== "all" ? d.msgThread : cur;
-    threadSel.innerHTML = renderThreadOptions(d.snapshot, synced);
-    if (synced && [...threadSel.options].some((o) => o.value === synced)) threadSel.value = synced;
+    patchMarkup(threadSel, renderThreadOptions(d.snapshot, synced));
+    if (synced && threadSel.value !== synced && [...threadSel.options].some((o) => o.value === synced)) threadSel.value = synced;
   }
   const toSel = form.querySelector('select[name="to_id"]');
   if (toSel) {
     const cur = toSel.value;
-    toSel.innerHTML = renderMemberOptions(d.snapshot);
-    if (cur && [...toSel.options].some((o) => o.value === cur)) toSel.value = cur;
+    patchMarkup(toSel, renderMemberOptions(d.snapshot));
+    if (cur && toSel.value !== cur && [...toSel.options].some((o) => o.value === cur)) toSel.value = cur;
   }
 }
 
@@ -2886,7 +2927,7 @@ async function loadDetailApprovalConfig(d, { silent = true } = {}) {
 function patchApprovalModeBar(d) {
   if (!d || state.detail !== d) return;
   const slot = document.getElementById("approval-mode-slot");
-  if (slot) slot.innerHTML = renderApprovalModeBar(d);
+  patchMarkup(slot, renderApprovalModeBar(d));
 }
 
 let approvalConfigTimer = null;
@@ -2969,16 +3010,19 @@ async function refreshSnapshot(d, { silent = true } = {}) {
       d.offline = true;
       paintSnapshotSections(d);
       if (!silent) toast("daemon 仍离线，请稍后重试", "warn");
-    } else if (err.status !== 401 && !silent) {
-      toast(`刷新失败：${errMessage(err)}`, "error");
+    } else if (err.status !== 401) {
+      d.snapshotError = errMessage(err);
+      paintOfflineBanner(d);
+      if (!silent) toast(`刷新失败：${errMessage(err)}`, "error");
     }
   }
 }
 
 let snapTimer = null;
 function scheduleSnapshotRefresh() {
-  clearTimeout(snapTimer);
+  if (snapTimer) return;
   snapTimer = setTimeout(() => {
+    snapTimer = null;
     const d = state.detail;
     if (d && state.route.name === "detail") refreshSnapshot(d, { silent: true });
   }, 600);
@@ -2995,15 +3039,22 @@ function syncDetailProject() {
   if (state.route.name === "detail") {
     patchHero(d);
     paintOfflineBanner(d);
+    if (d.tab === "approvals") paintProjectApprovals(d);
     document.title = `${p.name || p.id} · Orch Hub`;
   }
 }
 
+function paintProjectApprovals(d) {
+  patchMarkup(document.getElementById("project-approvals-inner"), renderProjectApprovals(d));
+}
+
 function syncPendingToDetail() {
   const d = state.detail;
-  if (!d) return;
-  if (d.snapshot) d.snapshot.pending_approvals = state.approvals.filter((a) => a.project_id === d.id);
-  if (state.route.name === "detail") patchHero(d);
+  if (!d || state.route.name !== "detail") return;
+  d.approvals = state.approvalsLoaded ? state.approvals.filter((a) => a.project_id === d.id) : null;
+  d.approvalsError = state.approvalsError;
+  patchTabs(d);
+  paintProjectApprovals(d);
 }
 
 let es = null;
@@ -3123,6 +3174,8 @@ function onDaemonEvent(ev) {
 function onApprovalsEvent(data) {
   if (!Array.isArray(data?.approvals)) return;
   state.approvals = data.approvals;
+  state.approvalsLoaded = true;
+  state.approvalsError = "";
   syncApprovalBadge();
   if (state.route.name === "overview") paintOverviewList();
   if (state.approvalsDrawer) {
@@ -3170,11 +3223,15 @@ async function refreshApprovals() {
   try {
     const res = await api("/api/approvals?status=pending");
     state.approvals = Array.isArray(res.approvals) ? res.approvals : [];
+    state.approvalsLoaded = true;
+    state.approvalsError = "";
     syncApprovalBadge();
     if (state.route.name === "overview") paintOverviewList();
     if (state.approvalsDrawer) paintApprovalsDrawer();
-    syncPendingToDetail();
-  } catch {}
+  } catch (err) {
+    if (err.status !== 401) state.approvalsError = errMessage(err);
+  }
+  syncPendingToDetail();
 }
 
 function openModal() {
@@ -3556,8 +3613,10 @@ async function controlProject(id, action, btn) {
     });
     if (action === "start") {
       const port = res.daemon?.port ? ` · daemon :${res.daemon.port}` : "";
-      toast(spawn ? `团队已启动 · 已新建 CEO 窗口${port}` : `团队已启动 · 复用当前会话为 CEO${port}`, "ok");
-      if (!spawn && res.coordinator?.bound === false) toast("未探测到可用 CEO 会话，请确认当前窗口", "warn");
+      const coordinator = res.coordinator;
+      const detail = coordinator?.spawned ? " · 已新建 CEO 窗口" : coordinator?.bound ? " · 已绑定 CEO 会话" : "";
+      toast(`团队已启动${detail}${port}`, "ok");
+      if (coordinator?.bound === false) toast("未绑定 CEO 会话，请确认当前窗口", "warn");
       const failed = (res.members || []).filter((m) => m.error);
       if (failed.length) toast(`部分成员启动失败：${failed.map((m) => `${m.id} (${m.error})`).join("；")}`, "error");
     } else {
@@ -4108,7 +4167,7 @@ async function switchApprovalMode(el) {
   }
 }
 
-async function focusPane(paneRaw) {
+async function focusPane(paneRaw, windowId = null) {
   const d = state.detail;
   if (!d) return;
   if (paneRaw == null || paneRaw === "") {
@@ -4118,7 +4177,8 @@ async function focusPane(paneRaw) {
   const paneId = Number(paneRaw);
   if (!Number.isInteger(paneId) || paneId < 0) return;
   try {
-    await api(`/api/projects/${encodePathPart(d.id)}/focus/${paneId}`, { method: "POST" });
+    const windowQuery = windowId == null ? "" : `?${new URLSearchParams({ window: windowId })}`;
+    await api(`/api/projects/${encodePathPart(d.id)}/focus/${paneId}${windowQuery}`, { method: "POST" });
     toast(`已聚焦 Pane #${paneId}`, "ok");
   } catch (err) {
     toast(`聚焦失败：${errMessage(err)}`, "error");
@@ -4464,7 +4524,7 @@ async function onDocumentClick(e) {
       break;
     }
     case "member-focus":
-      await focusPane(el.dataset.pane);
+      await focusPane(el.dataset.pane, detailMember(el.dataset.member)?.window_id);
       break;
     case "member-stop":
       await stopMember(el.dataset.project, el.dataset.member, el);
@@ -4542,8 +4602,8 @@ async function onDocumentClick(e) {
     case "close-approvals":
       closeApprovalsDrawer();
       break;
-    case "toggle-approval-bar":
-      toggleApprovalBar();
+    case "refresh-approvals":
+      await refreshApprovals();
       break;
     case "bottom-more":
       openBottomMore();
@@ -4793,8 +4853,7 @@ async function onDocumentClick(e) {
     case "term-view":
       if (state.detail?.terminal && el.dataset.view) {
         state.detail.terminal.view = el.dataset.view;
-        state.detail.terminal._lastSig = "";
-        paintTerminalDrawer(state.detail.terminal, { initial: true });
+        paintTerminalDrawer(state.detail.terminal, { follow: true });
       }
       break;
     case "toggle-term-keys":
@@ -4807,7 +4866,7 @@ async function onDocumentClick(e) {
       await sendTerminalKey(el.dataset.key, el.dataset.ctrl === "1");
       break;
     case "refresh-terminal":
-      if (state.detail?.terminal) await fetchTerminalOnce(state.detail, state.detail.terminal, { initial: false });
+      if (state.detail?.terminal) await fetchTerminalOnce(state.detail, state.detail.terminal);
       break;
     case "close-drawer": {
       if (state.detail) {
@@ -4818,7 +4877,7 @@ async function onDocumentClick(e) {
       break;
     }
     case "focus":
-      await focusPane(el.dataset.pane);
+      await focusPane(el.dataset.pane, state.detail?.terminal?.window_id);
       break;
     case "team-add":
       addTeamRow();
@@ -4959,6 +5018,10 @@ function bindGlobalEvents() {
   startApprovalTicker();
 
   document.addEventListener("input", (e) => {
+    if (state.settings && e.target?.matches?.('#settings-remote [name="public_url"]')) {
+      state.settings.remote.draft = e.target.value;
+      return;
+    }
     if (e.target?.closest?.("#team-inner") && state.detail?.team) {
       markTeamDirty(state.detail);
       return;
@@ -5005,6 +5068,14 @@ function bindGlobalEvents() {
   });
 
   document.addEventListener("change", (e) => {
+    if (state.settings && e.target?.matches?.("#pair-address")) {
+      syncChannelsFromDom();
+      state.settings.remote.mode = e.target.value;
+      state.settings.pair = {};
+      paintSettings();
+      document.getElementById("pair-address")?.focus();
+      return;
+    }
     if (e.target?.closest?.("#team-inner") && state.detail?.team) {
       markTeamDirty(state.detail);
       return;
@@ -5078,7 +5149,11 @@ function bindGlobalEvents() {
 
   document.addEventListener("submit", (e) => {
     // 用 matches 而非 .id 判断：表单内 <input name="id"> 会经 LegacyOverrideBuiltIns 覆盖 form.id
-    if (e.target?.matches?.("#compose-form")) {
+    if (e.target?.matches?.("#settings-remote")) {
+      e.preventDefault();
+      state.settings.remote.draft = new FormData(e.target).get("public_url") || "";
+      saveRemoteSettings();
+    } else if (e.target?.matches?.("#compose-form")) {
       e.preventDefault();
       sendCompose(e.target);
     } else if (e.target?.matches?.("#term-send-form")) {

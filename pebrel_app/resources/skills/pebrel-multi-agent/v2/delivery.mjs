@@ -1,0 +1,149 @@
+import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const TRANSPORT_ERROR = /\b(?:cli_transport_error|10054|ECONNRESET|EPIPE)\b/i;
+
+export async function retryPaneTransport(invoke, beforeRetry = null) {
+  let result = await invoke();
+  for (const delay of [200, 500]) {
+    const error = result?.error;
+    if (result?.ok || ![error, error?.code, error?.message, result?.code].some((value) => TRANSPORT_ERROR.test(String(value ?? "")))) break;
+    await sleep(delay);
+    if (beforeRetry && !(await beforeRetry())) break;
+    result = await invoke();
+  }
+  return result;
+}
+
+// Transport scheduling only tracks undelivered messages and unclaimed leases.
+// Business action retries come from obligations after an observed turn end.
+export const DELIVERY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS delivery_wakes (
+  kind TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  next_at INTEGER NOT NULL,
+  PRIMARY KEY (kind, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
+DROP VIEW IF EXISTS delivery_work;
+CREATE VIEW delivery_work AS
+  SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
+         thread_id, body, from_id, kind AS message_kind, status, NULL AS run_id, NULL AS title,
+         NULL AS lease_expires_at, 0 AS blocking
+    FROM messages WHERE status = 'queued' AND NOT EXISTS (
+      SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
+    )
+  UNION ALL
+  SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
+         'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0
+    FROM jobs WHERE state = 'assigned' AND assigned_to IS NOT NULL
+  UNION ALL
+  SELECT 'obligation', id, member_id, generation || ':' || failed_turns, thread_id, NULL, NULL, kind, state,
+         NULL, subject_id, NULL, failed_turns + 1
+    FROM obligations WHERE state = 'open' AND turn_epoch IS NULL;
+`;
+
+const generationMatch = `work.kind = wake.kind AND work.item_id = wake.item_id
+  AND work.member_id = wake.member_id AND work.generation = wake.generation`;
+
+export function listDueWakes(store, { now, memberId = null, limit = -1 }) {
+  return store.db.prepare(`
+    SELECT work.*, COALESCE(wake.attempts, 0) AS attempts
+      FROM delivery_work AS work
+      LEFT JOIN delivery_wakes AS wake ON ${generationMatch}
+     WHERE (wake.next_at IS NULL OR wake.next_at <= ?)
+       AND (work.lease_expires_at IS NULL OR work.lease_expires_at >= ?)
+       ${memberId == null ? "" : "AND work.member_id = ?"}
+     ORDER BY work.blocking DESC, work.generation ASC, work.item_id ASC
+     LIMIT ?
+  `).all(now, new Date(now).toISOString(),
+    ...(memberId == null ? [] : [memberId]), limit);
+}
+
+export function pruneClosedWakes(store) {
+  store.db.exec(`DELETE FROM delivery_wakes AS wake
+    WHERE NOT EXISTS (SELECT 1 FROM delivery_work AS work WHERE ${generationMatch})`);
+}
+
+export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejected = false }) {
+  const upsert = store.db.prepare(`
+    INSERT INTO delivery_wakes (kind, item_id, member_id, generation, attempts, next_at)
+    SELECT kind, item_id, member_id, generation, ?, ? FROM delivery_work
+     WHERE kind = ? AND item_id = ? AND member_id = ? AND generation = ?
+    ON CONFLICT(kind, item_id) DO UPDATE SET member_id = excluded.member_id,
+      generation = excluded.generation, attempts = excluded.attempts, next_at = excluded.next_at
+  `);
+  for (const item of items) {
+    const { kind, item_id: id, member_id: memberId, generation } = item;
+    if (kind === "obligation" && !rejected) continue;
+    const delay = Math.min(maxDelayMs, 10_000 * 2 ** Math.min(item.attempts, 30));
+    const persisted = upsert.run(Math.min(item.attempts + 1, 31), now + delay, kind, id, memberId, generation);
+    if (!persisted.changes) continue;
+    if (sent && kind === "message") {
+      if (item.status === "queued") store.markMessageDelivered(id);
+      else store.bumpMessageRetry(id);
+    }
+    if (item.attempts > 0) {
+      store.recordAudit({
+        actor: "scheduler:delivery",
+        action: "delivery_replayed",
+        target: memberId,
+        decision: sent ? "sent" : "retry_pending",
+        detail: `${kind}=${id}${item.blocking ? " blocks_queued_jobs=true" : ""}`,
+      });
+    }
+  }
+}
+
+export function wakeBackoff(value) {
+  return Number.isInteger(value) && value > 0 ? Math.min(value, 2_147_483_647) : 120_000;
+}
+
+export function formatDispatch(job, sync) {
+  return [
+    `Assigned job ${job.id}: ${job.title}`,
+    sync?.ok && sync.worktree
+      ? `Worktree: ${sync.worktree} | Branch: ${sync.branch || "-"}${sync.baseSha ? ` | Base: ${sync.baseBranch || "-"}@${String(sync.baseSha).slice(0, 8)}` : ""}${sync.preserved ? " (rework: workspace preserved)" : ""}`
+      : "",
+    job.brief_path ? `Brief: ${job.brief_path}` : "",
+    job.report_path ? `Report: ${job.report_path}` : "",
+    "Call MCP tool team_inbox to ack/claim this job, then submit_turn_artifact when done.",
+  ].filter(Boolean).join(" | ");
+}
+
+export function dispatchMessage(job, memberId, body, ts) {
+  // A new lease can return the same job revision to the same member.
+  const key = JSON.stringify([job.run_id, job.id, job.created_at, memberId, job.rework_count]);
+  const msgId = `msg_dispatch_${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+  return { msgId, thread_id: `run:${job.run_id}`, from_id: "scheduler", to_id: memberId, kind: "dispatch", body, ts };
+}
+
+export function formatWake(items, { epoch, context, snapshot } = {}) {
+  const jobs = items.filter((item) => item.kind === "assigned");
+  const obligations = items.filter((item) => item.kind === "obligation");
+  const messages = items.filter((item) => item.kind === "message" &&
+    !(jobs.length && item.from_id === "scheduler" && item.message_kind === "dispatch"));
+  const label = [];
+  const detail = [];
+  if (messages.length) {
+    label.push(`inbox(${messages.length})`);
+    detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
+  }
+  if (jobs.length) {
+    label.push(`job ${jobs[0].item_id}`);
+    detail.push(`待签收 ${jobs.slice(0, 5).map((item) => `${item.item_id} (${item.title.slice(0, 60)})`).join(", ")}`);
+  }
+  if (obligations.length) {
+    const corrections = obligations.filter((item) => item.blocking > 1);
+    label.push(corrections.length ? `correction(${corrections.length})` : `obligation(${obligations.length})`);
+    detail.push(obligations.map((item) => `${item.message_kind} ${item.title} [${item.item_id}]`).join(", "));
+  }
+  if (epoch) detail.push(`Turn ${epoch}.`);
+  detail.push("Call team_inbox to read this thread and execute its pending actions.");
+  if (context) detail.push(`Thread ${items[0].thread_id}, context ${context}.`);
+  const prompt = `[orch · ${label.join("+")}] ${detail.join(" ")}`.replace(/\s+/g, " ");
+  return snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt;
+}

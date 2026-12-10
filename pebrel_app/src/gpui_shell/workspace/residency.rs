@@ -560,7 +560,7 @@ impl NebulaWorkspace {
                     cx,
                 )
             },
-            RuntimeCommand::Prompt { window_id, pane_id, text, submit } => {
+            RuntimeCommand::Prompt { window_id, pane_id, text, submit, expected } => {
                 self.runtime_window_requested(*window_id)?;
                 let Some(tab_ix) = self.tab_of_pane(*pane_id) else {
                     return Err(ApiError::new(
@@ -575,6 +575,24 @@ impl NebulaWorkspace {
                     _ => None,
                 }
                 .expect("tab_of_pane resolved a terminal pane");
+                if let Some(expected) = expected {
+                    let view = view.read(cx);
+                    self.runtime_hub.check_turn_target(
+                        self.runtime_window_id,
+                        *pane_id,
+                        expected,
+                    )?;
+                    let agent = view.runtime_agent();
+                    if !agent.is_some_and(|agent| {
+                        agent.kind == expected.kind && agent.session_id == expected.session_id
+                    }) {
+                        return Err(ApiError::new(
+                            "stale_agent_session",
+                            "the foreground agent changed",
+                        ));
+                    }
+                    view.runtime_task_state().ensure_delegation_ready()?;
+                }
                 view.update(cx, |view, cx| view.runtime_prompt(text.clone(), *submit, cx))?;
                 self.runtime_result(
                     json!({

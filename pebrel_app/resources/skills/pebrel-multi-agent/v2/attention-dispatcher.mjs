@@ -65,7 +65,8 @@ export function normalizePane(pane, window = null) {
 // a `pane_id -> normalized pane` map (accepts both `pane_id` and `id` fields).
 export function panesFromSnapshot(msg) {
   const out = new Map();
-  const result = msg?.result && typeof msg.result === "object" ? msg.result : msg || {};
+  const payload = msg?.event === "runtime.snapshot" ? msg.data : msg?.result;
+  const result = payload && typeof payload === "object" ? payload : msg || {};
   const windows = Array.isArray(result.windows) ? result.windows : [];
   for (const win of windows) {
     for (const tab of win?.tabs || []) {
@@ -484,6 +485,8 @@ function fingerprintReq(req) {
   return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 }
 
+import { hasNativeHooks } from "../scripts/cli-catalog.mjs";
+
 export class AttentionDispatcher {
   constructor({
     paneRead,
@@ -496,7 +499,6 @@ export class AttentionDispatcher {
     getMembers = () => [],
     debounceMs = Number(process.env.ORCH_ATTENTION_DEBOUNCE_MS) || ATTENTION_DEBOUNCE_DEFAULT_MS,
     halfFrameRetries = 2,
-    hookCliRe = /^(qodercli|claude)$/i,
     setTimer = setTimeout,
     clearTimer = clearTimeout,
     nowFn = Date.now,
@@ -514,7 +516,6 @@ export class AttentionDispatcher {
     this.getMembers = getMembers;
     this.debounceMs = Math.max(0, Number(debounceMs) || 0);
     this.halfFrameRetries = Math.max(0, Math.floor(Number(halfFrameRetries) || 0));
-    this.hookCliRe = hookCliRe;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
     this.nowFn = nowFn;
@@ -543,7 +544,7 @@ export class AttentionDispatcher {
   }
 
   _hookExempt(member, pane) {
-    return pane?.agent?.hook_seen === true && this.hookCliRe.test(String(member?.cli || ""));
+    return pane?.agent?.hook_seen === true && hasNativeHooks(member?.cli);
   }
 
   onPaneSnapshot(paneMap) {

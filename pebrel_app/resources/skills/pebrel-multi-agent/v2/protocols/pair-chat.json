@@ -1,0 +1,18 @@
+{
+  "id": "pair-chat",
+  "context_mode": "sticky",
+  "initial": "first",
+  "terminals": ["done", "aborted"],
+  "states": {
+    "first": {
+      "owner": "role:first",
+      "allowed_actions": ["contribute", "finish"],
+      "transitions": { "contribute": "second", "finish": "done" }
+    },
+    "second": {
+      "owner": "role:second",
+      "allowed_actions": ["contribute", "finish"],
+      "transitions": { "contribute": "first", "finish": "done" }
+    }
+  }
+}

@@ -359,7 +359,7 @@ impl NebulaWorkspace {
             return false;
         };
         match event {
-            TerminalViewEvent::Exited if !view.read(cx).local_session_failed() => {
+            TerminalViewEvent::Exited { .. } if !view.read(cx).local_session_failed() => {
                 let id = id.clone();
                 self.end_scratch_terminals(&id, &[pane_id], window, cx);
             },

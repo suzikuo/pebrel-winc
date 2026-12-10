@@ -294,6 +294,9 @@ pub(super) fn local_options(
     // 身份契约必须最后写：它以环境表里 `WSLENV` 的现值为基准合并，才能同时
     // 保住上面那段的 cwd 上报条目。见 [`crate::agent_env`]。
     crate::agent_env::apply(&mut options.env, pane_id);
+    if options.shell.as_ref().is_some_and(|shell| crate::shell_detect::is_wsl_launcher(shell.program())) {
+        crate::agent_env::apply_wsl_cli(&mut options.env);
+    }
     crate::platform::wsl_hooks::prepare(&mut options);
     if let Some(shell) = options
         .shell

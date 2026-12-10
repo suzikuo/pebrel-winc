@@ -8,7 +8,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
+import { DEFAULT_POLICY } from "../v2/orch-config.mjs";
 
 const VALID_POLICIES = new Set(["off", "mailbox", "worktree"]);
 
@@ -37,17 +38,6 @@ const L2_DEV_CMD_RE =
 // Deterministic read-only chain detection: inspection commands joined by `;` or `|`.
 // Mirrors the approver guard policy (read-only multi-statement inspection is safe)
 // so these never require a Layer-3 LLM judgment.
-const READONLY_CHAIN_HEADS = new Set([
-  "git", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr",
-  "sed", "find", "unzip", "command", "which", "where", "test", "echo", "printf",
-  "cut", "tr", "diff", "cmp", "select-string", "get-content", "get-childitem",
-  "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object",
-  "sort-object", "measure-object", "format-table", "format-list", "out-string",
-]);
-const GIT_READONLY_SUBCOMMANDS = new Set([
-  "status", "diff", "log", "show", "rev-parse", "ls-tree", "ls-files", "blame", "describe",
-  "cat-file", "show-ref", "for-each-ref",
-]);
 const GIT_BRANCH_LIST_FLAGS = new Set([
   "-v", "-vv", "-a", "-r", "-l", "--list", "--show-current", "--contains", "--merged",
   "--no-merged", "--sort",
@@ -71,19 +61,19 @@ function gitSubcommand(tokens) {
   return { sub: "", args: [] };
 }
 
-function isSafeReadonlySegment(segment, policy) {
+function isSafeReadonlySegment(segment, policy, layers) {
   const tokens = segment.match(/"[^"]*"|'[^']*'|\S+/g) || [];
   if (tokens.length === 0) return true;
   const head = stripExecutable(tokens[0]);
   if (!head || head.includes("=")) return false;
-  if (!READONLY_CHAIN_HEADS.has(head)) return false;
+  if (!layers.preauth_commands.includes(head)) return false;
 
   if (head === "git") {
     if (tokens.some((t) => t === "-c" || t.startsWith("--config-env") || t === "--exec-path")) return false;
     const { sub, args } = gitSubcommand(tokens);
     if (!sub) return false;
     if (args.some((a) => a === "--output" || a.startsWith("--output=") || a === "-o" || /^-o.+/.test(a))) return false;
-    if (GIT_READONLY_SUBCOMMANDS.has(sub)) return true;
+    if (layers.readonly_git_subcommands.includes(sub)) return true;
     if (policy === "worktree" && (sub === "add" || sub === "commit")) return true;
     if (sub === "branch") return args.every((a) => GIT_BRANCH_LIST_FLAGS.has(a));
     return false;
@@ -102,13 +92,13 @@ function isSafeReadonlySegment(segment, policy) {
   return true;
 }
 
-export function isSafeReadonlyChain(prompt, policy) {
+export function isSafeReadonlyChain(prompt, policy, layers = DEFAULT_POLICY.approval_layers) {
   const text = String(prompt || "");
   if (!text.trim()) return false;
   if (/[<>&`{}]|\$\(|\$\{|\r|\n/.test(text)) return false;
   const segments = text.split(/[;|]/).map((s) => s.trim()).filter(Boolean);
   if (segments.length === 0) return false;
-  return segments.every((seg) => isSafeReadonlySegment(seg, policy));
+  return segments.every((seg) => isSafeReadonlySegment(seg, policy, layers));
 }
 
 function normalizeForCompare(p) {
@@ -161,6 +151,7 @@ function extractPathTokens(text) {
 }
 
 export function evaluatePreauth(opts) {
+  const layers = opts.layers || DEFAULT_POLICY.approval_layers;
   const taskDir = opts.taskDir ? path.resolve(String(opts.taskDir)) : null;
   if (!taskDir) {
     return { decision: "deny", reason: "missing-task-dir" };
@@ -310,7 +301,7 @@ export function evaluatePreauth(opts) {
       // Deterministic read-only chains bypass soft-caution routing: every segment must
       // be an inspection command (or a worktree-local git commit), and red lines above
       // have already been rejected.
-      const safeChain = isSafeReadonlyChain(prompt, policy);
+      const safeChain = isSafeReadonlyChain(prompt, policy, layers);
       // Soft-caution checks route to Layer 3 Approver LLM for contextual judgment
       if (!safeChain) {
         for (const c of GRAY_CAUTION_COMMAND_CHECKS) {
@@ -362,8 +353,8 @@ export function evaluatePreauth(opts) {
       }
       const allowedCmd =
         safeChain ||
-        L1_READONLY_CMD_RE.test(prompt) ||
-        (policy === "worktree" && L2_DEV_CMD_RE.test(prompt));
+        (layers.preauth_single_readonly && L1_READONLY_CMD_RE.test(prompt)) ||
+        (layers.preauth_worktree_build && policy === "worktree" && L2_DEV_CMD_RE.test(prompt));
       if (!allowedCmd) {
         return {
           decision: "deny",
@@ -486,11 +477,7 @@ function parseCliArgs(argv) {
   return out;
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   const args = parseCliArgs(process.argv.slice(2));
   const taskDir = args["task-dir"] ? path.resolve(String(args["task-dir"])) : null;
   if (!taskDir) {

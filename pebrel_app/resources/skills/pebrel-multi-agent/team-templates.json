@@ -5,19 +5,6 @@
     "full-dev": {
       "team_name": "完整研发团队",
       "llm_guard": "agy:gemini-4-hydrogen-low:low",
-      "approval_mode": "auto-safe",
-      "approval_policy": {
-        "protected_branches": ["main", "master", "release/*", "prod", "production"],
-        "block_all_git_push": true,
-        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
-        "allow_session_rules_in_manual": true,
-        "audit_file_mirror": true,
-        "escalation_timeout_sec": 0,
-        "unattended_mode": false,
-        "timeout_action": "deny",
-        "max_consecutive_denies_per_job": 3,
-        "optional_http_review": false
-      },
       "members": [
         {
           "id": "lead",
@@ -91,19 +78,6 @@
     "lean": {
       "team_name": "轻量协作组",
       "llm_guard": "agy:gemini-4-hydrogen-low:low",
-      "approval_mode": "auto-safe",
-      "approval_policy": {
-        "protected_branches": ["main", "master", "release/*", "prod", "production"],
-        "block_all_git_push": true,
-        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
-        "allow_session_rules_in_manual": true,
-        "audit_file_mirror": true,
-        "escalation_timeout_sec": 0,
-        "unattended_mode": false,
-        "timeout_action": "deny",
-        "max_consecutive_denies_per_job": 3,
-        "optional_http_review": false
-      },
       "members": [
         {
           "id": "lead",
@@ -147,19 +121,6 @@
     "review-pair": {
       "team_name": "异构实现与审查组",
       "llm_guard": "agy:gemini-4-hydrogen-low:low",
-      "approval_mode": "auto-safe",
-      "approval_policy": {
-        "protected_branches": ["main", "master", "release/*", "prod", "production"],
-        "block_all_git_push": true,
-        "protected_cleanup_paths": [".", ".git", ".agent-bus", "target"],
-        "allow_session_rules_in_manual": true,
-        "audit_file_mirror": true,
-        "escalation_timeout_sec": 0,
-        "unattended_mode": false,
-        "timeout_action": "deny",
-        "max_consecutive_denies_per_job": 3,
-        "optional_http_review": false
-      },
       "members": [
         {
           "id": "lead",

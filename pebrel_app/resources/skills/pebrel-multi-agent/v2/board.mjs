@@ -9,6 +9,7 @@ import http from "node:http";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../scripts/is-main.mjs";
 import { readDaemonMeta } from "./orch-daemon.mjs";
 import { resolvePebrelCli, isWsl, wslDistro, wrapWslTabCommand } from "./wsl-env.mjs";
 
@@ -680,7 +681,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SCRIPT_PATH)) {
+if (isMain(import.meta.url)) {
   main().catch((err) => {
     process.stdout.write(C.showCursor);
     console.error(`[board] fatal: ${err?.message || err}`);

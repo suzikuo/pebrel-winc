@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pebrel orchestration policy",
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": 1},
+    "approval_mode": {"enum": ["auto-safe", "smart", "manual"]},
+    "approval": {"$ref": "#/$defs/approval"},
+    "approval_layers": {"$ref": "#/$defs/approvalLayers"},
+    "session_reset": {"$ref": "#/$defs/sessionReset"},
+    "keepalive": {"$ref": "#/$defs/keepalive"},
+    "recovery": {"$ref": "#/$defs/recovery"},
+    "temporary_workers": {"$ref": "#/$defs/temporaryWorkers"},
+    "role_templates": {"type": "string", "description": "Bundled roster template file. Project rosters live in team.json."}
+  },
+  "$defs": {
+    "approval": {
+      "type": "object",
+      "properties": {
+        "protected_branches": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1}},
+        "protected_cleanup_paths": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1}},
+        "extra_write_roots": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1}},
+        "extra_redline_patterns": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "block_all_git_push": {"type": "boolean"},
+        "allow_session_rules_in_manual": {"type": "boolean"},
+        "audit_file_mirror": {"type": "boolean"},
+        "unattended_mode": {"type": "boolean"},
+        "unattended": {"type": "boolean"},
+        "escalation_timeout_sec": {"type": "integer", "minimum": 0, "maximum": 86400},
+        "timeout_action": {"const": "deny"},
+        "max_consecutive_denies_per_job": {"type": "integer", "minimum": 1, "maximum": 10},
+        "optional_http_review": {"type": "boolean"}
+      }
+    },
+    "positiveInteger": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "commandList": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "approvalLayers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "llm_cache_ms": {"$ref": "#/$defs/positiveInteger"},
+        "unattended_timeout_sec": {"$ref": "#/$defs/positiveInteger"},
+        "conpty_timeout_ms": {"$ref": "#/$defs/positiveInteger"},
+        "preauth_single_readonly": {"type": "boolean"},
+        "preauth_worktree_build": {"type": "boolean"},
+        "readonly_commands": {"$ref": "#/$defs/commandList"},
+        "preauth_commands": {"$ref": "#/$defs/commandList"},
+        "readonly_git_subcommands": {"$ref": "#/$defs/commandList"}
+      }
+    },
+    "sessionReset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cache_ttl_ms": {"$ref": "#/$defs/positiveInteger"},
+        "cross_run": {"type": "boolean"},
+        "on_expiry": {"type": "boolean"},
+        "approver_turns": {"$ref": "#/$defs/positiveInteger"}
+      }
+    },
+    "keepalive": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "interval_ms": {"type": "integer", "minimum": 1000, "maximum": 2147483647},
+        "max_count": {"$ref": "#/$defs/positiveInteger"}
+      }
+    },
+    "recovery": {
+      "type": "object",
+      "properties": {
+        "resident_roles": {"type": "array", "maxItems": 64, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "default": ["pm"]},
+        "resident_auto_restart": {"type": "boolean", "default": true},
+        "resident_backoff_sec": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer", "minimum": 1, "maximum": 3600}, "default": [15, 30, 60]},
+        "resident_max_restarts": {"type": "integer", "minimum": 1, "maximum": 10, "default": 3}
+      }
+    },
+    "temporaryWorkers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_concurrent": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+        "id_prefix": {"type": "string", "pattern": "^[\\w-]+-$"},
+        "same_model_tier": {"type": "boolean"}
+      }
+    }
+  }
+}

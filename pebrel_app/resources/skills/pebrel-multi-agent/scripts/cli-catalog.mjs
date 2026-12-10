@@ -5,20 +5,26 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const CATALOG_PATH = path.resolve(SCRIPT_DIR, "..", "references", "cli-catalog.json");
 
 let cache = null;
+const TUI_COMMAND = /^\/[a-z][a-z0-9_-]*$/i;
 
-export function normalizeCliName(rawCli) {
-  const c = String(rawCli || "").trim().toLowerCase();
-  if (c === "qoder") return "qodercli";
-  if (c === "qoderclicn") return "qodercli";
-  if (c === "antigravity") return "agy";
-  return c;
+function cliKey(rawCli) {
+  return String(rawCli || "").trim().toLowerCase();
+}
+
+export function normalizeCliName(rawCli, catalog = loadCatalog()) {
+  const name = cliKey(rawCli);
+  if (Object.hasOwn(catalog.clis, name)) return name;
+  return Object.entries(catalog.clis).find(([, entry]) => entry.aliases?.some((alias) => cliKey(alias) === name))?.[0] || name;
 }
 
 export function loadCatalog({ fresh = false } = {}) {
@@ -35,12 +41,121 @@ export function saveCatalog(catalog) {
 }
 
 export function getCli(rawCli) {
-  const name = normalizeCliName(rawCli);
   const catalog = loadCatalog();
-  for (const [key, entry] of Object.entries(catalog.clis || {})) {
-    if (key === name || (entry.aliases || []).map(normalizeCliName).includes(name)) return entry;
+  const name = normalizeCliName(rawCli, catalog);
+  return Object.hasOwn(catalog.clis, name) ? catalog.clis[name] : null;
+}
+
+export function getTuiCommand(rawCli, action) {
+  const command = getCli(rawCli)?.tui?.[action];
+  return typeof command === "string" && TUI_COMMAND.test(command) ? command : null;
+}
+
+export function getDefaultCliValue(key) {
+  return loadCatalog().defaults[key];
+}
+
+export function hasNativeHooks(rawCli) {
+  return getCli(rawCli)?.hooks?.native === true;
+}
+
+export function isTuiReady(rawCli, text) {
+  const tui = { ...loadCatalog().tui_defaults, ...getCli(rawCli)?.tui };
+  const screen = String(text || "");
+  return Boolean(screen.trim() && tui.ready_pattern && new RegExp(tui.ready_pattern, "m").test(screen)
+    && (!tui.blocked_pattern || !new RegExp(tui.blocked_pattern, "i").test(screen)));
+}
+
+export function buildMemberArgs(member, { addDirs = [], prompt, mcpConfig, platform = process.platform } = {}) {
+  const cli = normalizeCliName(member.cli);
+  const entry = getCli(cli);
+  const flags = entry?.flags || {};
+  const launch = entry?.launch || {};
+  const argv = [cli];
+  const model = String(member.model || "").trim();
+  const effort = String(member.effort || "").trim();
+  const mode = String(member.mode || "").trim();
+  const effortArgs = effort && flags.effort ? [flags.effort, effort] : [];
+  if (model && model.toLowerCase() !== "default") argv.push(flags.model || "--model", model);
+  if (launch.effort_before_permissions) argv.push(...effortArgs);
+  if (mode && launch.permission_passthrough) argv.push(flags.mode, mode);
+  else argv.push(...permissionArgs(cli, mode).args);
+  if (!launch.effort_before_permissions) argv.push(...effortArgs);
+  if (Array.isArray(addDirs) && flags.add_dir) {
+    for (const dir of addDirs.filter(Boolean)) argv.push(flags.add_dir, String(dir));
   }
-  return null;
+
+  argv.push(...workerGuardArgs(cli, member.id));
+  const mcpFlag = entry?.mcp?.extension_flag || entry?.mcp?.config_flag;
+  if (mcpConfig && mcpFlag) argv.push(mcpFlag, mcpConfig);
+  const initial = String(prompt || "").replace(/[\r\n]+/g, " ").trim();
+  if (initial) {
+    if (flags.prompt_interactive) argv.push(flags.prompt_interactive);
+    argv.push(initial);
+  }
+  return wrapCliLaunch(cli, argv, platform);
+}
+
+function workerGuard(rawCli, memberId) {
+  return memberId && String(memberId).trim().toLowerCase() !== "lead" ? getCli(rawCli)?.worker_guardrails : null;
+}
+
+function agentProfile(guard) {
+  const prompt = loadCatalog().worker_guardrails.prompt;
+  const tools = JSON.stringify(process.platform === "linux" && process.env.WSL_DISTRO_NAME
+    ? guard.wsl_allowed_tools ?? guard.allowed_tools : guard.allowed_tools);
+  const suffix = createHash("sha256").update(tools).update(prompt).digest("hex").slice(0, 12);
+  const name = `pebrel-worker-${suffix}`;
+  return {
+    name,
+    content: `---\nname: ${name}\ndescription: Pebrel team worker\nmainAgent: true\nsubagent: false\ninheritMcp: true\ntools: ${tools}\n---\n${prompt}\n`,
+  };
+}
+
+export function prepareWorkerAgent(rawCli, memberId, home = os.homedir()) {
+  const guard = workerGuard(rawCli, memberId);
+  if (!guard?.agent_flag) return null;
+  const { name, content } = agentProfile(guard);
+  const dir = path.join(home, ...guard.agent_directory, name);
+  const file = path.join(dir, "agent.md");
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    fs.writeFileSync(file, content, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (error.code !== "EEXIST" || fs.readFileSync(file, "utf8") !== content) throw error;
+  }
+  return file;
+}
+
+function workerGuardArgs(cli, memberId) {
+  const guard = workerGuard(cli, memberId);
+  if (!guard) return [];
+  if (guard.agent_flag) return [guard.agent_flag, agentProfile(guard).name];
+  const defaults = loadCatalog().worker_guardrails;
+  const tools = guard.tools || defaults.tools;
+  const args = [];
+  if (guard.deny_format === "repeat") {
+    for (const tool of tools) args.push(guard.deny_flag, tool);
+  } else if (guard.deny_flag) {
+    args.push(guard.deny_flag, tools.join(","));
+  }
+  if (guard.prompt_flag) args.push(guard.prompt_flag, defaults.prompt);
+  return args;
+}
+
+function wrapCliLaunch(cli, argv, platform = process.platform) {
+  if (platform !== "win32" || !getCli(cli)?.windows?.needs_powershell_shim) return argv;
+  const quoted = argv.map((arg) => `'${String(arg).replace(/'/g, "''")}'`);
+  return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", `& ${quoted.join(" ")}`];
+}
+
+export function buildResidentGuardArgs({ cli, model, effort }) {
+  const entry = getCli(cli);
+  const args = [cli, entry?.flags?.model || "--model", model];
+  const effortFlag = entry?.flags?.effort || entry?.guard?.effort_flag;
+  if (effort && effortFlag) args.push(effortFlag, effort);
+  args.push(...(entry?.launch?.resident_args || []), ...workerGuardArgs(cli, "approver"));
+  return wrapCliLaunch(cli, args);
 }
 
 export function getFlag(rawCli, key, fallback = null) {
@@ -68,8 +183,7 @@ export function defaultGuardSpec(rawCli = null) {
     const entry = getCli(rawCli);
     if (entry?.guard?.default_spec) return entry.guard.default_spec;
   }
-  const catalog = loadCatalog();
-  return catalog.defaults?.guard_spec || "qodercli:dfmodel:low";
+  return getDefaultCliValue("guard_spec");
 }
 
 export function platformKey() {
@@ -99,6 +213,18 @@ function findMode(modes, mode) {
     if (yolo) return { key: yolo[0], spec: yolo[1] };
   }
   return null;
+}
+
+export function isMemberMode(rawCli, mode) {
+  if (mode == null) return true;
+  if (typeof mode !== "string") return false;
+  return getDefaultCliValue("member_modes").includes(mode) || Boolean(findMode(getCli(rawCli)?.permissions?.modes, mode));
+}
+
+export function isMemberEffort(rawCli, effort) {
+  if (effort == null) return true;
+  if (typeof effort !== "string") return false;
+  return getDefaultCliValue("member_efforts").includes(effort) || Boolean(getCli(rawCli)?.effort_levels?.includes(effort));
 }
 
 /**
@@ -142,7 +268,7 @@ export function permissionArgs(rawCli, mode, opts = {}) {
 
 export function listCliModelsFromCatalog(rawCli, search = "") {
   const entry = getCli(rawCli);
-  if (!entry) return null;
+  if (!entry?.models) return null;
   const cli = normalizeCliName(rawCli);
   const kw = String(search || "").trim().toLowerCase();
   const models = modelEntries(cli).filter((m) => {
@@ -161,7 +287,7 @@ export function listCliModelsFromCatalog(rawCli, search = "") {
   };
 }
 
-function parseLiveModels(cli, text) {
+function parseLiveModels(format, text) {
   const models = [];
   for (const line of String(text || "").split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -169,7 +295,7 @@ function parseLiveModels(cli, text) {
     if (/^provider\s+model/i.test(trimmed)) continue;
     if (/^MODEL$/i.test(trimmed)) continue;
     if (/^Fetching available models/i.test(trimmed)) continue;
-    if (cli === "pi") {
+    if (format === "provider_columns") {
       const parts = trimmed.split(/\s+/);
       if (parts.length >= 2) {
         models.push({
@@ -180,7 +306,7 @@ function parseLiveModels(cli, text) {
           thinking: parts[4] === "yes" ? true : parts[4] === "no" ? false : null,
         });
       }
-    } else if (cli === "agy") {
+    } else if (format === "tab_labels") {
       const [id, ...rest] = trimmed.split(/\t+/);
       if (id) models.push({ id: id.trim(), label: rest.join(" ").trim() || undefined });
     } else {
@@ -198,7 +324,7 @@ export function refreshCliModels(rawCli, { write = true } = {}) {
   const cli = normalizeCliName(rawCli);
   const catalog = loadCatalog({ fresh: true });
   const entry = getCli(cli);
-  if (!entry) return { ok: false, cli, error: `unknown cli: ${rawCli}` };
+  if (!entry?.models) return { ok: false, cli, error: `unknown cli: ${rawCli}` };
   const cmd = entry.models_cmd;
   if (!Array.isArray(cmd) || !cmd.length) return { ok: false, cli, error: "models_cmd missing" };
 
@@ -213,7 +339,7 @@ export function refreshCliModels(rawCli, { write = true } = {}) {
     return { ok: false, cli, error: r.error?.message || `exit ${r.status}`, raw: text.slice(0, 400) };
   }
 
-  const found = parseLiveModels(cli, text);
+  const found = parseLiveModels(entry.models_format, text);
   if (!found.length) return { ok: false, cli, error: "no models parsed", raw: text.slice(0, 400) };
 
   const items = entry.models?.items || [];
@@ -266,16 +392,30 @@ export function buildGuardArgs(rawCli, { model, effort, prompt, timeoutSec = 20 
   };
 }
 
-export function validateCatalog() {
-  const catalog = loadCatalog({ fresh: true });
+export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
   const errors = [];
   const warnings = [];
-  if (catalog.schema_version !== 1) errors.push(`schema_version must be 1, got ${catalog.schema_version}`);
-  const clis = catalog.clis || {};
+  if (catalog?.schema_version !== 1) errors.push(`schema_version must be 1, got ${catalog?.schema_version}`);
+  if (!catalog || typeof catalog !== "object" || !catalog.clis || typeof catalog.clis !== "object" || Array.isArray(catalog.clis)) {
+    return { ok: false, errors: ["clis must be an object"], warnings, clis: [] };
+  }
+  const clis = catalog.clis;
+  const guardDefaults = catalog.worker_guardrails;
+  const toolList = (items) => Array.isArray(items) && items.length > 0 && items.every((item) => typeof item === "string" && /^[\w*?-]+$/.test(item));
+  if (typeof guardDefaults?.prompt !== "string" || !guardDefaults.prompt.trim()) errors.push("worker_guardrails.prompt must be a non-empty string");
+  if (!toolList(guardDefaults?.tools)) errors.push("worker_guardrails.tools must be a tool list");
   const seenAliases = new Map();
   for (const [key, entry] of Object.entries(clis)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`${key}: CLI capability entry must be an object`);
+      continue;
+    }
+    if (entry.aliases !== undefined && (!Array.isArray(entry.aliases) || entry.aliases.some((alias) => typeof alias !== "string" || !alias.trim()))) {
+      errors.push(`${key}: aliases must be an array of names`);
+      continue;
+    }
     for (const alias of entry.aliases || []) {
-      const a = normalizeCliName(alias);
+      const a = cliKey(alias);
       if (clis[a] && a !== key) errors.push(`${key}: alias '${alias}' collides with another cli key (${a})`);
       if (seenAliases.has(a) && seenAliases.get(a) !== key) {
         errors.push(`${key}: alias '${alias}' duplicated by ${seenAliases.get(a)}`);
@@ -283,16 +423,59 @@ export function validateCatalog() {
         seenAliases.set(a, key);
       }
     }
-    if (!entry.models?.items?.length) errors.push(`${key}: models.items is empty`);
+    if (!entry.models?.items?.length && (entry.models || entry.models_cmd || entry.guard?.supported)) {
+      errors.push(`${key}: models.items is empty`);
+    }
+    for (const action of ["clear", "exit"]) {
+      const command = entry.tui?.[action];
+      if (action === "exit" && command === undefined) continue;
+      if (command !== null && (typeof command !== "string" || !TUI_COMMAND.test(command))) {
+        errors.push(`${key}: tui.${action} must be a slash command or null`);
+      }
+    }
+    for (const [field, pattern] of Object.entries({ ready_pattern: entry.tui?.ready_pattern, blocked_pattern: entry.tui?.blocked_pattern })) {
+      if (pattern === undefined || pattern === null) continue;
+      try {
+        if (typeof pattern !== "string" || !pattern) throw new TypeError();
+        new RegExp(pattern);
+      } catch {
+        errors.push(`${key}: tui.${field} must be a valid regex`);
+      }
+    }
+    for (const field of ["config_flag", "extension_flag"]) {
+      const flag = entry.mcp?.[field];
+      if (flag !== undefined && (typeof flag !== "string" || !/^--[\w-]+$/.test(flag))) {
+        errors.push(`${key}: mcp.${field} must be a long option`);
+      }
+    }
+    if (entry.mcp?.registration !== undefined && (entry.mcp.registration !== "extension" || !entry.mcp.extension_flag)) {
+      errors.push(`${key}: mcp.registration requires an extension flag`);
+    }
+    const guard = entry.worker_guardrails;
+    if (guard?.tools !== undefined && !toolList(guard.tools)) errors.push(`${key}: worker_guardrails.tools must be a tool list`);
+    if (guard?.agent_flag !== undefined && (
+      typeof guard.agent_flag !== "string" || !/^--[\w-]+$/.test(guard.agent_flag) || !toolList(guard.allowed_tools)
+      || guard.allowed_tools.some((tool) => !/^[\w-]+$/.test(tool) || guardDefaults?.tools?.includes(tool))
+      || (guard.wsl_allowed_tools !== undefined && (!toolList(guard.wsl_allowed_tools)
+        || guard.wsl_allowed_tools.some((tool) => !guard.allowed_tools.includes(tool))))
+      || !Array.isArray(guard.agent_directory) || !guard.agent_directory.length
+      || guard.agent_directory.some((part) => typeof part !== "string" || !/^\.?[\w-]+$/.test(part))
+    )) errors.push(`${key}: worker_guardrails agent flag, directory or tool allowlist is invalid`);
+    if (guard?.deny_flag && (!/^--[\w-]+$/.test(guard.deny_flag) || !["repeat", "comma"].includes(guard.deny_format))) {
+      errors.push(`${key}: worker_guardrails deny flag/format is invalid`);
+    }
+    if (guard?.prompt_flag !== undefined && !/^--[\w-]+$/.test(guard.prompt_flag)) {
+      errors.push(`${key}: worker_guardrails.prompt_flag must be a long option`);
+    }
     if (!entry.flags?.model && entry.guard?.supported) warnings.push(`${key}: flags.model missing`);
-    if (!entry.permissions?.flag && !entry.permissions?.modes) warnings.push(`${key}: permissions missing`);
+    if (entry.models && !entry.permissions?.flag && !entry.permissions?.modes) warnings.push(`${key}: permissions missing`);
     if (entry.guard?.supported) {
       if (!entry.guard.print_flag) errors.push(`${key}: guard.print_flag missing`);
       if (entry.guard.default_spec && !entry.guard.default_spec.startsWith(`${key}:`)) {
         warnings.push(`${key}: guard.default_spec starts with another cli (${entry.guard.default_spec})`);
       }
     }
-    const ids = entry.models.items.map((m) => String(m.id).toLowerCase());
+    const ids = (entry.models?.items || []).map((m) => String(m.id).toLowerCase());
     if (new Set(ids).size !== ids.length) warnings.push(`${key}: duplicate model ids`);
   }
   if (!Array.isArray(catalog.lessons)) warnings.push("lessons array missing");
@@ -353,7 +536,7 @@ function main() {
   if (cmd === "refresh") {
     const names = args.cli
       ? [args.cli]
-      : Object.keys(loadCatalog({ fresh: true }).clis || {});
+      : Object.keys(loadCatalog({ fresh: true }).clis || {}).filter((name) => getCli(name)?.models);
     const results = names.map((n) => refreshCliModels(n));
     console.log(JSON.stringify({ ok: results.every((r) => r.ok), results }, null, 2));
     process.exit(results.every((r) => r.ok) ? 0 : 1);
@@ -363,6 +546,6 @@ function main() {
   process.exit(2);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main();
 }

@@ -11,10 +11,10 @@
 //   node pebrel_app/tools/vendor-skills.mjs                 # re-vendor from upstream
 //   node pebrel_app/tools/vendor-skills.mjs --check         # read-only drift gate
 //   node pebrel_app/tools/vendor-skills.mjs --src <dir> --dest <dir>
-//   node pebrel_app/tools/vendor-skills.mjs --version 2.8.1 # multi-agent skill version
+//   node pebrel_app/tools/vendor-skills.mjs --version 2.8.2 # multi-agent skill version
 //
 // Version policy: only the `pebrel-multi-agent` skill version is bumped by this
-// tool (default 2.8.1) because the host (`official.rs` version_is_newer gate) and
+// tool (default 2.8.2) because the host (`official.rs` version_is_newer gate) and
 // the WSL guest JS/PY sync scripts gate upgrades on that version. The top-level
 // manifest version and the `pebrel-runtime` version are preserved from the
 // existing manifest (default 2.8.0) so an unchanged runtime is never rewritten.
@@ -60,7 +60,7 @@ const DEST_SKILL = path.join(DEST, "pebrel-multi-agent");
 const DEST_RUNTIME = path.join(DEST, "pebrel-runtime");
 const MANIFEST_PATH = path.join(DEST, "manifest.json");
 
-const DEFAULT_MULTI_VERSION = "2.8.1";
+const DEFAULT_MULTI_VERSION = "2.8.3";
 
 const EXCLUDED_FILE = (rel) =>
   rel === ".pebrel-managed" ||
@@ -78,9 +78,10 @@ function include(rel) {
   return (
     rel === "SKILL.md" ||
     rel === "team-templates.json" ||
-    rel === "references/cli-catalog.json" ||
+    /^references\/[^/]+\.(?:json|md)$/.test(rel) ||
     (/^scripts\/[^/]+\.mjs$/.test(rel) && !rel.includes("/test-")) ||
     (/^v2\/[^/]+\.mjs$/.test(rel) && !rel.includes("/test-")) ||
+    /^v2\/protocols\/[^/]+\.json$/.test(rel) ||
     rel.startsWith("v2/web/")
   );
 }

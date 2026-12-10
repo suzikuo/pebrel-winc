@@ -85,6 +85,7 @@ pub enum RuntimeCommand {
         pane_id: u64,
         text: String,
         submit: bool,
+        expected: Option<TurnTarget>,
     },
     Paste {
         window_id: Option<u64>,
@@ -279,6 +280,23 @@ struct PromptParams {
     text: String,
     #[serde(default = "default_true")]
     submit: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnTarget {
+    pub kind: String,
+    pub session_id: Option<String>,
+    pub state_change_seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnParams {
+    window_id: u64,
+    pane_id: u64,
+    text: String,
+    expected: TurnTarget,
 }
 
 #[derive(Debug, Deserialize)]
@@ -632,6 +650,18 @@ impl RuntimeCommand {
                     pane_id: params.pane_id,
                     text: params.text,
                     submit: params.submit,
+                    expected: None,
+                })
+            },
+            "agent.send_turn" if cfg!(feature = "gpui-shell") => {
+                let params: TurnParams = parse_params(&request.params)?;
+                validate_prompt(&params.text)?;
+                Ok(Self::Prompt {
+                    window_id: Some(params.window_id),
+                    pane_id: params.pane_id,
+                    text: params.text,
+                    submit: true,
+                    expected: Some(params.expected),
                 })
             },
             "pane.notify" => {

@@ -7,23 +7,30 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
+import { ensureGitExclude } from "./git-exclude.mjs";
 import { parseAttentionScreen } from "./coord-wait.mjs";
 import {
+  buildMemberArgs,
   getCli,
-  getFlag,
-  permissionArgs,
+  getTuiCommand,
+  isTuiReady,
+  normalizeCliName,
+  prepareWorkerAgent,
   listCliModelsFromCatalog,
   refreshCliModels,
   defaultApproverModel,
 } from "./cli-catalog.mjs";
 import { writeMcpConfigFile } from "../v2/orch.mjs";
 import { OrchStore } from "../v2/db.mjs";
+import { loadOrchConfig, loadRoleTemplates as loadTemplates, temporaryRosterErrors } from "../v2/orch-config.mjs";
 import {
   isWsl,
   wslDistro,
   resolvePebrelCli,
   wrapWslTabCommand,
   checkWslInterop,
+  localWslNodeError,
 } from "../v2/wsl-env.mjs";
 import {
   resolveTargetRepo,
@@ -33,19 +40,6 @@ import {
 } from "../v2/worktree.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const TEMPLATES_PATH = path.resolve(SCRIPT_DIR, "..", "team-templates.json");
-
-const MANAGED_COLD_START_CLIS = new Set([
-  "claude",
-  "codex",
-  "opencode",
-  "cursor",
-  "pi",
-  "antigravity",
-  "agy",
-  "omp",
-  "kimi",
-]);
 
 const HELP = `Pebrel Multi-Agent Team Roster Helper
 
@@ -89,42 +83,12 @@ function parseCliArgs(argv) {
   return out;
 }
 
-function loadTemplates() {
-  try {
-    return JSON.parse(fs.readFileSync(TEMPLATES_PATH, "utf8").replace(/^\uFEFF/, "")).templates || {};
-  } catch {
-    return {};
-  }
-}
-
-function ensureGitExclude(projectRoot) {
-  try {
-    const r = spawnSync("git", ["-C", projectRoot, "rev-parse", "--git-common-dir"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 3000,
-    });
-    if (r.status !== 0 || !r.stdout.trim()) return null;
-    const commonDir = path.resolve(projectRoot, r.stdout.trim());
-    const excludePath = path.join(commonDir, "info", "exclude");
-    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
-    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
-    if (!/(^|\r?\n)\.agent-bus\/?(\r?\n|$)/.test(existing)) {
-      const prefix = existing && !existing.endsWith("\n") ? "\n" : "";
-      fs.appendFileSync(excludePath, `${prefix}.agent-bus/\n`, "utf8");
-    }
-    return excludePath;
-  } catch {
-    return null;
-  }
-}
-
 export function teamFilePath(projectRoot) {
   return path.join(path.resolve(projectRoot), ".agent-bus", "team.json");
 }
 
-export function readProjectTeam(projectRoot) {
-  const filePath = teamFilePath(projectRoot);
+export function readProjectTeam(projectRoot, busDir) {
+  const filePath = busDir ? path.join(busDir, "team.json") : teamFilePath(projectRoot);
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
     if (!raw || typeof raw !== "object") return null;
@@ -147,7 +111,7 @@ export function readProjectTeam(projectRoot) {
 function writeProjectTeam(projectRoot, team) {
   const filePath = teamFilePath(projectRoot);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  ensureGitExclude(projectRoot);
+  try { ensureGitExclude(projectRoot); } catch { /* Keep the roster command usable without Git. */ }
   const { path: _readPath, ...rest } = team || {};
   const payload = {
     ...rest,
@@ -162,68 +126,7 @@ function writeProjectTeam(projectRoot, team) {
   return { path: filePath, team: payload };
 }
 
-function normalizeCliName(cli) {
-  const c = String(cli || "").trim().toLowerCase();
-  if (c === "antigravity") return "agy";
-  if (c === "qoder") return "qodercli";
-  return c;
-}
-
-/**
- * Build verified launch argv for a team member entry.
- * Uses only CLI flags verified via `--help` on each CLI.
- */
-export function buildCliArgv(member, opts = {}) {
-  const cli = normalizeCliName(member.cli);
-  const model = member.model && String(member.model).toLowerCase() !== "default" ? String(member.model).trim() : null;
-  const mode = member.mode ? String(member.mode).trim() : null;
-  const effort = member.effort ? String(member.effort).trim() : null;
-  const addDirs = Array.isArray(opts.addDirs) ? opts.addDirs.filter(Boolean) : [];
-  const prompt = opts.prompt ? String(opts.prompt).replace(/[\r\n]+/g, " ").trim() : null;
-
-  const argv = [cli];
-  const entry = getCli(cli);
-  const flag = (key, fallback) => getFlag(cli, key, fallback);
-  const perms = permissionArgs(cli, mode);
-
-  if (cli === "pi") {
-    if (model) argv.push(flag("model", "--model"), model);
-    if (effort) argv.push(flag("effort", "--thinking"), effort);
-    if (perms.args.length) argv.push(...perms.args);
-    if (prompt) argv.push(flag("prompt_interactive", "--"), prompt);
-    // On Windows, `pi` is typically an npm `.ps1`/`.cmd` shim; direct CreateProcess fails.
-    if (process.platform === "win32" && (entry?.windows?.needs_powershell_shim ?? true)) {
-      const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
-      const cmdLine = argv.map((a, i) => (i === 0 ? a : psQuote(a))).join(" ");
-      return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", cmdLine];
-    }
-    return argv;
-  } else if (cli === "qodercli") {
-    if (model) argv.push(flag("model", "--model"), model);
-    if (perms.args.length) argv.push(...perms.args);
-    if (effort) argv.push(flag("effort", "--reasoning-effort"), effort);
-    for (const d of addDirs) argv.push(flag("add_dir", "--add-dir"), String(d));
-    if (prompt) argv.push(flag("prompt_interactive", "-i"), prompt);
-  } else if (cli === "agy") {
-    if (model) argv.push(flag("model", "--model"), model);
-    if (perms.args.length) argv.push(...perms.args);
-    if (effort) argv.push(flag("effort", "--effort"), effort);
-    for (const d of addDirs) argv.push(flag("add_dir", "--add-dir"), String(d));
-    if (prompt) argv.push(flag("prompt_interactive", "-i"), prompt);
-  } else if (cli === "claude") {
-    if (model) argv.push("--model", model);
-    if (mode) argv.push("--permission-mode", mode);
-    for (const d of addDirs) argv.push("--add-dir", String(d));
-    if (prompt) argv.push(prompt);
-  } else if (cli === "codex") {
-    if (model) argv.push("--model", model);
-    if (prompt) argv.push(prompt);
-  } else {
-    if (model) argv.push("--model", model);
-    if (prompt) argv.push(prompt);
-  }
-  return argv;
-}
+export const buildCliArgv = buildMemberArgs;
 
 export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) {
   if (!team || !Array.isArray(team.members)) return null;
@@ -254,8 +157,8 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
   const argv = buildCliArgv(effective, opts);
   const hasCustomFlags = argv.length > 1;
   const cliNorm = normalizeCliName(effective.cli);
-  const managedKind = cliNorm === "agy" ? "antigravity" : cliNorm;
-  const canManagedStart = !hasCustomFlags && MANAGED_COLD_START_CLIS.has(cliNorm);
+  const managedKind = getCli(cliNorm)?.launch?.managed_kind;
+  const canManagedStart = Boolean(!hasCustomFlags && managedKind);
 
   return {
     id: member.id,
@@ -263,7 +166,8 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
     is_coordinator: Boolean(member.is_coordinator),
     is_approver: Boolean(member.is_approver),
     cli: cliNorm,
-    managed_kind: managedKind,
+    tui: { clear: getTuiCommand(cliNorm, "clear"), exit: getTuiCommand(cliNorm, "exit") },
+    managed_kind: managedKind || cliNorm,
     model: effective.model || "default",
     mode: effective.mode || null,
     effort: effective.effort || null,
@@ -293,8 +197,7 @@ export function resolveApproverSpec(team) {
     const model =
       approver.model && String(approver.model).toLowerCase() !== "default"
         ? String(approver.model).trim()
-        : defaultApproverModel(cli) ||
-          (cli === "qodercli" ? "DeepSeek-Flash" : "gemini-4-hydrogen-low");
+        : defaultApproverModel(cli);
     const effort = approver.effort ? `:${String(approver.effort).trim()}` : "";
     return `${cli}:${model}${effort}`;
   }
@@ -362,19 +265,6 @@ function findTabIndexForPane(snapshot, windowId, paneId) {
     }
   }
   return null;
-}
-
-function looksReadyScreen(text, taskState) {
-  const s = String(text || "");
-  if (!s.trim()) return false;
-  if (/你信任此文件夹中的文件吗|Do you trust the files in this folder|Permission Required/i.test(s)) {
-    return false;
-  }
-  // Require an actual interactive input prompt, not just a splash banner during MCP/skill startup
-  if (/输入消息或|按\s*\?\s*查看快捷键|Ctx\s+[▓░█▒]|^\s*[>❯]\s*$/m.test(s)) {
-    return true;
-  }
-  return false;
 }
 
 function sleepSync(ms) {
@@ -484,12 +374,15 @@ function withSpawnStore(busDir, fn) {
 }
 
 async function spawnTeamWorker(root, args) {
-  const team = readProjectTeam(root);
+  const busDir = path.resolve(args.bus || path.join(root, ".agent-bus"));
+  const team = readProjectTeam(root, busDir);
   if (!team) {
-    return { ok: false, error: "team.json not found", path: teamFilePath(root) };
+    return { ok: false, error: "team.json not found", path: path.join(busDir, "team.json") };
   }
   const fbIdx = args["fallback-index"] != null ? Number(args["fallback-index"]) : -1;
-  const busDir = path.join(path.resolve(root), ".agent-bus");
+  const { temporaryWorkers } = loadOrchConfig(busDir);
+  const rosterErrors = temporaryRosterErrors(team.members, temporaryWorkers);
+  if (rosterErrors.length) return { ok: false, error: "invalid_temporary_roster", errors: rosterErrors };
   const addDirs = [...(args["add-dir"] || [])];
   const initialPrompt = args.prompt ? String(args.prompt).trim() : null;
   const roleQuery = String(args.role || "").trim().toLowerCase();
@@ -544,11 +437,20 @@ async function spawnTeamWorker(root, args) {
   ) {
     addDirs.push(busDir);
   }
-  const resolved = resolveTeamRole(team, args.role, fbIdx, { addDirs, prompt: initialPrompt });
+  const spawnOpts = { addDirs, prompt: initialPrompt };
+  const v2Active = Boolean(args.v2 || fs.existsSync(path.join(busDir, "v2", "daemon.json")));
+  const preview = resolveTeamRole(team, args.role, fbIdx);
+  const mcp = getCli(preview?.cli)?.mcp;
+  if (v2Active && (mcp?.config_flag || mcp?.extension_flag)) {
+    // The stdio bridge reads daemon metadata on each call, including after a restart.
+    spawnOpts.mcpConfig = writeMcpConfigFile(busDir, preview.id, { transport: "stdio", registration: mcp.registration });
+  }
+  const resolved = resolveTeamRole(team, args.role, fbIdx, spawnOpts);
   if (!resolved) {
     return { ok: false, error: `role not found: ${args.role}` };
   }
   resolved.isolation = wtInfo.isolation;
+  prepareWorkerAgent(resolved.cli, resolved.id);
 
   // Windows native CLIs take no --env; the `pi` PowerShell shim can export it inline.
   if (wtInfo.cargo_target_dir && process.platform === "win32" && resolved.argv[0] === "powershell.exe") {
@@ -559,20 +461,9 @@ async function spawnTeamWorker(root, args) {
     }
   }
 
-  // V2 Integration: when `<bus>/v2/daemon.json` exists (or --v2), auto-mount `orch-mcp` for supporting CLIs
   const v2DaemonFile = path.join(busDir, "v2", "daemon.json");
-  const v2Active = Boolean(args.v2 || fs.existsSync(v2DaemonFile));
-  let v2McpConfig = null;
-  const spawnArgv = [...resolved.argv];
-  if (v2Active && (resolved.cli === "qodercli" || resolved.cli === "claude")) {
-    // stdio transport on purpose: orch-mcp re-reads v2/daemon.json on every call, so a daemon
-    // restart (new port/token) self-heals. Never switch back to a static HTTP config here.
-    v2McpConfig = writeMcpConfigFile(busDir, resolved.id, { transport: "stdio" });
-    // Insert `--mcp-config <path>` before `-i` (interactive prompt) if present
-    const iIdx = spawnArgv.indexOf("-i");
-    if (iIdx > 0) spawnArgv.splice(iIdx, 0, "--mcp-config", v2McpConfig);
-    else spawnArgv.push("--mcp-config", v2McpConfig);
-  }
+  const v2McpConfig = spawnOpts.mcpConfig || null;
+  const spawnArgv = resolved.argv;
 
   const callerPane = process.env.PEBREL_PANE_ID;
   let targetGroup = args.group ? String(args.group).trim() : null;
@@ -631,6 +522,7 @@ async function spawnTeamWorker(root, args) {
 
   const windowId = created.result.action.window_id;
   const paneId = created.result.action.pane_id;
+  const { process_id: pebrelProcessId, instance_generation: pebrelGeneration } = created.result.snapshot || {};
   const tabIndex = findTabIndexForPane(created.result.snapshot, windowId, paneId);
   const slug = args.slug ? String(args.slug).trim() : "";
   const tabLabel = slug ? `${slug}/${resolved.role}` : `agent/${resolved.role}`;
@@ -693,14 +585,14 @@ async function spawnTeamWorker(root, args) {
 
     if (initialPrompt) {
       // With native initial prompt (-i / positional), once trust is clear and agent is running or showing UI, dispatch is already live
-      if (lastState === "running" || looksReadyScreen(text, lastState)) {
+      if (lastState === "running" || isTuiReady(resolved.cli, text)) {
         ready = true;
         break;
       }
       continue;
     }
 
-    if (looksReadyScreen(text, lastState)) {
+    if (isTuiReady(resolved.cli, text)) {
       // Brief settle so TUI input handler finishes attaching before caller sends prompt
       sleepSync(700);
       ready = true;
@@ -709,7 +601,7 @@ async function spawnTeamWorker(root, args) {
   }
 
   let v2Registered = false;
-  if (v2Active && fs.existsSync(v2DaemonFile)) {
+  if (v2Active && !args["no-register"] && fs.existsSync(v2DaemonFile)) {
     const orchCli = path.resolve(SCRIPT_DIR, "..", "v2", "orch.mjs");
     const regArgs = [
       "--disable-warning=ExperimentalWarning",
@@ -730,6 +622,7 @@ async function spawnTeamWorker(root, args) {
       "--window",
       String(windowId),
     ];
+    if (pebrelGeneration) regArgs.push("--pebrel-generation", pebrelGeneration, "--pebrel-process-id", String(pebrelProcessId));
     if (resolved.mode) regArgs.push("--mode", resolved.mode);
     if (resolved.effort) regArgs.push("--effort", resolved.effort);
     if (resolved.persona) regArgs.push("--persona", resolved.persona);
@@ -754,6 +647,8 @@ async function spawnTeamWorker(root, args) {
     window_id: windowId,
     tab_index: tabIndex,
     pane_id: paneId,
+    pebrel_process_id: pebrelProcessId,
+    pebrel_generation: pebrelGeneration,
     tab_label: tabLabel,
     cwd: targetCwd,
     isolation: wtInfo.isolation,
@@ -994,6 +889,13 @@ async function runMain() {
     if (idx >= 0) existing.members[idx] = member;
     else existing.members.push(member);
 
+    const { temporaryWorkers } = loadOrchConfig(path.dirname(teamFilePath(root)));
+    const errors = temporaryRosterErrors(existing.members, temporaryWorkers);
+    if (errors.length) {
+      console.log(JSON.stringify({ ok: false, error: "invalid_temporary_roster", errors }, null, 2));
+      process.exitCode = 1;
+      return;
+    }
     const written = writeProjectTeam(root, existing);
     console.log(JSON.stringify({ ok: true, action: idx >= 0 ? "updated" : "added", member, path: written.path }, null, 2));
     return;
@@ -1061,10 +963,12 @@ async function runMain() {
   process.exit(2);
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
-  await runMain();
+if (isMain(import.meta.url)) {
+  const nodeErr = localWslNodeError();
+  if (nodeErr) {
+    console.log(JSON.stringify({ ...nodeErr, error: nodeErr.code }));
+    process.exitCode = 1;
+  } else {
+    await runMain();
+  }
 }

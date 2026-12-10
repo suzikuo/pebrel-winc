@@ -16,10 +16,13 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { isMain } from "../scripts/is-main.mjs";
+import { cleanTerminalText } from "./web/terminal-text.mjs";
 import { qrSvg, qrAscii } from "./qr.mjs";
-import { linuxToWslUnc, LOGIN_WRAP_SCRIPT } from "./wsl-env.mjs";
+import { linuxToWslUnc, LOGIN_WRAP_SCRIPT, localWslNodeError, probeWslNode } from "./wsl-env.mjs";
 import {
   loadNotifications,
   saveNotifications,
@@ -27,8 +30,18 @@ import {
   publicChannelList,
   deliver as deliverNotification,
 } from "./notifier.mjs";
+import { normalizePathForMatch, parseWslUncPath, pathSignature, wslPathKey } from "./project-paths.mjs";
+import { PROJECT_MOUNT_PREFIX, ProjectMounts, mountedJson, routeMountedProject } from "./project-mounts.mjs";
+import { WslHosts } from "./wsl-host-client.mjs";
+import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
+import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
+import { getDefaultCliValue, getTuiCommand, isMemberEffort, isMemberMode } from "../scripts/cli-catalog.mjs";
+import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
+
+export { APPROVAL_MODES, normalizeApprovalPolicy };
+export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = path.dirname(SCRIPT_PATH);
@@ -160,61 +173,6 @@ function slugify(raw) {
 // ---------------- path normalization & multi-root matching (v28) ----------------
 // Pure helpers so unit tests can pin the Windows/WSL rules without a Hub.
 
-const WSL_UNC_RE = /^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$/i;
-
-function expandHomePath(raw) {
-  const s = String(raw ?? "").trim();
-  if (s === "~") return os.homedir();
-  if (s.startsWith("~/") || s.startsWith("~\\")) return path.join(os.homedir(), s.slice(2));
-  return s;
-}
-
-// `\\wsl.localhost\Ubuntu\home\me` / `\\wsl$\Ubuntu\home\me` -> { distro, guest: "/home/me" }
-function parseWslUncPath(raw) {
-  const m = WSL_UNC_RE.exec(String(raw ?? "").trim());
-  if (!m) return null;
-  const distro = String(m[1]);
-  let guest = String(m[2] ?? "").replace(/\\/g, "/");
-  guest = `/${guest}`.replace(/\/+/g, "/");
-  if (guest.length > 1 && guest.endsWith("/")) guest = guest.replace(/\/+$/, "");
-  return { distro, guest };
-}
-
-function pathSignature(raw) {
-  const input = expandHomePath(raw);
-  if (!input) return null;
-  const wsl = parseWslUncPath(input);
-  if (wsl) {
-    // distro is case-insensitive; the Linux canonical path keeps its case (§3.5).
-    const distro = String(wsl.distro).toLowerCase();
-    return { kind: "wsl", canonical: wsl.guest, wslKey: `wsl:${distro}:${wsl.guest}`, wslDistro: distro };
-  }
-  let s = input.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  const drive = /^([a-zA-Z]):(?:\/|$)/.exec(s);
-  if (drive) {
-    const rest = s.slice(2);
-    s = `${drive[1].toLowerCase()}:${rest.startsWith("/") ? rest : `/${rest}`}`;
-    if (s.length > 3) s = s.replace(/\/+$/, "");
-    // Windows drive-letter paths compare case-insensitively.
-    s = s.toLowerCase();
-    return { kind: "win", canonical: s, wslKey: null, wslDistro: null };
-  }
-  if (s.length > 1) s = s.replace(/\/+$/, "");
-  if (!s) s = "/";
-  // A bare POSIX absolute path is "posix" (no distro context); anything else is win-ish.
-  return { kind: s.startsWith("/") ? "posix" : "win", canonical: s, wslKey: null, wslDistro: null };
-}
-
-export function normalizePathForMatch(p) {
-  const sig = pathSignature(p);
-  return sig ? sig.canonical : "";
-}
-
-export function wslPathKey(p) {
-  const sig = pathSignature(p);
-  return sig?.wslKey ?? null;
-}
-
 function signatureContains(parent, child) {
   if (!parent || !child) return false;
   // Windows and WSL/POSIX namespaces never cross (§3.5).
@@ -302,124 +260,23 @@ function resolveInputPath(raw) {
 // ---------------- team.json validation (§2.3) ----------------
 
 const MEMBER_ID_RE = /^[a-zA-Z0-9_-]{1,32}$/;
-const MODES = new Set([null, "auto", "plan", "readonly"]);
-const EFFORTS = new Set([null, "low", "medium", "high"]);
 const APPROVES = new Set([null, "off", "mailbox", "worktree"]);
 const BRANCH_STRATEGIES = new Set(["per-job", "per-member"]);
 const DIRTY_MAIN_ACTIONS = new Set(["block", "warn"]);
 const NODE_DEPS_STRATEGIES = new Set(["auto", "pnpm-offline", "junction", "install", "none"]);
 const CONFLICT_POLICIES = new Set(["rework-dev", "escalate-pm"]);
 
-export const APPROVAL_MODES = new Set(["auto-safe", "smart", "manual"]);
-const APPROVAL_POLICY_BOOL_KEYS = ["block_all_git_push", "allow_session_rules_in_manual", "audit_file_mirror", "optional_http_review"];
-const SYSTEM_WRITE_ROOTS = [
-  "windows",
-  "program files",
-  "program files (x86)",
-  "programdata",
-  "system32",
-  "syswow64",
-  "etc",
-  "usr",
-  "bin",
-  "sbin",
-  "boot",
-  "dev",
-  "proc",
-  "sys",
-  "var",
-];
-
 function approvalModeOf(team) {
-  const raw = team?.approval_mode;
-  if (raw === undefined || raw === null || raw === "") return "auto-safe";
-  const mode = String(raw).trim().toLowerCase();
-  return APPROVAL_MODES.has(mode) ? mode : "auto-safe";
-}
-
-// Alias `unattended` is accepted on read and normalized to `unattended_mode` (§D).
-export function normalizeApprovalPolicy(policy) {
-  if (!isPlainObject(policy)) return {};
-  const out = { ...policy };
-  if (out.unattended_mode === undefined && out.unattended !== undefined) {
-    out.unattended_mode = out.unattended === true;
-  }
-  if (out.unattended !== undefined) delete out.unattended;
-  return out;
-}
-
-function isAbsoluteAny(p) {
-  return typeof p === "string" && (path.isAbsolute(p) || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\"));
-}
-
-function forbiddenWriteRoot(abs) {
-  const norm = String(abs).replace(/\\/g, "/");
-  if (/^[a-zA-Z]:\/?$/.test(norm) || norm === "/" || norm === "") return true;
-  const first = norm.replace(/^[a-zA-Z]:\//, "").replace(/^\/+/, "").split("/")[0]?.toLowerCase() || "";
-  return SYSTEM_WRITE_ROOTS.includes(first);
-}
-
-function approvalPolicyErrors(policy) {
-  const errors = [];
-  if (policy === undefined || policy === null) return errors;
-  if (!isPlainObject(policy)) {
-    errors.push({ path: "approval_policy", message: "must be a JSON object" });
-    return errors;
-  }
-  const push = (key, message) => errors.push({ path: `approval_policy.${key}`, message });
-  for (const key of Object.keys(policy)) {
-    if (key === "protected_branches") {
-      if (!Array.isArray(policy[key]) || policy[key].length > 32) push(key, "must be an array of at most 32 strings");
-      else policy[key].forEach((b, i) => {
-        if (typeof b !== "string" || !b.trim()) push(`${key}[${i}]`, "must be a non-empty string");
-        else {
-          const star = b.indexOf("*");
-          if (star >= 0 && star !== b.length - 1) push(`${key}[${i}]`, "wildcard '*' is only allowed as a trailing suffix");
-        }
-      });
-    } else if (key === "extra_write_roots") {
-      if (!Array.isArray(policy[key]) || policy[key].length > 16) push(key, "must be an array of at most 16 absolute paths");
-      else policy[key].forEach((p, i) => {
-        if (!isAbsoluteAny(p)) push(`${key}[${i}]`, "must be an absolute path");
-        else if (forbiddenWriteRoot(p)) push(`${key}[${i}]`, "must not be a drive/system root");
-      });
-    } else if (key === "extra_redline_patterns") {
-      if (!Array.isArray(policy[key]) || policy[key].length > 16) push(key, "must be an array of at most 16 regex strings");
-      else policy[key].forEach((p, i) => {
-        if (typeof p !== "string" || !p) push(`${key}[${i}]`, "must be a non-empty string");
-        else if (p.length > 200) push(`${key}[${i}]`, "must be at most 200 characters");
-        else {
-          try {
-            new RegExp(p);
-          } catch {
-            push(`${key}[${i}]`, "is not a valid regular expression");
-          }
-        }
-      });
-    } else if (key === "protected_cleanup_paths") {
-      if (!Array.isArray(policy[key]) || policy[key].length > 8) push(key, "must be an array of at most 8 relative paths");
-      else policy[key].forEach((p, i) => {
-        if (typeof p !== "string" || !p.trim()) push(`${key}[${i}]`, "must be a non-empty string");
-        else if (isAbsoluteAny(p) || p.startsWith("~")) push(`${key}[${i}]`, "must be a relative path");
-      });
-    } else if (APPROVAL_POLICY_BOOL_KEYS.includes(key)) {
-      if (typeof policy[key] !== "boolean") push(key, "must be a boolean");
-    } else if (key === "unattended_mode" || key === "unattended") {
-      if (typeof policy[key] !== "boolean") push(key, "must be a boolean");
-    } else if (key === "escalation_timeout_sec") {
-      if (!Number.isInteger(policy[key]) || policy[key] < 0 || policy[key] > 86400) push(key, "must be an integer in 0..86400");
-    } else if (key === "timeout_action") {
-      if (policy[key] !== "deny") push(key, 'must be "deny"');
-    } else if (key === "max_consecutive_denies_per_job") {
-      if (!Number.isInteger(policy[key]) || policy[key] < 1 || policy[key] > 10) push(key, "must be an integer in 1..10");
-    }
-    // Unknown keys are preserved (P16-4 forward compatibility), not rejected.
-  }
-  return errors;
+  const mode = String(team?.approval_mode ?? "").trim().toLowerCase();
+  return APPROVAL_MODES.has(mode) ? mode : DEFAULT_POLICY.approval_mode;
 }
 
 // Launch flags shared by the local and WSL daemon spawn paths (P16-5 §2.1).
-export function approvalLaunchArgs(team) {
+export function approvalLaunchArgs(team, busDir) {
+  if (busDir) {
+    const { mode, approval: policy } = effectiveOrchConfig(loadOrchConfig(busDir));
+    return { mode, policy, args: ["--approver-tab", mode === "smart" ? resolveApproverSpec(team) : "off"] };
+  }
   const mode = approvalModeOf(team);
   const policy = normalizeApprovalPolicy(team?.approval_policy);
   const args = [];
@@ -570,11 +427,11 @@ export function validateTeam(team) {
     if (m.model !== undefined && (typeof m.model !== "string" || !m.model.trim())) {
       errors.push({ path: `${at}.model`, message: "must be a non-empty string when present" });
     }
-    if (m.mode !== undefined && !MODES.has(m.mode)) {
-      errors.push({ path: `${at}.mode`, message: "must be one of null,auto,plan,readonly" });
+    if (!isMemberMode(m.cli, m.mode)) {
+      errors.push({ path: `${at}.mode`, message: "must be a permission mode supported by the member CLI" });
     }
-    if (m.effort !== undefined && !EFFORTS.has(m.effort)) {
-      errors.push({ path: `${at}.effort`, message: "must be one of null,low,medium,high" });
+    if (!isMemberEffort(m.cli, m.effort)) {
+      errors.push({ path: `${at}.effort`, message: "must be an effort level supported by the member CLI" });
     }
     for (const key of ["pane_id", "window_id"]) {
       if (!isNullableInt(m[key])) {
@@ -608,7 +465,7 @@ function defaultTeam({ root, name, group, roots = null }) {
       {
         id: "lead",
         role: "CEO",
-        cli: "qodercli",
+        cli: getDefaultCliValue("member_cli"),
         model: "default",
         mode: "auto",
         effort: "high",
@@ -690,9 +547,13 @@ function snapshotPaneInfo(snap, paneId = null) {
       const pane =
         paneId == null
           ? panes.find((p) => p?.active === true) || panes.find((p) => p && p.exited !== true) || null
-          : panes.find((p) => p && Number(p.id) === Number(paneId)) || null;
+          : panes.find((p) => p && p.exited !== true && Number(p.id) === Number(paneId)) || null;
       if (pane && pane.id != null) {
-        return { pane_id: Number(pane.id), window_id: w?.id != null ? Number(w.id) : null };
+        return {
+          pane_id: Number(pane.id), window_id: w?.id != null ? Number(w.id) : null,
+          pebrel_process_id: snap.result.process_id,
+          pebrel_generation: snap.result.instance_generation,
+        };
       }
     }
   }
@@ -741,8 +602,8 @@ function detectActiveAgentPane({ runCli = runPebrelJson, paneId = null } = {}) {
 // Validate that `paneId` still exists before binding a member to it. Returns
 // `{ pane_id, window_id }` when found, `null` when the pane is gone, and the
 // caller-supplied pane when the CLI cannot enumerate panes at all (best-effort
-// trust so a hub without CLI access still honours the explicit request).
-function locatePaneForBind({ runCli = runPebrelJson, paneId, windowId = null } = {}) {
+// trust for explicit binds). Start requires a live pane before reusing a seat.
+function locatePaneForBind({ runCli = runPebrelJson, paneId, windowId = null, requireLive = false } = {}) {
   const wanted = Number(paneId);
   let enumerated = false;
   try {
@@ -766,13 +627,12 @@ function locatePaneForBind({ runCli = runPebrelJson, paneId, windowId = null } =
       }
     }
   } catch {}
-  if (!enumerated) return { pane_id: wanted, window_id: windowId ?? null };
+  if (!enumerated && !requireLive) return { pane_id: wanted, window_id: windowId ?? null };
   return null;
 }
 
 function parseTerminalConversation(rawText) {
-  const raw = String(rawText || "").replace(/\r\n/g, "\n");
-  const allLines = raw.split("\n");
+  const allLines = cleanTerminalText(rawText).split("\n");
 
   let end = allLines.length;
   while (end > 0) {
@@ -900,6 +760,17 @@ function runPebrelJson(args, timeoutMs = 12_000) {
   }
 }
 
+const execFileAsync = promisify(execFile);
+
+async function runTerminalCli(args, timeout) {
+  try {
+    const { stdout } = await execFileAsync(getPebrelCli(), args, { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    return JSON.parse(stdout);
+  } catch (err) {
+    return { ok: false, error: String(err.stderr?.trim() || err.code || "terminal_cli_failed").slice(0, 200) };
+  }
+}
+
 function killTree(pid, force) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === "win32") {
@@ -930,8 +801,27 @@ function lanIPv4() {
   return pref || candidates[0] || "127.0.0.1";
 }
 
-function isLocalRequest(req) {
-  return LOCAL_ADDRS.has(String(req.socket?.remoteAddress || ""));
+function isLocalRequest(req, url) {
+  if (!LOCAL_ADDRS.has(String(req.socket?.remoteAddress || ""))) return false;
+  if (!["localhost", "127.0.0.1", "[::1]", "[::ffff:7f00:1]"].includes(url.hostname)) return false;
+  // A reverse proxy or cloudflared can reach the Hub through a loopback socket.
+  const proxyHeaders = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip", "cf-visitor", "cf-ray"];
+  return !proxyHeaders.some((header) => Object.hasOwn(req.headers, header));
+}
+
+function normalizePairBaseUrl(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (!/^https?:\/\/[^/]/i.test(text) || /[\s\\?#]/.test(text)) return null;
+  try {
+    const url = new URL(text);
+    if (url.username || url.password) return null;
+    const base = url.href.replace(/\/+$/, "");
+    // Leave space for the pairing code within the QR encoder's byte limit.
+    return Buffer.byteLength(base) <= 2300 ? base : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseCookies(req) {
@@ -945,9 +835,10 @@ function parseCookies(req) {
 }
 
 function jobsCounts(jobs) {
-  const out = { total: jobs.length, queued: 0, assigned: 0, running: 0, done: 0, failed: 0, review: 0 };
+  const out = { total: jobs.length, queued: 0, assigned: 0, running: 0, done: 0, failed: 0, review: 0, todo: 0 };
   for (const j of jobs) {
-    if (out[j.state] !== undefined && j.state !== "total") out[j.state] += 1;
+    if (Object.hasOwn(out, j.state) && j.state !== "total" && j.state !== "todo") out[j.state] += 1;
+    if (j.state === "queued" && (j.run_id === "backlog-roadmap" || j.role === "backlog")) out.todo += 1;
   }
   return out;
 }
@@ -970,7 +861,7 @@ export function resolveApproverSpec(team) {
   if (approver) {
     return `${approver.cli}:${approver.model || "default"}:${approver.effort || "low"}`;
   }
-  return "agy:gemini-4-hydrogen-low:low";
+  return getDefaultCliValue("resident_guard_spec");
 }
 
 // ---------------- Hub ----------------
@@ -983,12 +874,18 @@ export async function startHub({
   quiet = false,
   notifyFetch = globalThis.fetch,
   pebrelRunner = null,
+  unified = true,
+  projectOptions = {},
 } = {}) {
   const registryFile = path.resolve(registryPath || defaultRegistryPath());
   const registryDir = path.dirname(registryFile);
+  const claimsDir = path.join(registryDir, "pane-owners");
+  const mounts = new ProjectMounts({ claimsDir });
+  const wslHosts = new WslHosts({ registryFile, claimsDir, script: path.join(SCRIPT_DIR, "wsl-host.mjs") });
   fs.mkdirSync(registryDir, { recursive: true });
   const notify = notifyFetch || globalThis.fetch;
   const runCli = typeof pebrelRunner === "function" ? pebrelRunner : runPebrelJson;
+  const runPaneCli = typeof pebrelRunner === "function" ? pebrelRunner : runTerminalCli;
 
   const tokenPath = path.join(registryDir, "hub-token");
   if (!fs.existsSync(tokenPath)) {
@@ -1014,6 +911,13 @@ export async function startHub({
 
   function saveRegistry() {
     writeJsonAtomic(registryFile, registry, 0o600);
+  }
+
+  function pairingAddresses() {
+    return {
+      public_url: normalizePairBaseUrl(registry.public_url),
+      lan_url: `http://${lanIPv4()}:${hubMeta?.port || port}`,
+    };
   }
 
   // Repair legacy display names/groups that collided across projects.
@@ -1091,17 +995,23 @@ export async function startHub({
     for (const c of sseClients) sseWrite(c, event, data);
   }
 
+  function publishDaemonEvent(project, event, alsoNamed = false) {
+    const data = { project_id: project.id, project_name: project.name, ...event };
+    broadcast("daemon", data);
+    if (alsoNamed) broadcast(event.kind, data);
+  }
+
   // ---- IM webhook notification engine (§3) ----
   const notifiedApprovals = new Map(); // projectId:approvalId -> ts
   const notifiedRuns = new Set(); // projectId:runId
   const notifiedWatchers = new Map(); // projectId:kind:key -> ts
-  const runChecks = new Set();
+  const runChecks = new Map(); // projectId:runId -> { retry }
   const APPROVAL_NOTIFY_TTL_MS = 10 * 60_000;
   const WATCHER_NOTIFY_TTL_MS = 5 * 60_000;
 
   function panelUrlFor(projectId) {
-    const p = hubMeta?.port || port;
-    return `http://${lanIPv4()}:${p}/#/p/${encodeURIComponent(String(projectId || ""))}`;
+    const { public_url, lan_url } = pairingAddresses();
+    return `${public_url || lan_url}/#/p/${encodeURIComponent(String(projectId || ""))}`;
   }
 
   async function dispatchNotification(event, project, content) {
@@ -1145,10 +1055,12 @@ export async function startHub({
     const cmd = approval.command || approval.target_path || approval.kind || "unknown";
     const risk = approval.risk || "medium";
     const summary = approval.summary_zh ? ` · ${approval.summary_zh}` : "";
-    fireNotification("approval.pending", project, {
+    const content = {
       title: `【待审批】${project.name}`,
       detail: `成员 ${approval.member_id || "unknown"} 请求执行：${cmd}（风险 ${risk}）${summary}`,
-    });
+    };
+    fireNotification("approval.pending", project, content);
+    return content;
   }
 
   function maybeNotifyWatcher(project, kind, payload = {}) {
@@ -1158,8 +1070,10 @@ export async function startHub({
     if (notifiedWatchers.has(key)) return;
     notifiedWatchers.set(key, now);
     const watchersUrl = `${panelUrlFor(project.id)}?tab=watchers`;
-    const detail =
-      kind === "script.circuit_open"
+    const residentCircuit = kind === "recovery.circuit_open" && payload.rule_id === "resident_auto_restart";
+    const detail = residentCircuit
+      ? `常驻成员 ${payload.member_id} 在 10 分钟内已重试 ${payload.attempts} 次，暂停至 ${payload.retry_at} · ${watchersUrl}`
+      : kind === "script.circuit_open"
         ? `脚本 ${payload.script_id || "?"} 熔断：${payload.reason || "circuit_open"}（${payload.triggers_last_hour ?? "?"} 次/时） · ${watchersUrl}`
         : `Job ${payload.job_id || "?"} / 成员 ${payload.member_id || "?"} 熔断：${payload.tripped_reason || payload.rule_id || "unknown"} · ${watchersUrl}`;
     fireNotification(kind, project, {
@@ -1171,29 +1085,57 @@ export async function startHub({
   function maybeCheckRunCompleted(project, runId) {
     if (!runId) return;
     const key = `${project.id}:${runId}`;
-    if (notifiedRuns.has(key) || runChecks.has(key)) return;
-    runChecks.add(key);
+    if (notifiedRuns.has(key)) return;
+    const activeCheck = runChecks.get(key);
+    if (activeCheck) {
+      activeCheck.retry = true;
+      return;
+    }
+    const check = { retry: false };
+    runChecks.set(key, check);
     (async () => {
       try {
-        const snap = await daemonFetch(project, `/snapshot?run_id=${encodeURIComponent(runId)}`, { timeout: 3000 });
-        const jobs = Array.isArray(snap.jobs) ? snap.jobs : [];
-        if (jobs.length === 0) return;
-        const terminal = new Set(["done", "failed", "cancelled"]); // `review` still counts as unfinished
-        if (!jobs.every((j) => terminal.has(j.state))) return;
-        if (notifiedRuns.has(key)) return;
-        notifiedRuns.add(key);
-        const done = jobs.filter((j) => j.state === "done").length;
-        const failed = jobs.filter((j) => j.state === "failed").length;
-        fireNotification("run.completed", project, {
-          title: `【Run 完成】${project.name}`,
-          detail: `Run ${runId} 全部任务结束：成功 ${done} / 失败 ${failed} / 共 ${jobs.length}`,
-        });
-      } catch {
-        // daemon unreachable / transient: stay quiet; a later terminal event re-checks
+        do {
+          check.retry = false;
+          let snapshot;
+          try {
+            snapshot = await daemonFetch(project, `/snapshot?run_id=${encodeURIComponent(runId)}`, { timeout: 3000 });
+          } catch {
+            continue;
+          }
+          const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+          const terminal = new Set(["done", "failed", "cancelled"]);
+          if (!jobs.length || !jobs.every((job) => terminal.has(job.state))) continue;
+          notifiedRuns.add(key);
+          const done = jobs.filter((job) => job.state === "done").length;
+          const failed = jobs.filter((job) => job.state === "failed").length;
+          const content = {
+            title: `【Run 完成】${project.name}`,
+            detail: `Run ${runId} 全部任务结束：成功 ${done} / 失败 ${failed} / 共 ${jobs.length}`,
+          };
+          publishDaemonEvent(project, {
+            seq: null,
+            kind: "run.completed",
+            entity_type: "run",
+            entity_id: runId,
+            payload: {
+              ...content,
+              panel_url: panelUrlFor(project.id),
+              run_id: runId,
+              done,
+              failed,
+              cancelled: jobs.length - done - failed,
+              total: jobs.length,
+            },
+            created_at: nowIso(),
+          }, true);
+          fireNotification("run.completed", project, content);
+          return;
+        } while (check.retry);
       } finally {
         runChecks.delete(key);
       }
-    })();
+    })().catch(() => {});
   }
 
   // ---- upstream daemon subscriptions ----
@@ -1212,8 +1154,13 @@ export async function startHub({
     if (existing) return;
     const meta = daemonMetaFor(project);
     if (!meta?.url || !meta?.token) return;
-    const state = { abort: null, retry: null, stopped: false };
+    const state = { abort: null, retry: null, stopped: false, unsubscribe: null, since: 0 };
     upstreams.set(project.id, state);
+    const mounted = mounts.get(project.id);
+    if (mounted) {
+      state.unsubscribe = mounted.store.onEvent((event) => handleProjectEvent(project, event));
+      return;
+    }
 
     const loop = async () => {
       while (!state.stopped) {
@@ -1222,7 +1169,7 @@ export async function startHub({
         const ac = new AbortController();
         state.abort = ac;
         try {
-          const r = await fetch(`${currentMeta.url}/events?since=0`, {
+          const r = await fetch(`${currentMeta.url}/events?since=${state.since}`, {
             headers: { Authorization: `Bearer ${currentMeta.token}` },
             signal: ac.signal,
           });
@@ -1238,7 +1185,8 @@ export async function startHub({
             while ((idx = buf.indexOf("\n\n")) >= 0) {
               const frame = buf.slice(0, idx);
               buf = buf.slice(idx + 2);
-              handleUpstreamFrame(project, frame);
+              const event = handleUpstreamFrame(project, frame);
+              if (Number.isSafeInteger(event?.seq)) state.since = event.seq;
             }
           }
         } catch {
@@ -1266,20 +1214,25 @@ export async function startHub({
     } catch {
       return;
     }
+    handleProjectEvent(project, ev, eventName);
+    return ev;
+  }
+
+  function handleProjectEvent(project, ev, eventName = "message") {
     const kind = String(ev.kind || eventName || "message");
-    broadcast("daemon", {
-      project_id: project.id,
+    const approvalNotice = kind === "approval.pending" ? maybeNotifyApproval(project, ev.payload) : null;
+    publishDaemonEvent(project, {
       seq: ev.seq,
       kind,
       entity_type: ev.entity_type,
       entity_id: ev.entity_id,
-      payload: ev.payload ?? {},
+      payload: approvalNotice
+        ? { ...ev.payload, ...approvalNotice, panel_url: panelUrlFor(project.id) }
+        : ev.payload ?? {},
       created_at: ev.created_at,
-    });
+    }, Boolean(approvalNotice));
     if (kind.startsWith("approval.")) scheduleApprovalsPush();
-    if (kind === "approval.pending") {
-      maybeNotifyApproval(project, ev.payload);
-    } else if (kind === "job.done" || kind === "job.failed" || kind === "job.cancelled") {
+    if (kind === "job.done" || kind === "job.failed" || kind === "job.cancelled") {
       maybeCheckRunCompleted(project, ev.payload?.job?.run_id);
     } else if (kind === "recovery.circuit_open" || kind === "script.circuit_open") {
       maybeNotifyWatcher(project, kind, ev.payload || {});
@@ -1290,6 +1243,7 @@ export async function startHub({
     const st = upstreams.get(projectId);
     if (!st) return;
     st.stopped = true;
+    st.unsubscribe?.();
     try {
       st.abort?.abort();
     } catch {}
@@ -1323,6 +1277,14 @@ export async function startHub({
 
   // ---- daemon HTTP helpers ----
   async function daemonFetch(project, apiPath, { method = "GET", body = null, timeout = PROXY_TIMEOUT_MS } = {}) {
+    const mounted = mounts.get(project.id);
+    if (mounted) {
+      const { status, data } = await mountedJson(mounted, apiPath, { method, body });
+      if (status >= 400 || data?.ok === false) {
+        throw Object.assign(new Error(data?.error || `project_http_${status}`), { upstream: data, status });
+      }
+      return data;
+    }
     const meta = daemonMetaFor(project);
     if (!meta?.url || !meta?.token) throw Object.assign(new Error("daemon_unreachable"), { code: "daemon_unreachable" });
     const init = {
@@ -1383,12 +1345,12 @@ export async function startHub({
     return normPath(a) === normPath(b);
   }
 
-  function uniqueProjectId(base, root) {
+  function uniqueProjectId(base, root, equal = samePathKey) {
     let id = base;
     let n = 2;
     for (;;) {
       const clash = registry.projects.find((p) => p.id === id);
-      if (!clash || samePathKey(clash.root, root)) return id;
+      if (!clash || equal(clash.root, root)) return id;
       id = `${base}-${n}`;
       n += 1;
     }
@@ -1451,8 +1413,14 @@ export async function startHub({
   // `path.resolve("/home/...")`. Local projects keep the on-disk daemon.json path.
   function daemonMetaFor(project) {
     if (!project) return null;
-    if (!isWslProject(project)) return readDaemonMeta(project.bus);
+    const mounted = mounts.get(project.id);
+    if (mounted) return mounted.meta;
+    if (!isWslProject(project)) {
+      const meta = readDaemonMeta(project.bus);
+      return meta?.mounted ? null : meta;
+    }
     const entry = findDaemonEntry(project.id);
+    if (project.control_plane === "mounted" && entry?.status !== "online") return null;
     if (entry?.url && entry?.token) {
       return { pid: entry.pid ?? null, url: entry.url, port: entry.port ?? null, token: entry.token, runtime: "wsl" };
     }
@@ -2046,16 +2014,8 @@ export async function startHub({
     const pending = snap?.pending_approvals || [];
 
     const counts = jobsCounts(jobs);
-    const activeWorker = members.filter(
-      (m) => !m?.is_coordinator && m?.pane_id != null && String(m.state || "").toLowerCase() !== "offline",
-    ).length;
-    const liveJobs = counts.running + counts.assigned;
-
-    let state;
-    if (!entry) state = "idle";
-    else if (!online) state = "offline";
-    else if (snapshotFailed) state = "error";
-    else state = activeWorker === 0 && liveJobs === 0 ? "idle" : "running";
+    // The daemon is the team lifecycle. Member and job activity are separate.
+    const state = entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : !online ? "offline" : "running";
 
     const lastActivity = maxIso([
       ...members.map((m) => m.updated_at),
@@ -2065,8 +2025,11 @@ export async function startHub({
       team?.updated_at,
     ]);
 
+    const watcherAlerts = Number(snap?.recovery_summary?.circuit_open_count || 0) + Number(snap?.scripts_summary?.circuit_open || 0);
     const summary = {
       id: project.id,
+      project_id: project.id,
+      project_name: project.name,
       name: project.name,
       root: project.root,
       roots: projectRoots(project),
@@ -2082,6 +2045,7 @@ export async function startHub({
             url: entry.url || null,
             port: entry.port ?? null,
             online,
+            error: entry.offline_reason ?? null,
             started_at: entry.started_at || null,
             last_seen_at: entry.last_seen_at || null,
           }
@@ -2103,8 +2067,9 @@ export async function startHub({
         };
       })(),
       last_activity_at: lastActivity,
-      watcher_alerts:
-        Number(snap?.recovery_summary?.circuit_open_count || 0) + Number(snap?.scripts_summary?.circuit_open || 0),
+      watcher_alerts: watcherAlerts,
+      alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
+      running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title }) => ({ id, title })),
     };
     summaryCache.set(project.id, { at: Date.now(), value: summary });
     return summary;
@@ -2114,6 +2079,8 @@ export async function startHub({
     return Promise.all(registry.projects.map((p) => buildSummary(p).catch(() => ({
       id: p.id,
       name: p.name,
+      project_id: p.id,
+      project_name: p.name,
       root: p.root,
       roots: projectRoots(p),
       bus: p.bus,
@@ -2126,6 +2093,9 @@ export async function startHub({
       members_total: 0,
       members_active: 0,
       jobs: jobsCounts([]),
+      members_online: 0,
+      alert_count: 1,
+      running_jobs: [],
       pending_approvals: 0,
       approval_mode: "auto-safe",
       approval_escalation: { unattended_mode: false, timeout_sec: 0, timeout_action: "deny" },
@@ -2142,7 +2112,9 @@ export async function startHub({
         if (!project) return [];
         try {
           const data = await daemonFetch(project, `/approvals?status=${encodeURIComponent(status)}`, { timeout: 2000 });
-          return (data.approvals || []).map(({ token: _token, cleanup_targets: rawCleanup, ...a }) => {
+          if (!data.approvals?.length) return [];
+          const summary = await buildSummary(project).catch(() => null);
+          return data.approvals.map(({ token: _token, cleanup_targets: rawCleanup, ...a }) => {
             // Bound what a (compromised) daemon can push through the shared hub:
             // strings only, <=512 chars each, at most 32 entries.
             const cleanup = Array.isArray(rawCleanup)
@@ -2152,9 +2124,12 @@ export async function startHub({
                   .map((t) => t.slice(0, 512))
               : [];
             return {
+              ...a,
               project_id: project.id,
               project_name: project.name,
-              ...a,
+              group: project.group ?? null,
+              jobs: summary?.jobs ?? jobsCounts([]),
+              alert_count: summary?.alert_count ?? 1,
               ...(cleanup.length > 0 ? { cleanup_targets: cleanup } : {}),
               hard_deny: Boolean(a.hard_deny),
               suggested_rule: a.suggested_rule ?? null,
@@ -2207,10 +2182,13 @@ export async function startHub({
     const linuxRoot = String(project.wsl?.linux_root || "");
     const linuxBus = String(project.wsl?.linux_bus || `${linuxRoot}/.agent-bus`);
     const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const approval = approvalLaunchArgs(team);
+    const approval = approvalLaunchArgs(team, project.bus);
     const groupName = String(project.group || project.name || path.posix.basename(linuxRoot) || "");
+    const user = project.wsl?.user ? String(project.wsl.user) : undefined;
+    const node = await probeWslNode({ distro, user });
+    if (!node.ok) throw Object.assign(new Error(node.code), { status: 502, nodePreflight: node });
     const daemonPath = "$HOME/.agents/skills/pebrel-multi-agent/v2/orch-daemon.mjs";
-    const script = `nohup node --disable-warning=ExperimentalWarning "${daemonPath}" "$@" >/dev/null 2>&1 &`;
+    const script = `nohup "$1" --disable-warning=ExperimentalWarning "${daemonPath}" "\${@:2}" </dev/null >/dev/null 2>&1 &`;
     const selfHost = hubMeta?.host === "0.0.0.0" || hubMeta?.host === "::" ? "127.0.0.1" : (hubMeta?.host || host);
     const inner = [
       "--root", linuxRoot, "--bus", linuxBus, "--port", "0",
@@ -2220,16 +2198,14 @@ export async function startHub({
       "--hub-token", hubToken, "--hub-project", project.id,
     ];
     const args = ["-d", distro];
-    if (project.wsl?.user) args.push("-u", String(project.wsl.user));
-    args.push("--cd", linuxRoot, "--", "bash", "-lc", script, "_", ...inner);
+    if (user) args.push("-u", user);
+    args.push("--cd", linuxRoot, "--exec", "bash", "-lc", script, "_", node.path, ...inner);
     try {
-      const child = spawn("wsl.exe", args, {
-        stdio: "ignore",
+      await execFileAsync("wsl.exe", args, {
         windowsHide: true,
+        timeout: 8000,
         env: { ...process.env, WSLENV: mergeWslenv(process.env.WSLENV) },
       });
-      child.on("error", () => {});
-      child.unref();
     } catch (err) {
       const e = new Error(`wsl_launch_failed:${String(err?.message || err)}`);
       e.status = 502;
@@ -2265,8 +2241,70 @@ export async function startHub({
     throw e;
   }
 
-  async function startProjectDaemon(project) {
-    if (isWslProject(project)) return startWslProjectDaemon(project);
+  async function mountLocalProject(project, acceptLegacy = false) {
+    const alreadyRunning = Boolean(mounts.get(project.id));
+    const legacy = daemonMetaFor(project);
+    if (!alreadyRunning && legacy?.url) {
+      const live = await fetch(`${legacy.url}/health`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+      if (live?.ok) {
+        if (!acceptLegacy) throw Object.assign(new Error("stop_legacy_daemon_before_mount"), { status: 409 });
+        await probeDiscoveredDaemon(project);
+        return { pid: legacy.pid, url: legacy.url, port: legacy.port, already_running: true };
+      }
+    }
+    const loopbackHost = hubMeta.host === "0.0.0.0" || hubMeta.host === "::" ? "127.0.0.1" : hubMeta.host;
+    project.control_plane = "mounted";
+    saveRegistry();
+    try {
+      const context = await mounts.mount(project.id, {
+        bus: project.bus,
+        root: projectWorkRoot(project) || project.root,
+        runtimeHostDir: path.join(registryDir, "pi-runtime"),
+        origin: `http://${loopbackHost}:${hubMeta.port}`,
+        options: { group: project.group, ...projectOptions },
+      });
+      const { pid, url, port, started_at } = context.meta;
+      upsertDaemonEntry({ project_id: project.id, pid, url, port, started_at,
+        status: "online", last_seen_at: nowIso(), offline_reason: null });
+      ensureUpstream(project);
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+      return { pid, url, port, already_running: alreadyRunning, mounted: true };
+    } catch (error) {
+      upsertDaemonEntry({ project_id: project.id, pid: null, url: null, port: null, status: "degraded",
+        offline_reason: error.code || error.message });
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+      throw error;
+    }
+  }
+
+  async function mountWslProject(project) {
+    const legacy = project.control_plane !== "mounted" && daemonMetaFor(project);
+    if (legacy?.url) {
+      const live = await fetch(`${legacy.url}/health`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+      if (live?.ok) throw Object.assign(new Error("stop_legacy_daemon_before_mount"), { status: 409 });
+    }
+    project.control_plane = "mounted";
+    saveRegistry();
+    try {
+      const result = await wslHosts.mount(project);
+      const { pid, url, port, token, started_at, already_running } = result;
+      if (findDaemonEntry(project.id)?.url !== url) dropUpstream(project.id);
+      upsertDaemonEntry({ project_id: project.id, pid, url, port, token, started_at,
+        runtime: "wsl", distro: project.wsl.distro, status: "online", last_seen_at: nowIso(), offline_reason: null });
+      summaryCache.delete(project.id);
+      return { pid, url, port, already_running, mounted: true, runtime: "wsl" };
+    } catch (error) {
+      upsertDaemonEntry({ project_id: project.id, status: "degraded", offline_reason: error.message });
+      summaryCache.delete(project.id);
+      throw error;
+    }
+  }
+
+  async function startProjectDaemon(project, { explicitMount = false } = {}) {
+    if (isWslProject(project)) return unified ? mountWslProject(project) : startWslProjectDaemon(project);
+    if (unified) return mountLocalProject(project, !explicitMount && project.control_plane !== "mounted");
     const existingMeta = readDaemonMeta(project.bus);
     if (existingMeta?.url) {
       try {
@@ -2288,7 +2326,7 @@ export async function startHub({
 
     fs.mkdirSync(path.join(project.bus, "v2"), { recursive: true });
     const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const approval = approvalLaunchArgs(team);
+    const approval = approvalLaunchArgs(team, project.bus);
     const workRoot = projectWorkRoot(project) || project.root;
     const groupName = String(project.group || path.basename(project.root) || "");
     const loopbackHost = hubMeta.host === "0.0.0.0" || hubMeta.host === "::" ? "127.0.0.1" : hubMeta.host;
@@ -2360,13 +2398,13 @@ export async function startHub({
   }
 
   function wslTeamScript() {
-    return process.env.ORCH_WSL_TEAM_SCRIPT || "$HOME/.agents/skills/pebrel-multi-agent/scripts/team.mjs";
+    return process.env.ORCH_WSL_TEAM_SCRIPT || ".agents/skills/pebrel-multi-agent/scripts/team.mjs";
   }
 
   // WSL spawn path (§3.4): online -> daemon-owned `/members/:id/spawn` (the daemon
   // owns ConPTY + roster), offline -> team.mjs inside the distro so a socket-dead
   // daemon never blocks the operator from bringing a seat back.
-  function spawnWslMemberTabSync(project, m, group) {
+  async function spawnWslMemberTab(project, m, group) {
     const item = { id: m.id, pane_id: null, window_id: null };
     const distro = String(project.wsl?.distro || "");
     if (!distro) {
@@ -2379,28 +2417,34 @@ export async function startHub({
       ? team.roots.filter((r) => typeof r === "string" && r.startsWith("/")).map((r) => r.replace(/\/+$/, ""))
       : [];
     const workRoot = guestRoots[0] || guestRoot;
+    const user = project.wsl?.user ? String(project.wsl.user) : undefined;
+    const node = await probeWslNode({ distro, user });
+    if (!node.ok) return { ...item, error: node.code, node_preflight: node };
+    const script = LOGIN_WRAP_SCRIPT.replace('exec "$@"', [
+      'case "$2" in /*) team_script=$2 ;; *) team_script="$HOME/$2" ;; esac',
+      'exec "$1" --disable-warning=ExperimentalWarning "$team_script" "${@:3}"',
+    ].join("\n"));
     const inner = [
-      "node", "--disable-warning=ExperimentalWarning", wslTeamScript(),
+      node.path, wslTeamScript(),
       "spawn",
       "--root", guestRoot,
+      ...(project.wsl?.linux_bus ? ["--bus", String(project.wsl.linux_bus)] : []),
       "--cwd", workRoot,
       "--role", String(m.id),
       "--group", String(group || ""),
     ];
     const args = ["-d", distro];
-    if (project.wsl?.user) args.push("-u", String(project.wsl.user));
-    args.push("--cd", workRoot, "--", "bash", "-lc", LOGIN_WRAP_SCRIPT, "_", ...inner);
+    if (user) args.push("-u", user);
+    args.push("--cd", workRoot, "--exec", "bash", "-lc", script, "_", ...inner);
     try {
-      const r = spawnSync("wsl.exe", args, {
-        encoding: "utf8",
+      const { stdout } = await execFileAsync("wsl.exe", args, {
         windowsHide: true,
         timeout: 90_000,
         env: { ...process.env, WSLENV: mergeWslenv(process.env.WSLENV) },
       });
-      const json = lastJsonObject(r.stdout);
-      if (r.status !== 0 || !json || json.ok !== true || json.pane_id == null) {
-        const detail = String(r.stderr || "").trim() || String(r.stdout || "").trim();
-        throw new Error(detail ? detail.slice(-300) : `team_spawn_failed:${r.status}`);
+      const json = lastJsonObject(stdout);
+      if (!json || json.ok !== true || json.pane_id == null) {
+        throw new Error(stdout.trim().slice(-300) || "team_spawn_failed");
       }
       item.pane_id = Number(json.pane_id);
       item.window_id = json.window_id != null ? Number(json.window_id) : null;
@@ -2411,12 +2455,21 @@ export async function startHub({
       item.repo_root = json.repo_root ?? null;
       item.isolation = json.isolation ?? null;
     } catch (err) {
-      item.error = String(err?.message || err).slice(-300);
+      item.error = String(err?.stderr?.trim() || err?.stdout?.trim() || err?.message || err).slice(-300);
     }
     return item;
   }
 
   async function spawnMemberTab(project, m, group) {
+    if (m.cli === "pi" && m.transport === "rpc" && project.control_plane === "mounted") {
+      const cwd = projectWorkRoot(project) || project.root;
+      const launched = await runPaneCli(["tab", "new", "--cwd", cwd, "--group", group], 12_000);
+      const action = launched?.result?.action;
+      const snapshot = launched?.result?.snapshot;
+      if (!launched?.ok || action?.pane_id == null) return { id: m.id, pane_id: null, error: "rpc_pane_create_failed" };
+      return { id: m.id, pane_id: action.pane_id, window_id: action.window_id,
+        pebrel_process_id: snapshot?.process_id, pebrel_generation: snapshot?.instance_generation };
+    }
     if (isWslProject(project)) {
       if (daemonMetaFor(project)?.url) {
         try {
@@ -2441,7 +2494,7 @@ export async function startHub({
           // fall through to the in-distro spawn
         }
       }
-      return spawnWslMemberTabSync(project, m, group);
+      return spawnWslMemberTab(project, m, group);
     }
     const item = { id: m.id, pane_id: null, window_id: null };
     const workRoot = projectWorkRoot(project) || project.root;
@@ -2457,20 +2510,19 @@ export async function startHub({
         "--role", String(m.id),
         "--group", String(group || ""),
       ];
-      const r = spawnSync(process.execPath, args, {
+      const { stdout } = await execFileAsync(process.execPath, args, {
         cwd: workRoot,
-        encoding: "utf8",
         windowsHide: true,
         timeout: 90_000,
-        env: { ...process.env },
       });
-      const json = lastJsonObject(r.stdout);
-      if (r.status !== 0 || !json || json.ok !== true || json.pane_id == null) {
-        const detail = String(r.stderr || "").trim() || String(r.stdout || "").trim();
-        throw new Error(detail ? detail.slice(-300) : `team_spawn_failed:${r.status}`);
+      const json = lastJsonObject(stdout);
+      if (!json || json.ok !== true || json.pane_id == null) {
+        throw new Error(stdout.trim().slice(-300) || "team_spawn_failed");
       }
       item.pane_id = Number(json.pane_id);
       item.window_id = json.window_id != null ? Number(json.window_id) : null;
+      item.pebrel_process_id = json.pebrel_process_id;
+      item.pebrel_generation = json.pebrel_generation;
       item.tab_label = json.tab_label;
       item.ready = json.ready;
       item.worktree = json.worktree ?? null;
@@ -2494,6 +2546,8 @@ export async function startHub({
         effort: m.effort ?? null,
         pane_id: item.pane_id,
         window_id: item.window_id,
+        pebrel_process_id: item.pebrel_process_id,
+        pebrel_generation: item.pebrel_generation,
         // Prefer the dynamically assigned slot reported by team.mjs over the
         // static team.json values, so members.branch/repo_root track reality.
         worktree: item.worktree ?? m.worktree ?? null,
@@ -2501,82 +2555,111 @@ export async function startHub({
         repo_root: item.repo_root ?? m.repo_root ?? null,
         persona: m.persona || "",
         // A freshly bound pane is alive again; clear a prior `offline` marker.
-        state: item.pane_id != null ? "idle" : undefined,
+        state: item.pane_id != null ? (item.current_job_id ? "running" : "idle") : undefined,
         is_coordinator: isCoordinator == null ? Boolean(m.is_coordinator) : Boolean(isCoordinator),
       };
       const data = await daemonFetch(project, "/members", { method: "POST", body, timeout: 3000 });
       return data?.member || null;
     } catch (err) {
+      item.status = err.status;
       item.error = item.error || `members_sync:${String(err?.message || err).slice(0, 120)}`;
       return null;
     }
   }
 
-  async function launchMembers(
-    project,
-    team,
-    { spawnCoordinator = false, coordinatorPaneId = null, onlyMissing = false, existingMembers = [] } = {},
-  ) {
+  const teamControls = new Map();
+  // Retain panes whose binding or closure failed so an operator can retry safely.
+  const pendingTeamPanes = new Map();
+
+  function isTeamCoordinator(member) {
+    return Boolean(member?.is_coordinator) || member?.id === "lead" || /^(?:ceo|主控)$/i.test(String(member?.role || ""));
+  }
+
+  function rememberTeamPanes(projectId, panes) {
+    if (panes.size) pendingTeamPanes.set(projectId, panes);
+    else pendingTeamPanes.delete(projectId);
+  }
+
+  async function launchMembers(project, team, { spawnCoordinator, coordinatorPaneId, allowImplicitCoordinator, existingMembers }) {
     const members = Array.isArray(team?.members) ? team.members : [];
     const results = [];
     const group = String(project.group || project.name || path.basename(project.root) || "").trim();
-    const existingById = new Map((Array.isArray(existingMembers) ? existingMembers : []).map((m) => [m.id, m]));
-    const isCoordinatorMember = (m) => Boolean(m?.is_coordinator) || m?.id === "lead";
-    const isApproverMember = (m) => m?.is_approver === true || m?.id === "approver";
+    const existingById = new Map(existingMembers.map((m) => [m.id, m]));
+    const pending = pendingTeamPanes.get(project.id) || new Map();
+    const pendingById = new Map([...pending.values()].map((m) => [m.id, m]));
     const coordinator = { bound: false, pane_id: null, spawned: false };
 
-    for (const m of members) {
-      if (!isCoordinatorMember(m)) continue;
-      if (spawnCoordinator) {
-        const item = await spawnMemberTab(project, m, group);
-        coordinator.spawned = item.pane_id != null;
-        coordinator.pane_id = item.pane_id;
-        coordinator.bound = item.pane_id != null;
-        await bindMember(project, m, item, { isCoordinator: true });
-        results.push(item);
+    function locateSeatPane(record) {
+      if (record?.pane_id == null) return null;
+      return locatePaneForBind({ runCli, paneId: record.pane_id, windowId: record.window_id, requireLive: true });
+    }
+
+    async function launchSeat(member, isCoordinator = false) {
+      const registered = existingById.get(member.id);
+      const registeredPane = locateSeatPane(registered);
+      if (registeredPane && memberRecordIsOnline(registered)
+          && (project.control_plane !== "mounted" || !registeredPane.pebrel_generation || registeredPane.pebrel_generation === registered.pebrel_generation)) {
+        pending.delete(registered.pane_id);
+        return { item: { id: member.id, ...registeredPane }, bound: true, spawned: false };
+      }
+
+      const retained = pendingById.get(member.id);
+      const retainedPane = retained?.pane_id === registered?.pane_id ? registeredPane : locateSeatPane(retained);
+      if (retained && !retainedPane) pending.delete(retained.pane_id);
+      const pane = retainedPane || registeredPane;
+      const candidate = retainedPane ? retained : registered;
+      let item;
+      let spawned = false;
+      if (pane) {
+        item = { ...candidate, ...pane, id: member.id, error: undefined, current_job_id: registered?.current_job_id };
       } else {
-        const located =
-          coordinatorPaneId != null
-            ? detectActiveAgentPane({ runCli, paneId: coordinatorPaneId })
-            : detectActiveAgentPane({ runCli });
-        if (located?.pane_id != null) {
-          const item = { id: m.id, pane_id: Number(located.pane_id), window_id: located.window_id ?? null };
-          const saved = await bindMember(project, m, item, { isCoordinator: true });
-          coordinator.bound = Boolean(saved);
-          coordinator.pane_id = coordinator.bound ? item.pane_id : null;
-          results.push({ ...item, ...(saved ? {} : { error: item.error || "coordinator_bind_failed" }) });
+        if (isCoordinator && !spawnCoordinator) {
+          if (!allowImplicitCoordinator && coordinatorPaneId == null) {
+            const item = { id: member.id, pane_id: null, window_id: null, skipped: "coordinator_not_requested" };
+            return { item, bound: false, spawned: false };
+          }
+          const found = detectActiveAgentPane({ runCli, paneId: coordinatorPaneId });
+          if (!found) {
+            return { item: { id: member.id, pane_id: null, error: "coordinator_pane_not_found" }, bound: false, spawned: false };
+          }
+          item = { id: member.id, ...found };
         } else {
-          results.push({ id: m.id, pane_id: null, window_id: null, error: "coordinator_pane_not_found" });
+          item = await spawnMemberTab(project, member, group);
+          spawned = item.pane_id != null;
         }
       }
-      break; // single coordinator seat
+      const saved = item.pane_id != null && await bindMember(project, member, item, { isCoordinator });
+      if (saved) pending.delete(item.pane_id);
+      else if (item.pane_id != null && item.status !== 409) pending.set(item.pane_id, { ...item, is_coordinator: isCoordinator });
+      rememberTeamPanes(project.id, pending);
+      return { item, bound: Boolean(saved), spawned };
+    }
+
+    const lead = members.find(isTeamCoordinator);
+    if (lead) {
+      const { item, bound, spawned } = await launchSeat(lead, true);
+      coordinator.bound = bound;
+      coordinator.spawned = spawned;
+      coordinator.pane_id = item.pane_id;
+      results.push(item);
     }
 
     for (const m of members) {
-      if (isCoordinatorMember(m)) continue;
-      if (isApproverMember(m)) continue; // approver tab is owned by the daemon (§3)
+      if (isTeamCoordinator(m) || isApproverId(m, m.id)) continue;
       if (m.on_leave === true) {
         results.push({ id: m.id, pane_id: null, window_id: null, skipped: "on_leave" });
         continue;
       }
-      const existing = existingById.get(m.id);
-      if (onlyMissing && existing && existing.pane_id != null && String(existing.state || "").toLowerCase() !== "offline") {
-        results.push({ id: m.id, pane_id: Number(existing.pane_id), window_id: existing.window_id ?? null });
-        continue;
-      }
-      const item = await spawnMemberTab(project, m, group);
-      await bindMember(project, m, item);
+      const { item } = await launchSeat(m);
       results.push(item);
     }
+    rememberTeamPanes(project.id, pending);
     return { members: results, coordinator };
   }
 
   // ---- bind one member to an existing pane (no spawn) ----
-  // Deliberately separate from `/start`: reusing start's `onlyMissing` path would
-  // re-spawn every offline non-coordinator member, and the coordinator branch
-  // would still probe rather than accept an explicit pane. This endpoint only
-  // validates the pane and writes the binding, so rebinding an offline
-  // coordinator (the user's own terminal) never opens a fresh Tab.
+  // An explicit bind changes only the requested seat; team startup may fill
+  // missing seats and preserves an existing coordinator binding.
   async function bindMemberToPane(project, memberId, { paneId, windowId = null } = {}) {
     const team = readJsonSafe(path.join(project.bus, "team.json"), null);
     const teamMembers = Array.isArray(team?.members) ? team.members : [];
@@ -2601,7 +2684,7 @@ export async function startHub({
       teamMember || {
         id: memberId,
         role: daemonMember?.role || memberId,
-        cli: daemonMember?.cli || "qodercli",
+        cli: daemonMember?.cli || getDefaultCliValue("member_cli"),
         model: daemonMember?.model || "default",
         mode: daemonMember?.mode ?? null,
         effort: daemonMember?.effort ?? null,
@@ -2609,11 +2692,11 @@ export async function startHub({
         worktree: daemonMember?.worktree ?? null,
         branch: daemonMember?.branch ?? null,
       };
-    const item = { id: memberId, pane_id: located.pane_id, window_id: located.window_id ?? null };
+    const item = { id: memberId, ...located };
     const saved = await bindMember(project, target, item, { isCoordinator });
     if (!saved) {
       return {
-        status: 502,
+        status: item.status === 409 ? 409 : 502,
         body: { ok: false, error: "bind_failed", detail: item.error || "members_sync_failed" },
       };
     }
@@ -2655,6 +2738,10 @@ export async function startHub({
       return { status: 200, body: { ok: true, restarted: false, skipped: "online", member: live } };
     }
 
+    const teamControl = teamControls.get(project.id);
+    if (teamControl) {
+      return { status: 409, body: { ok: false, error: `team_${teamControl.action}_in_progress` } };
+    }
     let inflight = memberRestartsInFlight.get(project.id);
     if (!inflight) {
       inflight = new Set();
@@ -2690,12 +2777,13 @@ export async function startHub({
         };
       }
 
+      if (daemonMember) await setResidentLifecycle(project, { member_id: memberId });
       const target =
         teamMember ||
         {
           id: memberId,
           role: daemonMember?.role || memberId,
-          cli: daemonMember?.cli || "qodercli",
+          cli: daemonMember?.cli || getDefaultCliValue("member_cli"),
           model: daemonMember?.model || "default",
           persona: daemonMember?.persona || "",
           is_coordinator: Boolean(daemonMember?.is_coordinator),
@@ -2755,14 +2843,16 @@ export async function startHub({
     return doc;
   }
 
-  async function closeStoppedMemberPane(paneId, windowId) {
-    // 1. Graceful exit: try `/exit` first (clean for qoder/claude/pi), then two Ctrl+C taps.
-    try {
-      const sendArgs = ["pane", "send", String(paneId), "/exit"];
-      if (windowId != null) sendArgs.push("--window", String(windowId));
-      runCli(sendArgs, 3000);
-    } catch {}
-    await sleep(500);
+  async function closeStoppedMemberPane(paneId, windowId, cli) {
+    const exit = getTuiCommand(cli, "exit");
+    if (exit) {
+      try {
+        const sendArgs = ["pane", "send", String(paneId), exit];
+        if (windowId != null) sendArgs.push("--window", String(windowId));
+        runCli(sendArgs, 3000);
+      } catch {}
+      await sleep(500);
+    }
     const keyArgs = ["ctl", "send-key", "--pane", String(paneId), "--key", "c", "--control"];
     if (windowId != null) keyArgs.push("--window", String(windowId));
     for (let i = 0; i < 2; i += 1) {
@@ -2817,19 +2907,10 @@ export async function startHub({
     if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
       return { status: 409, body: { ok: false, error: "approver_protected" } };
     }
-    // Idempotent: an already offline, pane-less, job-less seat is done.
-    if (
-      daemonMember &&
-      String(daemonMember.state || "").toLowerCase() === "offline" &&
-      daemonMember.pane_id == null &&
-      !daemonMember.current_job_id
-    ) {
-      return {
-        status: 200,
-        body: { ok: true, stopped: false, skipped: "offline", member: daemonMember, requeued_jobs: [] },
-      };
+    const teamControl = teamControls.get(project.id);
+    if (teamControl) {
+      return { status: 409, body: { ok: false, error: `team_${teamControl.action}_in_progress` } };
     }
-
     let inflight = memberStopsInFlight.get(project.id);
     if (!inflight) {
       inflight = new Set();
@@ -2840,9 +2921,6 @@ export async function startHub({
     }
     inflight.add(memberId);
     try {
-      // Capture the pane binding before the daemon clears it.
-      const paneId = Number(daemonMember?.pane_id);
-      const windowId = Number(daemonMember?.window_id);
       let data;
       try {
         data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/stop`, {
@@ -2868,12 +2946,22 @@ export async function startHub({
           },
         };
       }
+      if (data?.stopped === false) {
+        return {
+          status: 200,
+          body: { ok: true, stopped: false, skipped: "offline", member: data.member, requeued_jobs: [] },
+        };
+      }
+      const previous = data?.previous_binding ?? daemonMember;
+      const paneId = Number(previous?.pane_id);
+      const windowId = Number(previous?.window_id);
       let paneClosed = null;
       let warning = null;
       if (Number.isInteger(paneId) && paneId > 0) {
         const closed = await closeStoppedMemberPane(
           paneId,
           Number.isInteger(windowId) && windowId > 0 ? windowId : null,
+          live?.cli,
         );
         paneClosed = closed.closed;
         // The runtime transition already succeeded; a stuck pane is a warning,
@@ -2932,14 +3020,14 @@ export async function startHub({
     if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
       return { status: 409, body: { ok: false, error: "approver_protected" } };
     }
-    const paneId = Number(daemonMember?.pane_id);
-    const windowId = Number(daemonMember?.window_id);
+    let formerMember = daemonMember;
     let requeued = [];
     try {
       const del = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}`, {
         method: "DELETE",
         timeout: 10_000,
       });
+      if (del?.member) formerMember = del.member;
       if (Array.isArray(del?.requeued_jobs)) requeued = del.requeued_jobs;
     } catch (err) {
       if (err?.status !== 404 && err?.code !== "daemon_unreachable") {
@@ -2949,12 +3037,15 @@ export async function startHub({
         };
       }
     }
+    const paneId = Number(formerMember?.pane_id);
+    const windowId = Number(formerMember?.window_id);
     let paneClosed = null;
     let warning = null;
     if (Number.isInteger(paneId) && paneId > 0) {
       const closed = await closeStoppedMemberPane(
         paneId,
         Number.isInteger(windowId) && windowId > 0 ? windowId : null,
+        live?.cli,
       );
       paneClosed = closed.closed;
       if (!closed.closed) warning = `pane_close_failed: ${closed.error || "unknown"}`;
@@ -3014,11 +3105,14 @@ export async function startHub({
     const meta = daemonMetaFor(project);
     const entry = findDaemonEntry(project.id);
     const pid = meta?.pid || entry?.pid || null;
+    let shutdownAccepted = false;
     if (meta?.url) {
       try {
         await daemonFetch(project, "/admin/shutdown", { method: "POST", timeout: 3000 });
+        shutdownAccepted = true;
       } catch {}
     }
+    if (!pid && !shutdownAccepted) return { stopped: false, reason: "no_daemon_pid", runtime: "wsl" };
     let alive = Boolean(pid);
     if (pid) {
       const deadline = Date.now() + 5000;
@@ -3029,7 +3123,13 @@ export async function startHub({
           break;
         }
       }
-      if (alive) wslTerminatePid(project, pid);
+      if (alive) {
+        wslTerminatePid(project, pid);
+        await sleep(200);
+        if (wslProcessAlive(project, pid)) {
+          return { stopped: false, reason: "daemon_still_running", runtime: "wsl" };
+        }
+      }
     }
     removeWslBeaconFile(findBeaconForProject(project));
     registry.daemons = registry.daemons.filter((d) => d.project_id !== project.id);
@@ -3037,10 +3137,21 @@ export async function startHub({
     dropUpstream(project.id);
     summaryCache.delete(project.id);
     scheduleProjectsPush();
-    return pid ? { stopped: !alive, runtime: "wsl" } : { stopped: false, reason: "no_daemon_pid", runtime: "wsl" };
+    return { stopped: true, runtime: "wsl" };
   }
 
   async function stopProjectDaemon(project) {
+    if (mounts.get(project.id) || project.control_plane === "mounted") {
+      dropUpstream(project.id);
+      if (isWslProject(project)) await wslHosts.unmount(project);
+      else await mounts.unmount(project.id);
+      delete project.control_plane;
+      registry.daemons = registry.daemons.filter((entry) => entry.project_id !== project.id);
+      saveRegistry();
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+      return { stopped: true, mounted: true };
+    }
     if (isWslProject(project)) return stopWslProjectDaemon(project);
     const meta = readDaemonMeta(project.bus);
     const entry = findDaemonEntry(project.id);
@@ -3078,13 +3189,129 @@ export async function startHub({
         break;
       }
     }
-    if (alive) killTree(pid, true);
+    if (alive) {
+      killTree(pid, true);
+      const url = daemonHealthUrl(project);
+      const response = url ? await fetch(url, { signal: AbortSignal.timeout(1500) }).catch(() => null) : null;
+      if (response?.ok) return { stopped: false, reason: "daemon_still_running" };
+    }
     registry.daemons = registry.daemons.filter((d) => d.project_id !== project.id);
     saveRegistry();
     dropUpstream(project.id);
     summaryCache.delete(project.id);
     scheduleProjectsPush();
     return { stopped: true };
+  }
+
+  async function setResidentLifecycle(project, body) {
+    try {
+      await daemonFetch(project, "/recovery/resident/lifecycle", { method: "PUT", body, timeout: 100_000 });
+    } catch (err) {
+      if (err?.status !== 404) throw err;
+      // Older federated daemons have no resident recovery to coordinate.
+    }
+  }
+
+  async function startTeam(project, body, { local }) {
+    if (typeof body.group === "string" && body.group.trim()) {
+      project.group = body.group.trim();
+      const teamPath = path.join(project.bus, "team.json");
+      const onDisk = readJsonSafe(teamPath, null);
+      if (isPlainObject(onDisk)) {
+        writeJsonAtomic(teamPath, { ...onDisk, group: project.group, updated_at: nowIso() }, 0o644);
+      }
+      saveRegistry();
+    }
+    const daemon = await startProjectDaemon(project);
+    await setResidentLifecycle(project, { paused: true });
+    try {
+      // Reload bindings after any in-flight recovery has settled.
+      const { members: existingMembers } = await daemonFetch(project, "/members", { timeout: 2500 });
+      if (!Array.isArray(existingMembers)) {
+        throw Object.assign(new Error("team_members_unavailable"), { status: 502 });
+      }
+      const paneId = Number(body.coordinator_pane_id);
+      const coordinatorPaneId = Number.isInteger(paneId) && paneId > 0 ? paneId : null;
+      const { team } = readTeamFile(project.bus);
+      const launched = await launchMembers(project, team, {
+        spawnCoordinator: body.spawn_coordinator === true || (!local && coordinatorPaneId == null && body.spawn_coordinator !== false),
+        coordinatorPaneId,
+        allowImplicitCoordinator: local,
+        existingMembers,
+      });
+      return { ok: true, daemon, ...launched };
+    } finally {
+      await setResidentLifecycle(project, { paused: false });
+    }
+  }
+
+  async function stopTeam(project) {
+    const pending = pendingTeamPanes.get(project.id) || new Map();
+    const { offline } = await collectDisbandMembers(project);
+    if (offline) {
+      if (findDaemonEntry(project.id)?.status === "online" || pending.size) {
+        throw Object.assign(new Error("team_members_unavailable"), { status: 502 });
+      }
+      return { ok: true, stopped: false };
+    }
+    // Stop recording crashes before closing panes. An in-flight recovery must settle before the roster is read.
+    await setResidentLifecycle(project, { paused: true, cancel: true });
+    const { members } = await daemonFetch(project, "/members", { timeout: 2500 });
+    if (!Array.isArray(members)) throw Object.assign(new Error("team_members_unavailable"), { status: 502 });
+    const bound = [...members, ...pending.values()].filter((m) => m.pane_id != null);
+    const protectedPanes = new Set(bound.filter(isTeamCoordinator).map((m) => m.pane_id));
+    const targets = new Map(bound.filter((m) => !protectedPanes.has(m.pane_id)).map((m) => [m.pane_id, m]));
+    const closed = [];
+    const errors = [];
+    await Promise.all([...targets].map(async ([paneId, member]) => {
+      const outcome = await closeStoppedMemberPane(paneId, member.window_id, member.cli);
+      if (outcome.closed) {
+        closed.push(paneId);
+        pending.delete(paneId);
+      } else {
+        errors.push({ pane_id: paneId, error: outcome.error });
+        pending.set(paneId, member);
+      }
+    }));
+    rememberTeamPanes(project.id, pending);
+
+    // Clear bindings and requeue work only for panes that have been released.
+    // SQLite updates must complete before shutdown, even on a partial close.
+    const released = await daemonFetch(project, "/members/stop-team", {
+      method: "POST",
+      body: { closed_pane_ids: [...closed, ...protectedPanes] },
+      timeout: 10_000,
+    });
+    const panes = { closed, errors, remaining: released.remaining };
+    if (errors.length || released.remaining.length) {
+      return { ok: false, stopped: false, partial: true, error: "team_pane_close_incomplete", panes };
+    }
+    const daemon = await stopProjectDaemon(project);
+    if (!daemon.stopped && daemon.reason === "daemon_still_running") {
+      return { ok: false, stopped: false, partial: true, error: "daemon_stop_failed", panes };
+    }
+    pendingTeamPanes.delete(project.id);
+    return { ok: true, stopped: daemon.stopped, panes, requeued_jobs: released.requeued_jobs };
+  }
+
+  async function controlTeam(project, action, body, request) {
+    const current = teamControls.get(project.id);
+    if (current) {
+      if (current.action === action) return current.promise;
+      throw Object.assign(new Error(`team_${current.action}_in_progress`), { status: 409 });
+    }
+    if (memberRestartsInFlight.has(project.id) || memberStopsInFlight.has(project.id)) {
+      throw Object.assign(new Error("team_member_control_in_progress"), { status: 409 });
+    }
+    const promise = Promise.resolve().then(() => action === "start" ? startTeam(project, body, request) : stopTeam(project));
+    teamControls.set(project.id, { action, promise });
+    try {
+      return await promise;
+    } finally {
+      teamControls.delete(project.id);
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+    }
   }
 
   // ---- disband orchestration: archive -> stop daemon -> reclaim panes -> drop registry ----
@@ -3486,19 +3713,23 @@ export async function startHub({
     dropUpstream(project.id);
     summaryCache.delete(project.id);
     scheduleProjectsPush();
-    broadcast("daemon", {
-      project_id: project.id,
+    publishDaemonOffline(project, entry, reason, { notify: true });
+  }
+
+  function publishDaemonOffline(project, entry, reason, { notify = false } = {}) {
+    const content = {
+      title: `【Daemon 离线】${project.name}`,
+      detail: `守护进程已离线（${reason}），面板数据可能过期。`,
+    };
+    publishDaemonEvent(project, {
       seq: null,
       kind: "daemon.offline",
       entity_type: "daemon",
       entity_id: project.id,
-      payload: { reason },
+      payload: { ...content, panel_url: panelUrlFor(project.id), reason, last_seen_at: entry.last_seen_at || null },
       created_at: nowIso(),
-    });
-    fireNotification("daemon.offline", project, {
-      title: `【Daemon 离线】${project.name}`,
-      detail: `守护进程已离线（${reason}），面板数据可能过期。`,
-    });
+    }, true);
+    if (notify) fireNotification("daemon.offline", project, content);
   }
 
   // ---- health checker: 15s /health probe (auto-refresh last_seen_at & auto-recover) ----
@@ -3534,6 +3765,8 @@ export async function startHub({
             created_at: nowIso(),
           });
         }
+      } else if (unified && isWslProject(project) && project.control_plane === "mounted") {
+        await mountWslProject(project).catch(() => {});
       } else if (d.status === "online") {
         markDaemonOffline(project, "health_check_failed");
       }
@@ -3732,8 +3965,9 @@ export async function startHub({
   // Hot-applies approval_mode/approval_policy edits (§2.2). Only PUTs when the
   // operator actually changed something; daemon defaults never count as drift.
   async function syncApprovalConfig(project, team, { force = false } = {}) {
-    const mode = approvalModeOf(team);
+    const mode = team?.approval_mode ? approvalModeOf(team) : null;
     const policy = normalizeApprovalPolicy(team?.approval_policy);
+    if (!mode && !Object.keys(policy).length) return "unchanged";
     let current;
     try {
       current = await daemonFetch(project, "/approval/config", { timeout: 3000 });
@@ -3801,9 +4035,10 @@ export async function startHub({
     }
     const pathname = url.pathname;
     const method = req.method || "GET";
-    const local = isLocalRequest(req);
+    const local = isLocalRequest(req, url);
 
     try {
+      if (pathname.startsWith(PROJECT_MOUNT_PREFIX)) return await routeMountedProject(req, res, url, mounts);
       // ---- public endpoints ----
       if (method === "GET" && pathname === "/api/health") {
         return sendJson(res, 200, {
@@ -3842,8 +4077,20 @@ export async function startHub({
         const session = issueSession(req, res);
         return sendJson(res, 200, { ok: true, expires_at: session.expires_at }, { "Set-Cookie": session.cookie });
       }
-      if (method === "POST" && pathname === "/api/auth/pair") {
+      if (method === "POST" && (pathname === "/api/auth/pair" || pathname === "/api/pair")) {
         if (!local) return sendJson(res, 401, { ok: false, error: "unauthorized" });
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "invalid_request" });
+        }
+        if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+        const addresses = pairingAddresses();
+        const baseUrl = Object.hasOwn(body, "base_url")
+          ? normalizePairBaseUrl(body.base_url)
+          : addresses.public_url || addresses.lan_url;
+        if (!baseUrl) return sendJson(res, 400, { ok: false, error: "invalid_base_url" });
         const now = Date.now();
         for (const [c, exp] of pairCodes) if (exp <= now) pairCodes.delete(c);
         while (pairCodes.size >= PAIR_MAX_CODES) {
@@ -3853,11 +4100,13 @@ export async function startHub({
         const code = crypto.randomBytes(4).toString("hex").toUpperCase();
         const expiresAt = now + PAIR_TTL_MS;
         pairCodes.set(code, expiresAt);
-        const pairUrl = `http://${lanIPv4()}:${hubMeta?.port || port}/?pair=${code}`;
+        const pairUrl = `${baseUrl}/?pair=${code}`;
         return sendJson(res, 200, {
           ok: true,
           code,
+          base_url: baseUrl,
           pair_url: pairUrl,
+          addresses,
           expires_at: new Date(expiresAt).toISOString(),
           qr_svg: qrSvg(pairUrl),
           qr_ascii: qrAscii(pairUrl),
@@ -3940,7 +4189,10 @@ export async function startHub({
           try {
             body = await readJsonBody(req);
           } catch {}
-          const projectId = body.project_id || (body.pid != null ? registry.daemons.find((d) => d.pid === body.pid)?.project_id : null);
+          const projectId = body.project_id || (body.pid != null ? registry.daemons.find((d) => d.pid === body.pid)?.project_id : null)
+            || (body.url ? registry.daemons.find((d) => d.url === body.url)?.project_id : null);
+          const project = projectId ? findProject(projectId) : null;
+          const entry = project ? findDaemonEntry(project.id) : null;
           registry.daemons = registry.daemons.filter((d) => {
             if (body.pid != null && d.pid === body.pid) return false;
             if (body.url && d.url === body.url) return false;
@@ -3953,6 +4205,7 @@ export async function startHub({
             summaryCache.delete(projectId);
             scheduleProjectsPush();
           }
+          if (entry?.status === "online") publishDaemonOffline(project, entry, "unregistered");
           return sendJson(res, 200, { ok: true });
         }
         return sendJson(res, 404, { ok: false, error: "not_found" });
@@ -4034,6 +4287,25 @@ export async function startHub({
         return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
       }
 
+      if (pathname === "/api/settings/remote") {
+        if (method === "GET") return sendJson(res, 200, { ok: true, ...pairingAddresses() });
+        if (method !== "PUT") return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "invalid_request" });
+        }
+        const value = body?.public_url;
+        const clear = value === null || (typeof value === "string" && value.trim() === "");
+        const publicUrl = clear ? null : normalizePairBaseUrl(value);
+        if (!clear && !publicUrl) return sendJson(res, 400, { ok: false, error: "invalid_public_url" });
+        const next = { ...registry, public_url: publicUrl };
+        writeJsonAtomic(registryFile, next, 0o600);
+        registry.public_url = publicUrl;
+        return sendJson(res, 200, { ok: true, ...pairingAddresses() });
+      }
+
       // ---- notifications (IM webhooks, §3.2) ----
       if (pathname === "/api/notifications") {
         if (method === "GET") {
@@ -4111,6 +4383,11 @@ export async function startHub({
         return sendJson(res, 200, { ok: true, revoked: n });
       }
 
+      if ((method === "GET" && pathname === "/api/inbox") || (method === "POST" && pathname === "/api/inbox/reply")) {
+        return await handleInboxRequest({ method, pathname, params: url.searchParams, req, res,
+          projects: registry.projects, findProject, findDaemonEntry, daemonFetch, sendJson, readJsonBody });
+      }
+
       // ---- global approvals ----
       if (method === "GET" && pathname === "/api/approvals") {
         const status = url.searchParams.get("status") || "pending";
@@ -4167,6 +4444,37 @@ export async function startHub({
       }
 
       // ---- projects ----
+      if (method === "GET" && pathname === "/api/templates") {
+        return sendJson(res, 200, listTeamTemplates());
+      }
+      if (method === "POST" && pathname === "/api/projects/init") {
+        // The Hub trusts loopback. Require JSON so a browser form on another origin cannot submit here.
+        const type = req.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+        if (type !== "application/json") {
+          return sendJson(res, 415, { ok: false, error: "expected_json" });
+        }
+        const body = await readJsonBody(req).catch(() => null);
+        const result = handleProjectInit(body, {
+          registry, saveRegistry, samePathKey, uniqueProjectId, slugify, validateTeam,
+        });
+        if (!result.ok) return sendJson(res, result.status, result.payload);
+        const { project, created, team_initialized, startOptions } = result;
+        scheduleProjectsPush();
+        let start;
+        if (startOptions) {
+          try {
+            start = await controlTeam(project, "start", startOptions, { local });
+            if (!start.coordinator?.bound || start.members.some((member) => member.error)) {
+              start = { ...start, ok: false, partial: true, error: "team_start_partial" };
+            }
+          } catch (e) {
+            start = { ok: false, error: String(e.message || e), node_preflight: e.nodePreflight };
+          }
+        }
+        return sendJson(res, team_initialized ? 201 : 200, {
+          ok: true, project: await buildSummary(project, { force: true }), created, team_initialized, start,
+        });
+      }
       if (method === "GET" && pathname === "/api/projects") {
         return sendJson(res, 200, { ok: true, projects: await listSummaries() });
       }
@@ -4232,12 +4540,22 @@ export async function startHub({
           return sendJson(res, out.status, out.payload);
         }
 
+        if (method === "POST" && /^(mount|unmount)$/.test(rest)) {
+          if (!local) return sendJson(res, 403, { ok: false, error: "local_only" });
+          try {
+            const daemon = rest === "mount" ? await startProjectDaemon(project, { explicitMount: true }) : await stopProjectDaemon(project);
+            return sendJson(res, 200, { ok: true, daemon });
+          } catch (error) {
+            return sendJson(res, error.status ?? 502, { ok: false, error: error.code ?? error.message });
+          }
+        }
         if (!rest) {
           if (method === "GET") {
             const summary = await buildSummary(project, { force: true });
             return sendJson(res, 200, { ok: true, project: summary, daemon: summary.daemon });
           }
           if (method === "DELETE") {
+            if (project.control_plane === "mounted") await stopProjectDaemon(project);
             const removed = removeProject(project.id);
             return sendJson(res, 200, { ok: true, project: removed });
           }
@@ -4289,69 +4607,30 @@ export async function startHub({
           return sendJson(res, 404, { ok: false, error: "not_found" });
         }
 
-        if (method === "POST" && rest === "start") {
+        if (method === "POST" && (rest === "start" || rest === "stop")) {
           try {
-            let body = {};
-            try {
-              body = await readJsonBody(req);
-            } catch {}
-            if (!isPlainObject(body)) body = {};
-
-            const spawnCoordinator = body.spawn_coordinator === true;
-            let coordinatorPaneId = null;
-            if (body.coordinator_pane_id != null) {
-              const n = Number(body.coordinator_pane_id);
-              if (Number.isInteger(n) && n > 0) coordinatorPaneId = n;
-            }
-            if (typeof body.group === "string" && body.group.trim()) {
-              project.group = body.group.trim();
-              const teamPath = path.join(project.bus, "team.json");
-              const onDisk = readJsonSafe(teamPath, null);
-              if (isPlainObject(onDisk)) {
-                writeJsonAtomic(teamPath, { ...onDisk, group: project.group, updated_at: nowIso() }, 0o644);
-              }
-              saveRegistry();
-            }
-
-            const daemon = await startProjectDaemon(project);
-            let existingMembers = [];
-            if (daemon.already_running) {
-              try {
-                const snap = await daemonFetch(project, "/snapshot", { timeout: 2500 });
-                existingMembers = snap.members || [];
-              } catch {}
-            }
-            const { team } = readTeamFile(project.bus);
-            const launched = await launchMembers(project, team, {
-              spawnCoordinator,
-              coordinatorPaneId,
-              onlyMissing: daemon.already_running,
-              existingMembers,
-            });
-            summaryCache.delete(project.id);
-            scheduleProjectsPush();
-            return sendJson(res, 200, {
-              ok: true,
-              daemon,
-              coordinator: launched.coordinator,
-              members: launched.members,
-            });
+            const body = await readJsonBody(req).catch(() => null);
+            if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+            const result = await controlTeam(project, rest, body, { local });
+            return sendJson(res, result.ok ? 200 : 502, result);
           } catch (e) {
-            return sendJson(res, e.status || 500, { ok: false, error: String(e.message || e) });
+            return sendJson(res, e.status || 502, {
+              ok: false, error: String(e.message || e),
+              ...(e.nodePreflight ? { node_preflight: e.nodePreflight } : {}),
+            });
           }
         }
-        if (method === "POST" && rest === "stop") {
-          const r = await stopProjectDaemon(project);
-          return sendJson(res, 200, { ok: true, stopped: r.stopped });
-        }
         const focusMatch = rest.match(/^focus\/([^/]+)$/);
+        const paneRoute = rest.match(/^panes\/([^/]+)\/(conversation|read|key|send)$/);
+        const windowId = url.searchParams.get("window");
+        if ((paneRoute || focusMatch) && windowId !== null && !/^\d+$/.test(windowId)) {
+          return sendJson(res, 400, { ok: false, error: "invalid_window_id" });
+        }
+        const windowArgs = windowId === null ? [] : ["--window", windowId];
         if (method === "POST" && focusMatch) {
           const paneId = decodeURIComponent(focusMatch[1]);
           if (!/^\d+$/.test(paneId)) return sendJson(res, 400, { ok: false, error: "invalid_pane_id" });
-          const args = ["ctl", "focus", "--pane", paneId];
-          const win = url.searchParams.get("window");
-          if (win) args.push("--window", win);
-          const r = runCli(args, 5000);
+          const r = await runPaneCli(["ctl", "focus", "--pane", paneId, ...windowArgs], 5000);
           if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "focus_failed" });
           return sendJson(res, 200, { ok: true, pane_id: Number(paneId) });
         }
@@ -4360,8 +4639,8 @@ export async function startHub({
           const paneId = decodeURIComponent(paneConvMatch[1]);
           if (!/^\d+$/.test(paneId)) return sendJson(res, 400, { ok: false, error: "invalid_pane_id" });
           const rawLines = Number(url.searchParams.get("lines") || 240);
-          const lines = Math.min(Math.max(Number.isFinite(rawLines) ? Math.floor(rawLines) : 240, 20), 500);
-          const r = runCli(["pane", "read", paneId, "--lines", String(lines)], 5000);
+          const lines = Math.min(Math.max(Number.isFinite(rawLines) ? Math.floor(rawLines) : 240, 20), 1000);
+          const r = await runPaneCli(["pane", "read", paneId, "--lines", String(lines), ...windowArgs], 5000);
           if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "pane_read_failed" });
           const payload = r.result || {};
           const rawText = typeof payload.text === "string" ? payload.text : "";
@@ -4382,8 +4661,8 @@ export async function startHub({
           const paneId = decodeURIComponent(paneReadMatch[1]);
           if (!/^\d+$/.test(paneId)) return sendJson(res, 400, { ok: false, error: "invalid_pane_id" });
           const rawLines = Number(url.searchParams.get("lines") || 120);
-          const lines = Math.min(Math.max(Number.isFinite(rawLines) ? Math.floor(rawLines) : 120, 10), 400);
-          const r = runCli(["pane", "read", paneId, "--lines", String(lines)], 5000);
+          const lines = Math.min(Math.max(Number.isFinite(rawLines) ? Math.floor(rawLines) : 120, 10), 1000);
+          const r = await runPaneCli(["pane", "read", paneId, "--lines", String(lines), ...windowArgs], 5000);
           if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "pane_read_failed" });
           const payload = r.result || {};
           return sendJson(res, 200, {
@@ -4405,15 +4684,15 @@ export async function startHub({
           const key = String(body?.key || "").trim().toLowerCase();
           const ALLOWED_KEYS = new Set(["enter", "escape", "tab", "backspace", "up", "down", "left", "right", "y", "n", "c", "a", "d"]);
           if (ALLOWED_KEYS.has(key)) {
-            const args = ["ctl", "send-key", "--pane", paneId, "--key", key];
+            const args = ["ctl", "send-key", "--pane", paneId, "--key", key, ...windowArgs];
             if (body?.control) args.push("--control");
             if (body?.shift) args.push("--shift");
-            const r = runCli(args, 5000);
+            const r = await runPaneCli(args, 5000);
             if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "send_key_failed" });
             return sendJson(res, 200, { ok: true, pane_id: Number(paneId), key });
           }
           if (/^[0-9]$/.test(key)) {
-            const r = runCli(["pane", "send", paneId, key], 5000);
+            const r = await runPaneCli(["pane", "send", paneId, ...windowArgs, "--", key], 5000);
             if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "send_digit_failed" });
             return sendJson(res, 200, { ok: true, pane_id: Number(paneId), key });
           }
@@ -4427,7 +4706,7 @@ export async function startHub({
           try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { ok: false, error: "invalid_request" }); }
           const text = typeof body?.text === "string" ? body.text : "";
           if (!text.trim()) return sendJson(res, 400, { ok: false, error: "empty_text" });
-          const r = runCli(["pane", "send", paneId, text], 5000);
+          const r = await runPaneCli(["pane", "send", paneId, ...windowArgs, "--", text], 5000);
           if (!r?.ok) return sendJson(res, 502, { ok: false, error: r?.error || "pane_send_failed" });
           return sendJson(res, 200, { ok: true, pane_id: Number(paneId) });
         }
@@ -4771,7 +5050,12 @@ export async function startHub({
         }
 
         // ---- single-project proxy (whitelisted daemon API surface) ----
-        if (/^(snapshot|members|threads|inbox|messages|runs|jobs|merge-queue|approval|approvals|hook|reconcile|mcp|memory|memories|gc|recovery|scripts)(\/.*)?$/.test(rest)) {
+        if (/^(snapshot|members|threads|inbox|messages|runs|jobs|merge-queue|approval|approvals|hook|reconcile|mcp|memory|memories|gc|recovery|scripts|agent-sessions)(\/.*)?$/.test(rest)) {
+          const mounted = mounts.get(project.id);
+          if (mounted) {
+            req.headers.authorization = `Bearer ${mounted.meta.token}`;
+            return await mounted.handleRequest(req, res, `/${rest}${url.search}`);
+          }
           const meta = daemonMetaFor(project);
           if (!meta?.url || !meta?.token) return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
           const rawBody = ["GET", "HEAD"].includes(method) ? null : await readRawBody(req);
@@ -4850,6 +5134,10 @@ export async function startHub({
   writeJsonAtomic(hubJsonPath, hubMeta, 0o600);
   log(`[orch-hub] listening on ${hubMeta.url} (pid=${hubMeta.pid}, registry=${registryFile})`);
 
+  if (unified) await Promise.allSettled(registry.projects
+    .filter((project) => project.control_plane === "mounted")
+    .map((project) => startProjectDaemon(project)));
+
   // Reconnect upstream subscriptions for daemons already marked online after a hub restart.
   for (const d of registry.daemons) {
     if (d.status !== "online") continue;
@@ -4877,6 +5165,7 @@ export async function startHub({
       } catch {}
     }
     sseClients.clear();
+    await mounts.stop();
     await new Promise((r) => server.close(r));
     try {
       fs.unlinkSync(hubJsonPath);
@@ -4896,12 +5185,17 @@ export async function startHub({
 
 // ---------------- CLI entry ----------------
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SCRIPT_PATH)) {
+if (isMain(import.meta.url)) {
+  const nodeErr = localWslNodeError();
+  if (nodeErr) {
+    console.error(JSON.stringify(nodeErr));
+    process.exit(1);
+  }
   const args = parseCliArgs(process.argv.slice(2));
   const host = String(args.host || "127.0.0.1");
   const port = args.port != null ? Number(args.port) : 4318;
   const registryPath = path.resolve(String(args.registry || defaultRegistryPath()));
-  startHub({ host, port, registryPath })
+  startHub({ host, port, registryPath, unified: !args["legacy-daemons"] })
     .then((hub) => {
       for (const sig of ["SIGINT", "SIGTERM"]) {
         process.on(sig, async () => {

@@ -1,0 +1,13 @@
+#!/bin/sh
+# This file lives on the Windows host, but runs in the WSL guest.
+cli=${PEBREL_CLI:-${NEBULA_CLI:-}}
+case "$cli" in
+    /*) ;;
+    '') ;;
+    *) cli=$(wslpath -u "$cli") || exit 126 ;;
+esac
+if [ ! -x "$cli" ]; then
+    printf '%s\n' 'Pebrel host CLI is unavailable. Open a new WSL pane in Pebrel and check WSL interop.' >&2
+    exit 126
+fi
+exec "$cli" "$@"

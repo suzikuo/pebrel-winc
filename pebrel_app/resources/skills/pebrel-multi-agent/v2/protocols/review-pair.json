@@ -1,0 +1,19 @@
+{
+  "id": "review-pair",
+  "context_mode": "sticky",
+  "initial": "implementing",
+  "terminals": ["approved", "aborted"],
+  "states": {
+    "implementing": {
+      "owner": "role:impl",
+      "allowed_actions": ["submit_draft"],
+      "transitions": { "submit_draft": "reviewing" }
+    },
+    "reviewing": {
+      "owner": "role:review",
+      "max_rounds": 3,
+      "allowed_actions": ["approve_delivery", "request_changes"],
+      "transitions": { "approve_delivery": "approved", "request_changes": "implementing" }
+    }
+  }
+}

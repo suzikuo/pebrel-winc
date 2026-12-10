@@ -23,6 +23,9 @@ fi
 if [[ -r ${ZDOTDIR-$HOME}/.zshrc ]]; then
     source "${ZDOTDIR-$HOME}/.zshrc"
 fi
+if [[ -n ${PEBREL_WSL_BIN_DIR:-} && ":$PATH:" != *":$PEBREL_WSL_BIN_DIR:"* ]]; then
+    export PATH="$PEBREL_WSL_BIN_DIR:$PATH"
+fi
 
 # BSD ls accepts CLICOLOR without -G. Supply missing defaults after the user's
 # rc file, preserving explicit values (including empty ones) and ls wrappers.

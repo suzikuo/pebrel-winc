@@ -509,6 +509,11 @@ impl WindowContext {
         // identity and control-plane path an in-pane agent needs to find us
         // (see `agent_env`).
         crate::agent_env::apply(&mut pty_config.env, pane_id);
+        if pty_config.shell.as_ref().is_some_and(|shell| {
+            crate::shell_detect::is_wsl_launcher(shell.program())
+        }) {
+            crate::agent_env::apply_wsl_cli(&mut pty_config.env);
+        }
 
         let window_route = Arc::new(AtomicU64::new(window_id.into()));
         let event_proxy = EventProxy::new_tab(proxy.clone(), window_route.clone(), pane_id);

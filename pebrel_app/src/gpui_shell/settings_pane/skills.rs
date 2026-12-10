@@ -97,7 +97,7 @@ fn default_scan() -> ScannedSkills {
     let report = crate::skills::scan_skills(&roots);
     let mut skills = report.skills;
     sort_skills(&mut skills);
-    ScannedSkills { skills, warnings: report.warnings, targets: roots.optional }
+    ScannedSkills { skills, warnings: report.warnings, targets: Vec::new() }
 }
 
 fn default_sync(source: &Path, target_root: &Path) -> Result<SyncOutcome, String> {

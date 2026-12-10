@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{io_error, SkillError};
+use super::{io_error, validate_skill_destination, SkillError};
 
 const MARKER_FILE: &str = ".pebrel-managed";
 pub(super) const MANIFEST_JSON: &str = include_str!("../../resources/skills/manifest.json");
@@ -112,6 +112,10 @@ fn sync_one(
     }
 
     let target = target_root.join(&skill.name);
+    validate_skill_destination(target_root, &target.join(MARKER_FILE))?;
+    for (relative, _) in &files {
+        validate_skill_destination(target_root, &target.join(relative))?;
+    }
     let marker = read_marker(&target);
     let exists = target.exists();
     let installed_version = marker.as_ref().map(|value| value.version.as_str()).unwrap_or("");
@@ -185,8 +189,10 @@ fn unique_backup_path(path: &Path) -> Result<PathBuf, SkillError> {
     loop {
         let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
         let candidate = path.with_file_name(format!("{name}.bak-{stamp}{suffix}"));
-        if !candidate.exists() {
-            return Ok(candidate);
+        match std::fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(io_error(&candidate, error)),
+            Ok(_) => {},
         }
         attempt += 1;
     }

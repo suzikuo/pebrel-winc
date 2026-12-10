@@ -63,6 +63,55 @@ const TERM_PROGRAM_ENV: &str = "TERM_PROGRAM";
 const TERM_PROGRAM_VERSION_ENV: &str = "TERM_PROGRAM_VERSION";
 const PATH_ENV: &str = "PATH";
 
+/// Windows puts this directory on the WSL pane's host PATH, then WSL translates it.
+/// The POSIX prompt integrations also use the forwarded directory when the guest
+/// disables Windows PATH import or a login profile replaces PATH.
+pub(crate) fn apply_wsl_cli(env: &mut HashMap<String, String>) {
+    #[cfg(windows)]
+    if let Some(directory) = wsl_cli_directory() {
+        apply_wsl_cli_path(env, directory);
+    }
+    #[cfg(not(windows))]
+    let _ = env;
+}
+
+#[cfg(windows)]
+fn apply_wsl_cli_path(env: &mut HashMap<String, String>, directory: &Path) {
+    if let Some(path) = prepended_path(directory, env_value(env, PATH_ENV)) {
+        insert_env(env, PATH_ENV, path);
+    }
+    insert_env(env, "PEBREL_WSL_BIN_DIR", directory.display().to_string());
+    let existing = env_value(env, "WSLENV").unwrap_or_default();
+    let mut entries = existing
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| !matches!(variable_name(entry), CLI_ENV | "PEBREL_WSL_BIN_DIR"))
+        .collect::<Vec<_>>();
+    entries.extend(["PEBREL_CLI/p", "PEBREL_WSL_BIN_DIR/p"]);
+    insert_env(env, "WSLENV", entries.join(":"));
+}
+
+#[cfg(windows)]
+fn wsl_cli_directory() -> Option<&'static Path> {
+    static DIRECTORY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| {
+            let directory = crate::platform::dirs::data_dir().join("shell-integration/wsl-bin");
+            let shim = directory.join("pebrel");
+            let script = pebrel_terminal::tty::shell_line_endings(include_str!(
+                "../res/shell/wsl-pebrel-shim"
+            ));
+            if std::fs::read(&shim).ok().as_deref() != Some(script.as_bytes())
+                && let Err(error) = crate::atomic_file::write(&shim, script.as_bytes())
+            {
+                log::warn!("Could not prepare the Pebrel WSL CLI shim: {error}");
+                return None;
+            }
+            Some(directory)
+        })
+        .as_deref()
+}
+
 /// 把身份契约写进一个本地 PTY 的环境表。
 ///
 /// 调用点必须在所有其它 `env` 写入**之后**：`WSLENV` 是共享变量，
@@ -184,10 +233,12 @@ const WSLENV_ENTRIES: &[&str] = &[
     "COLORTERM",
     "PEBREL_CLI/p",
     "PEBREL_BIN_DIR/p",
+    "PEBREL_WSL_BIN_DIR/p",
     "PEBREL_HOOK_EXE/p",
     "PEBREL_ORCH_HUB_DIR/p",
     PROCESS_ENV,
     crate::runtime_api::ENDPOINT_ENV,
+    "PEBREL_RUNTIME_PORT_FILE/p",
     "NEBULA_CLI/p",
     "NEBULA_BIN_DIR/p",
     "NEBULA_HOOK_EXE/p",
@@ -387,6 +438,23 @@ mod tests {
                 entries.contains(&"PEBREL_ORCH_HUB_DIR/p"),
                 "orch hub dir needs translation: {wslenv}"
             );
+        }
+
+        #[test]
+        fn wsl_shim_path_and_cli_are_forwarded_once_with_path_translation() {
+            let directory = Path::new(r"C:\Pebrel Tools\wsl-bin");
+            let mut env = HashMap::from([
+                ("Path".to_owned(), r"C:\Windows".to_owned()),
+                ("WSLENV".to_owned(), "KEEP/u:PEBREL_CLI/l:PEBREL_WSL_BIN_DIR/w".to_owned()),
+            ]);
+            apply_wsl_cli_path(&mut env, directory);
+            let first = env.clone();
+            apply_wsl_cli_path(&mut env, directory);
+            assert_eq!(env, first);
+            let paths: Vec<_> = std::env::split_paths(&env[PATH_ENV]).collect();
+            assert_eq!(paths, [directory.to_path_buf(), PathBuf::from(r"C:\Windows")]);
+            assert_eq!(env["PEBREL_WSL_BIN_DIR"], directory.to_str().unwrap());
+            assert_eq!(env["WSLENV"], "KEEP/u:PEBREL_CLI/p:PEBREL_WSL_BIN_DIR/p");
         }
 
         #[test]

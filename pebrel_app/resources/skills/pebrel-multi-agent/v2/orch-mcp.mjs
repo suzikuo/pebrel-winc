@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { readDaemonMeta } from "./orch-daemon.mjs";
+import { CONFIG_TOOLS } from "./orch-config.mjs";
+import { COLLABORATION_TOOLS, COMPOUND_ACTIONS } from "./collaboration.mjs";
 
 function parseArgs(argv) {
   const out = {};
@@ -37,7 +39,7 @@ function isTransientNetError(err) {
   return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg);
 }
 
-async function callDaemon(method, apiPath, body = null) {
+async function callDaemon(method, apiPath, body = null, { allowInvalid = false, retry = true } = {}) {
   // Retry once on connection-level failures: the daemon may have restarted with a new
   // port/token, so re-read daemon.json and replay the same request.
   for (let attempt = 0; ; attempt += 1) {
@@ -56,7 +58,7 @@ async function callDaemon(method, apiPath, body = null) {
       if (body != null) opts.body = JSON.stringify(body);
       const res = await fetch(`${meta.url}${apiPath}`, opts);
       const data = await res.json();
-      if (!res.ok || data?.ok === false) {
+      if (!res.ok || (!allowInvalid && data?.ok === false)) {
         const err = new Error(data?.error || `HTTP ${res.status}`);
         err.status = res.status;
         err.code = data?.error;
@@ -65,7 +67,7 @@ async function callDaemon(method, apiPath, body = null) {
       }
       return data;
     } catch (err) {
-      if (attempt === 0 && isTransientNetError(err)) {
+      if (retry && attempt === 0 && isTransientNetError(err)) {
         await new Promise((r) => setTimeout(r, 150));
         continue;
       }
@@ -75,6 +77,7 @@ async function callDaemon(method, apiPath, body = null) {
 }
 
 const TOOLS = [
+  ...COLLABORATION_TOOLS,
   {
     name: "team_members",
     description: "List all team members, roles, live states, worktrees, and current jobs.",
@@ -82,7 +85,7 @@ const TOOLS = [
   },
   {
     name: "team_send",
-    description: "Send a reliable, ACK-tracked message to another team member (creates/reuses a thread).",
+    description: "Send a message to a member in the current thread.",
     inputSchema: {
       type: "object",
       required: ["to", "body"],
@@ -90,46 +93,9 @@ const TOOLS = [
         to: { type: "string", description: "Recipient member id (e.g. pm, dev, qa, lead)" },
         body: { type: "string", description: "Message text" },
         thread_id: { type: "string", description: "Optional thread id (defaults to 'general')" },
-        kind: { type: "string", enum: ["chat", "dispatch", "ask", "reply", "wake"], description: "Message kind" },
+        kind: { type: "string", enum: ["chat", "dispatch", "reply", "wake"], description: "Message kind" },
         reply_to: { type: "string", description: "Optional message id being replied to" },
         attachments: { type: "array", items: { type: "string" }, description: "Optional file paths" },
-        from: { type: "string", description: "Optional sender override (defaults to current member)" },
-      },
-    },
-  },
-  {
-    name: "team_inbox",
-    description: "Read your inbox: auto-claims assigned jobs, returns { jobs, messages, memories, memory_hint } (<=200 chars).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        member_id: { type: "string", description: "Optional member id (defaults to current member)" },
-        include_acked: { type: "boolean", description: "Include already-acked messages" },
-      },
-    },
-  },
-  {
-    name: "team_ack",
-    description: "Explicitly acknowledge receipt/processing of a message by id.",
-    inputSchema: {
-      type: "object",
-      required: ["message_id"],
-      properties: {
-        message_id: { type: "string" },
-      },
-    },
-  },
-  {
-    name: "team_ask",
-    description: "Ask a blocking question to another member (e.g. PM) and wait until a reply arrives or timeout.",
-    inputSchema: {
-      type: "object",
-      required: ["to", "question"],
-      properties: {
-        to: { type: "string" },
-        question: { type: "string" },
-        thread_id: { type: "string" },
-        timeout_sec: { type: "number", description: "Max seconds to wait (default 60, max 300)" },
       },
     },
   },
@@ -174,13 +140,14 @@ const TOOLS = [
   },
   {
     name: "job_ack",
-    description: "Acknowledge an assigned (待签收) job -> running. Errors: lease_expired / job_not_assigned.",
+    description: "Acknowledge an assigned job. Pass assigned_at from the assignment to bind the ACK to its lease.",
     inputSchema: {
       type: "object",
       required: ["job_id"],
       properties: {
         job_id: { type: "string" },
         member_id: { type: "string" },
+        assigned_at: { type: "string" },
       },
     },
   },
@@ -381,44 +348,26 @@ const TOOLS = [
 
 async function executeTool(name, args = {}) {
   switch (name) {
+    case "config_show":
+      const query = args.cli ? `?cli=${encodeURIComponent(args.cli)}` : "";
+      return callDaemon("GET", `/config/show${query}`, null, { allowInvalid: true });
+    case "config_validate":
+      return callDaemon("GET", "/config/validate", null, { allowInvalid: true });
     case "team_members":
       return callDaemon("GET", "/members");
     case "team_send":
-      return callDaemon("POST", "/messages", {
-        from_id: args.from || DEFAULT_MEMBER,
-        to_id: args.to,
-        body: args.body,
-        thread_id: args.thread_id || "general",
-        kind: args.kind || (args.reply_to ? "reply" : "chat"),
-        reply_to: args.reply_to || null,
-        attachments: args.attachments || [],
-      });
-    case "team_inbox": {
-      const mid = encodeURIComponent(args.member_id || DEFAULT_MEMBER);
-      const q = args.include_acked ? "?all=1" : "";
-      return callDaemon("GET", `/inbox/${mid}${q}`);
-    }
-    case "team_ack":
-      return callDaemon("POST", `/messages/${encodeURIComponent(args.message_id)}/ack`, { actor_id: DEFAULT_MEMBER });
-    case "team_ask": {
-      const sent = await callDaemon("POST", "/messages", {
-        from_id: DEFAULT_MEMBER,
-        to_id: args.to,
-        body: args.question,
-        thread_id: args.thread_id || "general",
-        kind: "ask",
-      });
-      const msgId = sent.message.id;
-      const timeoutMs = Math.min(300, Math.max(2, Number(args.timeout_sec ?? 60))) * 1000;
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const rep = await callDaemon("GET", `/messages/${encodeURIComponent(msgId)}/replies`);
-        if (rep.replies && rep.replies.length > 0) {
-          return { ok: true, question_id: msgId, answered: true, reply: rep.replies[rep.replies.length - 1] };
-        }
-        await new Promise((r) => setTimeout(r, 400));
-      }
-      return { ok: true, question_id: msgId, answered: false, timeout: true };
+    case "team_inbox":
+    case "team_ask":
+    case "reply_ask":
+    case "approve_review":
+    case "request_rework":
+    case "submit_turn_artifact":
+    case "job_complete":
+    case "job_rework": {
+      const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      }, { retry: COMPOUND_ACTIONS.includes(name) });
+      return JSON.parse(rpc.result.content[0].text);
     }
     case "job_enqueue":
       return callDaemon("POST", "/jobs", args);
@@ -433,20 +382,7 @@ async function executeTool(name, args = {}) {
     case "job_ack":
       return callDaemon("POST", `/jobs/${encodeURIComponent(args.job_id)}/ack`, {
         member_id: args.member_id || DEFAULT_MEMBER,
-      });
-    case "job_complete":
-      return callDaemon("POST", `/jobs/${encodeURIComponent(args.job_id)}/complete`, {
-        status: args.status || "done",
-        summary: args.summary || "",
-        report_path: args.report_path || null,
-        enqueue_merge: Boolean(args.enqueue_merge),
-        diff_stat: args.diff_stat || "",
-      });
-    case "job_rework":
-      return callDaemon("POST", `/jobs/${encodeURIComponent(args.job_id)}/rework`, {
-        reason: args.reason || "",
-        brief_path: args.brief_path || null,
-        auto_memory: args.auto_memory !== false,
+        assigned_at: args.assigned_at,
       });
     case "job_update": {
       const patch = {};
@@ -544,7 +480,7 @@ async function handleRequest(msg) {
       return writeResponse({ jsonrpc: "2.0", id, result: {} });
     }
     if (method === "tools/list") {
-      return writeResponse({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+      return writeResponse({ jsonrpc: "2.0", id, result: { tools: [...TOOLS, ...CONFIG_TOOLS] } });
     }
     if (method === "tools/call") {
       const toolName = params?.name;
@@ -555,7 +491,7 @@ async function handleRequest(msg) {
         id,
         result: {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
-          isError: false,
+          isError: out?.ok === false,
         },
       });
     }

@@ -177,7 +177,7 @@ function runProgress(jobs) {
 
 function zoneSection(cls, title, count, body, extra = "") {
   return `
-    <section class="job-zone ${cls}">
+    <section class="job-zone ${cls}" data-key="${cls}">
       <header class="zone-head">
         <h3>${title}</h3>
         <span class="zone-count">${fmtNum(count)}</span>

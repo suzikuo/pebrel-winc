@@ -701,7 +701,13 @@ fn execute_step(
         },
         OrchestrateStep::Prompt { id, target, text, submit } => {
             let (window_id, pane_id) = resolve_target(id, target, actions)?;
-            RuntimeCommand::Prompt { window_id, pane_id, text: text.clone(), submit: *submit }
+            RuntimeCommand::Prompt {
+                window_id,
+                pane_id,
+                text: text.clone(),
+                submit: *submit,
+                expected: None,
+            }
         },
         OrchestrateStep::Run { id, target, command, wait, timeout_ms, tail_lines } => {
             let (window_id, pane_id) = resolve_target(id, target, actions)?;

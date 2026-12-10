@@ -263,6 +263,7 @@ pub fn sync_skill(source_dir: &Path, target_root: &Path) -> Result<SyncOutcome, 
     let files = collect_files(source_dir)?;
     let fingerprint = fingerprint(&files);
     let target = target_root.join(&id);
+    validate_skill_destination(target_root, &target.join(MARKER_FILE))?;
 
     let marker = std::fs::read_to_string(target.join(MARKER_FILE))
         .ok()
@@ -296,7 +297,9 @@ fn validate_source(source_dir: &Path) -> Result<String, SkillError> {
                 source_dir.display()
             ))
         })?;
-    if !source_dir.join(SKILL_FILE).is_file() {
+    let definition = source_dir.join(SKILL_FILE);
+    validate_skill_destination(source_dir.parent().unwrap_or(source_dir), &definition)?;
+    if !definition.is_file() {
         return Err(SkillError::InvalidSource(format!(
             "{} is missing {SKILL_FILE}",
             source_dir.display()
@@ -372,6 +375,7 @@ fn write_marker(target: &Path, fingerprint: &str) -> Result<(), SkillError> {
 
 fn unique_backup_dir(target_root: &Path, id: &str) -> Result<PathBuf, SkillError> {
     let base = target_root.join(BACKUP_DIR);
+    validate_skill_destination(target_root, &base)?;
     std::fs::create_dir_all(&base).map_err(|error| io_error(&base, error))?;
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -379,16 +383,21 @@ fn unique_backup_dir(target_root: &Path, id: &str) -> Result<PathBuf, SkillError
         .unwrap_or_default();
     let mut candidate = base.join(format!("{id}-{stamp}"));
     let mut attempt = 1u32;
-    while candidate.exists() {
+    loop {
+        match std::fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(io_error(&candidate, error)),
+            Ok(_) => {},
+        }
         candidate = base.join(format!("{id}-{stamp}-{attempt}"));
         attempt += 1;
     }
-    Ok(candidate)
 }
 
-/// Copy a directory (or single file) into `destination`, skipping symlinks.
+/// Copy a directory (or single file) into `destination`, refusing linked entries.
 fn copy_into(source: &Path, destination: &Path) -> Result<(), SkillError> {
     let metadata = std::fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+    validate_skill_destination(source, source)?;
     if metadata.file_type().is_dir() {
         std::fs::create_dir_all(destination).map_err(|error| io_error(destination, error))?;
         for entry in std::fs::read_dir(source).map_err(|error| io_error(source, error))? {
@@ -410,6 +419,33 @@ fn remove_entry(path: &Path) -> Result<(), SkillError> {
     } else {
         std::fs::remove_file(path).map_err(|error| io_error(path, error))
     }
+}
+
+/// Refuse links between the managed root and the destination, including the
+/// `.agents` parent, without requiring missing directories to exist yet.
+pub(crate) fn validate_skill_destination(root: &Path, target: &Path) -> Result<(), SkillError> {
+    if !target.starts_with(root) {
+        return Err(SkillError::InvalidSource(format!("outside skill root: {}", target.display())));
+    }
+    let paths = target.ancestors().take_while(|path| path.starts_with(root));
+    for path in paths.chain(root.parent().filter(|p| p.file_name().is_some_and(|n| n == ".agents"))) {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let linked = meta.file_type().is_symlink();
+                #[cfg(windows)]
+                let linked = {
+                    use std::os::windows::fs::MetadataExt;
+                    linked || meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+                };
+                if linked {
+                    return Err(SkillError::InvalidSource(format!("linked skill path: {}", path.display())));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(io_error(path, error)),
+        }
+    }
+    Ok(())
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> SkillError {

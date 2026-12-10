@@ -1,9 +1,13 @@
 {
   "schema_version": 1,
   "description": "Single source of truth for agent CLI capabilities used by pebrel-multi-agent scripts and SKILL.md. Edit here first, then run `node scripts/cli-catalog.mjs validate`. Refresh model lists with `node scripts/cli-catalog.mjs refresh`.",
-  "verified_at": "2026-12-08",
+  "verified_at": "2026-12-09",
   "platform": "win32",
   "defaults": {
+    "member_cli": "qodercli",
+    "member_modes": ["default", "auto", "plan", "readonly"],
+    "member_efforts": ["low", "medium", "high"],
+    "resident_guard_spec": "agy:gemini-4-hydrogen-low:low",
     "guard_spec": "qodercli:dfmodel:low",
     "guard_spec_win32": "agy:gemini-4-hydrogen-low:low",
     "approver_model": {
@@ -12,6 +16,14 @@
       "pi": "magpie/muyuan/gpt-6.2-sol"
     }
   },
+  "tui_defaults": {
+    "ready_pattern": "输入消息或|按\\s*\\?\\s*查看快捷键|Ctx\\s+[▓░█▒]|^\\s*[>❯]\\s*$",
+    "blocked_pattern": "你信任此文件夹中的文件吗|Do you trust the files in this folder|Permission Required"
+  },
+  "worker_guardrails": {
+    "prompt": "Use team_ask to request a decision from the workflow owner. Read replies in team_inbox.",
+    "tools": ["AskUserQuestion", "ask_user_question", "ask_question", "request_user_input"]
+  },
   "clis": {
     "qodercli": {
       "aliases": [
@@ -19,6 +31,10 @@
         "qoderclicn"
       ],
       "version": "1.1.105",
+      "launch": {"resident_args": ["--no-session-persistence"], "display_name": "qoder"},
+      "mcp": {"config_flag": "--mcp-config"},
+      "hooks": {"native": true},
+      "worker_guardrails": {"deny_flag": "--disallowed-tools", "deny_format": "repeat", "prompt_flag": "--append-system-prompt"},
       "models_cmd": [
         "qodercli",
         "--list-models"
@@ -206,7 +222,8 @@
       },
       "tui": {
         "exit": "/quit",
-        "exit_verified": false
+        "exit_verified": false,
+        "clear": "/clear"
       },
       "windows": {
         "direct_spawn": true,
@@ -236,6 +253,14 @@
         "antigravity"
       ],
       "version": "1.5.24",
+      "launch": {"managed_kind": "antigravity", "resident_args": ["--mode", "plan", "--project", "_pebrel-approver"]},
+      "worker_guardrails": {
+        "agent_flag": "--agent",
+        "agent_directory": [".gemini", "config", "agents"],
+        "allowed_tools": ["read_file", "write_file", "edit_file", "view_file", "replace_file_content", "multi_replace_file_content", "view_file_outline", "view_code_item", "list_directory", "list_dir", "grep_search", "find_by_name", "search_web", "read_url", "read_url_content", "run_command", "manage_task", "schedule", "call_mcp_tool", "list_resources", "read_resource", "send_message", "generate_image"],
+        "wsl_allowed_tools": ["read_file", "write_file", "edit_file", "list_dir", "grep_search", "find_by_name", "run_command", "manage_task", "send_message"]
+      },
+      "models_format": "tab_labels",
       "models_cmd": [
         "agy",
         "models"
@@ -442,7 +467,8 @@
       },
       "tui": {
         "exit": "/quit",
-        "exit_verified": false
+        "exit_verified": false,
+        "clear": "/clear"
       },
       "windows": {
         "direct_spawn": true,
@@ -467,15 +493,41 @@
         ]
       }
     },
+    "claude": {
+      "launch": {"managed_kind": "claude", "permission_passthrough": true},
+      "flags": {"model": "--model", "mode": "--permission-mode", "add_dir": "--add-dir"},
+      "hooks": {"native": true},
+      "mcp": {"config_flag": "--mcp-config"},
+      "worker_guardrails": {"deny_flag": "--disallowedTools", "deny_format": "comma", "prompt_flag": "--append-system-prompt"},
+      "tui": {"clear": "/clear", "exit": "/exit"}
+    },
+    "cursor": {
+      "launch": {"managed_kind": "cursor"},
+      "tui": {"clear": null, "exit": null}
+    },
+    "codex": {"launch": {"managed_kind": "codex"}, "tui": {"clear": null}},
+    "opencode": {"launch": {"managed_kind": "opencode", "display_name": "ocode"}, "tui": {"clear": null}},
+    "omp": {"launch": {"managed_kind": "omp"}, "tui": {"clear": null}},
+    "kimi": {"launch": {"managed_kind": "kimi"}, "tui": {"clear": null}},
     "pi": {
       "aliases": [],
+      "launch": {"managed_kind": "pi", "effort_before_permissions": true, "poll_approval_screen": true},
+      "models_format": "provider_columns",
+      "tui_approval": {"expand_key": "o", "responses": {"allow": "y", "deny": "n"}},
+      "mcp": {"extension_flag": "--extension", "registration": "extension"},
+      "worker_guardrails": {
+        "deny_flag": "--exclude-tools",
+        "deny_format": "comma",
+        "prompt_flag": "--append-system-prompt",
+        "tools": ["AskUserQuestion", "ask_user_question", "ask_question", "request_user_input", "mcp__*__AskUserQuestion", "mcp__*__ask_user_question", "mcp__*__ask_question", "mcp__*__request_user_input"]
+      },
       "version": "1.5.2",
       "models_cmd": [
         "pi",
         "--list-models"
       ],
       "models": {
-        "checked_at": "2026-12-08",
+        "checked_at": "2026-12-09",
         "items": [
           {
             "id": "magpie/muyuan/gpt-6-astra",
@@ -483,7 +535,7 @@
             "model": "muyuan/gpt-6-astra",
             "context": "256K",
             "thinking": true,
-            "missing_since": "2026-12-08"
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/muyuan/gpt-6-sol",
@@ -491,7 +543,7 @@
             "model": "muyuan/gpt-6-sol",
             "context": "256K",
             "thinking": true,
-            "missing_since": "2026-12-08"
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/muyuan/gpt-6.1-sol",
@@ -499,7 +551,7 @@
             "model": "muyuan/gpt-6.1-sol",
             "context": "256K",
             "thinking": true,
-            "missing_since": "2026-12-08"
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/muyuan/gpt-6.2-astra",
@@ -507,7 +559,7 @@
             "model": "muyuan/gpt-6.2-astra",
             "context": "256K",
             "thinking": true,
-            "missing_since": "2026-12-08"
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/muyuan/gpt-6.2-sol",
@@ -519,7 +571,7 @@
               "guard",
               "balanced"
             ],
-            "missing_since": "2026-12-08"
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-5.6",
@@ -527,7 +579,7 @@
             "model": "vanix/gpt-5.6",
             "context": "372K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-6-astra",
@@ -535,7 +587,7 @@
             "model": "vanix/gpt-6-astra",
             "context": "922K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-6-sol",
@@ -543,7 +595,7 @@
             "model": "vanix/gpt-6-sol",
             "context": "922K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-6.1-sol",
@@ -551,7 +603,7 @@
             "model": "vanix/gpt-6.1-sol",
             "context": "922K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-6.2-astra",
@@ -559,7 +611,7 @@
             "model": "vanix/gpt-6.2-astra",
             "context": "922K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/vanix/gpt-6.2-sol",
@@ -567,7 +619,7 @@
             "model": "vanix/gpt-6.2-sol",
             "context": "922K",
             "thinking": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/auto",
@@ -576,7 +628,8 @@
             "context": "128K",
             "thinking": false,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/decision-model",
@@ -585,7 +638,8 @@
             "context": "128K",
             "thinking": false,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-flash-0731",
@@ -594,7 +648,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro",
@@ -603,7 +658,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4-pro-0813",
@@ -612,7 +668,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash",
@@ -621,7 +678,8 @@
             "context": "1.0M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/deepseek-v4.1-flash-1017",
@@ -630,7 +688,8 @@
             "context": "1.0M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.2",
@@ -639,7 +698,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.3",
@@ -648,7 +708,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/glm-5.4",
@@ -657,7 +718,8 @@
             "context": "1.0M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/happywan",
@@ -666,7 +728,8 @@
             "context": "128K",
             "thinking": false,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.6-flash",
@@ -675,7 +738,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-max",
@@ -684,7 +748,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.7-plus",
@@ -693,7 +758,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-flash",
@@ -702,7 +768,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen3.8-max",
@@ -711,7 +778,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/qwen4-max",
@@ -720,7 +788,8 @@
             "context": "1M",
             "thinking": true,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
           },
           {
             "id": "magpie/token-plan-ap-southeast-1-maas-aliyuncs/wan3.0-video",
@@ -729,7 +798,188 @@
             "context": "128K",
             "thinking": false,
             "discovered": true,
-            "last_seen": "2026-12-08"
+            "last_seen": "2026-12-08",
+            "missing_since": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-5.6-luna",
+            "provider": "magpie",
+            "model": "codex/gpt-5.6-luna",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6-astra",
+            "provider": "magpie",
+            "model": "codex/gpt-6-astra",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6-luna",
+            "provider": "magpie",
+            "model": "codex/gpt-6-luna",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6-sol",
+            "provider": "magpie",
+            "model": "codex/gpt-6-sol",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6.1-sol",
+            "provider": "magpie",
+            "model": "codex/gpt-6.1-sol",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6.1-terra",
+            "provider": "magpie",
+            "model": "codex/gpt-6.1-terra",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6.2-astra",
+            "provider": "magpie",
+            "model": "codex/gpt-6.2-astra",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/codex/gpt-6.2-sol",
+            "provider": "magpie",
+            "model": "codex/gpt-6.2-sol",
+            "context": "256K",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-fable-5",
+            "provider": "magpie",
+            "model": "vanix/claude-fable-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-fable-5-1",
+            "provider": "magpie",
+            "model": "vanix/claude-fable-5-1",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-fable-5-2",
+            "provider": "magpie",
+            "model": "vanix/claude-fable-5-2",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-haiku-5-5",
+            "provider": "magpie",
+            "model": "vanix/claude-haiku-5-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-opus-4-6",
+            "provider": "magpie",
+            "model": "vanix/claude-opus-4-6",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-opus-4-7",
+            "provider": "magpie",
+            "model": "vanix/claude-opus-4-7",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-opus-4-8",
+            "provider": "magpie",
+            "model": "vanix/claude-opus-4-8",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-opus-5",
+            "provider": "magpie",
+            "model": "vanix/claude-opus-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-opus-5-5",
+            "provider": "magpie",
+            "model": "vanix/claude-opus-5-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-sonnet-4-6",
+            "provider": "magpie",
+            "model": "vanix/claude-sonnet-4-6",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-sonnet-5",
+            "provider": "magpie",
+            "model": "vanix/claude-sonnet-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
+          },
+          {
+            "id": "magpie/vanix/claude-sonnet-5-5",
+            "provider": "magpie",
+            "model": "vanix/claude-sonnet-5-5",
+            "context": "1M",
+            "thinking": true,
+            "discovered": true,
+            "last_seen": "2026-12-09"
           }
         ]
       },
@@ -801,6 +1051,7 @@
       "tui": {
         "exit": "/quit",
         "exit_verified": true,
+        "clear": "/new",
         "notes": [
           "/exit is rewritten by Git Bash path conversion and is sent as a prompt; use /quit."
         ]

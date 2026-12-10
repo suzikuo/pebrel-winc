@@ -187,6 +187,29 @@ fn sync_rejects_invalid_sources() {
     ));
 }
 
+#[test]
+fn sync_refuses_linked_agents_roots_and_skill_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source/demo");
+    write(&source.join("SKILL.md"), "source");
+    let external = temp.path().join("external");
+    write(&external.join("skills/demo/SKILL.md"), "preserve");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let agents = home.join(".agents");
+    if !try_symlink_dir(&external, &agents) {
+        return;
+    }
+    assert!(matches!(sync_skill(&source, &agents.join("skills")), Err(SkillError::InvalidSource(_))));
+    assert_eq!(std::fs::read_to_string(external.join("skills/demo/SKILL.md")).unwrap(), "preserve");
+    assert!(!external.join("skills/.pebrel-backups").exists());
+
+    let root = home.join("plain-skills");
+    std::fs::create_dir(&root).unwrap();
+    assert!(try_symlink_dir(&external.join("skills/demo"), &root.join("demo")));
+    assert!(matches!(sync_skill(&source, &root), Err(SkillError::InvalidSource(_))));
+}
+
 fn try_symlink_dir(original: &Path, link: &Path) -> bool {
     #[cfg(unix)]
     {

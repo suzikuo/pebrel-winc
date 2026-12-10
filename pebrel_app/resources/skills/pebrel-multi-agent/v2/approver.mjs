@@ -14,30 +14,17 @@ import { evaluatePreauth, isPathInsideRoot } from "../scripts/preauth.mjs";
 import { parseCommand } from "./shell-parser.mjs";
 import { evaluateRedlines } from "./redlines.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
+import { APPROVAL_MODES, DEFAULT_POLICY, normalizeApprovalPolicy } from "./orch-config.mjs";
 
-export const APPROVAL_MODES = new Set(["auto-safe", "smart", "manual"]);
-
-const DEFAULT_POLICY = Object.freeze({
-  protected_branches: ["main", "master", "release/*", "prod", "production"],
-  block_all_git_push: true,
-  protected_cleanup_paths: [".", ".git", ".agent-bus", "target"],
-  extra_write_roots: [],
-  extra_redline_patterns: [],
-  allow_session_rules_in_manual: true,
-  audit_file_mirror: true,
-  unattended_mode: false,
-  escalation_timeout_sec: 0,
-  timeout_action: "deny",
-  max_consecutive_denies_per_job: 3,
-  optional_http_review: false,
-});
+export { APPROVAL_MODES };
 
 function normalizePolicy(input) {
-  const src = input && typeof input === "object" ? input : {};
-  const p = { ...DEFAULT_POLICY, ...src };
+  const src = normalizeApprovalPolicy(input);
+  const defaults = DEFAULT_POLICY.approval;
+  const p = { ...defaults, ...src };
   p.protected_branches = Array.isArray(p.protected_branches) && p.protected_branches.length
     ? [...p.protected_branches]
-    : [...DEFAULT_POLICY.protected_branches];
+    : [...defaults.protected_branches];
   p.protected_cleanup_paths = Array.isArray(p.protected_cleanup_paths)
     ? [...p.protected_cleanup_paths]
     : [...DEFAULT_POLICY.protected_cleanup_paths];
@@ -60,25 +47,10 @@ function resolveMode(explicit, fileMode, envMode) {
   return "smart";
 }
 
-const READONLY_HEADS = new Set([
-  "cd", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr",
-  "sed", "find", "echo", "printf", "cut", "tr", "diff", "cmp", "which", "where", "test",
-  "git", "select-string", "get-content", "get-childitem", "test-path", "resolve-path",
-  "get-item", "get-location", "select-object", "where-object", "sort-object", "format-table",
-  "get-process", "get-itemproperty", "get-ciminstance", "get-command", "get-module",
-  "measure-object", "group-object", "compare-object", "convertto-json", "out-string",
-  "format-list", "format-wide", "write-output",
-]);
-
 // Read-only cmdlets must never gain write/exec powers through a script block, e.g.
 // `Where-Object { Remove-Item $_ }`. Hashtable literals (`@{...}`) are exempt.
 const SCRIPT_BLOCK_FORBIDDEN = /\b(Set-[A-Za-z]+|Remove-[A-Za-z]+|New-[A-Za-z]+|Start-[A-Za-z]+|Stop-[A-Za-z]+|Invoke-[A-Za-z]+|Clear-[A-Za-z]+|Rename-[A-Za-z]+|Move-[A-Za-z]+|Copy-[A-Za-z]+|Add-[A-Za-z]+|Out-File|iex)\b/i;
 const SEGMENT_WRITE_PARAMS = /(^|\s)-(OutFile|Destination)\b/i;
-
-const GIT_READONLY_SUBS = new Set([
-  "status", "diff", "log", "show", "rev-parse", "ls-tree", "ls-files", "blame", "describe",
-  "cat-file", "show-ref", "for-each-ref", "worktree",
-]);
 
 // ---- MEMORY.md write protection (team skeleton is curator-owned) ----
 const MEMORY_SKELETON_TARGET_RE = /(?:^|[\\/])memory[\\/]MEMORY\.md$/i;
@@ -227,7 +199,7 @@ function hasUnsafeScriptBlock(segment) {
   return blocks.some((block) => /[;`&]/.test(block) || SCRIPT_BLOCK_FORBIDDEN.test(block));
 }
 
-export function isEnhancedSafeReadonlyChain(command, allowedRoots = []) {
+export function isEnhancedSafeReadonlyChain(command, allowedRoots = [], layers = DEFAULT_POLICY.approval_layers) {
   const text = String(command || "").trim();
   if (!text) return false;
   // Disallow redirections, backticks, subshells, single `&` backgrounding, `||`, or `..` traversal
@@ -243,7 +215,7 @@ export function isEnhancedSafeReadonlyChain(command, allowedRoots = []) {
     const tokens = seg.match(/"[^"]*"|'[^']*'|\S+/g) || [];
     if (!tokens.length) continue;
     const head = stripExe(tokens[0]);
-    if (!READONLY_HEADS.has(head)) return false;
+    if (!layers.readonly_commands.includes(head)) return false;
 
     if (head === "cd") {
       if (tokens.length < 2) continue;
@@ -272,7 +244,7 @@ export function isEnhancedSafeReadonlyChain(command, allowedRoots = []) {
         if (!rest.every((a) => /^(-[avrl]|-vv|--list|--show-current|--contains|--merged|--no-merged)$/.test(a))) return false;
       } else if (sub === "worktree") {
         if (rest[0] !== "list") return false;
-      } else if (!GIT_READONLY_SUBS.has(sub)) {
+      } else if (!layers.readonly_git_subcommands.includes(sub)) {
         return false;
       }
       continue;
@@ -308,6 +280,7 @@ export function loadApproverConfig(configPath = null) {
     model,
     timeoutMs,
     conptyPaneId,
+    guardSpec: typeof fileCfg.guard_spec === "string" ? fileCfg.guard_spec.trim() : null,
     httpEnabled: Boolean(apiBase && apiKey),
     mode: fileCfg.mode ? String(fileCfg.mode) : null,
     policy: fileCfg.policy && typeof fileCfg.policy === "object" ? fileCfg.policy : null,
@@ -322,6 +295,7 @@ export class ResidentApprover {
     fetchImpl = globalThis.fetch,
     mode = null,
     policy = null,
+    layers = DEFAULT_POLICY.approval_layers,
     busDir = null,
     projectRoot = null,
     statsListener = null,
@@ -347,7 +321,7 @@ export class ResidentApprover {
     };
     this._parseMemo = new Map();
     this._cache = new Map();
-    this._cacheTtlMs = 10 * 60_000;
+    this.layers = layers;
   }
 
   reloadConfig() {
@@ -397,7 +371,7 @@ export class ResidentApprover {
 
   _cacheSet(key) {
     if (this._cache.size > 500) this._cache.clear();
-    this._cache.set(key, Date.now() + this._cacheTtlMs);
+    this._cache.set(key, Date.now() + this.layers.llm_cache_ms);
   }
 
   _parseForEval(command, req) {
@@ -620,7 +594,7 @@ export class ResidentApprover {
     }
 
     // smart mode (legacy pipeline + Bug A fixes)
-    if (kind === "command" && isEnhancedSafeReadonlyChain(command, roots)) {
+    if (kind === "command" && isEnhancedSafeReadonlyChain(command, roots, this.layers)) {
       return {
         decision: "allow",
         layer: "L2-readonly-chain",
@@ -640,6 +614,7 @@ export class ResidentApprover {
       worktree: req.worktree || null,
       readRoots: roots,
       scopes: roots,
+      layers: this.layers,
       isPm: Boolean(req.is_pm),
     });
     if (pre.decision === "allow") {
@@ -690,7 +665,7 @@ export class ResidentApprover {
 
     if (this.conptyJudgeFn && this.config.conptyPaneId != null) {
       try {
-        const fbRes = await this.conptyJudgeFn(this.config.conptyPaneId, req);
+        const fbRes = await this.conptyJudgeFn(this.config.conptyPaneId, req, this.config.guardSpec);
         if (fbRes?.ok) {
           if (fbRes.decision === "allow") this._cacheSet(cacheKey);
           return {

@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod command_center;
+mod create;
+pub use command_center::{InboxMessage, InboxPage};
+pub use create::{
+    InitProjectOptions, InitProjectResult, TeamMemberOverride, TeamTemplateCatalog, TeamTemplateMember,
+};
+
 const HUB_FILE_DIR: &str = ".pebrel-orch";
 const HUB_FILE_NAME: &str = "hub.json";
 /// Writes (start / stop / restart / disband / bind / decide) answer only after
@@ -152,7 +159,13 @@ impl Transport for UreqTransport {
         let response = match (method, body) {
             ("GET", _) => agent.get(url).call(),
             ("POST", Some(payload)) => {
-                agent.post(url).header("content-type", "application/json").send(payload)
+                let req = agent.post(url).header("content-type", "application/json");
+                if url.ends_with("/api/projects/init") {
+                    // Creation may start several seats, each with its own spawn deadline.
+                    req.config().timeout_recv_response(Some(Duration::from_secs(600))).build().send(payload)
+                } else {
+                    req.send(payload)
+                }
             }
             ("PUT", Some(payload)) => {
                 agent.put(url).header("content-type", "application/json").send(payload)
@@ -208,6 +221,21 @@ impl HubClient {
             return Err(HubError::Http(response.status));
         }
         Ok(response)
+    }
+
+    pub fn rpc_session(&self, project: &str, member: &str, command: Option<serde_json::Value>) -> Result<RpcSession, HubError> {
+        let path = format!("/api/projects/{}/agent-sessions/{}", encode_path_segment(project), encode_path_segment(member));
+        #[derive(serde::Deserialize)]
+        struct Response { session: RpcSession }
+        let response: Response = match command {
+            None => self.get_json(&path)?,
+            Some(body) => {
+                let body = body.to_string();
+                let response = self.execute("POST", &self.url(&path), Some(body.as_bytes()))?;
+                serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))?
+            }
+        };
+        Ok(response.session)
     }
 
     pub fn probe(&self) -> bool {
@@ -978,6 +1006,12 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub pending_approvals: u32,
     #[serde(default)]
+    pub jobs: command_center::JobCounts,
+    #[serde(default)]
+    pub alert_count: u32,
+    #[serde(default)]
+    pub running_jobs: Vec<command_center::RunningJob>,
+    #[serde(default)]
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub daemon: Option<DaemonInfo>,
@@ -1137,6 +1171,32 @@ pub struct Member {
     pub is_coordinator: bool,
     #[serde(default)]
     pub on_leave: bool,
+    #[serde(default)]
+    pub rpc: bool,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct RpcSession {
+    pub id: String,
+    pub paused: bool,
+    pub queued: u32,
+    pub pane: RpcPane,
+    pub events: Vec<RpcEvent>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct RpcPane {
+    pub pane_id: i64,
+    pub task_state: String,
+    pub exit_code: Option<i64>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct RpcEvent {
+    pub kind: String,
+    pub text: Option<String>,
+    pub tool_name: Option<String>,
+    pub truncated: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -1211,6 +1271,7 @@ pub enum ApprovalDecision {
 pub enum HubError {
     Unavailable(String),
     Http(u16),
+    Rejected { status: u16, message: String },
     Decode(String),
 }
 
@@ -1219,6 +1280,7 @@ impl std::fmt::Display for HubError {
         match self {
             Self::Unavailable(message) => write!(formatter, "hub unavailable: {message}"),
             Self::Http(status) => write!(formatter, "hub returned HTTP {status}"),
+            Self::Rejected { status, message } => write!(formatter, "{message} (HTTP {status})"),
             Self::Decode(message) => write!(formatter, "hub response decode failed: {message}"),
         }
     }

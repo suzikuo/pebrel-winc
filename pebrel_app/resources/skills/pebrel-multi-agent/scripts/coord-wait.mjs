@@ -6,9 +6,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./is-main.mjs";
 import { evaluatePreauth, recordAuditAllow } from "./preauth.mjs";
-import { buildGuardArgs, defaultGuardSpec } from "./cli-catalog.mjs";
+import { buildGuardArgs, defaultGuardSpec, normalizeCliName } from "./cli-catalog.mjs";
 
 const HELP = `Usage: node coord-wait.mjs --pane <id> --task <task-id> --worker <name> --done <abs-done>
   [--window <id>] [--report <abs-report>] [--timeout 300] [--guard-ms 5500] [--poll-ms 1200]
@@ -432,8 +432,7 @@ export function parseLlmGuardSpec(spec) {
   const idx = raw.indexOf(":");
   if (idx <= 0) return null;
   let cli = raw.slice(0, idx).trim().toLowerCase();
-  if (cli === "antigravity") cli = "agy";
-  if (cli === "qoder") cli = "qodercli";
+  cli = normalizeCliName(cli);
   const rest = raw.slice(idx + 1).trim();
   if (!rest) return null;
   let model = rest;
@@ -860,10 +859,6 @@ function runMain() {
   })();
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   runMain();
 }
