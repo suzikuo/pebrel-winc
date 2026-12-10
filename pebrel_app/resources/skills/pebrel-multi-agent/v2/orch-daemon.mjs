@@ -3025,6 +3025,18 @@ export async function startDaemon({
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   let reconciling = false;
+  // Accepted-but-unobserved session resets: Runtime may report the old session
+  // for a short while after accepting /new or new_session. The marker keeps the
+  // work queued until the new identity shows up and only retries after a bounded
+  // window, so consecutive reconciles never reset twice. A definite transport
+  // failure drops the marker so the next reconcile may retry immediately.
+  const contextResets = new Map();
+  const RESET_CONFIRM_WINDOW_MS = 5000;
+  function isDefiniteTransportFailure(result) {
+    return Boolean(result?.error) && (result.error.uncertain === false
+      || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
+        "cannot_target_remote_pane", "input_in_progress"].includes(result.error.code));
+  }
   function isWakeIdle(member, pane) {
     return enablePebrel
       ? settled(pane)
@@ -3307,7 +3319,16 @@ export async function startDaemon({
         const contextReset = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
           || (explicit && !previous && expectedPane?.task_state === "finished");
         const resetRequired = !protectedSeat && !restoredContext && (contextReset || ttlReset);
-        if (enablePebrel && resetRequired) {
+        const inFlightReset = contextResets.get(toId);
+        const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
+        const resetPending = resetOnSamePane && inFlightReset.session === session;
+        const resetObserved = resetOnSamePane && Boolean(session) && inFlightReset.session !== session;
+        const resetWindowElapsed = resetPending && nowFn() - inFlightReset.sentAt >= RESET_CONFIRM_WINDOW_MS;
+        if (resetObserved || (resetPending && !resetRequired)) contextResets.delete(toId);
+        // The previous reset was accepted but Runtime still reports the same
+        // session: keep the dispatch and wake queued instead of resetting again.
+        if (enablePebrel && resetPending && resetRequired && !resetWindowElapsed) continue;
+        if (enablePebrel && resetRequired && !resetObserved) {
           const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
           const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
           if (!canReset) {
@@ -3318,15 +3339,24 @@ export async function startDaemon({
             // TTL-only reset without a usable transport must not strand the work.
             auditSkippedSessionReset("scheduler:cache-ttl", toId, target.cli, "cache_ttl_reset_unavailable");
           } else {
+            const marker = resetPending ? inFlightReset : { paneId, session, sentAt: 0, attempts: 0 };
+            marker.sentAt = nowFn();
+            marker.attempts += 1;
+            contextResets.set(toId, marker);
             const reset = expectedPane.rpc_session
               ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
               : await sendToPane(paneId, winId, command);
-            // A failed reset keeps the work queued; the next reconcile retries it.
-            if (!reset?.ok) continue;
+            // Definite transport failures stay retryable on the next reconcile;
+            // uncertain ones keep the marker until the confirmation window ends.
+            if (!reset?.ok) {
+              if (isDefiniteTransportFailure(reset)) contextResets.delete(toId);
+              continue;
+            }
             if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
             expectedPane = await refreshPane();
             if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
                 || expectedPane.agent.session_id === session) continue;
+            contextResets.delete(toId);
           }
         }
         if (!stillBound() || stopping) continue;
@@ -4883,6 +4913,7 @@ export async function startDaemon({
     unsubEvents();
     unsubDistill();
     memoryHitCache.clear();
+    contextResets.clear();
     distillNotified.clear();
     try {
       attention.dispatcher?.stopAll();

@@ -29,6 +29,8 @@ async function fixture(t, options = {}) {
     rpcCalls,
     panes,
     failReset: false,
+    holdReset: false,
+    holdRpcReset: false,
     now: () => now,
     advance: (ms) => { now += ms; },
     list: () => ({ ok: true, result: { panes: [...panes.values()] } }),
@@ -91,6 +93,7 @@ async function fixture(t, options = {}) {
       sends.push({ paneId, text });
       if (text === "/new") {
         if (controls.failReset) return { ok: false, error: { code: "pane_not_found" } };
+        if (controls.holdReset) return success;
         const pane = panes.get(paneId);
         if (pane?.agent) pane.agent.session_id += "-new";
         if (pane) {
@@ -108,6 +111,7 @@ async function fixture(t, options = {}) {
       command: async (memberId, name, args) => {
         rpcCalls.push({ memberId, name, args });
         if (name === "new_session") {
+          if (controls.holdRpcReset) return success;
           const member = daemon.store.getMember(memberId);
           const pane = panes.get(Number(member?.pane_id));
           if (pane?.agent) {
@@ -449,6 +453,61 @@ test("a failed session reset keeps the wake queued and active turns are not inte
   const busy = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "while active" });
   await f.daemon.reconcile();
   assert.equal(store.getMessage(busy.id).status, "queued");
+});
+
+test("a PTY reset accepted before the snapshot updates is confirmed once, then the wake is delivered to the new session", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  // Runtime accepts /new but keeps reporting the old idle session for now.
+  f.holdReset = true;
+  await f.daemon.reconcile();
+  assert.deepEqual(f.sends.map((send) => send.text), ["/new"]);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "no second reset while the old identity is reported");
+  assert.equal(store.getMessage(msg.id).status, "queued", "the wake waits for the new identity");
+
+  f.holdReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "observing the new identity does not reset again");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  const wake = f.sends.at(-1);
+  assert.notEqual(wake.text, "/new");
+  assert.match(wake.text, /new round/);
+});
+
+test("a Pi RPC new_session accepted before the snapshot updates is confirmed once, then the wake is delivered", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 5, "dev", { rpcSession: "rpc-5" });
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("dev", "session-5", "run:old", f.now() - 400_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "dev", body: "next task" });
+
+  f.holdRpcReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 0);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1, "no second RPC reset while the old identity is reported");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.holdRpcReset = false;
+  f.newSession(5);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.length, 0);
 });
 
 // ---------------- same-Run hot session affinity ----------------
