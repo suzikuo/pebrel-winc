@@ -176,8 +176,8 @@
           "len": 14364
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "7128f5a2675edde958a5202c19060f2af7f2685765f982e029a756e774b5b822",
-          "len": 239822
+          "sha256": "679cc11f94f7acdef7a1168962e4cc8dda76d4ba95a6803281f06fd01f2ccaf2",
+          "len": 240137
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",

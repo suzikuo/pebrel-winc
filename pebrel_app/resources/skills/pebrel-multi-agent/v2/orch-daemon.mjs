@@ -3026,10 +3026,10 @@ export async function startDaemon({
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   let reconciling = false;
   // Accepted-but-unobserved session resets: Runtime may report the old session
-  // for a short while after accepting /new or new_session. The marker keeps the
-  // work queued until the new identity shows up and only retries after a bounded
-  // window, so consecutive reconciles never reset twice. A definite transport
-  // failure drops the marker so the next reconcile may retry immediately.
+  // for a while after accepting /new or new_session. While it does, the work
+  // stays queued and an accepted request is never resent on timeout. Definite
+  // failures retry immediately; ambiguous results retry only after the window
+  // and only against the identity Runtime reports.
   const contextResets = new Map();
   const RESET_CONFIRM_WINDOW_MS = 5000;
   function isDefiniteTransportFailure(result) {
@@ -3324,10 +3324,12 @@ export async function startDaemon({
         const resetPending = resetOnSamePane && inFlightReset.session === session;
         const resetObserved = resetOnSamePane && Boolean(session) && inFlightReset.session !== session;
         const resetWindowElapsed = resetPending && nowFn() - inFlightReset.sentAt >= RESET_CONFIRM_WINDOW_MS;
+        const resetAccepted = resetPending && inFlightReset.accepted === true;
         if (resetObserved || (resetPending && !resetRequired)) contextResets.delete(toId);
         // The previous reset was accepted but Runtime still reports the same
-        // session: keep the dispatch and wake queued instead of resetting again.
-        if (enablePebrel && resetPending && resetRequired && !resetWindowElapsed) continue;
+        // session: keep the dispatch and wake queued and never resend because of
+        // a timeout. Only unconfirmed requests may retry after the window.
+        if (enablePebrel && resetPending && resetRequired && (resetAccepted || !resetWindowElapsed)) continue;
         if (enablePebrel && resetRequired && !resetObserved) {
           const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
           const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
@@ -3339,19 +3341,22 @@ export async function startDaemon({
             // TTL-only reset without a usable transport must not strand the work.
             auditSkippedSessionReset("scheduler:cache-ttl", toId, target.cli, "cache_ttl_reset_unavailable");
           } else {
-            const marker = resetPending ? inFlightReset : { paneId, session, sentAt: 0, attempts: 0 };
+            const marker = resetPending ? inFlightReset : { paneId, session, sentAt: 0, attempts: 0, accepted: false };
             marker.sentAt = nowFn();
             marker.attempts += 1;
+            marker.accepted = false;
             contextResets.set(toId, marker);
             const reset = expectedPane.rpc_session
               ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
               : await sendToPane(paneId, winId, command);
-            // Definite transport failures stay retryable on the next reconcile;
-            // uncertain ones keep the marker until the confirmation window ends.
+            // Definite transport failures stay retryable on the next reconcile.
+            // An ambiguous result stays unconfirmed and may be retried only after
+            // the confirmation window, based on the identity Runtime reports.
             if (!reset?.ok) {
               if (isDefiniteTransportFailure(reset)) contextResets.delete(toId);
               continue;
             }
+            marker.accepted = true;
             if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
             expectedPane = await refreshPane();
             if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id

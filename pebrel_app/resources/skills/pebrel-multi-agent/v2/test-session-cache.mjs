@@ -29,6 +29,7 @@ async function fixture(t, options = {}) {
     rpcCalls,
     panes,
     failReset: false,
+    ambiguousReset: false,
     holdReset: false,
     holdRpcReset: false,
     now: () => now,
@@ -93,6 +94,7 @@ async function fixture(t, options = {}) {
       sends.push({ paneId, text });
       if (text === "/new") {
         if (controls.failReset) return { ok: false, error: { code: "pane_not_found" } };
+        if (controls.ambiguousReset) return { ok: false, error: { code: "timeout", uncertain: true } };
         if (controls.holdReset) return success;
         const pane = panes.get(paneId);
         if (pane?.agent) pane.agent.session_id += "-new";
@@ -508,6 +510,84 @@ test("a Pi RPC new_session accepted before the snapshot updates is confirmed onc
   assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
   assert.equal(store.getMessage(msg.id).status, "delivered");
   assert.equal(f.sends.length, 0);
+});
+
+test("an accepted PTY reset waits past the confirmation window without resending, then delivers once", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  f.holdReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "an accepted reset is not resent after the window");
+  assert.equal(store.getMessage(msg.id).status, "queued", "the pending wake stays recoverable");
+
+  f.holdReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.match(f.sends.at(-1).text, /new round/);
+});
+
+test("an accepted Pi RPC reset waits past the confirmation window without resending, then delivers once", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 5, "dev", { rpcSession: "rpc-5" });
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("dev", "session-5", "run:old", f.now() - 400_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "dev", body: "next task" });
+
+  f.holdRpcReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1, "an accepted RPC reset is not resent after the window");
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 0);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.holdRpcReset = false;
+  f.newSession(5);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+});
+
+test("an ambiguous PTY reset retries only after the window and keeps the wake recoverable", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  f.ambiguousReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "no retry inside the window");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 2, "an unconfirmed reset may retry after the window");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.ambiguousReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 2);
 });
 
 // ---------------- same-Run hot session affinity ----------------
