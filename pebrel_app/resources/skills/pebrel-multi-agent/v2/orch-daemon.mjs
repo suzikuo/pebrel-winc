@@ -47,6 +47,8 @@ import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
 import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
+import { dismissedRosterIds } from "./local-overview.mjs";
+import { createMemberManagement } from "./member-management.mjs";
 import {
   isWsl,
   wslDistro,
@@ -605,8 +607,8 @@ export async function startDaemon({
           branch: m.branch ?? null,
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
-          ...(!mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
-          ...(!mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
+          ...(!store.getMember(m.id)?.pebrel_generation && !mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
+          ...(!store.getMember(m.id)?.pebrel_generation && !mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
       } catch {}
     }
@@ -648,13 +650,26 @@ export async function startDaemon({
   const fetchPanes = async () => {
     const response = await invokePaneFn(pebrelListFn || defaultListPanes);
     if (response?.ok) {
-      paneOwnership?.observe(response.result);
+      if (paneOwnership && response.result?.instance_generation && !paneOwnership.observe(response.result)) {
+        return { ok: false, error: "stale_pebrel_instance" };
+      }
       if (rpcSessions && response.result?.panes) response.result.panes = await rpcSessions.decorate(response.result.panes);
     }
     return response;
   };
   const listPanes = () => retryPaneTransport(fetchPanes);
   const sendKeyToPane = (paneId, windowId, key) => invokePaneFn(pebrelSendKeyFn || defaultSendKeyToPane, paneId, windowId, key);
+  const memberManagement = createMemberManagement({
+    store, readTeam: readTeamJson, approverId, rpcSessions, root: absRoot, reviewRoute,
+    writeTeam: (team) => writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(team, null, 2) + "\n", 0o644),
+    probe: async () => {
+      const listed = await invokePaneFn(pebrelListFn || defaultListPanes);
+      if (listed?.result?.instance_generation || pebrelListFn) return listed;
+      return runPebrelJsonAsync(["ctl", "snapshot"], 4000);
+    },
+    closePane: enablePebrel ? closeRecoveryPane : null, sendKeyToPane, reclaimMemberWorktree,
+    onChange: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})), emit: emitDaemonEvent,
+  });
   const waitPaneAdvance = (paneId, windowId, afterSeq, timeoutMs) =>
     invokePaneFn(pebrelWaitFn || defaultWaitPaneAdvance, paneId, windowId, afterSeq, timeoutMs);
 
@@ -1684,8 +1699,9 @@ export async function startDaemon({
     let observation = 0;
     async function observePanes(paneMap, completeSnapshot = false) {
       const revision = ++observation;
+      const bindings = memberManagement.revision;
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
-      if (revision !== observation) return;
+      if (revision !== observation || bindings !== memberManagement.revision) return;
       rememberPaneSnapshot(panes);
       collaboration.syncJobs();
       ledger.observe(latestPaneById, { completeSnapshot });
@@ -2584,25 +2600,6 @@ export async function startDaemon({
     return out;
   }
 
-  // P22-5 member-remove: release the pane first (Windows handle order), then
-  // reclaim the member worktree in safe mode — dirty/unmerged slots are kept.
-  async function releaseMemberPane(member) {
-    const paneId = Number(member?.pane_id);
-    if (!enablePebrel || !Number.isInteger(paneId) || paneId <= 0) return { skipped: true };
-    try {
-      await sendKeyToPane(paneId, member.window_id, "c");
-    } catch {}
-    await new Promise((r) => setTimeout(r, 700));
-    let closed;
-    try {
-      closed = await closeRecoveryPane(paneId, member.window_id);
-    } catch (err) {
-      closed = { ok: false, error: String(err?.message || err) };
-    }
-    await new Promise((r) => setTimeout(r, 900));
-    return closed;
-  }
-
   async function reclaimMemberWorktree(member) {
     if (!member?.worktree) return null;
     let repoRoot = member.repo_root ? String(member.repo_root) : null;
@@ -2826,7 +2823,13 @@ export async function startDaemon({
       let paneById = new Map(!scanPanes ? latestPaneById : undefined);
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
+        const bindings = memberManagement.revision;
         const pr = await listPanes();
+        if (bindings !== memberManagement.revision) {
+          reconcilePending = true;
+          pendingPaneScan = true;
+          return;
+        }
         if (pr?.ok && Array.isArray(pr.result?.panes)) {
           paneScanOk = true;
           paneById = uniquePaneIds(pr.result.panes);
@@ -2902,7 +2905,7 @@ export async function startDaemon({
             } catch {}
             continue;
           }
-          const agentLost = isBareShell(pane);
+          const agentLost = isBareShell(pane) && !memberManagement.isExplicit(m);
           if (!paneLost && (!agentLost || isCoordinator)) continue;
           const oldPaneId = m.pane_id;
           const reason = paneLost ? "member_pane_lost" : "member_agent_lost";
@@ -3209,13 +3212,26 @@ export async function startDaemon({
       if (req.method === "GET" && pathname === "/members") {
         return sendJson(res, 200, { ok: true, members: store.listMembers() });
       }
+      const bindMemberMatch = pathname.match(/^\/members\/([^/]+)\/bind$/);
+      if (req.method === "POST" && bindMemberMatch) {
+        const id = decodeURIComponent(bindMemberMatch[1]);
+        const result = await memberManagement.bind(id, await readJsonBody(req));
+        return sendJson(res, 200, { ok: true, ...result });
+      }
       if (req.method === "POST" && pathname === "/members") {
         const body = await readJsonBody(req);
-        if (body.pane_id != null) await refreshPaneOwnership();
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
+        const verifiedPane = !paneOwnership && body.pane_id != null && body.window_id != null && Boolean(body.pebrel_generation);
+        if (verifiedPane) await memberManagement.verify(body);
+        else if (body.pane_id != null) await refreshPaneOwnership();
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
         const existed = body.id ? Boolean(store.getMember(body.id)) : false;
-        const member = store.upsertMember(body);
+        const member = store.upsertMember(body, { verifiedPane });
         persistMemberRepoRoot(member.id, body.repo_root);
-        if (body.pane_id != null) await rpcSessions?.start(member, member.worktree || absRoot);
+        if (body.pane_id != null) {
+          memberManagement.changed(member.id);
+          await rpcSessions?.start(member, member.worktree || absRoot);
+        }
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
@@ -3288,6 +3304,7 @@ export async function startDaemon({
       const stopMemberMatch = pathname.match(/^\/members\/([^/]+)\/stop$/);
       if (req.method === "POST" && stopMemberMatch) {
         const mid = decodeURIComponent(stopMemberMatch[1]);
+        if (memberManagement.isDismissing(mid)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
         const existing = store.getMember(mid);
         if (!existing) return sendJson(res, 404, { ok: false, error: "member_not_found" });
         if (existing.is_coordinator || mid === "lead") {
@@ -3303,40 +3320,12 @@ export async function startDaemon({
           ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },
         });
       }
-      const delMemberMatch = pathname.match(/^\/members\/([^/]+)$/);
-      if (req.method === "DELETE" && delMemberMatch) {
-        const mid = decodeURIComponent(delMemberMatch[1]);
-        const existing = store.getMember(mid);
-        const resObj = store.removeMember(mid, { requeueRunningJobs: true });
-        let worktree = null;
-        if (resObj.removed && existing?.worktree && !existing.is_coordinator) {
-          await releaseMemberPane(existing);
-          try {
-            worktree = await reclaimMemberWorktree(existing);
-          } catch (err) {
-            worktree = { removed: false, preserved: true, reason: "reclaim_error", error: String(err?.message || err).slice(0, 300) };
-          }
-        }
-        {
-          const reviewer = reviewRoute();
-          if (reviewer && resObj.removed && mid !== reviewer) {
-            const rqNote = resObj.requeued_jobs.length ? `；已自动释放并重新入队任务: ${resObj.requeued_jobs.join(",")}` : "";
-            const wtNote = worktree
-              ? worktree.removed
-                ? "；worktree 已安全回收"
-                : `；worktree 已保留（${worktree.reason || "preserved"}${worktree.patch_backup ? `，补丁: ${worktree.patch_backup}` : ""}）`
-              : "";
-            store.sendMessage({
-              thread_id: "general",
-              from_id: "system",
-              to_id: reviewer,
-              kind: "system",
-              body: `[团队变动] 移除成员 ${mid} (${resObj.member?.role || mid})${rqNote}${wtNote}`,
-            });
-          }
-          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        }
-        return sendJson(res, 200, { ok: true, ...resObj, worktree });
+      const dismissMatch = req.method === "POST" ? pathname.match(/^\/members\/([^/]+)\/dismiss$/) : null;
+      const delMemberMatch = req.method === "DELETE" ? pathname.match(/^\/members\/([^/]+)$/) : null;
+      if (dismissMatch || delMemberMatch) {
+        const mid = decodeURIComponent((dismissMatch || delMemberMatch)[1]);
+        const result = await memberManagement.remove(mid, { dismiss: Boolean(dismissMatch) });
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       // ---------------- Wave2: WSL federation endpoints (spec §3.3) ----------------
@@ -3354,7 +3343,9 @@ export async function startDaemon({
         const teamDoc = body && typeof body === "object" && body.team && typeof body.team === "object" ? body.team : body;
         const errors = validateTeam(teamDoc);
         if (errors.length > 0) return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
-        const next = { ...teamDoc, updated_at: new Date().toISOString() };
+        const next = { ...teamDoc, dismissed_member_ids: dismissedRosterIds({
+          ...teamDoc, dismissed_member_ids: dismissedRosterIds(readTeamJson()),
+        }), updated_at: new Date().toISOString() };
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
         engine.configure(loadOrchConfig(absBus).recovery);
         for (const member of next.members || []) {

@@ -10,6 +10,8 @@ import { writeMcpConfigFile } from "./orch.mjs";
 
 const pendingHosts = new Map();
 const script = fileURLToPath(import.meta.url);
+const sameTarget = (a, b) => Boolean(a && b && a.pane_id === b.pane_id && a.window_id === b.window_id &&
+  a.pebrel_process_id === b.pebrel_process_id && a.pebrel_generation === b.pebrel_generation);
 
 const json = (res, status, body) => {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -48,7 +50,7 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
     try {
       if (req.url === "/health" && req.method === "GET") return json(res, 200, { ok: true, pid: process.pid });
       if (req.method !== "POST") return json(res, 404, { ok: false, error: "not_found" });
-      const { project, member, action, target, cwd, since, id, text, context, ...input } = await bodyOf(req);
+      const { project, member, action, target, previous, cwd, since, id, text, context, ...input } = await bodyOf(req);
       if (typeof project !== "string" || !path.isAbsolute(project)) throw new Error("invalid_project_identity");
       let sessions = projects.get(project);
       if (action === "list") {
@@ -64,8 +66,9 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
         if (entry) {
           const current = await entry.ready;
           if (current.state !== "exited") {
-            if (current.target.pane_id !== target.pane_id || current.target.pebrel_generation !== target.pebrel_generation) {
-              return json(res, 409, { ok: false, error: "rpc_session_already_bound" });
+            if (!sameTarget(current.target, target)) {
+              if (!sameTarget(current.target, previous)) return json(res, 409, { ok: false, error: "rpc_session_already_bound" });
+              current.target = Object.freeze({ ...target });
             }
             return json(res, 200, { ok: true, session: current.snapshot() });
           }

@@ -14,6 +14,7 @@ import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage } from "./delivery.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
+import { readJobs, readRuns } from "./orch-history.mjs";
 import {
   MAX_SKELETON_LINES,
   buildFtsQuery,
@@ -702,7 +703,7 @@ export class OrchStore {
 
   // ---------------- Domain 1: Team & Members ----------------
 
-  upsertMember(member, { residentLoss = null } = {}) {
+  upsertMember(member, { residentLoss = null, verifiedPane = false } = {}) {
     const id = String(member.id || "").trim();
     if (!id) throw new Error("member.id is required");
     const ts = nowIso();
@@ -745,9 +746,11 @@ export class OrchStore {
           next.pane_id, next.window_id, next.worktree, next.branch,
           next.state, next.current_job_id, next.persona, next.is_coordinator, next.updated_at,
         );
-      if (member.pane_id === null || binding) {
+      const moved = member.pane_id != null && (next.pane_id !== existing?.pane_id || next.window_id !== existing?.window_id);
+      if (member.pane_id === null || moved || binding || verifiedPane) {
+        const instance = binding ?? (verifiedPane ? member : null);
         this.db.prepare("UPDATE members SET pebrel_process_id = ?, pebrel_generation = ? WHERE id = ?")
-          .run(binding?.pebrel_process_id ?? null, binding?.pebrel_generation ?? null, id);
+          .run(instance?.pebrel_process_id ?? null, instance?.pebrel_generation ?? null, id);
       }
       if (residentLoss) {
         this.db.prepare(`INSERT INTO resident_recovery (member_id, loss_id, reason, lost_at, pane_id, window_id)
@@ -1065,7 +1068,7 @@ export class OrchStore {
   }
 
   listRuns(limit = 50) {
-    return this.db.prepare("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?").all(limit);
+    return readRuns(this.db, limit);
   }
 
   archiveRun(runId) {
@@ -1161,10 +1164,7 @@ export class OrchStore {
   }
 
   listJobs(runId = null) {
-    const rows = runId
-      ? this.db.prepare("SELECT * FROM jobs WHERE run_id = ? ORDER BY priority DESC, created_at ASC").all(String(runId))
-      : this.db.prepare("SELECT * FROM jobs ORDER BY priority DESC, created_at ASC").all();
-    return rows.map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
+    return readJobs(this.db, runId);
   }
 
   selectDispatchableJobs(runId = null) {
