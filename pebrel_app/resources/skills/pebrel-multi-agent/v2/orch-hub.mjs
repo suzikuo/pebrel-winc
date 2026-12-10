@@ -39,6 +39,7 @@ import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
 import { getDefaultCliValue, getTuiCommand, isMemberEffort, isMemberMode } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
+import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig } from "./approval-config-http.mjs";
 
 export { APPROVAL_MODES, normalizeApprovalPolicy };
 export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
@@ -51,6 +52,7 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const PAIR_TTL_MS = 120_000;
 const PAIR_MAX_CODES = 5;
 const PROXY_TIMEOUT_MS = 3000;
+const APPROVAL_WRITE_TIMEOUT_MS = 40_000;
 // Graceful script stop/restart eats the 3s grace on Windows; script writes get a wider budget.
 const PROXY_SCRIPT_WRITE_TIMEOUT_MS = Math.min(60000, Math.max(3000, Number(process.env.ORCH_PROXY_SCRIPT_WRITE_TIMEOUT_MS) || 15000));
 const SUMMARY_TTL_MS = 3000;
@@ -1220,6 +1222,10 @@ export async function startHub({
 
   function handleProjectEvent(project, ev, eventName = "message") {
     const kind = String(ev.kind || eventName || "message");
+    if (kind === "approval.conpty_changed" || kind === "approval.mode_changed") {
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+    }
     const approvalNotice = kind === "approval.pending" ? maybeNotifyApproval(project, ev.payload) : null;
     publishDaemonEvent(project, {
       seq: ev.seq,
@@ -2013,6 +2019,12 @@ export async function startHub({
     const jobs = snap?.jobs || [];
     const pending = snap?.pending_approvals || [];
 
+    let liveApproval = snap?.approval_config;
+    if (snap && !liveApproval) {
+      try { liveApproval = await daemonFetch(project, "/approval/config", { timeout: 1500 }); } catch {}
+    }
+    const approval = liveApproval ? onlineApprovalConfig(liveApproval) : offlineApprovalConfig(project.bus, Boolean(entry));
+
     const counts = jobsCounts(jobs);
     // The daemon is the team lifecycle. Member and job activity are separate.
     const state = entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : !online ? "offline" : "running";
@@ -2057,15 +2069,10 @@ export async function startHub({
       ).length,
       jobs: counts,
       pending_approvals: pending.length,
-      approval_mode: approvalModeOf(team),
-      approval_escalation: (() => {
-        const p = normalizeApprovalPolicy(team?.approval_policy);
-        return {
-          unattended_mode: p.unattended_mode === true,
-          timeout_sec: Number.isInteger(p.escalation_timeout_sec) ? p.escalation_timeout_sec : 0,
-          timeout_action: "deny",
-        };
-      })(),
+      approval_mode: approval.mode,
+      approval_escalation: approval.escalation,
+      approval_engine: approval.approval_engine,
+      conpty: approval.conpty,
       last_activity_at: lastActivity,
       watcher_alerts: watcherAlerts,
       alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
@@ -2098,6 +2105,8 @@ export async function startHub({
       running_jobs: [],
       pending_approvals: 0,
       approval_mode: "auto-safe",
+      approval_engine: { state: "unavailable", mode: "auto-safe" },
+      conpty: offlineApprovalConfig(p.bus || path.join(p.root, ".agent-bus"), true).conpty,
       approval_escalation: { unattended_mode: false, timeout_sec: 0, timeout_action: "deny" },
       last_activity_at: null,
     }))));
@@ -2145,7 +2154,7 @@ export async function startHub({
 
   // ---- daemon lifecycle ----
   function mergeWslenv(current) {
-    const want = ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT", "PEBREL_ORCH_HUB_DIR/p"];
+    const want = ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT", "PEBREL_RUNTIME_PORT_FILE/p", "PEBREL_ORCH_HUB_DIR/p"];
     const set = new Set(String(current || "").split(":").filter(Boolean));
     for (const w of want) if (!set.has(w)) set.add(w);
     return [...set].join(":");
@@ -3978,8 +3987,8 @@ export async function startHub({
     try {
       await daemonFetch(project, "/approval/config", {
         method: "PUT",
-        body: { mode, policy, approver_pane_action: "close" },
-        timeout: 5000,
+        body: { mode, policy },
+        timeout: APPROVAL_WRITE_TIMEOUT_MS,
       });
       summaryCache.delete(project.id);
       return "hot";
@@ -4950,89 +4959,57 @@ export async function startHub({
           return sendJson(res, result.status, result.body);
         }
 
-        // ---- approval config/allowlist (offline: team.json or 503, never a blind 502) ----
-        if (rest === "approval/config") {
+        // ---- approval engine settings and its independent ConPTY lifecycle ----
+        if (rest === "approval/config" || rest === "approval/conpty") {
+          const lifecycleOnly = rest === "approval/conpty";
           const meta = daemonMetaFor(project);
-          if (method === "GET") {
-            if (meta?.url && meta?.token) {
+          const configured = Boolean(meta?.url && meta?.token);
+          const offline = () => offlineApprovalConfig(project.bus || path.join(project.root, ".agent-bus"), configured || Boolean(findDaemonEntry(project.id)));
+          if (method === "GET" && !lifecycleOnly) {
+            if (!project.bus && !configured) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
+            if (configured) {
               try {
-                const data = await daemonFetch(project, "/approval/config", { timeout: 3000 });
-                return sendJson(res, 200, { ...data, daemon_offline: false });
+                return sendJson(res, 200, onlineApprovalConfig(await daemonFetch(project, "/approval/config")));
               } catch {}
             }
-            if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-            const t = readJsonSafe(path.join(project.bus, "team.json"), null);
-            const mode = approvalModeOf(t);
-            const policy = normalizeApprovalPolicy(t?.approval_policy);
-            return sendJson(res, 200, {
-              ok: true,
-              mode,
-              approval_mode: mode,
-              policy,
-              approval_policy: policy,
-              daemon_offline: true,
-              source: "team.json",
-            });
+            return sendJson(res, 200, offline());
           }
-          if (method === "PUT") {
-            let body;
+          if (method !== "PUT") return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          }
+
+          const { request, mode, policy, error, errors } = approvalUpdate(body, lifecycleOnly);
+          if (error) return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
+          if (configured) {
             try {
-              body = await readJsonBody(req);
-            } catch {
-              return sendJson(res, 400, { ok: false, error: "invalid_request" });
+              const data = await daemonFetch(project, `/${rest}`, {
+                method: "PUT",
+                body: request,
+                timeout: APPROVAL_WRITE_TIMEOUT_MS,
+              });
+              summaryCache.delete(project.id);
+              scheduleProjectsPush();
+              return sendJson(res, 200, { ...onlineApprovalConfig(data), applied: "hot" });
+            } catch (err) {
+              if (err?.upstream) return sendJson(res, err.status, { ...err.upstream, daemon_offline: false });
+              const live = await fetch(`${meta.url}/health`, { signal: AbortSignal.timeout(800) }).catch(() => null);
+              if (live?.ok) return sendJson(res, 504, { ok: false, error: "approval_update_unconfirmed" });
             }
-            const rawMode = body?.mode ?? body?.approval_mode ?? null;
-            const mode = rawMode == null ? null : String(rawMode).trim().toLowerCase();
-            if (mode !== null && !APPROVAL_MODES.has(mode)) {
-              return sendJson(res, 400, { ok: false, error: "invalid_approval_mode" });
-            }
-            const hasPolicy = body?.policy !== undefined || body?.approval_policy !== undefined;
-            const policy = hasPolicy ? normalizeApprovalPolicy(body.policy ?? body.approval_policy) : null;
-            if (policy) {
-              const errors = approvalPolicyErrors(policy);
-              if (errors.length > 0) {
-                return sendJson(res, 400, { ok: false, error: "invalid_approval_policy", errors });
-              }
-            }
-            if (!mode && !policy) return sendJson(res, 400, { ok: false, error: "nothing_to_update" });
-            if (meta?.url && meta?.token) {
-              try {
-                const data = await daemonFetch(project, "/approval/config", {
-                  method: "PUT",
-                  body: {
-                    ...(mode ? { mode } : {}),
-                    ...(policy ? { policy } : {}),
-                    ...(body.approver_pane_action ? { approver_pane_action: body.approver_pane_action } : {}),
-                  },
-                  timeout: 5000,
-                });
-                summaryCache.delete(project.id);
-                scheduleProjectsPush();
-                return sendJson(res, 200, { ...data, daemon_offline: false, applied: "hot" });
-              } catch (err) {
-                if (err?.status === 400) {
-                  return sendJson(res, 400, err.upstream || { ok: false, error: "invalid_approval_policy" });
-                }
-                // Daemon went away mid-request: persist for next start below.
-              }
-            }
-            if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-            const teamPath = path.join(project.bus, "team.json");
-            const next = readJsonSafe(teamPath, null) || {};
-            if (mode) next.approval_mode = mode;
-            if (policy) next.approval_policy = { ...(next.approval_policy || {}), ...policy };
-            writeJsonAtomic(teamPath, next, 0o644);
-            summaryCache.delete(project.id);
-            scheduleProjectsPush();
-            return sendJson(res, 200, {
-              ok: true,
-              mode: approvalModeOf(next),
-              policy: normalizeApprovalPolicy(next.approval_policy),
-              daemon_offline: true,
-              applied: "next_start",
-            });
           }
-          return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+          if (lifecycleOnly || (!mode && !policy)) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
+          if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
+          const teamPath = path.join(project.bus, "team.json");
+          const next = readJsonSafe(teamPath, null) || {};
+          if (mode) next.approval_mode = mode;
+          if (policy) next.approval_policy = { ...(next.approval_policy || {}), ...policy };
+          writeJsonAtomic(teamPath, next, 0o644);
+          summaryCache.delete(project.id);
+          scheduleProjectsPush();
+          return sendJson(res, 200, { ...offline(), applied: "next_start" });
         }
         if (/^approval\/allowlist(\/.*)?$/.test(rest)) {
           const meta = daemonMetaFor(project);
