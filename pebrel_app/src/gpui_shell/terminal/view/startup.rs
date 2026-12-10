@@ -497,6 +497,7 @@ impl TerminalView {
             completion_style,
             awaiting_input: false,
             last_command_failed: false,
+            provider_failure: None,
             completed_at: None,
             last_task_state: None,
             bell_flash: false,

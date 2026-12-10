@@ -541,6 +541,7 @@ pub struct TerminalView {
     /// （`mark_command_running`）——徽章说的是「最近那条失败了」，不是「这个
     /// pane 坏了」，后者是 `SidebarActivity::Failed`。
     last_command_failed: bool,
+    pub(crate) provider_failure: Option<crate::runtime_api::RuntimeProviderFailure>,
     /// 进入 `Finished` 的时刻。`COMPLETION_FLASH` 之内画对勾，之后沉降为圆点
     /// 两段式反馈先确认「刚成功」，再退化成「有结果没看」。
     completed_at: Option<std::time::Instant>,

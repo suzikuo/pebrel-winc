@@ -998,6 +998,7 @@ impl NebulaWorkspace {
                                     ssh_destination: view.ssh_destination.clone(),
                                     running_program: view.running_program.clone(),
                                     agent: view.runtime_agent(),
+                                    provider_failure: view.provider_failure.clone(),
                                     task_state: view.runtime_task_state(),
                                     state_change_seq: 0,
                                     active_run: view.runtime_active_run(),

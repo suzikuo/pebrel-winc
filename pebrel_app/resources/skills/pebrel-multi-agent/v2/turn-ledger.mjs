@@ -87,8 +87,9 @@ export class TurnLedger {
     }).result;
   }
 
-  observe(panes, { completeSnapshot = false } = {}) {
+  observe(panes, { completeSnapshot = false, skipMember = () => false } = {}) {
     for (const turn of this.db.prepare("SELECT * FROM turns WHERE ended_at IS NULL").all()) {
+      if (skipMember(turn.member_id)) continue;
       const pane = panes.get(turn.pane_id);
       if (!pane) {
         if (completeSnapshot) this.end(turn.member_id, turn.turn_epoch, "pane_closed");
@@ -117,7 +118,7 @@ export class TurnLedger {
         WHERE turn_epoch = ? AND member_id = ? AND ended_at IS NULL`).run(this.now(), reason, epoch, memberId);
       if (!changed.changes) return false;
       emit("turn.ended", "turn", epoch, { turn_epoch: epoch, member_id: memberId, reason });
-      if (reason === "not_submitted") {
+      if (reason === "not_submitted" || reason === "member_suspended") {
         this.db.prepare("UPDATE obligations SET turn_epoch = NULL WHERE state = 'open' AND turn_epoch = ?").run(epoch);
         return true;
       }

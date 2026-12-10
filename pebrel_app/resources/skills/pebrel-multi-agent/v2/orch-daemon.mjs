@@ -42,9 +42,11 @@ import {
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
 import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
+import { bindingMatches, launchMemberAgent, settled } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
-import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import {
@@ -433,6 +435,8 @@ export async function startDaemon({
   unattended = null,
   sessionId = null,
   pebrelSnapshotFn = null,
+  memberAgentLaunch = null,
+  pebrelReadViewportFn = null,
   pebrelTabCloseFn = null,
   pebrelSubscribeFn = null,
   pebrelRuntimeClient = null,
@@ -497,7 +501,7 @@ export async function startDaemon({
   };
   if (paneOwnership && ipc) ipc.on("instance", (instance) => paneOwnership.observe(instance));
   const maxWakeDelay = wakeBackoff(wakeMaxDelayMs);
-  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit });
+  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit, excludePaused: true });
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
@@ -594,19 +598,16 @@ export async function startDaemon({
       if (!m || typeof m.id !== "string" || !m.id) continue;
       wanted.add(m.id);
       try {
+        const pinned = store.db.prepare("SELECT 1 FROM member_quota WHERE member_id = ? AND (phase <> 'active' OR active_key IS NOT NULL)").get(m.id);
         store.upsertMember({
           id: m.id,
           role: m.role,
-          cli: m.cli,
-          model: m.model || "default",
-          mode: m.mode ?? null,
-          effort: m.effort ?? null,
-          worktree: m.worktree ?? null,
-          branch: m.branch ?? null,
+          ...(!pinned ? { cli: m.cli, model: m.model || "default", mode: m.mode ?? null,
+            effort: m.effort ?? null, worktree: m.worktree ?? null, branch: m.branch ?? null } : {}),
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
-          ...(!mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
-          ...(!mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
+          ...(!pinned && !mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
+          ...(!pinned && !mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
       } catch {}
     }
@@ -1687,8 +1688,10 @@ export async function startDaemon({
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
       if (revision !== observation) return;
       rememberPaneSnapshot(panes);
+      await observeQuotaPanes(latestPaneById);
+      if (revision !== observation) return;
       collaboration.syncJobs();
-      ledger.observe(latestPaneById, { completeSnapshot });
+      ledger.observe(latestPaneById, { completeSnapshot, skipMember: (id) => memberQuota.frozen(id) });
       attention.dispatcher.onPaneSnapshot(latestPaneById);
       try { engine?.onPaneSnapshot(latestPaneById); } catch {}
     }
@@ -1718,6 +1721,121 @@ export async function startDaemon({
   // ---------------- P26: native recovery engine + companion scripts ----------------
   // Wiring only; all logic lives in recovery-engine.mjs / script-runner.mjs (P26-2/P26-3).
   let latestPaneById = new Map();
+  function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
+  function protectedMember(member) {
+    const seed = memberSeed(member.id);
+    return member.is_coordinator || seed?.is_coordinator || seed?.is_approver || seed?.on_leave ||
+      ["lead", "approver", approverId()].includes(member.id) || /^(?:ceo|主控)$/i.test(member.role);
+  }
+  function sameMemberBinding(member) {
+    const latest = store.getMember(member.id);
+    return latest && ["pane_id", "window_id", "pebrel_generation", "pebrel_process_id", "worktree", "cli", "model"]
+      .every((field) => latest[field] === member[field]);
+  }
+  async function liveScreen(pane) {
+    if (pebrelReadViewportFn) return pebrelReadViewportFn(pane);
+    if (!ipc || ipc.legacy) return null;
+    const result = await ipc.client.request("pane.read", { pane_id: pane.pane_id, window_id: pane.window_id, lines: 1, screen: true });
+    return result?.ok ? result.result?.screen?.rows?.map((row) => row.map(([text]) => text).join("")).join("\n") ?? null : null;
+  }
+  async function observeQuotaPanes(panes) {
+    const members = store.listMembers().filter((member) => member.pane_id != null);
+    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id))));
+  }
+  const memberQuota = new MemberQuota({ store, now: nowFn, random: jitterFn ?? Math.random, runtime: {
+    seed: memberSeed,
+    protected: protectedMember,
+    currentPane: (id, pane) => store.getMember(id)?.pane_id === pane.pane_id &&
+      paneIdentity(latestPaneById.get(pane.pane_id)) === paneIdentity(pane) &&
+      latestPaneById.get(pane.pane_id)?.state_change_seq === pane.state_change_seq,
+    readViewport: liveScreen,
+    sameBinding: sameMemberBinding,
+    unbindTurn: (id) => {
+      const active = ledger.active(id);
+      if (active) ledger.end(id, active.turn_epoch, "member_suspended");
+    },
+    validate: (member, target) => {
+      if (!enablePebrel) throw memberOperationError("member_runtime_unavailable", 503);
+      const seed = memberSeed(member.id);
+      if (seed?.on_leave || (target && (!seed || protectedMember(member)))) {
+        throw memberOperationError("member_not_configured", 403);
+      }
+      if (residentRecoveryInFlight.has(member.id)) throw memberOperationError("member_action_in_progress");
+      if (store.listApprovals("pending").some((item) => item.member_id === member.id || (member.pane_id != null && item.pane_id === member.pane_id))) {
+        throw memberOperationError("member_has_pending_approval");
+      }
+      const pane = latestPaneById.get(member.pane_id);
+      if (target && paneIdentity(pane) && ["running", "attention", "waiting-input"].includes(pane.task_state)) {
+        throw memberOperationError("member_agent_busy");
+      }
+    },
+    inspect: async (member, expectedIdentity) => {
+      const response = await listPanes();
+      if (!response?.ok || !Array.isArray(response.result?.panes)) throw memberOperationError("member_runtime_unavailable", 503);
+      const pane = uniquePaneIds(response.result.panes).get(member.pane_id);
+      if (pane?.ambiguous) throw memberOperationError("ambiguous_member_pane");
+      if (!pane || pane.exited || (response.result.instance_generation && member.pebrel_generation &&
+          response.result.instance_generation !== member.pebrel_generation) || isBareShell(pane)) return null;
+      if (!bindingMatches(member, response.result, pane) || !paneIdentity(pane) ||
+          (expectedIdentity && paneIdentity(pane) !== expectedIdentity) || normalizeCliName(pane.agent.kind) !== normalizeCliName(member.cli)) {
+        throw memberOperationError("stale_agent_session");
+      }
+      if (!settled(pane)) throw memberOperationError("member_agent_not_ready");
+      if (!pane.rpc_session) {
+        const screen = await liveScreen(pane);
+        if (!isTuiReady(member.cli, screen) || parseAttentionScreen(screen)?.highlighted) {
+          throw memberOperationError("member_agent_not_ready");
+        }
+      }
+      return { ...pane, pebrel_generation: response.result.instance_generation, pebrel_process_id: response.result.process_id };
+    },
+    launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
+      mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
+      rpcSessions, useRpc: memberSeed(member.id)?.transport === "rpc", close: discardMemberAgent,
+      openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
+        ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
+    }),
+    bind: (member, candidate, commit) => store.upsertMember({ id: member.id, ...candidate.configuration,
+      pane_id: candidate.pane_id, window_id: candidate.window_id, pebrel_generation: candidate.pebrel_generation,
+      pebrel_process_id: candidate.pebrel_process_id, state: store.getMember(member.id)?.current_job_id ? "running" : "idle",
+    }, { afterSave: commit }),
+    handoff: async (member, candidate, current) => {
+      const job = member.current_job_id ? store.getJob(member.current_job_id) : null;
+      const latest = store.db.prepare("SELECT thread_id FROM turns WHERE member_id = ? ORDER BY turn_epoch DESC LIMIT 1").get(member.id);
+      const pending = ledger.pending(member.id).pending_obligations;
+      const threadId = latest?.thread_id ?? pending[0]?.thread_id ?? (job ? `run:${job.run_id}` : "general");
+      const { snapshot } = protocol.context(threadId);
+      const text = ["[Pebrel 会话恢复] 以下为当前任务上下文。请保留上下文，等待下一次编排投递后再继续执行。",
+        `成员 ${member.id} / ${member.role} · Thread ${threadId}`, job && formatDispatch(job),
+        snapshot && `Working snapshot:\n${snapshot}`].filter(Boolean).join("\n\n");
+      if (!current()) throw memberOperationError("stale_member_action");
+      const result = candidate.rpc_candidate ? await rpcSessions.candidateCommand(member.id, candidate, "send_turn", {
+        text, context: candidate.agent.session_id,
+      }) : await sendTurn(candidate, text);
+      if (!result?.ok) throw memberOperationError("member_context_delivery_failed", 502);
+      if (!current()) throw memberOperationError("stale_member_action");
+      const active = ledger.active(member.id);
+      if (active) ledger.end(member.id, active.turn_epoch, "member_suspended");
+      return threadId;
+    },
+    close: discardMemberAgent,
+    released: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})),
+  } });
+  const memberQuotaTimer = setInterval(() => memberQuota.tick(), 2000);
+  memberQuotaTimer.unref?.();
+
+  async function discardMemberAgent(candidate) {
+    if (candidate.rpc_session) await rpcSessions?.candidateCommand(candidate.member_id, candidate, "close");
+    const response = await listPanes();
+    if (!response?.ok) throw memberOperationError("member_runtime_unavailable", 503);
+    if (!candidate.pebrel_generation || response.result?.instance_generation !== candidate.pebrel_generation) return;
+    const pane = uniquePaneIds(response.result.panes || []).get(candidate.pane_id);
+    if (pane && !pane.ambiguous && pane.window_id === candidate.window_id &&
+        (!candidate.agent || paneIdentity(pane) === paneIdentity(candidate) || candidate.rpc_session)) {
+      const closed = await closeRecoveryPane(pane.pane_id, pane.window_id, { force: true });
+      if (!closed?.ok) throw memberOperationError("member_candidate_cleanup_failed", 502);
+    }
+  }
   function rememberPaneSnapshot(paneMap) {
     if (!paneMap) return;
     const panes = Array.isArray(paneMap)
@@ -1813,9 +1931,12 @@ export async function startDaemon({
         const r = await readPane(paneId, windowId, lines);
         return r?.result?.text || "";
       },
-      sendToPane: (paneId, windowId, text) => sendToPane(paneId, windowId, text),
+      sendToPane: (paneId, windowId, text) => {
+        const member = store.getMemberByPane(paneId);
+        return member && memberQuota.frozen(member.id) ? { ok: false, error: "member_delivery_paused" } : sendToPane(paneId, windowId, text);
+      },
       getJob: (id) => store.getJob(id),
-      getMember: (id) => store.getMember(id),
+      getMember: (id) => memberQuota.frozen(id) ? null : store.getMember(id),
       hasPendingAsk: (memberId, windowMs) => {
         const since = new Date(nowFn() - (Number(windowMs) || 300_000)).toISOString();
         const row = store.db
@@ -1877,7 +1998,7 @@ export async function startDaemon({
   function currentResidentSeed(incident) {
     if (residentRecoveryPaused || shuttingDown || !store.hasResidentLoss(incident.member_id, incident.loss_id)) return null;
     const member = store.getMember(incident.member_id);
-    if (member?.state !== "offline" || member.pane_id != null) return null;
+    if (memberQuota.frozen(incident.member_id) || member?.state !== "offline" || member.pane_id != null) return null;
     return residentSeed(member, readTeamJson());
   }
 
@@ -2788,7 +2909,7 @@ export async function startDaemon({
   const contextResets = new Map();
   function isWakeIdle(member, pane) {
     return enablePebrel
-      ? pane && !pane.exited && !pane.rpc_paused && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase())
+      ? settled(pane)
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
   }
 
@@ -2831,6 +2952,7 @@ export async function startDaemon({
           paneScanOk = true;
           paneById = uniquePaneIds(pr.result.panes);
           rememberPaneSnapshot(paneById);
+          await observeQuotaPanes(paneById);
           try {
             engine?.tick(paneById);
           } catch {}
@@ -2839,7 +2961,8 @@ export async function startDaemon({
 
       collaboration.backfillAsks();
       collaboration.syncJobs();
-      ledger.observe(paneById, { completeSnapshot: paneScanOk });
+      ledger.observe(paneById, { completeSnapshot: paneScanOk, skipMember: (id) => memberQuota.frozen(id) });
+      memberQuota.syncProtocolClocks();
       protocol.tick();
       const members = store.listMembers();
       const memberById = new Map(members.map((m) => [m.id, m]));
@@ -2883,7 +3006,7 @@ export async function startDaemon({
       if (enablePebrel && scanPanes && paneScanOk) {
         const team = readTeamJson();
         for (const m of members) {
-          if (m.pane_id == null) continue;
+          if (m.pane_id == null || memberQuota.frozen(m.id)) continue;
           const pane = paneById.get(Number(m.pane_id));
           if (pane?.ambiguous) continue;
           const paneLost = !pane || pane.exited;
@@ -3008,7 +3131,7 @@ export async function startDaemon({
       const jobByMember = new Map();
       for (const job of readyJobs) {
         const candidate = members.find((m) => {
-          if (jobByMember.has(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
+          if (jobByMember.has(m.id) || memberQuota.frozen(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) return false;
           if (m.pane_id == null || m.current_job_id) return false;
           const roleMatch =
@@ -3026,13 +3149,13 @@ export async function startDaemon({
       for (const toId of targetIds) {
         if (stopping) break;
         const target = store.getMember(toId);
-        if (!target || target.pane_id == null || ledger.active(toId)) continue;
+        if (!target || target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
         const paneId = Number(target.pane_id);
         const pane = paneById.get(paneId);
         if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
           && Number(target.window_id) !== Number(pane.window_id))) continue;
         const winId = target.window_id ?? pane?.window_id;
-        const stillBound = () => Number(store.getMember(toId)?.pane_id) === paneId;
+        const stillBound = () => !memberQuota.frozen(toId) && sameMemberBinding(target);
         const refreshPane = async () => {
           const result = await listPanes();
           return result?.ok ? uniquePaneIds(result.result?.panes || []).get(paneId) : null;
@@ -3063,8 +3186,9 @@ export async function startDaemon({
         const inFlightReset = contextResets.get(toId);
         const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
         const explicit = Boolean(protocol.get(threadId));
-        const resetRequired = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished");
+        const restoredContext = memberQuota.handoffMatches(toId, expectedPane, threadId);
+        const resetRequired = !restoredContext && (switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
+          || (explicit && !previous && expectedPane?.task_state === "finished"));
         if (enablePebrel && !resetFinished && resetRequired) {
           if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
           const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
@@ -3087,6 +3211,11 @@ export async function startDaemon({
         if (!stillBound() || stopping) continue;
         const work = dueWakes(toId).filter((item) => item.thread_id === threadId);
         if (!work.length) continue;
+        if (enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
+          const screen = await liveScreen(expectedPane).catch(() => null);
+          if (!stillBound() || stopping) continue;
+          memberQuota.rememberTurn(target, expectedPane, screen);
+        }
         const protectedWork = work.some((item) => item.kind === "obligation");
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
         store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
@@ -3111,7 +3240,10 @@ export async function startDaemon({
           store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
             decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
         }
-        if (sent?.ok) keepalive.counts.delete(toId);
+        if (sent?.ok) {
+          memberQuota.clearHandoff(toId);
+          keepalive.counts.delete(toId);
+        }
       }
     } finally {
       reconciling = false;
@@ -3153,7 +3285,32 @@ export async function startDaemon({
       return sendJson(res, 401, { ok: false, error: "unauthorized" });
     }
 
+    const scopedMember = req.headers["x-orch-member"];
+    const sessionKey = req.headers["x-orch-member-session"];
+    const requireCurrentMember = (id) => {
+      if ((sessionKey && scopedMember !== id) || (id && !memberQuota.authorize(id, sessionKey))) {
+        throw memberOperationError("stale_or_paused_member_session", 403);
+      }
+    };
     try {
+      if (req.method === "POST" && pathname === "/member-session/ready") {
+        if (!scopedMember || !sessionKey || !memberQuota.acknowledgeMcp(scopedMember, sessionKey)) {
+          throw memberOperationError("stale_member_session", 403);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (scopedMember) requireCurrentMember(scopedMember);
+      const memberAction = pathname.match(/^\/members\/([a-z0-9][a-z0-9_-]{0,63})\/(retry-quota|switch-agent)$/i);
+      if (req.method === "POST" && memberAction) {
+        if (scopedMember || url.searchParams.has("member") || authHeader !== `Bearer ${token}`) {
+          throw memberOperationError("member_action_forbidden", 403);
+        }
+        const [, id, action] = memberAction;
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw memberOperationError("invalid_request", 400);
+        const result = action === "retry-quota" ? await memberQuota.retry(id) : await memberQuota.switch(id, body);
+        return sendJson(res, 200, result);
+      }
       // P26: native recovery + companion scripts
       if (pathname === "/recovery" || pathname.startsWith("/recovery/")) {
         return await handleRecoveryRoute(req, res, url);
@@ -3168,6 +3325,7 @@ export async function startDaemon({
       }
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"));
+        snap.members = snap.members.map((member) => memberQuota.view(member));
         try {
           const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
           const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
@@ -3207,13 +3365,21 @@ export async function startDaemon({
 
       // Members
       if (req.method === "GET" && pathname === "/members") {
-        return sendJson(res, 200, { ok: true, members: store.listMembers() });
+        return sendJson(res, 200, { ok: true, members: store.listMembers().map((member) => memberQuota.view(member)) });
       }
       if (req.method === "POST" && pathname === "/members") {
-        const body = await readJsonBody(req);
+        let body = await readJsonBody(req);
+        const before = store.getMember(body.id);
+        const pinned = memberQuota.get(body.id);
+        if (body.roster_sync && (pinned?.active_key || memberQuota.frozen(body.id))) {
+          body = { id: body.id, role: body.role, persona: body.persona, is_coordinator: body.is_coordinator };
+        } else if (memberQuota.frozen(body.id)) {
+          throw memberOperationError("member_delivery_paused");
+        }
         if (body.pane_id != null) await refreshPaneOwnership();
-        const existed = body.id ? Boolean(store.getMember(body.id)) : false;
+        const existed = Boolean(before);
         const member = store.upsertMember(body);
+        if (before && body.pane_id != null && before.pane_id !== member.pane_id) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
         if (body.pane_id != null) await rpcSessions?.start(member, member.worktree || absRoot);
         {
@@ -3278,6 +3444,7 @@ export async function startDaemon({
             remaining.push({ member_id: member.id, pane_id: member.pane_id });
             continue;
           }
+          memberQuota.cancel(member.id);
           requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
         }
         return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs });
@@ -3296,6 +3463,7 @@ export async function startDaemon({
         if (mid === "approver" || mid === approverId()) {
           return sendJson(res, 409, { ok: false, error: "approver_protected" });
         }
+        memberQuota.cancel(mid);
         await rpcSessions?.close(mid);
         const result = store.stopMember(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
@@ -3449,6 +3617,7 @@ export async function startDaemon({
       if (req.method === "GET" && inboxMatch) {
         const includeAcked = url.searchParams.get("all") === "1";
         const member = decodeURIComponent(inboxMatch[1]);
+        requireCurrentMember(member);
         const pkg = url.searchParams.get("seen") === "1"
           ? collaboration.inbox(member, { include_acked: includeAcked })
           : store.packageInbox(member, { include_acked: includeAcked });
@@ -3498,7 +3667,9 @@ export async function startDaemon({
       const ackMatch = pathname.match(/^\/messages\/([^/]+)\/ack$/);
       if (req.method === "POST" && ackMatch) {
         const body = await readJsonBody(req);
-        const message = store.ackMessage(decodeURIComponent(ackMatch[1]), body.actor_id || null);
+        const messageId = decodeURIComponent(ackMatch[1]);
+        requireCurrentMember(store.getMessage(messageId)?.to_id ?? body.actor_id);
+        const message = store.ackMessage(messageId, body.actor_id || null);
         return sendJson(res, 200, { ok: true, message });
       }
       const repMatch = pathname.match(/^\/messages\/([^/]+)\/replies$/);
@@ -3753,6 +3924,7 @@ export async function startDaemon({
       const claimMatch = pathname.match(/^\/jobs\/([^/]+)\/claim$/);
       if (req.method === "POST" && claimMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.claimJob(decodeURIComponent(claimMatch[1]), body.member_id);
         const enriched = enrichInboxWithMemories(body.member_id, { jobs: [job] });
         return sendJson(res, 200, { ok: true, job, ...enriched });
@@ -3760,13 +3932,16 @@ export async function startDaemon({
       const jobAckMatch = pathname.match(/^\/jobs\/([^/]+)\/ack$/);
       if (req.method === "POST" && jobAckMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.ackJob(decodeURIComponent(jobAckMatch[1]), body.member_id, body.assigned_at);
         return sendJson(res, 200, { ok: true, job });
       }
       const compMatch = pathname.match(/^\/jobs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch) {
         const body = await readJsonBody(req);
-        const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body);
+        const touchedJob = store.getJob(decodeURIComponent(compMatch[1]));
+        if (touchedJob?.assigned_to && memberQuota.get(touchedJob.assigned_to)) requireCurrentMember(touchedJob.assigned_to);
+        const resObj = await completeJobWithPreflight(touchedJob?.id ?? decodeURIComponent(compMatch[1]), body);
         notifyJobCompletion(resObj.job);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, ...resObj });
@@ -4147,6 +4322,7 @@ export async function startDaemon({
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
         }
         if (method === "tools/call") {
+          requireCurrentMember(memberId);
           const tn = params?.name;
           const ta = params?.arguments || {};
           let resultObj;
@@ -4162,7 +4338,7 @@ export async function startDaemon({
           };
           if (tn === "config_show") resultObj = queryConfig("show", ta.cli);
           else if (tn === "config_validate") resultObj = queryConfig("validate");
-          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers() };
+          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers().map((member) => memberQuota.view(member)) };
           else if (tn === "team_send") {
             try {
               resultObj = { ok: true, message: collaboration.send(memberId, ta) };
@@ -4196,6 +4372,7 @@ export async function startDaemon({
             resultObj = { ok: true, job: claimedJob, ...enriched };
           } else if (tn === "job_ack") {
             try {
+              requireCurrentMember(ta.member_id || memberId);
               resultObj = { ok: true, job: store.ackJob(ta.job_id, ta.member_id || memberId, ta.assigned_at) };
             } catch (err) {
               if (!err?.code) throw err;
@@ -4533,6 +4710,7 @@ export async function startDaemon({
     const targets = new Set();
     let sent = 0;
     for (const m of members) {
+      if (memberQuota.frozen(m.id)) continue;
       if (!isKeepaliveTarget(m)) {
         keepalive.counts.delete(m.id);
         continue;
@@ -4588,6 +4766,8 @@ export async function startDaemon({
     clearInterval(fallbackTimer);
     if (rpcTimer) clearInterval(rpcTimer);
     clearInterval(recoveryTimer);
+    clearInterval(memberQuotaTimer);
+    await memberQuota.stop();
     if (sweepTimer) clearInterval(sweepTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (hubTimer) clearInterval(hubTimer);
@@ -4655,6 +4835,7 @@ export async function startDaemon({
     meta,
     reconcile,
     stop,
+    memberQuota,
     recovery: engine,
     scripts: scriptSupervisor,
     recoveryTick,

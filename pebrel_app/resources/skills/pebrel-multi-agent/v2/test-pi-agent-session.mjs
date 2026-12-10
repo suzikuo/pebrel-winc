@@ -51,6 +51,28 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   assert.equal(agent.snapshot().exit.code, 17);
 });
 
+test("Pi forwards only settled provider errors, ignoring assistant text and successful retries", async () => {
+  const client = new FakePi();
+  const agent = new PiAgentSession({ target, client });
+  await agent.send_turn("ordinary", agent.contextId);
+  client.push("message_update", { assistantMessageEvent: { type: "text_delta", delta: "API Error: HTTP 429 Too Many Requests" } });
+  client.push("message_end", { message: { role: "assistant", stopReason: "stop" } });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota, undefined);
+  await agent.send_turn("provider attempt", agent.contextId);
+  client.push("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429: Retry after 10 seconds" } });
+  assert.equal(agent.pane.provider_quota, undefined);
+  client.push("auto_retry_end", { success: true });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota, undefined);
+  await agent.send_turn("quota exhausted", agent.contextId);
+  client.push("auto_retry_end", { success: false, finalError: "usage limit exceeded" });
+  client.push("agent_settled");
+  assert.equal(agent.pane.provider_quota.context, agent.contextId);
+  assert.equal(agent.pane.provider_quota.signal.message, "usage limit exceeded");
+  await agent.close();
+});
+
 test("the Pi host preserves session and process across client reattachment and rejects stale actions", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-rpc-host-"));
   const host = await startPiRuntimeHost({ dir, createSession: (options) => new PiAgentSession({ ...options, client: new FakePi() }) });

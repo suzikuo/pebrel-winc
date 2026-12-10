@@ -711,11 +711,12 @@ async function gcCommand(busDir, opts) {
 }
 
 
-export function writeMcpConfigFile(busDir, memberId, { transport = "http", registration } = {}) {
+export function writeMcpConfigFile(busDir, memberId, { transport = "http", registration, sessionKey = null } = {}) {
   const absBus = path.resolve(busDir);
   const cfgDir = path.join(absBus, "v2", "mcp-configs");
   fs.mkdirSync(cfgDir, { recursive: true });
-  const cfgPath = path.join(cfgDir, `${memberId}.json`);
+  const fileBase = sessionKey ? `${memberId}-${sessionKey.slice(0, 12)}` : memberId;
+  const cfgPath = path.join(cfgDir, `${fileBase}.json`);
   const meta = readDaemonMeta(absBus);
 
   // Prefer Streamable HTTP MCP directly against orch-daemon (0 child node.exe processes, 0 Windows conhost black windows!)
@@ -736,12 +737,13 @@ export function writeMcpConfigFile(busDir, memberId, { transport = "http", regis
       env: {
         ORCH_BUS_DIR: absBus,
         ORCH_MEMBER_ID: memberId,
+        ...(sessionKey ? { ORCH_MEMBER_SESSION_KEY: sessionKey } : {}),
       },
     };
   }
 
   if (registration === "extension") {
-    const extension = path.join(cfgDir, `${memberId}.mjs`);
+    const extension = path.join(cfgDir, `${fileBase}.mjs`);
     const name = `pebrel-orch-${String(memberId).replace(/[^a-z0-9_-]/gi, "-")}`;
     const server = { ...serverEntry, exposure: "direct" };
     fs.writeFileSync(extension, `export default (api) => api.registerMcpServer(${JSON.stringify(name)}, ${JSON.stringify(server)});\n`, "utf8");
@@ -959,6 +961,8 @@ Commands:
   approval allowlist [list | revoke --id <alw_id> | clear]
   config show|validate [--cli <name>] [--offline]  (effective orchestration settings or validation errors)
   approval config [--json]   (print the daemon's effective approval configuration)
+  switch-agent --member <id> [--cli <cli>] [--model <model>] | --fallback-index <n>
+  retry-quota --member <id>
   mcp-config --member <id>   (writes --mcp-config JSON file for qodercli/claude)
   hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--no-open] [--legacy-daemons]
   hub status [--registry <path>]
@@ -1026,6 +1030,16 @@ Commands:
     case "gc":
       out = await gcCommand(busDir, opts);
       break;
+    case "switch-agent":
+    case "retry-quota": {
+      const member = opts.member;
+      if (typeof member !== "string" || !member) throw new Error("--member is required");
+      const fallback = opts["fallback-index"];
+      const body = cmd === "switch-agent" ? { cli: opts.cli, model: opts.model,
+        ...(fallback == null ? {} : { fallback_index: /^\d+$/.test(String(fallback)) ? Number(fallback) : -1 }) } : {};
+      out = await api(busDir, "POST", `/members/${encodeURIComponent(member)}/${cmd}`, body);
+      break;
+    }
     case "member-add":
       out = await api(busDir, "POST", "/members", {
         id: opts.id,

@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { startDaemon } from "./orch-daemon.mjs";
+import { launchMemberAgent } from "./member-agent-runtime.mjs";
+import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
+import { memberOperationError } from "./member-quota.mjs";
+
+const ok = { ok: true };
+const ready = "❯\n";
+const instance = { instance_generation: "runtime-1", process_id: 100 };
+const working = "Existing diagnostic evidence for the assigned job";
+const providerError = "API Error: HTTP 429 Too Many Requests; retry after 2 minutes";
+const member = (id, extra = {}) => ({ id, role: id, cli: "pi", model: "default", isolation: "none", ...extra });
+const pane = (id, cli = "pi", extra = {}) => ({ pane_id: id, window_id: 1, state_change_seq: 1, task_state: "idle",
+  agent: { kind: cli, session_id: `${cli}-${id}`, generation: 1 }, ...extra });
+
+async function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-quota-"));
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(bus);
+  const roster = [member("dev", { fallbacks: [{ cli: "qodercli", model: "dfmodel" }] }), member("qa"),
+    member("lead", { is_coordinator: true })];
+  fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({ team: "test", roots: [root], members: roster }));
+  const panes = new Map([[1, pane(1)], [2, pane(2)], [3, pane(3)]]);
+  const screens = new Map();
+  const sends = [];
+  const closed = [];
+  const launches = [];
+  let daemon;
+  let now = Date.parse("2026-12-10T12:00:00Z");
+  const f = {
+    get daemon() { return daemon; }, get now() { return now; },
+    root, bus, panes, screens, sends, closed, launches,
+    advance: (duration) => { now += duration; },
+    async restart() { await daemon.stop(); await start(); },
+    async request(route, input, headers = {}) {
+      const response = await fetch(`${daemon.meta.url}${route}`, { method: input == null ? "GET" : "POST",
+        body: input == null ? undefined : JSON.stringify(input),
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json", ...headers } });
+      return { status: response.status, body: await response.json() };
+    },
+    async launch({ member, target, key, mcpReady, recordCandidate }) {
+      const spec = target ?? member;
+      const id = 21 + launches.length;
+      const fresh = { ...pane(id, spec.cli), member_id: member.id, pebrel_generation: instance.instance_generation,
+        pebrel_process_id: instance.process_id, configuration: { cli: spec.cli, model: spec.model } };
+      launches.push({ member, target, key });
+      panes.set(id, fresh);
+      recordCandidate(fresh);
+      const registered = await f.request("/member-session/ready", {}, { "X-Orch-Member": member.id, "X-Orch-Member-Session": key });
+      assert.equal(registered.status, 200);
+      assert.ok(mcpReady());
+      return fresh;
+    },
+    async finish(id, screen) {
+      const item = panes.get(id);
+      screens.set(id, screen);
+      item.task_state = "finished";
+      item.state_change_seq += 2;
+      await daemon.reconcile();
+    },
+    job(id = "job-1", role = "dev") {
+      daemon.store.createRun({ id: `run-${id}`, title: "Quota test" });
+      return daemon.store.enqueueJob({ id, title: `Work ${id}`, run_id: `run-${id}`, role, brief_path: `brief-${id}.md` });
+    },
+  };
+  const start = async () => {
+    daemon = await startDaemon({ projectRoot: root, busDir: bus, hubMetaDir: path.join(root, "no-hub"),
+      leaseTtlMs: 10_000, nowFn: () => now, jitterFn: () => 0, keepaliveEnabled: true,
+      pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [...panes.values()] } }),
+      pebrelReadViewportFn: (p) => screens.get(p.pane_id) ?? ready,
+      pebrelPaneCloseFn: (_command, _verb, id) => { closed.push(Number(id)); panes.delete(Number(id)); return ok; },
+      pebrelSendFn: (id, _window, text) => { sends.push({ id, text }); return ok; },
+      memberAgentLaunch: (request) => f.launch(request),
+    });
+  };
+  t.after(async () => {
+    await daemon?.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await start();
+  for (let i = 0; i < roster.length; i++) daemon.store.upsertMember({ ...roster[i], pane_id: i + 1, window_id: 1,
+    worktree: i === 0 ? root : null });
+  return f;
+}
+
+process.env.PEBREL_CLI = "pebrel-not-installed-for-quota-tests";
+
+test("provider diagnostics interpret retry headers and bound the jitter and backoff", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  assert.equal(resumeTime(providerQuota({ status: 429, headers: { "retry-after": "20" } }), 1, now, () => 1), now + 22_000);
+  assert.equal(resumeTime(providerQuota({ code: "insufficient_quota", reset_at: (now + 50_000) / 1_000 }), 1, now, () => 0), now + 50_000);
+  assert.equal(resumeTime(terminalQuota(providerError), 1, now, () => 0), now + 120_000);
+  assert.equal(resumeTime(null, 2, now, () => 0), now + 60_000);
+  assert.equal(resumeTime({ retryAfter: "garbled" }, 99, now, () => 0), now + 3_600_000);
+  assert.equal(terminalQuota(`How to use HTTP 429 or say rate limit, quota or usage limit in a message\n${ready}`), null);
+  assert.equal(terminalQuota(`\`\`\`text\n${providerError}\n\`\`\``), null);
+});
+
+test("a fresh PTY failure freezes lease and obligations across restart, with other members dispatching", async (t) => {
+  const f = await fixture(t);
+  const job = f.job();
+  await f.daemon.reconcile();
+  const prev = f.daemon.store.getJob(job.id);
+  assert.equal(prev.state, "assigned");
+  await f.request("/messages", { kind: "ask", from_id: "lead", to_id: "dev", thread_id: `run:${job.run_id}`, body: "Resume this thread" });
+  await f.finish(1, `${providerError}\n${ready}`);
+  const status = (await f.request("/snapshot")).body.members.find((item) => item.id === "dev");
+  assert.equal(status.state, "quota_paused");
+  assert.equal(status.resume_at, new Date(f.now + 120_000).toISOString());
+  const pending = f.daemon.store.db.prepare("SELECT * FROM obligations WHERE member_id='dev'").get();
+  assert.equal(pending.failed_turns, 0);
+  assert.equal(pending.turn_epoch, null);
+  f.advance(50_000);
+  f.job("job-qa", "qa");
+  await f.restart();
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.store.getJob(job.id).assigned_at, prev.assigned_at);
+  assert.equal(f.daemon.store.getJob("job-qa").assigned_to, "qa");
+  assert.equal(f.sends.filter((sent) => sent.id === 1).length, 1);
+  assert.equal((await f.request("/jobs/job-1/ack", { member_id: "dev", assigned_at: prev.assigned_at })).status, 403);
+  const results = await Promise.all([f.request("/members/dev/retry-quota", {}), f.request("/members/dev/retry-quota", {})]);
+  assert.ok(results.some(({ body }) => body.ok && body.replaced === false));
+  assert.equal(f.launches.length, 0);
+  assert.equal(f.daemon.store.getJob(job.id).assigned_at, prev.assigned_at);
+  assert.ok(Date.parse(f.daemon.store.getJob(job.id).lease_expires_at) > f.now);
+});
+
+test("historical diagnostics, ordinary messages and quoted code keep normal PTY delivery", async (t) => {
+  const f = await fixture(t);
+  f.screens.set(1, `${providerError}\n${ready}`);
+  f.job();
+  await f.daemon.reconcile();
+  await f.finish(1, `${providerError}\nExamples of rate limit, quota and usage limit\n${ready}`);
+  assert.equal(f.daemon.memberQuota.get("dev"), undefined);
+  await f.finish(1, `\`\`\`text\n${providerError}\n\`\`\`\n${ready}`);
+  assert.equal(f.daemon.memberQuota.get("dev"), undefined);
+});
+
+test("typed provider failures survive restart and older hook events cannot postpone recovery", async (t) => {
+  const f = await fixture(t);
+  const original = f.panes.get(1);
+  original.provider_failure = { context: "different-session", seq: 100, message: providerError };
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.memberQuota.get("dev"), undefined);
+  original.provider_failure.context = original.agent.session_id;
+  await f.daemon.reconcile();
+  const first = f.daemon.memberQuota.get("dev");
+  assert.equal(first.attempts, 1);
+  f.advance(50_000);
+  original.provider_failure.seq = 99;
+  await f.restart();
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.memberQuota.get("dev").resume_at, first.resume_at);
+  assert.equal(f.daemon.memberQuota.get("dev").attempts, 1);
+  await f.daemon.memberQuota.retry("dev");
+  original.provider_failure.seq = 101;
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.memberQuota.get("dev").attempts, 2);
+});
+
+test("retry after exit relaunches once and delivers the snapshot before the queue", async (t) => {
+  const f = await fixture(t);
+  const job = f.job();
+  await f.daemon.reconcile();
+  f.daemon.store.db.prepare("INSERT INTO working_snapshots (thread_id, content) VALUES (?, ?)").run(`run:${job.run_id}`, working);
+  await f.finish(1, providerError);
+  f.panes.delete(1);
+  f.daemon.store.sendMessage({ thread_id: `run:${job.run_id}`, from_id: "lead", to_id: "dev", body: "Existing queued update" });
+  f.advance(121_000);
+  f.daemon.memberQuota.tick();
+  f.daemon.memberQuota.tick();
+  await f.daemon.memberQuota.retry("dev");
+  await f.daemon.reconcile();
+  const restored = f.sends.filter((sent) => sent.id === 21);
+  assert.match(restored[0].text, /brief-job-1\.md/);
+  assert.ok(restored[0].text.includes(working));
+  assert.ok(restored[1], JSON.stringify({ sends: f.sends, job: f.daemon.store.getJob(job.id),
+    wakes: f.daemon.store.db.prepare("SELECT * FROM delivery_wakes").all(), turns: f.daemon.store.db.prepare("SELECT * FROM turns").all() }));
+  assert.match(restored[1].text, /team_inbox/);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].member.worktree, f.root);
+  const outdated = await f.request("/jobs/job-1/ack", { member_id: "dev" });
+  assert.equal(outdated.status, 403);
+  const current = await f.request("/jobs/job-1/ack", { member_id: "dev" }, {
+    "X-Orch-Member": "dev", "X-Orch-Member-Session": f.launches[0].key,
+  });
+  assert.equal(current.status, 200);
+});
+
+test("controlled fallback rejects scoped callers and protected seats and preserves the verified old binding on failure", async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.request("/members/dev/switch-agent", { fallback_index: 0 }, { "X-Orch-Member": "dev" })).status, 403);
+  assert.equal((await f.request("/members/lead/switch-agent", { cli: "pi", model: "default" })).status, 403);
+  assert.equal((await f.request("/members/dev/switch-agent", { cli: "pi", model: "--rogue" })).status, 400);
+  const runLaunch = f.launch;
+  f.launch = async () => { throw memberOperationError("member_mcp_unavailable", 504); };
+  const failure = await f.request("/members/dev/switch-agent", { fallback_index: 0 });
+  assert.equal(failure.body.error, "member_mcp_unavailable");
+  assert.equal(f.daemon.store.getMember("dev").pane_id, 1);
+  assert.equal(f.daemon.memberQuota.frozen("dev"), false);
+  f.launch = runLaunch;
+  const result = await f.request("/members/dev/switch-agent", { fallback_index: 0 });
+  assert.equal(result.body.member.cli, "qodercli");
+  assert.equal(result.body.member.model, "dfmodel");
+  assert.equal(f.daemon.store.getMember("dev").worktree, f.root);
+});
+
+test("new PTY launch uses each catalog's MCP flag, validates readiness and discards blocked candidates", async (t) => {
+  const f = await fixture(t);
+  for (const cli of ["qodercli", "pi"]) {
+    let command;
+    const result = await launchMemberAgent({ member: member("dev", { cli, worktree: f.root }), key: cli.repeat(12),
+      current: () => true, mcpReady: () => true, recordCandidate: () => {}, root: f.root, bus: f.bus, poll: async () => {},
+      openTab: (input) => {
+        command = input.argv.join(" ");
+        return { ok: true, result: { action: { pane_id: 9, window_id: 1 },
+          snapshot: instance } };
+      },
+      scan: () => ({ ok: true, result: { ...instance, panes: [pane(9, cli)] } }),
+      readViewport: () => ready, close: async () => {},
+    });
+    assert.equal(result.configuration.cli, cli);
+    assert.match(command, cli === "pi" ? /--extension/ : /--mcp-config/);
+    assert.match(command, /dev-/);
+  }
+  const dropped = [];
+  await assert.rejects(launchMemberAgent({ member: member("dev", { cli: "qodercli" }), key: "x".repeat(48),
+    current: () => true, mcpReady: () => true, recordCandidate: () => {}, root: f.root, bus: f.bus, timeout: 0,
+    openTab: () => ({ ok: true, result: { action: { pane_id: 9, window_id: 1 }, snapshot: instance } }),
+    scan: () => ({ ok: true, result: { ...instance, panes: [pane(9, "qodercli")] } }),
+    readViewport: () => `Do you trust the files in this folder\n${ready}`, close: async (receipt) => dropped.push(receipt.pane_id),
+  }), { code: "agent_ready_timeout" });
+  assert.deepEqual(dropped, [9]);
+});

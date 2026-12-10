@@ -924,6 +924,7 @@ mod tests {
                         ssh_destination: None,
                         running_program: None,
                         agent: None,
+                        provider_failure: None,
                         task_state: RuntimeTaskState::Idle,
                         state_change_seq,
                         active_run: None,

@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
 import { PiAgentSession } from "./pi-agent-session.mjs";
+import { getCli, buildMemberArgs } from "../scripts/cli-catalog.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 
 const pendingHosts = new Map();
@@ -29,10 +30,15 @@ async function bodyOf(req) {
 
 function launchOptions(member, dir, project, env) {
   const args = ["--session-dir", dir];
-  if (fs.existsSync(path.join(project, "v2", "daemon.json"))) {
-    args.push("--extension", writeMcpConfigFile(project, member.id, { transport: "stdio", registration: "extension" }));
+  const mcpConfig = fs.existsSync(path.join(project, "v2", "daemon.json"))
+    ? writeMcpConfigFile(project, member.id, { transport: "stdio", registration: getCli("pi").mcp.registration,
+      sessionKey: member.session_key }) : null;
+  if (member.session_key) {
+    args.push(...buildMemberArgs({ ...member, cli: "pi" }, { mcpConfig, platform: "linux" }).slice(1));
+  } else {
+    if (mcpConfig) args.push("--extension", mcpConfig);
+    if (member.model && member.model !== "default") args.push("--model", member.model);
   }
-  if (member.model && member.model !== "default") args.push("--model", member.model);
   const bundled = path.join(path.dirname(process.execPath), "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
   const configured = env.ORCH_PI_RPC_CLI || (fs.existsSync(bundled) ? bundled : null);
   if (configured) return { executable: process.execPath, prefixArgs: [configured], args, env };
@@ -48,7 +54,7 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
     try {
       if (req.url === "/health" && req.method === "GET") return json(res, 200, { ok: true, pid: process.pid });
       if (req.method !== "POST") return json(res, 404, { ok: false, error: "not_found" });
-      const { project, member, action, target, cwd, since, id, text, context, ...input } = await bodyOf(req);
+      const { project, member, action, target, pane_id, cwd, since, id, text, context, ...input } = await bodyOf(req);
       if (typeof project !== "string" || !path.isAbsolute(project)) throw new Error("invalid_project_identity");
       let sessions = projects.get(project);
       if (action === "list") {
@@ -60,7 +66,8 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
       if (action === "start") {
         if (!target || !Number.isSafeInteger(target.pane_id) || !target.pebrel_generation) throw new Error("invalid_pane_binding");
         if (!sessions) projects.set(project, sessions = new Map());
-        let entry = sessions.get(member.id);
+        const slot = member.session_key ? `${member.id}:${target.pane_id}:${target.pebrel_generation}` : member.id;
+        let entry = sessions.get(slot);
         if (entry) {
           const current = await entry.ready;
           if (current.state !== "exited") {
@@ -70,28 +77,33 @@ export async function startPiRuntimeHost({ dir, env = process.env, createSession
             return json(res, 200, { ok: true, session: current.snapshot() });
           }
         }
-        const storage = createHash("sha256").update(JSON.stringify([project, member.id])).digest("hex");
+        const storage = createHash("sha256").update(JSON.stringify([project, slot])).digest("hex");
         const sessionDir = path.join(dir, "sessions", storage);
         fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
         const session = createSession({ target, cwd, ...launchOptions(member, sessionDir, project, env) });
-        entry = { ready: session.ready().then(() => (entry.session = session)) };
-        sessions.set(member.id, entry);
+        entry = { memberId: member.id, paneId: target.pane_id, ready: session.ready().then(() => (entry.session = session)) };
+        sessions.set(slot, entry);
         try {
           await entry.ready;
           return json(res, 200, { ok: true, session: session.snapshot() });
         } catch (error) {
-          if (sessions.get(member.id) === entry) sessions.delete(member.id);
+          if (sessions.get(slot) === entry) sessions.delete(slot);
           await session.close();
           throw error;
         }
       }
-      const entry = sessions?.get(member.id);
+      const entries = [...(sessions?.entries() ?? [])].filter(([, entry]) => entry.memberId === member.id);
+      const [slot, entry] = entries.find(([, item]) => id ? item.session?.id === id :
+        pane_id != null ? item.paneId === pane_id : true) ?? [];
       const session = entry && await entry.ready;
-      if (!session) return json(res, 404, { ok: false, error: "rpc_session_not_found" });
+      if (!session) return id && entries.length
+        ? json(res, 409, { ok: false, error: "stale_agent_session" })
+        : json(res, 404, { ok: false, error: "rpc_session_not_found" });
       if (id !== session.id && action !== "snapshot") return json(res, 409, { ok: false, error: "stale_agent_session" });
       if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since) });
       if (action === "close") {
         await session.close();
+        if (slot !== member.id && sessions.get(slot) === entry) sessions.delete(slot);
         return json(res, 200, { ok: true });
       }
       if (action === "send_turn") await session.send_turn(text, context);

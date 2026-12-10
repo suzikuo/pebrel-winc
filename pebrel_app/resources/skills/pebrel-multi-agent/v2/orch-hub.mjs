@@ -3997,6 +3997,7 @@ export async function startHub({
       for (const m of members) {
         const body = {
           id: m.id,
+          roster_sync: true,
           role: m.role,
           cli: m.cli,
           model: m.model || "default",
@@ -4875,6 +4876,30 @@ export async function startHub({
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, result.status, result.body);
+        }
+
+        const memberAgentAction = rest.match(/^members\/([^/]+)\/(retry-quota|switch-agent)$/);
+        if (method === "POST" && memberAgentAction) {
+          if (!local || !/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 403, { ok: false, error: "member_action_forbidden" });
+          }
+          const memberId = decodeURIComponent(memberAgentAction[1]);
+          if (!MEMBER_ID_RE.test(memberId)) return sendJson(res, 400, { ok: false, error: "invalid_member_id" });
+          let body;
+          try { body = await readJsonBody(req, 8192); } catch {
+            return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          }
+          try {
+            const result = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/${memberAgentAction[2]}`, {
+              method, body, timeout: 80_000,
+            });
+            return sendJson(res, 200, result);
+          } catch (err) {
+            return sendJson(res, err.status ?? 503, err.upstream ?? { ok: false, error: "member_runtime_unavailable" });
+          } finally {
+            summaryCache.delete(project.id);
+            scheduleProjectsPush();
+          }
         }
 
         // ---- single-member restart (must run before the daemon proxy whitelist) ----
