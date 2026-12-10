@@ -16,8 +16,11 @@ transport or starting with an empty context.
 Pi marks provider failures in typed assistant outcomes and settles after its
 internal retries. The native terminal hook reports addressed failed turns after
 Pebrel validates pane ownership and event ordering. Some PTY clients only show
-known diagnostics on their live screen. The delivery ledger already binds open
-obligations to a turn epoch and leases to an assignment timestamp.
+known diagnostics on their live screen. A terminal viewport can contain both a
+successful response that quotes an error and older occurrences of real errors.
+A successful input delivery can also precede process exit or session replacement.
+The delivery ledger already binds open obligations to a turn epoch and leases to
+an assignment timestamp.
 
 ## Decision
 
@@ -31,16 +34,23 @@ without counting a failed attempt.
 Protected seats may resume an existing verified session. Replacement checks the
 catalog, worktree, runtime generation, pending input, and generation-specific MCP
 handshake. The new session accepts the working snapshot and task context before
-its binding becomes available to the scheduler. The binding and MCP credential
-become active in the same SQLite transaction. A candidate left by a daemon
-restart is discarded only after checking its recorded runtime generation.
+its binding becomes available to the scheduler. After input acknowledgement, the
+daemon obtains a fresh Runtime view and checks the candidate's window, pane, process
+and runtime generation. Pi RPC also reads the uncommitted session from its host.
+The candidate must still be live and have the identity that accepted the handoff.
+The binding and MCP credential become active in the same SQLite transaction. A
+candidate left by a daemon restart is discarded only after checking its recorded
+runtime generation.
 
 ## Rejected alternatives
 
 Provider error vocabulary alone cannot authorize pausing a member. The PTY
-fallback requires a recognized diagnostic shape, a new turn transition, and a
-comparison against the live terminal before submit. Requeuing the task to
-another seat would change its assignment and can strand uncommitted work.
+fallback requires an independently reported failed transition or nonzero exit
+for the same session and a known diagnostic row that occurs more often than in
+the viewport before submission. The count allows a repeated diagnostic to be
+recognized while its previous occurrence is still visible. An ambiguous viewport
+cannot provide enough evidence to pause a member. Requeuing the task to another
+seat would change its assignment and can strand uncommitted work.
 
 ## Consequences
 
@@ -53,8 +63,11 @@ control plane remains the operator authority.
 ## Validation
 
 `test-member-quota.mjs` exercises SQLite persistence, transitions, scheduling, and
-replacement with a controllable runtime. `test-pi-agent-session.mjs` exercises
-settled provider outcomes independently from ordinary assistant content.
+replacement with a controllable runtime. It covers successful replies quoting a
+429, independent repeated failures with identical diagnostics, PTY candidate exit
+and replacement, and a Pi RPC process that exits after acknowledging the handoff.
+`test-pi-agent-session.mjs` exercises settled provider outcomes independently
+from ordinary assistant content.
 
 ## Supersedes
 

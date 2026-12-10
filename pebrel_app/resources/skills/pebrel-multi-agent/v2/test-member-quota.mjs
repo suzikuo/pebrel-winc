@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +9,8 @@ import { startHub } from "./orch-hub.mjs";
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
 import { memberOperationError } from "./member-quota.mjs";
+import { PiAgentSession } from "./pi-agent-session.mjs";
+import { startPiRuntimeHost } from "./pi-runtime-host.mjs";
 
 const ok = { ok: true };
 const ready = "❯\n";
@@ -18,11 +21,11 @@ const member = (id, extra = {}) => ({ id, role: id, cli: "pi", model: "default",
 const pane = (id, cli = "pi", extra = {}) => ({ pane_id: id, window_id: 1, state_change_seq: 1, task_state: "idle",
   agent: { kind: cli, session_id: `${cli}-${id}`, generation: 1 }, ...extra });
 
-async function fixture(t) {
+async function fixture(t, { rpc = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-quota-"));
   const bus = path.join(root, ".agent-bus");
   fs.mkdirSync(bus);
-  const roster = [member("dev", { fallbacks: [{ cli: "qodercli", model: "dfmodel" }] }), member("qa"),
+  const roster = [member("dev", { fallbacks: [{ cli: "qodercli", model: "dfmodel" }], ...(rpc ? { transport: "rpc" } : {}) }), member("qa"),
     member("lead", { is_coordinator: true })];
   fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({ team: "test", roots: [root], members: roster }));
   const panes = new Map([[1, pane(1)], [2, pane(2)], [3, pane(3)]]);
@@ -30,7 +33,7 @@ async function fixture(t) {
   const sends = [];
   const closed = [];
   const launches = [];
-  let daemon;
+  let daemon, piHost, server, mount;
   let now = Date.parse("2026-12-10T12:00:00Z");
   const f = {
     get daemon() { return daemon; }, get now() { return now; },
@@ -44,23 +47,29 @@ async function fixture(t) {
         headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json", ...headers } });
       return { status: response.status, body: await response.json() };
     },
-    async launch({ member, target, key, mcpReady, recordCandidate }) {
+    async launch({ member, target, key, mcpReady, recordCandidate, rpcSessions, useRpc }) {
       const spec = target ?? member;
       const id = 21 + launches.length;
-      const fresh = { ...pane(id, spec.cli), member_id: member.id, pebrel_generation: instance.instance_generation,
+      let fresh = { ...pane(id, spec.cli), member_id: member.id, pebrel_generation: instance.instance_generation,
         pebrel_process_id: instance.process_id, configuration: { cli: spec.cli, model: spec.model } };
       launches.push({ member, target, key });
-      panes.set(id, fresh);
+      if (useRpc && spec.cli === "pi") {
+        panes.set(id, { ...pane(id), agent: null });
+        const session = await rpcSessions.startCandidate({ ...fresh, id: member.id, model: spec.model }, root, key);
+        fresh = { ...fresh, ...session.pane, rpc_session: session.id, rpc_candidate: true };
+      } else {
+        panes.set(id, fresh);
+      }
       recordCandidate(fresh);
       const registered = await f.request("/member-session/ready", {}, { "X-Orch-Member": member.id, "X-Orch-Member-Session": key });
       assert.equal(registered.status, 200);
       assert.ok(mcpReady());
       return fresh;
     },
-    async finish(id, screen) {
+    async finish(id, screen, state = "finished") {
       const item = panes.get(id);
       screens.set(id, screen);
-      item.task_state = "finished";
+      item.task_state = state;
       item.state_change_seq += 2;
       await daemon.reconcile();
     },
@@ -71,18 +80,39 @@ async function fixture(t) {
   };
   const start = async () => {
     daemon = await startDaemon({ projectRoot: root, busDir: bus, hubMetaDir: path.join(root, "no-hub"),
-      leaseTtlMs: 10_000, nowFn: () => now, jitterFn: () => 0, keepaliveEnabled: true,
+      leaseTtlMs: 10_000, nowFn: () => now, jitterFn: () => 0, keepaliveEnabled: true, mount,
       pebrelListFn: () => ({ ok: true, result: { ...f.runtimeInstance, panes: [...panes.values()] } }),
       pebrelReadViewportFn: (p) => screens.get(p.pane_id) ?? ready,
-      pebrelPaneCloseFn: (_command, _verb, id) => { closed.push(Number(id)); panes.delete(Number(id)); return ok; },
-      pebrelSendFn: (id, _window, text) => { sends.push({ id, text }); return ok; },
+      pebrelPaneCloseFn: (args) => { const id = Number(args[2]); closed.push(id); panes.delete(id); return ok; },
+      pebrelSendFn: (id, _window, text) => { sends.push({ id, text }); return f.onSend?.(id, text) ?? ok; },
       memberAgentLaunch: (request) => f.launch(request),
     });
   };
   t.after(async () => {
     await daemon?.stop();
+    await piHost?.stop();
+    if (server) await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   });
+  if (rpc) {
+    const dir = path.join(root, "pi-host");
+    fs.mkdirSync(dir);
+    piHost = await startPiRuntimeHost({ dir, createSession: (options) => {
+      const { promise, resolve } = Promise.withResolvers();
+      const close = () => { resolve({ code: 1 }); return promise; };
+      return new PiAgentSession({ ...options, client: {
+        closed: promise, close, subscribe() {}, request: async () => ({ data: {} }),
+        async prompt(text) {
+          f.onRpcHandoff?.(text, close);
+          return { data: { disposition: "started" } };
+        },
+      } });
+    } });
+    fs.writeFileSync(path.join(dir, "host.json"), JSON.stringify(piHost.meta));
+    server = http.createServer((req, res) => daemon.handleRequest(req, res));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    mount = { id: "quota-fixture", url: `http://127.0.0.1:${server.address().port}`, runtimeHostDir: dir };
+  }
   await start();
   for (let i = 0; i < roster.length; i++) daemon.store.upsertMember({ ...roster[i], pane_id: i + 1, window_id: 1,
     worktree: i === 0 ? root : null });
@@ -109,7 +139,7 @@ test("a fresh PTY failure freezes lease and obligations across restart, with oth
   const prev = f.daemon.store.getJob(job.id);
   assert.equal(prev.state, "assigned");
   await f.request("/messages", { kind: "ask", from_id: "lead", to_id: "dev", thread_id: `run:${job.run_id}`, body: "Resume this thread" });
-  await f.finish(1, `${providerError}\n${ready}`);
+  await f.finish(1, `${providerError}\n${ready}`, "failed");
   const status = (await f.request("/snapshot")).body.members.find((item) => item.id === "dev");
   assert.equal(status.state, "quota_paused");
   assert.equal(status.resume_at, new Date(f.now + 120_000).toISOString());
@@ -136,10 +166,36 @@ test("historical diagnostics, ordinary messages and quoted code keep normal PTY 
   f.screens.set(1, `${providerError}\n${ready}`);
   f.job();
   await f.daemon.reconcile();
-  await f.finish(1, `${providerError}\nExamples of rate limit, quota and usage limit\n${ready}`);
+  await f.finish(1, `${providerError}\nExamples of rate limit, quota and usage limit\n${ready}`, "failed");
   assert.equal(f.daemon.memberQuota.get("dev"), undefined);
-  await f.finish(1, `\`\`\`text\n${providerError}\n\`\`\`\n${ready}`);
+  await f.finish(1, `\`\`\`text\n${providerError}\n\`\`\`\n${ready}`, "failed");
   assert.equal(f.daemon.memberQuota.get("dev"), undefined);
+});
+
+test("a successful PTY response containing an unquoted 429 example does not pause delivery", async (t) => {
+  const f = await fixture(t);
+  f.job();
+  await f.daemon.reconcile();
+  await f.finish(1, ["The server in your example returned this status:", providerError,
+    "The application should report the delay to the caller.", ready].join("\n"));
+  assert.equal(f.daemon.memberQuota.frozen("dev"), false);
+});
+
+test("a second identical PTY failure appended to the viewport advances the quota backoff", async (t) => {
+  const f = await fixture(t);
+  f.job();
+  await f.daemon.reconcile();
+  await f.finish(1, `${providerError}\n${ready}`, "failed");
+  assert.equal(f.daemon.memberQuota.get("dev")?.attempts, 1);
+  f.advance(121_000);
+  assert.equal((await f.request("/members/dev/retry-quota", {})).status, 200);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter(({ id }) => id === 1).length, 2);
+  await f.finish(1, `${providerError}\n${providerError}\n${ready}`, "failed");
+  const record = f.daemon.memberQuota.get("dev");
+  assert.equal(record.attempts, 2);
+  assert.equal(record.resume_at, f.now + 120_000);
+  assert.equal(f.daemon.memberQuota.frozen("dev"), true);
 });
 
 test("typed provider failures survive restart and older hook events cannot postpone recovery", async (t) => {
@@ -180,7 +236,7 @@ test("retry after exit relaunches once and delivers the snapshot before the queu
   const job = f.job();
   await f.daemon.reconcile();
   f.daemon.store.db.prepare("INSERT INTO working_snapshots (thread_id, content) VALUES (?, ?)").run(`run:${job.run_id}`, working);
-  await f.finish(1, providerError);
+  await f.finish(1, providerError, "failed");
   f.panes.delete(1);
   f.daemon.store.sendMessage({ thread_id: `run:${job.run_id}`, from_id: "lead", to_id: "dev", body: "Existing queued update" });
   f.advance(121_000);
@@ -222,6 +278,58 @@ test("controlled fallback rejects scoped callers and protected seats and preserv
   assert.equal(f.daemon.store.getMember("dev").worktree, f.root);
 });
 
+test("a PTY candidate exiting after accepting the handoff preserves the original pane", async (t) => {
+  const f = await fixture(t);
+  f.onSend = (id, text) => {
+    assert.equal(id, 21);
+    assert.match(text, /Pebrel 会话恢复/);
+    assert.equal(f.panes.delete(id), true);
+    return ok;
+  };
+  const result = await f.request("/members/dev/switch-agent", { fallback_index: 0 });
+  assert.equal(result.status, 502, JSON.stringify(result.body));
+  assert.equal(result.body.error, "member_candidate_exited");
+  await f.daemon.reconcile();
+  assert.equal(f.daemon.store.getMember("dev").pane_id, 1);
+  assert.equal(f.panes.has(1), true);
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.daemon.memberQuota.frozen("dev"), false);
+});
+
+test("a replacement agent in the candidate pane cannot inherit the handoff", async (t) => {
+  const f = await fixture(t);
+  f.onSend = (id) => {
+    f.panes.set(id, { ...f.panes.get(id), agent: { kind: "qodercli", session_id: "unrelated-session", generation: 2 } });
+    return ok;
+  };
+  const result = await f.request("/members/dev/switch-agent", { fallback_index: 0 });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.equal(result.body.error, "stale_member_candidate");
+  assert.equal(f.daemon.store.getMember("dev").pane_id, 1);
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.panes.get(21).agent.session_id, "unrelated-session");
+});
+
+test("Pi RPC handoff checks the host candidate after acknowledgement and accepts one still running", async (t) => {
+  const f = await fixture(t, { rpc: true });
+  const switchToPi = () => f.request("/members/dev/switch-agent", { cli: "pi", model: "default" });
+  f.onRpcHandoff = (text, close) => {
+    assert.match(text, /Pebrel 会话恢复/);
+    void close();
+  };
+  const failure = await switchToPi();
+  assert.equal(failure.status, 502, JSON.stringify(failure.body));
+  assert.equal(failure.body.error, "member_candidate_exited");
+  assert.equal(f.daemon.store.getMember("dev").pane_id, 1);
+  assert.equal(f.daemon.memberQuota.frozen("dev"), false);
+  assert.deepEqual(f.closed, [21]);
+  f.onRpcHandoff = undefined;
+  const success = await switchToPi();
+  assert.equal(success.status, 200, JSON.stringify(success.body));
+  assert.equal(success.body.member.pane_id, 22);
+  assert.deepEqual(f.closed, [21, 1]);
+});
+
 test("failed switch keeps the member paused if its previously ready session disappeared", async (t) => {
   const f = await fixture(t);
   f.launch = async () => {
@@ -239,7 +347,7 @@ test("the Hub publishes paused members and proxies retry and switch with their u
   const f = await fixture(t);
   f.job();
   await f.daemon.reconcile();
-  await f.finish(1, `${providerError}\n${ready}`);
+  await f.finish(1, `${providerError}\n${ready}`, "failed");
   const registryPath = path.join(f.root, "hub", "registry.json");
   fs.mkdirSync(path.dirname(registryPath));
   fs.writeFileSync(registryPath, JSON.stringify({ projects: [
@@ -277,7 +385,7 @@ test("a protocol timeout keeps its remaining time across a quota pause and daemo
   assert.equal(thread.body.protocol.state, "review");
   await f.daemon.reconcile();
   f.advance(100);
-  await f.finish(1, `${providerError}\n${ready}`);
+  await f.finish(1, `${providerError}\n${ready}`, "failed");
   assert.equal(f.daemon.memberQuota.frozen("dev"), true);
   f.advance(50_000);
   await f.restart();

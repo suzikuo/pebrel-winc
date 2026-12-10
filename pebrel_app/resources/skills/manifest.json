@@ -140,20 +140,20 @@
           "len": 6241
         },
         "v2/member-agent-runtime.mjs": {
-          "sha256": "f958d9d0888a32e2b3dd80d81277f66b8a0c785be13f8d902655104026d1ab96",
-          "len": 5303
+          "sha256": "7d867debe9253bbc6e16fa483aab33d79ac6a9d182cd7874e66b6a779085e54b",
+          "len": 6864
         },
         "v2/member-management.mjs": {
           "sha256": "48e209320cf5364138f2f672a0b659b30ac3d8de3279a6f79e5ee6ec7e7eced7",
           "len": 7366
         },
         "v2/member-quota-signals.mjs": {
-          "sha256": "d1f103d2ef0a9b3c4b945585efe2bb095c0e863378d2468b90762ebe876f3ac8",
-          "len": 5594
+          "sha256": "765bcc2add45a5ce10d9d8fb0a7eacef49ad3910ca4869c310a15cb6669de5f1",
+          "len": 5963
         },
         "v2/member-quota.mjs": {
-          "sha256": "e43a70b3aa85a22ec77cf8d7899721e5a1c87b7c52a6ef3173b2976627ac5383",
-          "len": 14976
+          "sha256": "ab47967991d2d685b0a64d3521f7280e3c2390afe676fce01cbd827ea412db3b",
+          "len": 15413
         },
         "v2/memory.mjs": {
           "sha256": "af290e18496a8c0df17f9c32788ef8bb50a63aca9c1cb5a054978ecb1370246e",
@@ -172,8 +172,8 @@
           "len": 13095
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "e50b47b76494a5cfb4ffcb11c74ba764d2a7fb32fda94f011d4719291caa2815",
-          "len": 230370
+          "sha256": "833228dde0b57f60497a335e15313caabbf7b4c0d58343cbf73f72ed4007a1ef",
+          "len": 230487
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",

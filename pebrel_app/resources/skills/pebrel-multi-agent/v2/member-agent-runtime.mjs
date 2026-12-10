@@ -6,6 +6,8 @@ import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 import { isWsl, wrapWslTabCommand, wslDistro } from "./wsl-env.mjs";
 import { memberOperationError, paneIdentity } from "./member-quota.mjs";
+import { uniquePaneIds } from "./pebrel-agent-session.mjs";
+import { samePaneBinding } from "./runtime-pane-binding.mjs";
 
 export function settled(pane) {
   return pane && !pane.exited && !pane.rpc_paused && !pane.rpc_waiting_input &&
@@ -17,6 +19,27 @@ export function bindingMatches(member, scan, pane) {
     (member.window_id == null || pane.window_id === member.window_id) &&
     (member.pebrel_generation == null || scan.instance_generation === member.pebrel_generation) &&
     (member.pebrel_process_id == null || scan.process_id === member.pebrel_process_id);
+}
+
+// A successful send acknowledges input, so recheck the session before assigning its seat.
+export async function verifyMemberCandidate(candidate, scan, rpcSessions) {
+  const response = await scan();
+  const runtime = response?.result;
+  if (!response?.ok || !Array.isArray(runtime?.panes)) throw memberOperationError("member_runtime_unavailable", 503);
+  if (runtime.instance_generation !== candidate.pebrel_generation) throw memberOperationError("stale_runtime_generation");
+  let pane = uniquePaneIds(runtime.panes).get(candidate.pane_id);
+  if (!pane || pane.exited) throw memberOperationError("member_candidate_exited", 502);
+  if (!bindingMatches(candidate, runtime, pane)) throw memberOperationError("stale_member_candidate");
+  if (candidate.rpc_candidate) {
+    const session = await rpcSessions.candidateSnapshot(candidate.member_id, candidate.pane_id, candidate.rpc_session);
+    if (session.target.member_id !== candidate.member_id || !samePaneBinding(candidate, session.target)) {
+      throw memberOperationError("stale_member_candidate");
+    }
+    pane = session.pane;
+  }
+  if (!pane || pane.exited || pane.task_state === "exited") throw memberOperationError("member_candidate_exited", 502);
+  if (pane.task_state === "failed") throw memberOperationError("member_candidate_failed", 502);
+  if (!paneIdentity(pane) || paneIdentity(pane) !== paneIdentity(candidate)) throw memberOperationError("stale_member_candidate");
 }
 
 export async function launchMemberAgent({ member, target, key, current, root, bus, group, openTab, scan, readViewport,

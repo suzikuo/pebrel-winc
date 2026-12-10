@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { providerQuota, resumeTime, switchTarget, terminalQuota } from "./member-quota-signals.mjs";
+import { providerQuota, resumeTime, switchTarget, terminalQuota, terminalQuotaRows } from "./member-quota-signals.mjs";
 
 export const MEMBER_QUOTA_SCHEMA = `
 CREATE TABLE IF NOT EXISTS member_quota (
@@ -98,7 +98,7 @@ export class MemberQuota {
 
   rememberTurn(member, pane, screen) {
     const identity = paneIdentity(pane);
-    if (identity && screen != null) this.terminal.set(member.id, { identity, seq: pane.state_change_seq, diagnostic: terminalQuota(screen)?.message });
+    if (identity && screen != null) this.terminal.set(member.id, { identity, seq: pane.state_change_seq, rows: terminalQuotaRows(screen) });
   }
 
   async observe(member, pane, runtimeInstance) {
@@ -113,15 +113,19 @@ export class MemberQuota {
       return;
     }
     const before = this.terminal.get(member.id);
+    const exited = pane.exited || pane.task_state === "exited";
     if (!before || before.identity !== identity || pane.state_change_seq <= before.seq ||
-        !["finished", "idle", "failed", "exited"].includes(pane.task_state)) return;
+        !(exited || ["finished", "idle", "failed"].includes(pane.task_state))) return;
+    // Screen output can quote diagnostics. Require a runtime failure before reading it as evidence.
+    const failed = exited ? Number.isInteger(pane.exit_code) && pane.exit_code !== 0 : pane.task_state === "failed";
+    if (!failed || pane.rpc_session) {
+      this.terminal.delete(member.id);
+      return;
+    }
     const screen = await this.runtime.readViewport(pane).catch(() => null);
     if (this.terminal.get(member.id) !== before || !this.runtime.currentPane(member, pane, runtimeInstance)) return;
     this.terminal.delete(member.id);
-    const diagnostic = terminalQuota(screen);
-    if (diagnostic?.message !== before.diagnostic) {
-      this.signal(member, identity, `${identity}:pty:${pane.state_change_seq}`, diagnostic);
-    }
+    this.signal(member, identity, `${identity}:pty:${pane.state_change_seq}`, terminalQuota(screen, before.rows));
   }
 
   authorize(id, key) {
@@ -210,6 +214,8 @@ export class MemberQuota {
         this.runtime.validate(member, target);
         if (prior) await this.runtime.inspect(member, paneIdentity(prior));
         handoffThread = await this.runtime.handoff(member, candidate, current);
+        if (!current()) throw memberOperationError("stale_member_action");
+        await this.runtime.verifyCandidate(candidate);
       }
       if (!current()) throw memberOperationError("stale_member_action");
       this.runtime.validate(member, target);

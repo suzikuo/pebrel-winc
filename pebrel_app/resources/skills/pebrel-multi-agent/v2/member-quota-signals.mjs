@@ -22,16 +22,26 @@ export function providerQuota(error) {
 // Terminal fallback accepts known diagnostic rows from a new viewport on turn settlement.
 const terminalDiagnostic = /^\s*[✗✘×●!⚠\uFE0F]*\s*(?:API Error: *(?:(?:HTTP )?429\b.*|(?:rate.limit|quota|usage limit)\b.*)|Error: *(?:HTTP )?429(?:\s*[-:]\s*.*|\s+Too Many Requests.*)?|You(?:'ve| have) (?:hit|reached) your (?:usage |rate )?limit\b.*|(?:Rate limit|Usage limit|Quota) (?:reached|exceeded)(?:[.:!].*)?)\s*$/i;
 
-export function terminalQuota(screen) {
+export function terminalQuotaRows(screen) {
+  const rows = [];
   let fence = false;
   for (const row of String(screen ?? "").split(/\r?\n/)) {
     if (/^\s*(?:```|~~~)/.test(row)) fence = !fence;
-    else if (!fence && terminalDiagnostic.test(row)) {
-      const inferred = providerQuota({ code: 429, message: row });
-      return inferred;
-    }
+    else if (!fence && terminalDiagnostic.test(row)) rows.push(row.trim());
   }
-  return null;
+  return rows;
+}
+
+export function terminalQuota(screen, previous = []) {
+  const remaining = new Map();
+  for (const row of previous) remaining.set(row, (remaining.get(row) ?? 0) + 1);
+  let newest;
+  for (const row of terminalQuotaRows(screen)) {
+    const count = remaining.get(row) ?? 0;
+    if (count) remaining.set(row, count - 1);
+    else newest = row;
+  }
+  return newest ? providerQuota({ code: 429, message: newest }) : null;
 }
 
 function numeric(value) {

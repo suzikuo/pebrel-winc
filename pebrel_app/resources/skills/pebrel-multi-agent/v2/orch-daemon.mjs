@@ -45,7 +45,7 @@ import {
 } from "./attention-dispatcher.mjs";
 import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
 import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
-import { bindingMatches, launchMemberAgent, settled } from "./member-agent-runtime.mjs";
+import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
 import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
@@ -1866,6 +1866,7 @@ export async function startDaemon({
       if (active) ledger.end(member.id, active.turn_epoch, "member_suspended");
       return threadId;
     },
+    verifyCandidate: (candidate) => verifyMemberCandidate(candidate, listPanes, rpcSessions),
     close: discardMemberAgent,
     released: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})),
   } });
@@ -1878,8 +1879,8 @@ export async function startDaemon({
     if (!response?.ok) throw memberOperationError("member_runtime_unavailable", 503);
     if (!candidate.pebrel_generation || response.result?.instance_generation !== candidate.pebrel_generation) return;
     const pane = uniquePaneIds(response.result.panes || []).get(candidate.pane_id);
-    if (pane && !pane.ambiguous && pane.window_id === candidate.window_id &&
-        (!candidate.agent || paneIdentity(pane) === paneIdentity(candidate) || candidate.rpc_session)) {
+    if (bindingMatches(candidate, response.result, pane) &&
+        (!candidate.agent || paneIdentity(pane) === paneIdentity(candidate) || (candidate.rpc_session && !pane.agent))) {
       const closed = await closeRecoveryPane(pane.pane_id, pane.window_id, { force: true });
       if (!closed?.ok) throw memberOperationError("member_candidate_cleanup_failed", 502);
     }
