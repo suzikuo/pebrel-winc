@@ -31,6 +31,8 @@ import {
   deliver as deliverNotification,
 } from "./notifier.mjs";
 import { normalizePathForMatch, parseWslUncPath, pathSignature, wslPathKey } from "./project-paths.mjs";
+import { dismissFromRoster, dismissedRosterIds, localOverview, memberProtection, readRoster } from "./local-overview.mjs";
+import { samePaneBinding, snapshotPaneInfo } from "./runtime-pane-binding.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, mountedJson, routeMountedProject } from "./project-mounts.mjs";
 import { WslHosts } from "./wsl-host-client.mjs";
 import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
@@ -536,30 +538,6 @@ function snapshotGroupName(snap) {
   return null;
 }
 
-function snapshotPaneInfo(snap, paneId = null) {
-  const windows = snap?.result?.windows;
-  if (!Array.isArray(windows)) return null;
-  for (const w of windows) {
-    const tabs = Array.isArray(w?.tabs) ? w.tabs : [];
-    const candidates = paneId == null ? [snapshotActiveTab(w)].filter(Boolean) : tabs;
-    for (const tab of candidates) {
-      const panes = Array.isArray(tab?.panes) ? tab.panes : [];
-      const pane =
-        paneId == null
-          ? panes.find((p) => p?.active === true) || panes.find((p) => p && p.exited !== true) || null
-          : panes.find((p) => p && p.exited !== true && Number(p.id) === Number(paneId)) || null;
-      if (pane && pane.id != null) {
-        return {
-          pane_id: Number(pane.id), window_id: w?.id != null ? Number(w.id) : null,
-          pebrel_process_id: snap.result.process_id,
-          pebrel_generation: snap.result.instance_generation,
-        };
-      }
-    }
-  }
-  return null;
-}
-
 function resolveProjectGroup({ providedGroup, root, name, runCli = runPebrelJson }) {
   const explicit = String(providedGroup ?? "").trim();
   if (explicit) return explicit;
@@ -571,64 +549,20 @@ function resolveProjectGroup({ providedGroup, root, name, runCli = runPebrelJson
   return String(name ?? "").trim() || path.basename(String(root || "")) || "project";
 }
 
-function detectActiveAgentPane({ runCli = runPebrelJson, paneId = null } = {}) {
-  if (paneId == null) {
-    const envPane = Number(process.env.ORCH_COORDINATOR_PANE);
-    if (Number.isInteger(envPane) && envPane > 0) return { pane_id: envPane, window_id: null };
-  }
-  try {
-    const snap = runCli(["ctl", "snapshot"], 4000);
-    const info = snapshotPaneInfo(snap, paneId);
-    if (info) return info;
-  } catch {}
-  if (paneId != null) return { pane_id: Number(paneId), window_id: null };
-  try {
-    const list = runCli(["pane", "list"], 4000);
-    if (list?.ok) {
-      const panes = list.result?.panes || [];
-      const p = panes.find(
-        (x) =>
-          x &&
-          x.exited !== true &&
-          ["running", "idle", "finished"].includes(String(x.task_state || "").toLowerCase()) &&
-          !/orch-daemon|daemon\.mjs/i.test(String(`${x.title || ""} ${x.command || ""}`)),
-      );
-      if (p?.pane_id != null) return { pane_id: Number(p.pane_id), window_id: p.window_id != null ? Number(p.window_id) : null };
-    }
-  } catch {}
-  return null;
+function detectActiveAgentPane({ runCli, paneId = null, windowId = null }) {
+  let snapshot;
+  try { snapshot = runCli(["ctl", "snapshot"], 4000); } catch {}
+  return snapshotPaneInfo(snapshot, { paneId, windowId });
 }
 
-// Validate that `paneId` still exists before binding a member to it. Returns
-// `{ pane_id, window_id }` when found, `null` when the pane is gone, and the
-// caller-supplied pane when the CLI cannot enumerate panes at all (best-effort
-// trust for explicit binds). Start requires a live pane before reusing a seat.
-function locatePaneForBind({ runCli = runPebrelJson, paneId, windowId = null, requireLive = false } = {}) {
-  const wanted = Number(paneId);
-  let enumerated = false;
-  try {
-    const snap = runCli(["ctl", "snapshot"], 4000);
-    if (snap?.ok && Array.isArray(snap?.result?.windows)) {
-      enumerated = true;
-      const info = snapshotPaneInfo(snap, wanted);
-      if (info) return info;
-    }
-  } catch {}
-  try {
-    const list = runCli(["pane", "list"], 4000);
-    if (list?.ok && Array.isArray(list?.result?.panes)) {
-      enumerated = true;
-      const p = list.result.panes.find((x) => x && Number(x.pane_id) === wanted);
-      if (p && p.exited !== true) {
-        return {
-          pane_id: wanted,
-          window_id: p.window_id != null ? Number(p.window_id) : windowId ?? null,
-        };
-      }
-    }
-  } catch {}
-  if (!enumerated && !requireLive) return { pane_id: wanted, window_id: windowId ?? null };
-  return null;
+export function coordinatorCwdMatches(pane, project, team, existingMembers = []) {
+  if (pane.ssh_destination || typeof pane.cwd !== "string" || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(pane.cwd)) return false;
+  let cwd = pane.cwd;
+  if (pane.wsl_distro && cwd.startsWith("/") && !parseWslUncPath(cwd)) {
+    try { cwd = linuxToWslUnc(cwd, pane.wsl_distro); } catch { return false; }
+  }
+  const roots = [...projectRoots(project), ...[...(team.members || []), ...existingMembers].map((member) => member?.worktree)];
+  return Boolean(matchRoots(cwd, roots));
 }
 
 function parseTerminalConversation(rawText) {
@@ -1988,6 +1922,40 @@ export async function startHub({
     };
   }
 
+  // A failed RPC with a live or unknown process is ambiguous. Roster writes
+  // require definitive offline evidence, while reads can degrade immediately.
+  function offlineDaemonConfirmed(project) {
+    if (mounts.get(project.id) || daemonTransitions.has(project.id)) return false;
+    const entry = findDaemonEntry(project.id);
+    if (isWslProject(project) && (entry?.url || findBeaconForProject(project))) return false;
+    if (!project.bus) return false;
+    let meta;
+    try {
+      meta = JSON.parse(fs.readFileSync(path.join(project.bus, "v2", "daemon.json"), "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") return false;
+      return entry?.status !== "online" && !entry?.url;
+    }
+    if (isWslProject(project) || !Number.isSafeInteger(meta?.pid) || meta.pid <= 0) return false;
+    try { process.kill(meta.pid, 0); } catch (error) { return error.code === "ESRCH"; }
+    return false;
+  }
+
+  async function readProjectOverview(project, view = "snapshot", search = "") {
+    const meta = daemonMetaFor(project);
+    let daemonResponded = false;
+    if (meta?.url && meta.token) {
+      try {
+        const data = await daemonFetch(project, `/${view}${search}`, { timeout: 2500 });
+        return { ...data, source: "daemon", daemon_offline: false, daemon_status: "online", degraded: false, degradation: [] };
+      } catch (error) { daemonResponded = Boolean(error.status); }
+    }
+    return localOverview(project, {
+      view, runId: new URLSearchParams(search).get("run_id"),
+      daemonStatus: !daemonResponded && offlineDaemonConfirmed(project) ? "offline" : "unreachable",
+    });
+  }
+
   // ---- summaries ----
   const summaryCache = new Map(); // projectId -> { at, value }
 
@@ -1997,25 +1965,17 @@ export async function startHub({
       if (c && Date.now() - c.at < SUMMARY_TTL_MS) return c.value;
     }
     const entry = findDaemonEntry(project.id);
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const online = entry?.status === "online";
-    let snap = null;
-    let snapshotFailed = false;
-    if (online) {
-      try {
-        snap = await daemonFetch(project, "/snapshot", { timeout: 2500 });
-      } catch {
-        snapshotFailed = true;
-      }
-    }
-    const members = snap?.members || teamMembers;
-    const jobs = snap?.jobs || [];
-    const pending = snap?.pending_approvals || [];
+    const snap = await readProjectOverview(project);
+    const { team } = readRoster(project.bus);
+    const online = snap.daemon_status === "online";
+    const snapshotFailed = snap.daemon_status === "unreachable";
+    const members = snap.members || [];
+    const jobs = snap.jobs || [];
+    const pending = snap.pending_approvals || [];
 
     const counts = jobsCounts(jobs);
     // The daemon is the team lifecycle. Member and job activity are separate.
-    const state = entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : !online ? "offline" : "running";
+    const state = online ? "running" : entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : "offline";
 
     const lastActivity = maxIso([
       ...members.map((m) => m.updated_at),
@@ -2038,7 +1998,12 @@ export async function startHub({
       runtime: projectRuntime(project),
       wsl_distro: isWslProject(project) ? project.wsl?.distro ?? null : null,
       state,
-      memory: snap?.memory_stats || null,
+      source: snap.source,
+      daemon_offline: snap.daemon_offline,
+      daemon_status: snap.daemon_status,
+      degraded: snap.degraded,
+      degradation: snap.degradation,
+      memory: snap.memory_stats || null,
       daemon: entry
         ? {
             pid: entry.pid ?? null,
@@ -2069,7 +2034,9 @@ export async function startHub({
       last_activity_at: lastActivity,
       watcher_alerts: watcherAlerts,
       alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
-      running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title }) => ({ id, title })),
+      running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title, updated_at, historical }) => ({
+        id, title, ...(historical ? { state: "running", historical, updated_at } : {}),
+      })),
     };
     summaryCache.set(project.id, { at: Date.now(), value: summary });
     return summary;
@@ -2568,6 +2535,25 @@ export async function startHub({
   }
 
   const teamControls = new Map();
+  const daemonTransitions = new Set();
+  const memberMutations = new Map();
+  const paneBinds = new Set();
+
+  async function mutateMember(project, memberId, run) {
+    const control = teamControls.get(project.id);
+    if (control || daemonTransitions.has(project.id)) {
+      return { status: 409, body: { ok: false, error: control ? `team_${control.action}_in_progress` : "team_transition_in_progress" } };
+    }
+    let members = memberMutations.get(project.id);
+    if (!members) memberMutations.set(project.id, (members = new Map()));
+    const previous = members.get(memberId);
+    const task = Promise.resolve(previous).catch(() => {}).then(run);
+    members.set(memberId, task);
+    try { return await task; } finally {
+      if (members.get(memberId) === task) members.delete(memberId);
+      if (members.size === 0) memberMutations.delete(project.id);
+    }
+  }
   // Retain panes whose binding or closure failed so an operator can retry safely.
   const pendingTeamPanes = new Map();
 
@@ -2591,14 +2577,14 @@ export async function startHub({
 
     function locateSeatPane(record) {
       if (record?.pane_id == null) return null;
-      return locatePaneForBind({ runCli, paneId: record.pane_id, windowId: record.window_id, requireLive: true });
+      const live = detectActiveAgentPane({ runCli, paneId: record.pane_id, windowId: record.window_id });
+      return samePaneBinding(record, live) ? live : null;
     }
 
     async function launchSeat(member, isCoordinator = false) {
       const registered = existingById.get(member.id);
       const registeredPane = locateSeatPane(registered);
-      if (registeredPane && memberRecordIsOnline(registered)
-          && (project.control_plane !== "mounted" || !registeredPane.pebrel_generation || registeredPane.pebrel_generation === registered.pebrel_generation)) {
+      if (registeredPane && memberRecordIsOnline(registered)) {
         pending.delete(registered.pane_id);
         return { item: { id: member.id, ...registeredPane }, bound: true, spawned: false };
       }
@@ -2608,6 +2594,9 @@ export async function startHub({
       if (retained && !retainedPane) pending.delete(retained.pane_id);
       const pane = retainedPane || registeredPane;
       const candidate = retainedPane ? retained : registered;
+      if (pane && isCoordinator && !spawnCoordinator && !coordinatorCwdMatches(pane, project, team, existingMembers)) {
+        return { item: { id: member.id, pane_id: null, skipped: "coordinator_pane_cwd_mismatch" }, bound: false, spawned: false };
+      }
       let item;
       let spawned = false;
       if (pane) {
@@ -2618,11 +2607,19 @@ export async function startHub({
             const item = { id: member.id, pane_id: null, window_id: null, skipped: "coordinator_not_requested" };
             return { item, bound: false, spawned: false };
           }
-          const found = detectActiveAgentPane({ runCli, paneId: coordinatorPaneId });
-          if (!found) {
-            return { item: { id: member.id, pane_id: null, error: "coordinator_pane_not_found" }, bound: false, spawned: false };
+          const envPane = Number(process.env.ORCH_COORDINATOR_PANE);
+          const hint = coordinatorPaneId ?? (Number.isSafeInteger(envPane) && envPane > 0 ? envPane : null);
+          const found = detectActiveAgentPane({ runCli, paneId: hint });
+          if (found.error || !coordinatorCwdMatches(found, project, team, existingMembers)) {
+            const skipped = found.error ? `coordinator_${found.error}` : "coordinator_pane_cwd_mismatch";
+            return { item: { id: member.id, pane_id: null, skipped }, bound: false, spawned: false };
           }
-          item = { id: member.id, ...found };
+          const result = await bindVerifiedPane(project, member.id, found, { checkCwd: true });
+          return {
+            item: { id: member.id, pane_id: result.body.ok ? found.pane_id : null, ...(result.body.ok
+              ? { window_id: found.window_id } : { skipped: result.body.error }) },
+            bound: result.body.ok, spawned: false,
+          };
         } else {
           item = await spawnMemberTab(project, member, group);
           spawned = item.pane_id != null;
@@ -2657,53 +2654,35 @@ export async function startHub({
     return { members: results, coordinator };
   }
 
-  // ---- bind one member to an existing pane (no spawn) ----
-  // An explicit bind changes only the requested seat; team startup may fill
-  // missing seats and preserves an existing coordinator binding.
-  async function bindMemberToPane(project, memberId, { paneId, windowId = null } = {}) {
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
-    let daemonMember = null;
+  async function bindVerifiedPane(project, memberId, pane, { checkCwd = false } = {}) {
+    const { pane_id, window_id, pebrel_process_id, pebrel_generation } = pane;
+    const key = `${pebrel_process_id}:${pebrel_generation}:${pane_id}`;
+    const conflict = { status: 409, body: { ok: false, error: "pane_already_bound" } };
+    if (paneBinds.has(key)) return conflict;
+    paneBinds.add(key);
     try {
-      const data = await daemonFetch(project, "/members", { timeout: 2500 });
-      daemonMember = (data.members || []).find((m) => m && m.id === memberId) || null;
-    } catch {}
-    if (!teamMember && !daemonMember) {
-      return { status: 404, body: { ok: false, error: "member_not_found" } };
-    }
-    const located = locatePaneForBind({ runCli, paneId, windowId });
-    if (!located) {
-      return { status: 404, body: { ok: false, error: "pane_not_found" } };
-    }
-    // Preserve the member's original coordinator flag; never infer a role flip.
-    const isCoordinator = Boolean(
-      teamMember?.is_coordinator ?? daemonMember?.is_coordinator ?? memberId === "lead",
-    );
-    const target =
-      teamMember || {
-        id: memberId,
-        role: daemonMember?.role || memberId,
-        cli: daemonMember?.cli || getDefaultCliValue("member_cli"),
-        model: daemonMember?.model || "default",
-        mode: daemonMember?.mode ?? null,
-        effort: daemonMember?.effort ?? null,
-        persona: daemonMember?.persona || "",
-        worktree: daemonMember?.worktree ?? null,
-        branch: daemonMember?.branch ?? null,
-      };
-    const item = { id: memberId, ...located };
-    const saved = await bindMember(project, target, item, { isCoordinator });
-    if (!saved) {
-      return {
-        status: item.status === 409 ? 409 : 502,
-        body: { ok: false, error: "bind_failed", detail: item.error || "members_sync_failed" },
-      };
-    }
-    return {
-      status: 200,
-      body: { ok: true, member: saved, pane_id: item.pane_id, window_id: item.window_id },
-    };
+      const foreign = registry.projects.filter((other) => other.id !== project.id && daemonMetaFor(other) &&
+        (project.control_plane !== "mounted" || other.control_plane !== "mounted"));
+      const membersByProject = await Promise.all(foreign.map((other) => daemonFetch(other, "/members", { timeout: 1000 }).catch(() => null)));
+      if (membersByProject.some((data) => data?.members?.some((member) => member.pane_id === pane_id &&
+          (!member.pebrel_generation || (member.pebrel_generation === pebrel_generation && member.pebrel_process_id === pebrel_process_id))))) {
+        return conflict;
+      }
+      const data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/bind`, {
+        method: "POST", body: { pane_id, window_id, pebrel_process_id, pebrel_generation,
+          ...(checkCwd ? { cwd: pane.cwd } : {}) }, timeout: 5000,
+      });
+      return { status: 200, body: { ...data, pane_id, window_id } };
+    } catch (error) {
+      if (error.upstream && [404, 409, 503].includes(error.status)) return { status: error.status, body: error.upstream };
+      return { status: 503, body: { ok: false, error: "daemon_unavailable", retryable: true } };
+    } finally { paneBinds.delete(key); }
+  }
+
+  async function bindMemberToPane(project, memberId, { paneId, windowId }) {
+    const pane = detectActiveAgentPane({ runCli, paneId, windowId });
+    if (pane.error) return { status: pane.status, body: { ok: false, error: pane.error } };
+    return bindVerifiedPane(project, memberId, pane);
   }
 
   // ---- single-member restart (P59) ----
@@ -3000,70 +2979,60 @@ export async function startHub({
     };
   }
 
-  // ---- single-member dismiss ("开除": stop + close pane + delete from daemon & team.json) ----
+  // ---- single-member dismiss ----
   async function dismissMember(project, memberId) {
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
-    let daemonMember = null;
-    try {
-      const data = await daemonFetch(project, "/members", { timeout: 2500 });
-      daemonMember = (data.members || []).find((m) => m && m.id === memberId) || null;
-    } catch {}
-    if (!teamMember && !daemonMember) {
-      return { status: 404, body: { ok: false, error: "member_not_found" } };
-    }
-    const live = daemonMember || teamMember;
-    if (live?.is_coordinator === true || memberId === "lead") {
-      return { status: 409, body: { ok: false, error: "coordinator_protected" } };
-    }
-    if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
-      return { status: 409, body: { ok: false, error: "approver_protected" } };
-    }
-    let formerMember = daemonMember;
-    let requeued = [];
-    try {
-      const del = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}`, {
-        method: "DELETE",
-        timeout: 10_000,
-      });
-      if (del?.member) formerMember = del.member;
-      if (Array.isArray(del?.requeued_jobs)) requeued = del.requeued_jobs;
-    } catch (err) {
-      if (err?.status !== 404 && err?.code !== "daemon_unreachable") {
-        return {
-          status: err?.status || 502,
-          body: { ok: false, error: "dismiss_failed", detail: String(err?.message || err).slice(0, 300) },
-        };
-      }
-    }
-    const paneId = Number(formerMember?.pane_id);
-    const windowId = Number(formerMember?.window_id);
-    let paneClosed = null;
-    let warning = null;
-    if (Number.isInteger(paneId) && paneId > 0) {
-      const closed = await closeStoppedMemberPane(
-        paneId,
-        Number.isInteger(windowId) && windowId > 0 ? windowId : null,
-        live?.cli,
-      );
-      paneClosed = closed.closed;
-      if (!closed.closed) warning = `pane_close_failed: ${closed.error || "unknown"}`;
-    }
-    mutateProjectTeam(project, (doc) => {
-      doc.members = (doc.members || []).filter((m) => m && m.id !== memberId);
-    });
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        dismissed: true,
-        member_id: memberId,
-        requeued_jobs: requeued,
-        pane_closed: paneClosed,
-        ...(warning ? { warning } : {}),
+    const unavailable = { status: 503, body: { ok: false, error: "daemon_unavailable", retryable: true } };
+    const notFound = { status: 404, body: { ok: false, error: "member_not_found" } };
+    const busy = memberRestartsInFlight.get(project.id)?.has(memberId) || memberStopsInFlight.get(project.id)?.has(memberId);
+    if (busy) return { status: 409, body: { ok: false, error: "member_control_in_progress" } };
+    const rosterMember = (team) => team?.members.find((member) => member?.id === memberId);
+    const protectedError = (team, live) => memberProtection(memberId, rosterMember(team), live);
+    const conflict = (error) => ({ status: 409, body: { ok: false, error } });
+    const success = (daemon_offline, data = {}) => ({
+      status: 200, body: {
+        ok: true, dismissed: true, member_id: memberId, daemon_offline,
+        requeued_jobs: data.requeued_jobs || [], pane_closed: data.pane_closed ?? null,
+        ...(data.warning ? { warning: data.warning } : {}),
       },
-    };
+    });
+
+    const { team } = readRoster(project.bus);
+    const protectedSeat = protectedError(team);
+    if (protectedSeat) return conflict(protectedSeat);
+    let members;
+    try {
+      ({ members } = await daemonFetch(project, "/members", { timeout: 2500 }));
+      if (!Array.isArray(members)) return unavailable;
+    } catch (error) {
+      if (error.status || !offlineDaemonConfirmed(project)) return unavailable;
+      const current = readRoster(project.bus).team;
+      if (!current) return { status: 503, body: { ok: false, error: "roster_unavailable", retryable: true } };
+      const protection = protectedError(current);
+      if (protection) return conflict(protection);
+      if (!rosterMember(current)) return notFound;
+      writeJsonAtomic(path.join(project.bus, "team.json"), dismissFromRoster(current, memberId), 0o644);
+      publishDaemonEvent(project, {
+        seq: null, kind: "member.removed", entity_type: "member", entity_id: memberId,
+        payload: { member_id: memberId, source: "local", daemon_offline: true }, created_at: nowIso(),
+      }, true);
+      return success(true);
+    }
+    const live = members.find((member) => member.id === memberId);
+    const protection = protectedError(team, live);
+    if (protection) return conflict(protection);
+    try {
+      const removed = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/dismiss`, {
+        method: "POST", timeout: 15_000,
+      });
+      return success(false, removed);
+    } catch (error) {
+      if (error.status === 404 && error.upstream?.error === "member_not_found") {
+        const current = readRoster(project.bus).team;
+        return (live || rosterMember(team)) && !rosterMember(current) ? success(false) : notFound;
+      }
+      if (error.status === 409 && error.upstream) return { status: 409, body: error.upstream };
+      return unavailable;
+    }
   }
 
   // Cross-OS PID safety (§3.4): a Linux PID is meaningless to process.kill on
@@ -3300,7 +3269,7 @@ export async function startHub({
       if (current.action === action) return current.promise;
       throw Object.assign(new Error(`team_${current.action}_in_progress`), { status: 409 });
     }
-    if (memberRestartsInFlight.has(project.id) || memberStopsInFlight.has(project.id)) {
+    if (daemonTransitions.has(project.id) || memberRestartsInFlight.has(project.id) || memberStopsInFlight.has(project.id) || memberMutations.has(project.id)) {
       throw Object.assign(new Error("team_member_control_in_progress"), { status: 409 });
     }
     const promise = Promise.resolve().then(() => action === "start" ? startTeam(project, body, request) : stopTeam(project));
@@ -3853,6 +3822,7 @@ export async function startHub({
 
   // ---- reports ----
   function listReports(project) {
+    if (!project.bus) return [];
     const runsDir = path.join(project.bus, "v2", "runs");
     let runIds = [];
     try {
@@ -3884,6 +3854,7 @@ export async function startHub({
   }
 
   function listArchivedRuns(project) {
+    if (!project.bus) return [];
     const archiveDir = path.join(project.bus, "v2", "archive");
     let entries = [];
     try {
@@ -3907,6 +3878,7 @@ export async function startHub({
   }
 
   function readReport(project, runId, name) {
+    if (!project.bus) return null;
     if (!/^[^/\\]+$/.test(runId) || runId === "." || runId === "..") return null;
     if (!/^[^/\\]+\.md$/i.test(name) || name === "." || name === "..") return null;
     const p = path.join(project.bus, "v2", "runs", runId, name);
@@ -4542,12 +4514,16 @@ export async function startHub({
 
         if (method === "POST" && /^(mount|unmount)$/.test(rest)) {
           if (!local) return sendJson(res, 403, { ok: false, error: "local_only" });
+          if (memberMutations.has(project.id) || teamControls.has(project.id) || daemonTransitions.has(project.id)) {
+            return sendJson(res, 409, { ok: false, error: "team_transition_in_progress" });
+          }
+          daemonTransitions.add(project.id);
           try {
             const daemon = rest === "mount" ? await startProjectDaemon(project, { explicitMount: true }) : await stopProjectDaemon(project);
             return sendJson(res, 200, { ok: true, daemon });
           } catch (error) {
             return sendJson(res, error.status ?? 502, { ok: false, error: error.code ?? error.message });
-          }
+          } finally { daemonTransitions.delete(project.id); }
         }
         if (!rest) {
           if (method === "GET") {
@@ -4753,7 +4729,8 @@ export async function startHub({
             if (errors.length > 0) {
               return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
             }
-            const next = { ...team, updated_at: nowIso() };
+            const previous = readRoster(project.bus).team;
+            const next = { ...team, dismissed_member_ids: dismissedRosterIds({ ...team, dismissed_member_ids: dismissedRosterIds(previous) }), updated_at: nowIso() };
             const persistProjectTeam = () => {
               if (next.team_name) project.team_name = String(next.team_name);
               if (next.group) project.group = String(next.group);
@@ -4864,14 +4841,16 @@ export async function startHub({
           } catch {
             return sendJson(res, 400, { ok: false, error: "invalid_request" });
           }
-          if (!isPlainObject(body)) body = {};
-          const paneId = Number(body.pane_id);
-          if (!Number.isInteger(paneId) || paneId <= 0) {
+          if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          const paneId = body.pane_id == null ? null : Number(body.pane_id);
+          if (paneId != null && (!Number.isSafeInteger(paneId) || paneId <= 0 || !["number", "string"].includes(typeof body.pane_id))) {
             return sendJson(res, 400, { ok: false, error: "invalid_pane_id" });
           }
-          const rawWindow = Number(body.window_id);
-          const windowId = Number.isInteger(rawWindow) && rawWindow > 0 ? rawWindow : null;
-          const result = await bindMemberToPane(project, memberId, { paneId, windowId });
+          const windowId = body.window_id == null ? null : Number(body.window_id);
+          if (windowId != null && (!Number.isSafeInteger(windowId) || windowId <= 0 || !["number", "string"].includes(typeof body.window_id))) {
+            return sendJson(res, 400, { ok: false, error: "invalid_window_id" });
+          }
+          const result = await mutateMember(project, memberId, () => bindMemberToPane(project, memberId, { paneId, windowId }));
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, result.status, result.body);
@@ -4944,7 +4923,7 @@ export async function startHub({
               return sendJson(res, 400, { ok: false, error: "invalid_request" });
             }
           }
-          const result = await dismissMember(project, memberId);
+          const result = await mutateMember(project, memberId, () => dismissMember(project, memberId));
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, result.status, result.body);
@@ -5047,6 +5026,10 @@ export async function startHub({
             return sendJson(res, 503, { ok: false, error: "daemon_offline" });
           }
           // Online: fall through to the generic whitelisted proxy below.
+        }
+
+        if (method === "GET" && ["snapshot", "members", "jobs", "runs"].includes(rest)) {
+          return sendJson(res, 200, await readProjectOverview(project, rest, url.search));
         }
 
         // ---- single-project proxy (whitelisted daemon API surface) ----

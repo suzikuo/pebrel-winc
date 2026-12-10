@@ -11,12 +11,16 @@ export class ProjectAgentSessions {
     return this.readTeam()?.members?.some((member) => member.id === memberId && member.cli === "pi" && member.transport === "rpc");
   }
 
-  async start(member, cwd) {
+  async start(member, cwd, { previous } = {}) {
     if (!this.wantsRpc(member.id)) return null;
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
+    const prior = previous?.pebrel_generation ? {
+      pane_id: previous.pane_id, window_id: previous.window_id,
+      pebrel_process_id: previous.pebrel_process_id, pebrel_generation: previous.pebrel_generation,
+    } : undefined;
     const result = await this.client.command("start", {
       member: { id: member_id, model: member.model },
-      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
+      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd, previous: prior,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
     return result.session;
@@ -54,8 +58,8 @@ export class ProjectAgentSessions {
     return this.client.command(action, { member, ...input });
   }
 
-  async close(memberId) {
-    if (!this.wantsRpc(memberId)) return;
+  async close(memberId, { knownRpc = this.wantsRpc(memberId) } = {}) {
+    if (!knownRpc) return;
     const current = await this.command(memberId, "snapshot");
     if (current.ok) await this.client.command("close", { member: { id: memberId }, id: current.session.id });
   }
