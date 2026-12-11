@@ -229,6 +229,12 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notice_cursors (
+  name TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY,
   role TEXT NOT NULL,
@@ -606,6 +612,11 @@ export class OrchStore {
       this._ftsEnabled = false;
     }
     this._listeners = new Set();
+    // Seed the durable notice cursor before reconciliation emits run.finished so
+    // restarts replay offline completions without flooding on ancient history.
+    this.db
+      .prepare("INSERT OR IGNORE INTO notice_cursors (name, seq, updated_at) VALUES ('notices', ?, ?)")
+      .run(this.latestSeq(), nowIso());
     this.reconcileRunStates();
   }
 
@@ -710,6 +721,20 @@ export class OrchStore {
   latestSeq() {
     const row = this.db.prepare("SELECT MAX(seq) AS s FROM events").get();
     return Number(row?.s || 0);
+  }
+
+  // Durable progress marker for event-driven notices. Callers persist the seq
+  // only after a notice is safely enqueued, so a failed write is replayed.
+  getNoticeCursor(name = "notices") {
+    const row = this.db.prepare("SELECT seq FROM notice_cursors WHERE name = ?").get(String(name));
+    return row ? Number(row.seq) : null;
+  }
+
+  setNoticeCursor(seq, name = "notices") {
+    this.db
+      .prepare("INSERT INTO notice_cursors (name, seq, updated_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at")
+      .run(String(name), Number(seq) || 0, nowIso());
+    return Number(seq) || 0;
   }
 
   // ---------------- Domain 1: Team & Members ----------------
@@ -915,6 +940,25 @@ export class OrchStore {
     return this.withTx((emit) => this._insertMessage(emit, {
       msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
     })).result;
+  }
+
+  // Durable dedupe for system notices: the message id is derived from the key,
+  // so re-submitting the same event (or replaying it after a restart) cannot
+  // enqueue a second wake. An existing row is returned with sent=false.
+  sendNotice({ dedupe_key, thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
+    const key = String(dedupe_key || "").trim();
+    if (!key) throw new Error("dedupe_key is required");
+    if (!from_id || !to_id) throw new Error("from_id and to_id are required");
+    if (!body || !String(body).trim()) throw new Error("message body is required");
+    const msgId = `msg_notice_${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    const ts = this._nowIso();
+    return this.withTx((emit) => {
+      const existing = this.getMessage(msgId);
+      if (existing) return { message: existing, sent: false };
+      return { message: this._insertMessage(emit, {
+        msgId, thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
+      }), sent: true };
+    }).result;
   }
 
   _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }) {
@@ -1373,17 +1417,21 @@ export class OrchStore {
   _runCompletionState(runId) {
     const rows = this.db.prepare("SELECT state FROM jobs WHERE run_id = ?").all(String(runId));
     if (rows.length === 0) return null;
-    if (rows.some((r) => r.state === "queued" || r.state === "assigned" || r.state === "running")) return null;
+    // `review` is a live acceptance gate: the run is not finished until the
+    // last job is approved (or otherwise terminal).
+    if (rows.some((r) => ["queued", "assigned", "running", "review"].includes(r.state))) return null;
     return rows.some((r) => r.state === "failed") ? "failed" : "done";
   }
 
-  // Idempotent: corrects legacy runs left in `running` although all their jobs are terminal.
+  // Idempotent: corrects legacy run states. Runs left in `running` although all
+  // their jobs are terminal are closed; runs a previous build closed while a
+  // job still awaited review (or new queued work arrived) are reopened.
   reconcileRunStates() {
     const ts = nowIso();
     return this.withTx((emit) => {
-      const runs = this.db.prepare("SELECT id FROM runs WHERE state = 'running'").all();
       let fixed = 0;
-      for (const row of runs) {
+      const running = this.db.prepare("SELECT id FROM runs WHERE state = 'running'").all();
+      for (const row of running) {
         const state = this._runCompletionState(row.id);
         if (!state) continue;
         const res = this.db
@@ -1394,6 +1442,14 @@ export class OrchStore {
           emit("run.finished", "run", row.id, this.getRun(row.id));
         }
       }
+      const closed = this.db.prepare("SELECT id FROM runs WHERE state IN ('done', 'failed')").all();
+      for (const row of closed) {
+        if (this._runCompletionState(row.id) !== null) continue;
+        const res = this.db
+          .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+          .run(ts, row.id);
+        if (res.changes > 0) fixed += 1;
+      }
       return fixed;
     }).result;
   }
@@ -1402,7 +1458,7 @@ export class OrchStore {
     return this.withTx((emit) => this._completeJob(emit, jobId, options)).result;
   }
 
-  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
+  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "", actor = null } = {}) {
     if (!["done", "failed", "review", "cancelled"].includes(status)) {
       throw new Error(`invalid completion status: ${status}`);
     }
@@ -1443,7 +1499,7 @@ export class OrchStore {
       }
     }
     const updatedJob = this.getJob(jobId);
-    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
+    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem, actor: actor || updatedJob.assigned_to || null });
     return { job: updatedJob, merge: mergeItem };
   }
 
@@ -1463,6 +1519,13 @@ export class OrchStore {
         "UPDATE jobs SET state = 'queued', assigned_to = NULL, assigned_at = NULL, lease_expires_at = NULL, rework_count = rework_count + 1, summary = ?, brief_path = ?, updated_at = ?, completed_at = NULL WHERE id = ?",
       )
       .run(reason || job.summary, brief_path || job.brief_path, ts, jobId);
+    // Reopening is part of the same transaction: a reworked job means the run
+    // has live work again, even when it was already reported done/failed.
+    // Archived runs keep their archived state.
+    const reopened = this.db
+      .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+      .run(ts, job.run_id);
+    if (reopened.changes > 0) emit("run.reopened", "run", job.run_id, this.getRun(job.run_id));
     if (job.assigned_to) {
       this.db
         .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, updated_at = ? WHERE id = ? AND current_job_id = ?")

@@ -72,6 +72,32 @@ export class Collaboration {
     return escalation !== job.assigned_to ? escalation : null;
   }
 
+  // Failure triage lands on the configured PM/review route first, then the
+  // escalation route, then any protocol reviewer or coordinator. The member
+  // that submitted the failure is never the target, and a missing route falls
+  // back to the widest coordinator/reviewer match.
+  triageTarget(job, submitter = job?.assigned_to || null) {
+    const candidates = [];
+    const push = (id) => {
+      if (!id || id === submitter || candidates.includes(id)) return;
+      if (!this.store.getMember(id)) return;
+      candidates.push(id);
+    };
+    push(this.route("review"));
+    push(this.route("escalation"));
+    const row = this.protocol.forRun(job.run_id);
+    if (row) {
+      const participants = Object.entries(JSON.parse(row.participants_json));
+      for (const [member, role] of participants) if (role === "review") push(member);
+    }
+    const members = this.store.listMembers();
+    for (const member of members) if (member.is_coordinator) push(member.id);
+    for (const member of members) {
+      if (/^(?:review|reviewer|product manager|pm|产研主管|产品经理|CEO|主控|lead)$/i.test(member.role)) push(member.id);
+    }
+    return candidates[0] ?? null;
+  }
+
   inbox(member, { include_acked = false } = {}) {
     const thread = this.ledger.active(member)?.thread_id;
     const inbox = this.store.packageInbox(member, { include_acked, mark_seen: true, thread_id: thread });
@@ -203,7 +229,7 @@ export class Collaboration {
     if (row.state === "open" && job && verb !== "request_rework") {
       const status = verb === "approve_review" ? "done" : input.status ?? (this.reviewer(job) ? "review" : "done");
       options = { status, summary: this.text(input.body, "artifact_required", input.report_path || job.summary || (status === "done" ? "Approved" : "")),
-        report_path: input.report_path, enqueue_merge: input.enqueue_merge };
+        report_path: input.report_path, enqueue_merge: input.enqueue_merge, actor: member };
       completion = await this.prepareCompletion(job, options);
     }
     const result = this.ledger.perform(member, verb, input, (emit, obligation) => {
