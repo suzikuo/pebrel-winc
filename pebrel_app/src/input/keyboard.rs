@@ -1,9 +1,9 @@
+#[cfg(target_os = "macos")]
+use crate::config::window::OptionAsAlt;
 use winit::event::{ElementState, KeyEvent};
 #[cfg(target_os = "macos")]
 use winit::keyboard::ModifiersKeyState;
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
-#[cfg(target_os = "macos")]
-use winit::platform::macos::OptionAsAlt;
 
 use pebrel_terminal::event::EventListener;
 use pebrel_terminal::term::{ClipboardType, TermMode};

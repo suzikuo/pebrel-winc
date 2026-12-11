@@ -6,7 +6,7 @@
 //! 权威来源，优先级高于 `nebula.toml` 的对应字段。
 //!
 //! 同步事实（记录在案）：
-//! - `pebrel_app/src/display/ui/theme.rs` 是旧壳体内的既有实现；本 crate 的
+//! - `pebrel_app/src/shared_ui/ui/theme.rs` 是旧壳体内的既有实现；本 crate 的
 //!   色值与其逐字一致。旧壳按 P4 裁定冻结保留，新 UI 一律读这里；改主题
 //!   色值时两处同步，直到 P3 接入完成后旧壳引用此 crate。
 //! - `pebrel_terminal::tty::windows` 里有一份私有的同款路径/键值读取；引擎

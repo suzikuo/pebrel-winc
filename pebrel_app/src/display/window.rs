@@ -24,7 +24,9 @@ use std::fmt::{self, Display, Formatter};
 use {
     objc2::MainThreadMarker,
     objc2_app_kit::{NSColorSpace, NSView},
-    winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS},
+    winit::platform::macos::{
+        OptionAsAlt as WinitOptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS,
+    },
 };
 
 use bitflags::bitflags;
@@ -43,8 +45,42 @@ use pebrel_terminal::index::Point;
 
 use crate::cli::WindowOptions;
 use crate::config::UiConfig;
-use crate::config::window::{Decorations, Identity, WindowConfig};
+#[cfg(target_os = "macos")]
+use crate::config::window::OptionAsAlt as ConfigOptionAsAlt;
+use crate::config::window::{
+    Decorations, Identity, Theme as ConfigTheme, WindowConfig, WindowLevel as ConfigWindowLevel,
+};
 use crate::display::SizeInfo;
+
+impl From<ConfigTheme> for Theme {
+    fn from(theme: ConfigTheme) -> Self {
+        match theme {
+            ConfigTheme::Light => Self::Light,
+            ConfigTheme::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ConfigWindowLevel> for WindowLevel {
+    fn from(level: ConfigWindowLevel) -> Self {
+        match level {
+            ConfigWindowLevel::Normal => Self::Normal,
+            ConfigWindowLevel::AlwaysOnTop => Self::AlwaysOnTop,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<ConfigOptionAsAlt> for WinitOptionAsAlt {
+    fn from(option_as_alt: ConfigOptionAsAlt) -> Self {
+        match option_as_alt {
+            ConfigOptionAsAlt::OnlyLeft => Self::OnlyLeft,
+            ConfigOptionAsAlt::OnlyRight => Self::OnlyRight,
+            ConfigOptionAsAlt::Both => Self::Both,
+            ConfigOptionAsAlt::None => Self::None,
+        }
+    }
+}
 
 /// Window icon for `_NET_WM_ICON` property.
 ///
@@ -195,7 +231,7 @@ impl Window {
         let (maximized, fullscreen) = startup_state_for_creation(&config.window);
         window_attributes = window_attributes
             .with_title(&identity.title)
-            .with_theme(config.window.theme())
+            .with_theme(config.window.theme().map(Theme::from))
             .with_visible(false)
             .with_transparent(true)
             .with_blur(config.window.blur)
@@ -476,8 +512,8 @@ impl Window {
         window_config: &WindowConfig,
         tabbing_id: &Option<String>,
     ) -> WindowAttributes {
-        let mut window =
-            WinitWindow::default_attributes().with_option_as_alt(window_config.option_as_alt());
+        let mut window = WinitWindow::default_attributes()
+            .with_option_as_alt(window_config.option_as_alt().into());
 
         if let Some(tabbing_id) = tabbing_id {
             window = window.with_tabbing_identifier(tabbing_id);
@@ -608,8 +644,8 @@ impl Window {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
-        self.window.set_option_as_alt(option_as_alt);
+    pub fn set_option_as_alt(&self, option_as_alt: ConfigOptionAsAlt) {
+        self.window.set_option_as_alt(option_as_alt.into());
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
@@ -747,7 +783,10 @@ fn startup_state_for_creation(window_config: &WindowConfig) -> (bool, Option<Ful
     }
     #[cfg(not(windows))]
     {
-        (window_config.maximized(), window_config.fullscreen())
+        (
+            window_config.maximized(),
+            window_config.is_fullscreen().then_some(Fullscreen::Borderless(None)),
+        )
     }
 }
 

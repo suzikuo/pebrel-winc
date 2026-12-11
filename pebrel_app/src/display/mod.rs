@@ -1489,7 +1489,7 @@ impl Display {
         renderer.resize(&size_info);
 
         // Clear screen.
-        let nebula_window_theme_override = config.window.theme();
+        let nebula_window_theme_override = config.window.theme().map(WinitTheme::from);
         if settings_init.follow_system_theme {
             window.set_theme(None);
         }

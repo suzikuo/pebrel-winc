@@ -22,7 +22,7 @@ to rename all existing directories or create abstract interfaces everywhere.
 | `pebrel_config`, `pebrel_config_derive` | Configuration abstractions and derives | Application orchestration |
 | `pebrel-completions` (source: `pebrel-completions/`) | Completion matching and presentation-independent results | Terminal view ownership |
 | `pebrel_app/src/completion.rs` | Completion request snapshots, shared source lifetime and per-pane source selection | A GPUI task owner or a shell interpreter |
-| `pebrel_app/src/display/suggest_engine.rs` | Shared candidate calculation from input snapshots; compatibility adapter for pane state | A second source registry or access to the terminal grid during calculation |
+| `pebrel_app/src/shared_ui/suggest_engine.rs` | Shared candidate calculation from input snapshots; compatibility adapter for pane state | A second source registry or access to the terminal grid during calculation |
 | `pebrel_hook` | Small process/lifecycle hook bridge | An application dependency container |
 | `pebrel_app/src/i18n` | Static lookup, locale resolution and formatting | Runtime catalog parsing or UI ownership |
 | `pebrel_app/src/scrollbar.rs` | Shared overlay-scrollbar geometry, hit testing and drag mapping | A renderer, view owner or input dispatcher |

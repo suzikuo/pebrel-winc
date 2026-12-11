@@ -2112,7 +2112,7 @@ impl WindowContext {
 
         // Keep the decoration override in sync without suppressing winit's
         // OS theme events while Nebula's automatic theme mode is enabled.
-        self.display.update_window_theme_override(self.config.window.theme());
+        self.display.update_window_theme_override(self.config.window.theme().map(Into::into));
 
         // Update display if either padding options or resize increments were changed.
         let window_config = &old_config.window;
