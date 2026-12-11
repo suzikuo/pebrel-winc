@@ -9,6 +9,7 @@ import { watchersPanel, watcherCounts } from "./watchers.js";
 import { mergePanel, mergeCount } from "./merge.js";
 import { renderMemoryInner } from "./memory.js";
 import { renderDag } from "./dag.js";
+import { renderProtocolPanel } from "./protocol.js";
 
 function mtimeLabel(value) {
   if (value == null) return "—";
@@ -715,13 +716,22 @@ function jobsPanel(d) {
       <div id="jobs-inner">${
         d.snapshot
           ? view === "dag"
-            ? renderDag(d.snapshot, { docs: d.docIndex })
+            ? renderDag(d.snapshot, {
+                docs: d.docIndex,
+                protocols: d.snapshot.protocols,
+                runId: d.dagRunId,
+                selectedId: d.dagSelectedId,
+              })
             : renderJobs(d.snapshot, { editId: d.jobEditId, openHistoryRuns: d.openHistoryRuns, docs: d.docIndex })
           : d.offline
           ? `<div class="empty-inline">${icon("alert")}任务池不可用（daemon 离线）</div>`
           : renderJobs(null)
       }</div>
     </section>`;
+}
+
+function protocolPanel(d) {
+  return `<div id="protocol-inner">${renderProtocolPanel(d)}</div>`;
 }
 
 function messagesPanel(d) {
@@ -806,11 +816,12 @@ function memoryPanel(d) {
 }
 
 export function renderDetailPage(d) {
-  const active = ["overview", "jobs", "messages", "approvals", "team", "reports", "watchers", "merge", "memory"].includes(d.tab)
+  const active = ["overview", "jobs", "protocol", "messages", "approvals", "team", "reports", "watchers", "merge", "memory"].includes(d.tab)
     ? d.tab
     : "overview";
   const snap = d.snapshot;
   const jobCount = Array.isArray(snap?.jobs) ? snap.jobs.length : 0;
+  const protocolCount = Array.isArray(snap?.protocols) ? snap.protocols.length : 0;
   const msgCount = Array.isArray(snap?.recent_messages) ? snap.recent_messages.length : 0;
   const teamCount = Array.isArray(d.team?.members)
     ? d.team.members.length
@@ -838,6 +849,7 @@ export function renderDetailPage(d) {
       <nav class="workbench-tabs" role="tablist" aria-label="项目工作台">
         ${tabBtn("overview", "成员", Array.isArray(snap?.members) ? snap.members.length : 0)}
         ${tabBtn("jobs", "任务池", jobCount)}
+        ${tabBtn("protocol", `${icon("layers")}协议`, protocolCount)}
         ${tabBtn("messages", "消息", msgCount)}
         ${tabBtn("approvals", "审批", (d.approvals ?? snap?.pending_approvals)?.length || 0)}
         ${tabBtn("team", "团队配置", teamCount)}
@@ -849,6 +861,7 @@ export function renderDetailPage(d) {
       <div id="workbench-panels">
         ${panel("overview", overviewPanel(d))}
         ${panel("jobs", jobsPanel(d))}
+        ${panel("protocol", protocolPanel(d))}
         ${panel("messages", messagesPanel(d))}
         ${panel("approvals", approvalsPanel(d))}
         ${panel("team", teamPanel(d))}

@@ -3562,6 +3562,7 @@ export async function startDaemon({
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"));
         snap.members = snap.members.map((member) => memberQuota.view(member));
+        snap.protocols = protocol.list();
         try {
           const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
           const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
@@ -3811,6 +3812,11 @@ export async function startDaemon({
         const body = await readJsonBody(req);
         if (!isCurator(body.actor_id || route("escalation"))) throw collaborationError("protocol_forbidden", 403);
         const overridden = protocol.override(decodeURIComponent(overrideMatch[1]), body);
+        try {
+          store.recordAudit({ actor: body.actor_id || "human", action: "protocol.human_override",
+            target: overridden.thread_id, decision: "allowed", rule: "human_override",
+            detail: `${overridden.state} rev=${overridden.revision}` });
+        } catch {}
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, protocol: overridden });
       }
