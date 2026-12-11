@@ -2,7 +2,7 @@
 mod catalog_builder;
 #[path = "../src/i18n/mod.rs"]
 mod i18n;
-#[path = "../src/display/side_panel/notice.rs"]
+#[path = "../src/shared_ui/side_panel/notice.rs"]
 mod panel_notice;
 #[path = "../src/gpui_shell/workspace/vcs_panel/relative_time.rs"]
 mod vcs_relative_time;

@@ -49,19 +49,28 @@
 //! 需要先把 `Rgb`/`Rgba`/`UiQuad`/`SizeInfo` 这批纯数据类型下沉到共享底座。
 //! 那一步的收益是编译器强制单向依赖 + 独立编译单元（改 UI 不再重编译整个 app）。
 
+#[path = "../../shared_ui/ui/caret.rs"]
 pub mod caret;
+#[path = "../../shared_ui/ui/color_math.rs"]
 mod color_math;
+#[path = "../../shared_ui/ui/geometry.rs"]
 pub(crate) mod geometry;
 pub mod guardrails;
 pub mod icons;
 pub mod keycap;
+#[path = "../../shared_ui/ui/keycap_model.rs"]
 mod keycap_model;
+#[path = "../../shared_ui/ui/os_icons.rs"]
 pub mod os_icons;
 pub mod overlay_list;
 pub mod surface;
+#[path = "../../shared_ui/ui/text_field.rs"]
 pub mod text_field;
+#[path = "../../shared_ui/ui/theme.rs"]
 pub mod theme;
 pub mod toast;
+#[path = "../../shared_ui/toast_kind.rs"]
 mod toast_kind;
+#[path = "../../shared_ui/ui/tokens.rs"]
 pub mod tokens;
 pub mod widgets;

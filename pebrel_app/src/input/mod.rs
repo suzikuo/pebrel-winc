@@ -34,6 +34,7 @@ mod chrome;
 pub mod keyboard;
 pub mod latency;
 mod mouse;
+#[path = "../shared_ui/terminal_input.rs"]
 pub(crate) mod terminal_input;
 mod touch;
 

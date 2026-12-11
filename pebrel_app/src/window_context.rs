@@ -51,12 +51,14 @@ mod agent_activity;
 mod agents;
 mod local_launch;
 mod model;
+#[path = "shared_ui/window_context/nebula_fetch_art.rs"]
 mod nebula_fetch_art;
 mod runtime;
 mod session_snapshot;
 mod ssh_panes;
 mod tab_duplication;
 /// New-tab welcome page (Windows logo + fastfetch intro). Stateless helpers.
+#[path = "shared_ui/window_context/welcome.rs"]
 pub(crate) mod welcome;
 use welcome::nebula_fastfetch_intro_command_for;
 

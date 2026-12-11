@@ -1,18 +1,18 @@
 //! GPUI 产品界面复用的纯 UI 模型与设计令牌。
 
-#[path = "../display/ui/caret.rs"]
+#[path = "../shared_ui/ui/caret.rs"]
 pub mod caret;
-#[path = "../display/ui/geometry.rs"]
+#[path = "../shared_ui/ui/geometry.rs"]
 pub(crate) mod geometry;
-#[path = "../display/ui/keycap_model.rs"]
+#[path = "../shared_ui/ui/keycap_model.rs"]
 pub mod keycap;
-#[path = "../display/ui/os_icons.rs"]
+#[path = "../shared_ui/ui/os_icons.rs"]
 pub mod os_icons;
-#[path = "../display/ui/color_math.rs"]
+#[path = "../shared_ui/ui/color_math.rs"]
 pub mod surface;
-#[path = "../display/ui/text_field.rs"]
+#[path = "../shared_ui/ui/text_field.rs"]
 pub(crate) mod text_field;
-#[path = "../display/ui/theme.rs"]
+#[path = "../shared_ui/ui/theme.rs"]
 pub mod theme;
-#[path = "../display/ui/tokens.rs"]
+#[path = "../shared_ui/ui/tokens.rs"]
 pub mod tokens;

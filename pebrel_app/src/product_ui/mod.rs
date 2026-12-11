@@ -1,60 +1,59 @@
 //! GPUI 正式产品复用的 UI/终端领域模型。
 //!
-//! 旧壳过去把模型和 OpenGL 绘制都放在 `display` 下；本门面只接入 GPUI
-//! 当前需要的无窗口、无 GL、无 crossfont 部分。后续模型继续从旧目录迁出时，
-//! 对外路径保持稳定，正式产品也不会重新依赖旧渲染器。
+//! GPUI 消费的终端、配置和导航数据契约。模型源文件位于 `shared_ui/`，不依赖
+//! legacy shell 的 OpenGL renderer；此处保留稳定的产品 facade，供 GPUI 复用。
 
-#[path = "../display/background_color_model.rs"]
+#[path = "../shared_ui/background_color_model.rs"]
 mod background_color_model;
-#[path = "../display/color.rs"]
+#[path = "../shared_ui/color.rs"]
 pub mod color;
-#[path = "../display/command_completion.rs"]
+#[path = "../shared_ui/command_completion.rs"]
 mod command_completion;
-#[path = "../display/command_palette.rs"]
+#[path = "../shared_ui/command_palette.rs"]
 pub(crate) mod command_palette;
-#[path = "../display/content.rs"]
+#[path = "../shared_ui/content.rs"]
 pub(crate) mod content;
-#[path = "../display/context_menu_model.rs"]
+#[path = "../shared_ui/context_menu_model.rs"]
 pub(crate) mod context_menu;
-#[path = "../display/document_model.rs"]
+#[path = "../shared_ui/document_model.rs"]
 mod document_model;
-#[path = "../display/file_dialog.rs"]
+#[path = "../shared_ui/file_dialog.rs"]
 pub(crate) mod file_dialog;
-#[path = "../display/file_operations.rs"]
+#[path = "../shared_ui/file_operations.rs"]
 mod file_operations;
-#[path = "../display/hint.rs"]
+#[path = "../shared_ui/hint.rs"]
 pub(crate) mod hint;
-#[path = "../display/image_viewer.rs"]
+#[path = "../shared_ui/image_viewer.rs"]
 pub mod image_viewer;
-#[path = "../display/input_state.rs"]
+#[path = "../shared_ui/input_state.rs"]
 mod input_state;
-#[path = "../display/keymap.rs"]
+#[path = "../shared_ui/keymap.rs"]
 pub(crate) mod keymap;
-#[path = "../display/network_proxy_model.rs"]
+#[path = "../shared_ui/network_proxy_model.rs"]
 mod network_proxy_model;
-#[path = "../display/program_identity.rs"]
+#[path = "../shared_ui/program_identity.rs"]
 mod program_identity;
-#[path = "../display/side_panel/mod.rs"]
+#[path = "../shared_ui/side_panel/mod.rs"]
 pub(crate) mod side_panel;
-#[path = "../display/size_info.rs"]
+#[path = "../shared_ui/size_info.rs"]
 mod size_info;
-#[path = "../display/ssh_connect.rs"]
+#[path = "../shared_ui/ssh_connect.rs"]
 pub(crate) mod ssh_connect;
-#[path = "../display/ssh_ui.rs"]
+#[path = "../shared_ui/ssh_ui.rs"]
 mod ssh_ui;
-#[path = "../display/state.rs"]
+#[path = "../shared_ui/state.rs"]
 pub(crate) mod state;
-#[path = "../display/suggest_engine.rs"]
+#[path = "../shared_ui/suggest_engine.rs"]
 pub(crate) mod suggest_engine;
-#[path = "../display/terminal_color.rs"]
+#[path = "../shared_ui/terminal_color.rs"]
 pub(crate) mod terminal_color;
-#[path = "../display/terminal_math.rs"]
+#[path = "../shared_ui/terminal_math.rs"]
 pub(crate) mod terminal_math;
-#[path = "../display/text_input.rs"]
+#[path = "../shared_ui/text_input.rs"]
 mod text_input;
-#[path = "../display/text_path_model.rs"]
+#[path = "../shared_ui/text_path_model.rs"]
 mod text_path_model;
-#[path = "../display/ui/toast_kind.rs"]
+#[path = "../shared_ui/toast_kind.rs"]
 mod toast_kind;
 pub mod ui;
 
