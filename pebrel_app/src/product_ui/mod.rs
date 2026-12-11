@@ -9,7 +9,7 @@ mod background_color_model;
 pub mod color;
 #[path = "../shared_ui/command_completion.rs"]
 mod command_completion;
-#[path = "../shared_ui/command_palette.rs"]
+#[path = "../display/command_palette.rs"]
 pub(crate) mod command_palette;
 #[path = "../shared_ui/content.rs"]
 pub(crate) mod content;

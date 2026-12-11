@@ -60,63 +60,43 @@ use crate::scheduler::{Scheduler, TimerId, Topic};
 use crate::string::{ShortenDirection, StrShortener};
 
 mod animations;
-#[path = "../shared_ui/background_color_model.rs"]
-mod background_color_model;
-#[path = "../shared_ui/color.rs"]
-pub mod color;
-#[path = "../shared_ui/command_completion.rs"]
-mod command_completion;
+shared_path_mod!("../shared_ui/background_color_model.rs", background_color_model);
+shared_path_mod!("../shared_ui/color.rs", pub color);
+shared_path_mod!("../shared_ui/command_completion.rs", command_completion);
 mod completion;
 mod confirmation_text;
-#[path = "../shared_ui/content.rs"]
-pub mod content;
+shared_path_mod!("../shared_ui/content.rs", pub content);
 pub mod cursor;
-#[path = "../shared_ui/hint.rs"]
-pub mod hint;
-#[path = "../shared_ui/image_viewer.rs"]
-pub mod image_viewer;
+shared_path_mod!("../shared_ui/hint.rs", pub hint);
+shared_path_mod!("../shared_ui/image_viewer.rs", pub image_viewer);
 mod inline_image;
-#[path = "../shared_ui/input_state.rs"]
-mod input_state;
+shared_path_mod!("../shared_ui/input_state.rs", input_state);
 pub mod ui;
 pub mod window;
 
 mod chrome;
-#[path = "../shared_ui/command_palette.rs"]
 pub mod command_palette;
 pub(crate) mod context_menu;
-#[path = "../shared_ui/context_menu_model.rs"]
-mod context_menu_model;
-#[path = "../shared_ui/document_model.rs"]
-mod document_model;
-#[path = "../shared_ui/file_operations.rs"]
-mod file_operations;
+shared_path_mod!("../shared_ui/context_menu_model.rs", context_menu_model);
+shared_path_mod!("../shared_ui/document_model.rs", document_model);
+shared_path_mod!("../shared_ui/file_operations.rs", file_operations);
 pub mod markdown_view;
 mod message_queue_entry;
-#[path = "../shared_ui/network_proxy_model.rs"]
-mod network_proxy_model;
-#[path = "../shared_ui/program_identity.rs"]
-mod program_identity;
+shared_path_mod!("../shared_ui/network_proxy_model.rs", network_proxy_model);
+shared_path_mod!("../shared_ui/program_identity.rs", program_identity);
 mod proxy_editor;
 pub mod sftp_panel;
-#[path = "../shared_ui/side_panel/mod.rs"]
-pub mod side_panel;
-#[path = "../shared_ui/size_info.rs"]
-mod size_info;
-#[path = "../shared_ui/state.rs"]
-pub(crate) mod state;
-#[path = "../shared_ui/suggest_engine.rs"]
-pub(crate) mod suggest_engine;
+shared_path_mod!("../shared_ui/side_panel/mod.rs", pub side_panel);
+shared_path_mod!("../shared_ui/size_info.rs", size_info);
+shared_path_mod!("../shared_ui/state.rs", pub(crate) state);
+shared_path_mod!("../shared_ui/suggest_engine.rs", pub(crate) suggest_engine);
 mod surface_opacity;
 /// GPUI 壳的终端元素也用这里的 [`terminal_color::TerminalColorResolver`]：
 /// 「应用写死的颜色要不要按当前主题矫正」两个壳必须是同一个答案，否则同一份
 /// 输出在新旧壳读起来不一样。
-#[path = "../shared_ui/terminal_color.rs"]
-pub(crate) mod terminal_color;
-#[path = "../shared_ui/terminal_math.rs"]
-pub(crate) mod terminal_math;
-#[path = "../shared_ui/text_path_model.rs"]
-mod text_path_model;
+shared_path_mod!("../shared_ui/terminal_color.rs", pub(crate) terminal_color);
+shared_path_mod!("../shared_ui/terminal_math.rs", pub(crate) terminal_math);
+shared_path_mod!("../shared_ui/text_path_model.rs", text_path_model);
 mod toast;
 
 /// Processor uses the same persisted value before the first window exists so
@@ -161,19 +141,14 @@ pub(crate) use text_path_model::{
 };
 pub use toast::ToastKind;
 
-#[path = "../shared_ui/file_dialog.rs"]
-pub(crate) mod file_dialog;
-#[path = "../shared_ui/keymap.rs"]
-pub(crate) mod keymap;
+shared_path_mod!("../shared_ui/file_dialog.rs", pub(crate) file_dialog);
+shared_path_mod!("../shared_ui/keymap.rs", pub(crate) keymap);
 mod settings;
-#[path = "../shared_ui/ssh_connect.rs"]
-pub(crate) mod ssh_connect;
+shared_path_mod!("../shared_ui/ssh_connect.rs", pub(crate) ssh_connect);
 mod ssh_editor_input;
 mod ssh_editor_render;
-#[path = "../shared_ui/ssh_ui.rs"]
-mod ssh_ui;
-#[path = "../shared_ui/text_input.rs"]
-mod text_input;
+shared_path_mod!("../shared_ui/ssh_ui.rs", ssh_ui);
+shared_path_mod!("../shared_ui/text_input.rs", text_input);
 
 use ssh_ui::SshDeleteUndo;
 pub(crate) use ssh_ui::merge_ssh_hosts;

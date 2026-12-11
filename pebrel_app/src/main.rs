@@ -16,6 +16,18 @@
 compile_error!(r#"at least one of the "x11"/"wayland" features must be enabled"#);
 
 #[cfg(feature = "legacy-shell")]
+macro_rules! shared_path_mod {
+    ($path:literal, $name:ident) => {
+        #[path = $path]
+        mod $name;
+    };
+    ($path:literal, $vis:vis $name:ident) => {
+        #[path = $path]
+        $vis mod $name;
+    };
+}
+
+#[cfg(feature = "legacy-shell")]
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
