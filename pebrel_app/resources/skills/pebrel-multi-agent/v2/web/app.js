@@ -799,9 +799,9 @@ function patchMembers(d) {
   const el = document.getElementById("members-inner");
   if (!el) return;
   patchMarkup(el, d.snapshot
-    ? renderMembers(d.snapshot.members || [], d.id)
+    ? renderMembers(d.snapshot.members || [], d.id, d.approvalConfig, { offline: d.offline === true })
     : d.offline
-    ? offlineNote("成员数据不可用（daemon 离线）")
+    ? offlineNote("成员数据不可用（本地编制读取失败）")
     : renderMembers(null));
 }
 
@@ -2194,7 +2194,10 @@ function openMemberMenu(trigger, memberId) {
   openFloatMenu(trigger, {
     key: `member:${id}`,
     label: `${title} 操作`,
-    html: renderMemberMenu(member, d.id),
+    html: renderMemberMenu(member, d.id, {
+      approvalConfig: d.approvalConfig,
+      offline: d.offline === true,
+    }),
   });
 }
 
@@ -2920,6 +2923,7 @@ async function loadDetailApprovalConfig(d, { silent = true } = {}) {
     if (state.detail === d) {
       d.approvalConfigLoading = false;
       patchApprovalModeBar(d);
+      patchMembers(d);
     }
   }
 }
@@ -2944,7 +2948,11 @@ async function loadDetailSnapshot(d) {
     const snap = await api(`/api/projects/${encodePathPart(d.id)}/snapshot`);
     if (state.detail !== d) return;
     d.snapshot = snap;
-    d.offline = false;
+    d.offline = snap?.source === "local" || snap?.daemon_offline === true;
+    d.snapshotSource = snap?.source || "daemon";
+    d.snapshotDegradation = Array.isArray(snap?.degradation) ? snap.degradation : [];
+    d.snapshotDegraded = snap?.degraded === true;
+    d.daemonStatus = snap?.daemon_status || "";
     d.snapshotError = "";
   } catch (err) {
     if (state.detail !== d) return;
@@ -3001,7 +3009,11 @@ async function refreshSnapshot(d, { silent = true } = {}) {
     const snap = await api(`/api/projects/${encodePathPart(d.id)}/snapshot`);
     if (state.detail !== d) return;
     d.snapshot = snap;
-    d.offline = false;
+    d.offline = snap?.source === "local" || snap?.daemon_offline === true;
+    d.snapshotSource = snap?.source || "daemon";
+    d.snapshotDegradation = Array.isArray(snap?.degradation) ? snap.degradation : [];
+    d.snapshotDegraded = snap?.degraded === true;
+    d.daemonStatus = snap?.daemon_status || "";
     d.snapshotError = "";
     paintSnapshotSections(d);
   } catch (err) {
@@ -3158,6 +3170,15 @@ function onDaemonEvent(ev) {
     scheduleSnapshotRefresh();
     refreshApprovalsSoon();
     if (kind === "approval.mode_changed") scheduleApprovalConfigRefresh();
+    if (kind === "approval.conpty_changed") {
+      const d = state.detail;
+      if (d && ev.payload?.conpty) {
+        d.approvalConfig = { ...(d.approvalConfig || {}), conpty: ev.payload.conpty };
+        patchApprovalModeBar(d);
+        patchMembers(d);
+      }
+      scheduleApprovalConfigRefresh();
+    }
     scheduleAllowlistRefresh();
     return;
   }
@@ -3636,6 +3657,10 @@ async function restartMember(projectId, memberId, btn) {
   if (btn && (btn.disabled || btn.dataset.busy === "1")) return;
   const d = state.detail;
   const label = "↻ 重启";
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再让成员上班", "warn");
+    return;
+  }
   if (btn) {
     btn.dataset.busy = "1";
     btn.disabled = true;
@@ -3666,9 +3691,32 @@ async function restartMember(projectId, memberId, btn) {
   }
 }
 
+async function retryMemberQuota(projectId, memberId, btn) {
+  const d = state.detail;
+  if (!projectId || !memberId || d?.offline || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "正在重试…";
+  try {
+    await api(`/api/projects/${encodePathPart(projectId)}/members/${encodePathPart(memberId)}/retry-quota`, {
+      method: "POST", body: {},
+    });
+    toast(`${memberId} 已恢复`, "ok");
+  } catch (err) {
+    toast(`配额重试失败（${errMessage(err)}）`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即重试";
+    if (d && state.detail === d) await refreshSnapshot(d);
+  }
+}
+
 async function stopMember(projectId, memberId, btn) {
   const d = state.detail;
   if (!projectId || !memberId) return;
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再安排下班", "warn");
+    return;
+  }
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
   const ok = await confirmDialog({
@@ -3714,6 +3762,10 @@ async function stopMember(projectId, memberId, btn) {
 async function leaveMember(projectId, memberId, btn) {
   const d = state.detail;
   if (!projectId || !memberId) return;
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再安排放假", "warn");
+    return;
+  }
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
   const ok = await confirmDialog({
@@ -3742,9 +3794,12 @@ async function dismissMember(projectId, memberId, btn) {
   if (!projectId || !memberId) return;
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
+  const offlineProject = d?.offline === true;
   const ok = await confirmDialog({
     title: "开除成员",
-    desc: `确定将「${label}」永久移出团队（从 team.json 删除并关闭窗格）？进行中的任务会重新入队。`,
+    desc: offlineProject
+      ? `确定将「${label}」从本地团队编制（team.json）中永久移除？daemon 当前离线，移除后在下次启动团队时生效。`
+      : `确定将「${label}」永久移出团队（从 team.json 删除并关闭窗格）？进行中的任务会重新入队。`,
     confirmLabel: "确认开除",
     danger: true,
   });
@@ -3756,44 +3811,100 @@ async function dismissMember(projectId, memberId, btn) {
       { method: "POST", body: {} }
     );
     const requeued = Array.isArray(res?.requeued_jobs) ? res.requeued_jobs.length : 0;
-    toast(`${label} 已移出团队${requeued ? ` · 已重入队 ${requeued} 个任务` : ""}`, "ok");
-    if (d && state.detail === d) await refreshSnapshot(d);
+    const suffix = res?.daemon_offline ? "（daemon 离线，已写入本地编制）" : "";
+    toast(`${label} 已移出团队${requeued ? ` · 已重入队 ${requeued} 个任务` : ""}${suffix}`, "ok");
+    if (res?.warning) toast(String(res.warning), "warn");
+    if (d && state.detail === d) {
+      await refreshSnapshot(d);
+      loadDetailTeam(d);
+    }
+    refreshProjectsState();
   } catch (err) {
-    toast(`开除成员失败：${errMessage(err)}`, "error");
+    const code = String(err?.code || err?.data?.error || "");
+    const reason = MEMBER_DISMISS_ERROR_TEXT[code];
+    if (code === "daemon_unavailable" || code === "roster_unavailable" || err.status === 503) {
+      toast(`开除失败：${reason || errMessage(err)}`, "warn");
+    } else if (reason) {
+      toast(`开除失败：${reason}`, "error");
+    } else {
+      toast(`开除成员失败：${errMessage(err)}`, "error");
+    }
   } finally {
     if (btn) btn.disabled = false;
   }
 }
 
-async function bindMember(projectId, memberId, btn) {
+const MEMBER_BIND_ERROR_TEXT = {
+  invalid_pane_id: "Pane ID 无效",
+  invalid_window_id: "Window ID 无效",
+  pane_not_found: "窗格不存在或已关闭",
+  pane_unverifiable: "无法通过 Runtime 校验该窗格，请稍后重试",
+  pane_window_conflict: "该窗格属于其他窗口，请切换到对应窗口后重试",
+  pane_already_bound: "该窗格已绑定其他成员",
+  stale_pebrel_instance: "Pebrel 实例已过期，请刷新页面或重启 Pebrel",
+  approver_protected: "审批员由内置引擎承担，不能绑定窗格",
+  coordinator_protected: "协调员受保护，不能改绑",
+  member_control_in_progress: "该成员正在执行其他操作，请稍后重试",
+  daemon_unavailable: "daemon 离线，启动团队后可绑定",
+};
+
+const MEMBER_DISMISS_ERROR_TEXT = {
+  coordinator_protected: "协调员受保护，不能开除",
+  approver_protected: "审批引擎受保护，不能开除",
+  daemon_unavailable: "无法确认 daemon 是否离线，暂不能开除；请重试",
+  roster_unavailable: "本地编制不可读，暂不能开除；请重试",
+  member_control_in_progress: "该成员正在执行其他操作，请稍后重试",
+};
+
+async function bindMember(projectId, memberId, btn, mode = "current") {
   const d = state.detail;
   if (!projectId || !memberId) return;
   const member = d?.snapshot?.members?.find((m) => m.id === memberId);
   const label = memberTitle(member || { id: memberId });
-  const value = await promptDialog({
-    title: "绑定当前窗格",
-    desc: `为「${label}」指定 Pebrel 窗格编号（Pane ID）。`,
-    label: "Pane ID",
-    placeholder: "例如 3",
-    confirmLabel: "绑定",
-    validate: (v) => {
-      if (!v) return "请输入 Pane ID";
-      if (!/^\d+$/.test(v) || Number(v) < 1) return "Pane ID 需为正整数";
-      return "";
-    },
-  });
-  if (!value) return;
+  if (d?.offline) {
+    toast("daemon 离线，请先启动团队再绑定窗格", "warn");
+    return;
+  }
+  let body = {};
+  if (mode === "specified") {
+    const value = await promptDialog({
+      title: "指定窗格绑定",
+      desc: `为「${label}」指定 Pebrel 窗格编号（Pane ID）。`,
+      label: "Pane ID",
+      placeholder: "例如 3",
+      confirmLabel: "绑定",
+      validate: (v) => {
+        if (!v) return "请输入 Pane ID";
+        if (!/^\d+$/.test(v) || Number(v) < 1) return "Pane ID 需为正整数";
+        return "";
+      },
+    });
+    if (!value) return;
+    body = { pane_id: Number(value) };
+  }
   if (btn) btn.disabled = true;
   try {
-    await api(`/api/projects/${encodePathPart(projectId)}/members/${encodePathPart(memberId)}/bind`, {
+    const res = await api(`/api/projects/${encodePathPart(projectId)}/members/${encodePathPart(memberId)}/bind`, {
       method: "POST",
-      body: { pane_id: Number(value) },
+      body,
     });
-    toast(`${label} 已绑定 Pane #${value}`, "ok");
-    if (d && state.detail === d) await refreshSnapshot(d);
+    const paneText = res?.pane_id != null ? ` Pane #${res.pane_id}` : "";
+    toast(`${label} 已绑定${paneText}`, "ok");
+    if (res?.warning) toast(String(res.warning), "warn");
+    if (d && state.detail === d) {
+      await refreshSnapshot(d);
+      loadDetailApprovalConfig(d);
+    }
   } catch (err) {
-    if (err.status === 404 || err.status === 501) toast("当前 Hub/daemon 版本尚未支持绑定窗格", "warn");
-    else toast(`绑定失败：${errMessage(err)}`, "error");
+    const code = String(err?.code || err?.data?.error || "");
+    const reason = MEMBER_BIND_ERROR_TEXT[code];
+    if (code === "daemon_unavailable" || err.status === 404 || err.status === 501) {
+      toast(reason || "daemon 或 Hub 版本不支持绑定窗格", "warn");
+    } else if (reason) {
+      toast(`绑定失败：${reason}`, "error");
+    } else {
+      toast(`绑定失败：${errMessage(err)}`, "error");
+    }
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -4167,6 +4278,66 @@ async function switchApprovalMode(el) {
   }
 }
 
+const CONPTY_ERROR_TEXT = {
+  approver_conpty_mode_unsupported: "当前审批模式不需要兜底窗格；请先切换到智能审批",
+  approver_runtime_unavailable: "Runtime 不可用，无法操作 ConPTY 窗格",
+  approver_conpty_open_unsupported: "当前 Runtime 不支持开启 ConPTY 窗格",
+  approver_conpty_close_unsupported: "当前 Runtime 不支持关闭 ConPTY 窗格",
+  approver_conpty_open_failed: "兜底窗格开启失败，可重试",
+  approver_conpty_close_failed: "兜底窗格关闭失败，绑定已保留，可重试",
+  approver_state_write_failed: "审批状态写入失败，请重试",
+  approval_update_unconfirmed: "审批操作结果未确认，请稍后刷新确认",
+  daemon_offline: "daemon 离线，启动团队后可操作",
+  invalid_approver_conpty_enabled: "无效的 ConPTY 开关参数",
+};
+
+async function toggleApprovalConpty(el) {
+  const d = state.detail;
+  if (!d || el?.disabled || d.approvalConptyBusy) return;
+  const enabled = el.dataset.enabled === "true";
+  if (d.approvalConfig?.daemon_offline === true) {
+    toast("daemon 离线，启动团队后可操作兜底窗格", "warn");
+    return;
+  }
+  d.approvalConptyBusy = true;
+  el.disabled = true;
+  try {
+    const res = await api(`/api/projects/${encodePathPart(d.id)}/approval/conpty`, {
+      method: "PUT",
+      body: { enabled },
+    });
+    d.approvalConfig = { ...(d.approvalConfig || {}), ...res };
+    d.approvalConfigError = "";
+    patchApprovalModeBar(d);
+    const stateText = CONPTY_STATE_META_TEXT(res?.conpty?.state) || "";
+    toast(enabled ? `已请求开启审批兜底窗格${stateText ? ` · ${stateText}` : ""}` : `已请求关闭审批兜底窗格${stateText ? ` · ${stateText}` : ""}`, "ok");
+    scheduleApprovalConfigRefresh();
+    scheduleSnapshotRefresh();
+    refreshProjectsState();
+  } catch (err) {
+    const code = String(err?.code || err?.data?.error || "");
+    const reason = CONPTY_ERROR_TEXT[code] || errMessage(err);
+    toast(`ConPTY ${enabled ? "开启" : "关闭"}失败：${reason}`, code === "daemon_offline" ? "warn" : "error");
+    scheduleApprovalConfigRefresh();
+  } finally {
+    d.approvalConptyBusy = false;
+    patchApprovalModeBar(d);
+  }
+}
+
+function CONPTY_STATE_META_TEXT(state) {
+  return (
+    {
+      open: "窗口已开启",
+      opening: "正在开启",
+      closing: "正在关闭",
+      closed: "窗口已关闭",
+      failed: "操作失败",
+      unavailable: "不可用",
+    }[state] || ""
+  );
+}
+
 async function focusPane(paneRaw, windowId = null) {
   const d = state.detail;
   if (!d) return;
@@ -4517,7 +4688,15 @@ async function onDocumentClick(e) {
     case "member-card": {
       const pane = String(el.dataset.pane || "");
       if (pane === "") {
-        toast("该成员暂无 Pane，可在 ⋯ 菜单中重启或绑定窗格", "warn");
+        const m = detailMember(el.dataset.id);
+        toast(
+          m?.is_approver || m?.id === "approver"
+            ? "内置审批引擎不占用窗格，可在「审批模式」栏查看状态"
+            : state.detail?.offline
+            ? "daemon 离线，请先启动团队再绑定窗格"
+            : "该成员暂无 Pane，可在 ⋯ 菜单中绑定窗格",
+          "warn"
+        );
         break;
       }
       await openTerminal(el.dataset.id, pane, el.dataset.role);
@@ -4525,6 +4704,9 @@ async function onDocumentClick(e) {
     }
     case "member-focus":
       await focusPane(el.dataset.pane, detailMember(el.dataset.member)?.window_id);
+      break;
+    case "retry-member-quota":
+      await retryMemberQuota(el.dataset.project, el.dataset.member, el);
       break;
     case "member-stop":
       await stopMember(el.dataset.project, el.dataset.member, el);
@@ -4579,7 +4761,7 @@ async function onDocumentClick(e) {
       break;
     }
     case "member-bind":
-      await bindMember(el.dataset.project, el.dataset.member, el);
+      await bindMember(el.dataset.project, el.dataset.member, el, el.dataset.mode);
       break;
     case "msg-thread": {
       const d = state.detail;
@@ -4750,6 +4932,9 @@ async function onDocumentClick(e) {
       break;
     case "approval-mode":
       await switchApprovalMode(el);
+      break;
+    case "approval-conpty":
+      await toggleApprovalConpty(el);
       break;
     case "refresh-approval-config":
       await loadDetailApprovalConfig(state.detail, { silent: false });

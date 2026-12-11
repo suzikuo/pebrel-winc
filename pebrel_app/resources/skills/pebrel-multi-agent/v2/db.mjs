@@ -14,6 +14,8 @@ import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage } from "./delivery.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
+import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
+import { readJobs, readRuns } from "./orch-history.mjs";
 import {
   MAX_SKELETON_LINES,
   buildFtsQuery,
@@ -542,7 +544,17 @@ export class OrchStore {
     if (!jobCols.has("assigned_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN assigned_at TEXT");
     if (!jobCols.has("lease_expires_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT");
     this.db.exec(TURN_SCHEMA);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS inbox_memory_injections (
+      member_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT '',
+      line_count INTEGER NOT NULL DEFAULT 0,
+      content_hash TEXT NOT NULL DEFAULT '',
+      injected_at INTEGER NOT NULL,
+      PRIMARY KEY (member_id, session_id)
+    );`);
     this.db.exec(PROTOCOL_SCHEMA);
+    this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
     const runCols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => c.name));
     if (!runCols.has("distilled_at")) this.db.exec("ALTER TABLE runs ADD COLUMN distilled_at TEXT");
@@ -702,7 +714,7 @@ export class OrchStore {
 
   // ---------------- Domain 1: Team & Members ----------------
 
-  upsertMember(member, { residentLoss = null } = {}) {
+  upsertMember(member, { residentLoss = null, verifiedPane = false, afterSave = null } = {}) {
     const id = String(member.id || "").trim();
     if (!id) throw new Error("member.id is required");
     const ts = nowIso();
@@ -745,9 +757,11 @@ export class OrchStore {
           next.pane_id, next.window_id, next.worktree, next.branch,
           next.state, next.current_job_id, next.persona, next.is_coordinator, next.updated_at,
         );
-      if (member.pane_id === null || binding) {
+      const moved = member.pane_id != null && (next.pane_id !== existing?.pane_id || next.window_id !== existing?.window_id);
+      if (member.pane_id === null || moved || binding || verifiedPane) {
+        const instance = binding ?? (verifiedPane ? member : null);
         this.db.prepare("UPDATE members SET pebrel_process_id = ?, pebrel_generation = ? WHERE id = ?")
-          .run(binding?.pebrel_process_id ?? null, binding?.pebrel_generation ?? null, id);
+          .run(instance?.pebrel_process_id ?? null, instance?.pebrel_generation ?? null, id);
       }
       if (residentLoss) {
         this.db.prepare(`INSERT INTO resident_recovery (member_id, loss_id, reason, lost_at, pane_id, window_id)
@@ -759,6 +773,7 @@ export class OrchStore {
         this.cancelResidentRecovery(id);
       }
       const saved = this.getMember(id);
+      afterSave?.(emit, saved);
       emit("member.updated", "member", id, saved);
       return saved;
     }, () => {
@@ -1065,7 +1080,7 @@ export class OrchStore {
   }
 
   listRuns(limit = 50) {
-    return this.db.prepare("SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?").all(limit);
+    return readRuns(this.db, limit);
   }
 
   archiveRun(runId) {
@@ -1161,10 +1176,7 @@ export class OrchStore {
   }
 
   listJobs(runId = null) {
-    const rows = runId
-      ? this.db.prepare("SELECT * FROM jobs WHERE run_id = ? ORDER BY priority DESC, created_at ASC").all(String(runId))
-      : this.db.prepare("SELECT * FROM jobs ORDER BY priority DESC, created_at ASC").all();
-    return rows.map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
+    return readJobs(this.db, runId);
   }
 
   selectDispatchableJobs(runId = null) {
@@ -1176,7 +1188,14 @@ export class OrchStore {
     });
   }
 
+  assertMemberDispatchable(memberId) {
+    if (this.db.prepare("SELECT 1 FROM member_quota WHERE member_id = ? AND phase <> 'active'").get(String(memberId))) {
+      throw jobEditError("member_delivery_paused", { status: 409 });
+    }
+  }
+
   claimJob(jobId, memberId) {
+    this.assertMemberDispatchable(memberId);
     const ts = nowIso();
     return this.withTx((emit) => {
       const job = this.getJob(jobId);
@@ -1197,6 +1216,7 @@ export class OrchStore {
   }
 
   assignJob(jobId, memberId, { dispatchBody = null } = {}) {
+    this.assertMemberDispatchable(memberId);
     const nowMs = this._now();
     const ts = this._nowIso(nowMs);
     const leaseExpiresAt = this._nowIso(nowMs + this.leaseTtlMs);
@@ -1232,7 +1252,34 @@ export class OrchStore {
     return this.getMember(id);
   }
 
+  // First team_inbox call per trusted runtime session returns true exactly once,
+  // even for concurrent readers (INSERT OR IGNORE is atomic).
+  markInboxMemoryInjected(memberId, sessionId, { source = "", lineCount = 0, contentHash = "" } = {}) {
+    const member = String(memberId || "").trim();
+    const session = String(sessionId || "").trim();
+    if (!member || !session) return false;
+    const res = this.db.prepare(`INSERT OR IGNORE INTO inbox_memory_injections
+      (member_id, session_id, source, line_count, content_hash, injected_at)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(member, session, String(source || ""), Number.isSafeInteger(lineCount) ? lineCount : 0, String(contentHash || ""), this._now());
+    return res.changes > 0;
+  }
+
+  inboxMemoryInjected(memberId, sessionId) {
+    return Boolean(this.db.prepare("SELECT 1 FROM inbox_memory_injections WHERE member_id = ? AND session_id = ?")
+      .get(String(memberId || ""), String(sessionId || "")));
+  }
+
+  // Latest activity recorded for one agent session (session_id changes on
+  // /new or Pi RPC new_session, so this is the trusted cache generation clock).
+  sessionActivity(memberId, sessionId) {
+    const row = this.db.prepare(`SELECT MAX(COALESCE(ended_at, started_at)) AS at FROM turns
+      WHERE member_id = ? AND session_id = ?`).get(String(memberId || ""), String(sessionId || ""));
+    return Number.isFinite(row?.at) ? row.at : null;
+  }
+
   ackJob(jobId, memberId, assignedAt = null) {
+    this.assertMemberDispatchable(memberId);
     const nowMs = this._now();
     const ts = this._nowIso(nowMs);
     return this.withTx((emit) => {
@@ -1267,7 +1314,9 @@ export class OrchStore {
     const ts = cutoff;
     return this.withTx((emit) => {
       const expired = this.db
-        .prepare("SELECT * FROM jobs WHERE state = 'assigned' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? ORDER BY priority DESC, created_at ASC")
+        .prepare(`SELECT * FROM jobs WHERE state = 'assigned' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+          AND NOT EXISTS (SELECT 1 FROM member_quota WHERE member_id = jobs.assigned_to AND phase <> 'active')
+          ORDER BY priority DESC, created_at ASC`)
         .all(cutoff);
       const requeued = [];
       for (const row of expired) {

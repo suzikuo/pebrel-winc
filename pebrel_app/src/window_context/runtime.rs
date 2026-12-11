@@ -86,6 +86,7 @@ impl WindowContext {
                         ssh_destination: pane.ssh_destination.clone(),
                         running_program: pane.nebula_state.running_program.clone(),
                         agent: runtime_agent(pane),
+                        provider_failure: None,
                         task_state: task_state(&pane.nebula_state),
                         // Seeded to 0; the hub stamps the real transition
                         // counter at publish time, where the previous snapshot

@@ -22,8 +22,10 @@ pub(super) enum FeedbackSource {
     Decision,
     Control,
     Restart,
+    QuotaRetry,
     Bind,
     Stop,
+    Approval,
     Notice,
     Snapshot,
 }
@@ -112,6 +114,10 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
             Message::WorkspaceTeamsControlFailed,
             &[("error", &feedback.detail)],
         ),
+        FeedbackSource::QuotaRetry => language.format(
+            Message::WorkspaceTeamsQuotaRetryFailed,
+            &[("detail", &feedback.detail)],
+        ),
         FeedbackSource::Restart => language.format(
             Message::WorkspaceTeamsRestartFailed,
             &[("detail", &feedback.detail)],
@@ -123,6 +129,10 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
         FeedbackSource::Stop => language.format(
             Message::WorkspaceTeamsStopFailed,
             &[("detail", &feedback.detail)],
+        ),
+        FeedbackSource::Approval => language.format(
+            Message::WorkspaceTeamsApprovalControlFailed,
+            &[("error", &feedback.detail)],
         ),
         FeedbackSource::Notice | FeedbackSource::Snapshot => feedback.detail.clone(),
     }

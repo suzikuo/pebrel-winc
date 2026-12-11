@@ -157,6 +157,19 @@
   background: var(--warn-subtle);
 }
 
+.badge-ok {
+  color: var(--ok);
+  border-color: var(--ok-border);
+  background: var(--ok-subtle);
+}
+
+.badge-historical {
+  color: var(--text-secondary);
+  border-color: var(--border-default);
+  background: rgba(255, 255, 255, 0.03);
+  border-style: dashed;
+}
+
 .badge-coord {
   color: var(--violet);
   border-color: var(--violet-border);

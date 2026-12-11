@@ -137,6 +137,7 @@ function jobRow(job, byId, opts = {}) {
           <span class="job-title" title="${esc(job.title || "")}">${esc(job.title || job.id)}</span>
           <code class="job-id">${esc(job.id)}</code>
           ${isBacklog ? `<span class="badge badge-backlog">backlog</span>` : ""}
+          ${job.historical ? `<span class="badge badge-historical" title="来自本地历史数据库，daemon 未运行">历史</span>` : ""}
           ${transferred ? `<span class="badge badge-transferred" title="summary 引用了当前快照中已存在的运行">已转入 <code>${esc(transferred)}</code></span>` : ""}
         </div>
         <div class="job-meta">

@@ -8,15 +8,24 @@ export class ProjectAgentSessions {
   }
 
   wantsRpc(memberId) {
-    return this.readTeam()?.members?.some((member) => member.id === memberId && member.cli === "pi" && member.transport === "rpc");
+    const seed = this.readTeam()?.members?.find((member) => member.id === memberId);
+    return seed?.transport === "rpc" && (this.store.getMember(memberId)?.cli ?? seed.cli) === "pi";
   }
 
-  async start(member, cwd) {
+  async start(member, cwd, { previous } = {}) {
     if (!this.wantsRpc(member.id)) return null;
+    return this.startCandidate(member, cwd, null, previous);
+  }
+
+  async startCandidate(member, cwd, key = null, previous = null) {
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
+    const prior = previous?.pebrel_generation ? {
+      pane_id: previous.pane_id, window_id: previous.window_id,
+      pebrel_process_id: previous.pebrel_process_id, pebrel_generation: previous.pebrel_generation,
+    } : undefined;
     const result = await this.client.command("start", {
-      member: { id: member_id, model: member.model },
-      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
+      member: { id: member_id, model: member.model, mode: member.mode, effort: member.effort, session_key: key },
+      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd, previous: prior,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
     return result.session;
@@ -30,7 +39,7 @@ export class ProjectAgentSessions {
   }
 
   async list() {
-    if (!this.readTeam()?.members?.some((member) => member.cli === "pi" && member.transport === "rpc")) return [];
+    if (!this.readTeam()?.members?.some((member) => member.transport === "rpc")) return [];
     const { sessions = [] } = await this.client.command("list");
     return sessions.filter((session) => this.valid(session));
   }
@@ -47,15 +56,28 @@ export class ProjectAgentSessions {
 
   async command(memberId, action, input = {}) {
     const member = { id: memberId };
-    const current = await this.client.command("snapshot", { member, since: input.since });
+    const current = await this.client.command("snapshot", { member, pane_id: this.store.getMember(memberId)?.pane_id, since: input.since });
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
+    if (input.id != null && input.id !== current.session.id) return { ok: false, error: "stale_agent_session" };
     if (action === "snapshot") return current;
-    return this.client.command(action, { member, ...input });
+    return this.client.command(action, { member, ...input, pane_id: current.session.target.pane_id, id: current.session.id });
   }
 
-  async close(memberId) {
-    if (!this.wantsRpc(memberId)) return;
+  async candidateSnapshot(memberId, paneId, id) {
+    const current = await this.client.command("snapshot", { member: { id: memberId }, pane_id: paneId, id });
+    if (!current.ok || current.session.id !== id || current.session.target.pane_id !== paneId) {
+      throw Object.assign(new Error("stale_agent_session"), { code: "stale_agent_session" });
+    }
+    return current.session;
+  }
+
+  async candidateCommand(memberId, pane, action, input = {}) {
+    return this.client.command(action, { member: { id: memberId }, pane_id: pane.pane_id, id: pane.rpc_session, ...input });
+  }
+
+  async close(memberId, { knownRpc = this.wantsRpc(memberId) } = {}) {
+    if (!knownRpc) return;
     const current = await this.command(memberId, "snapshot");
     if (current.ok) await this.client.command("close", { member: { id: memberId }, id: current.session.id });
   }

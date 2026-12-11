@@ -266,7 +266,7 @@ export function loadApproverConfig(configPath = null) {
   let fileCfg = {};
   if (configPath && fs.existsSync(configPath)) {
     try {
-      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) || {};
     } catch {}
   }
   const apiBase = (process.env.ORCH_APPROVER_API_BASE || fileCfg.api_base || "").trim().replace(/\/+$/, "");

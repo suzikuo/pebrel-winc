@@ -32,9 +32,13 @@ import {
   extractReportCandidates,
   normalizeRole,
   tokenizeForSearchList,
+  detectSecrets,
 } from "./memory.mjs";
+import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
 import { ResidentApprover, computeFingerprint, APPROVAL_MODES } from "./approver.mjs";
+import { APPROVER_PANE_ACTIONS, ApproverConpty, approverPaneIdentity, findApproverPane } from "./approver-conpty.mjs";
+import { resolveRuntimeEndpoint } from "./pebrel-runtime-client.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
 import {
   PebrelEventBridge,
@@ -42,11 +46,16 @@ import {
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
 import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
+import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
-import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
+import { dismissedRosterIds } from "./local-overview.mjs";
+import { createMemberManagement } from "./member-management.mjs";
+import { samePaneBinding } from "./runtime-pane-binding.mjs";
 import {
   isWsl,
   wslDistro,
@@ -104,15 +113,13 @@ function runPebrelJson(args, timeoutMs = 8000) {
   }
 }
 
-// Async twin of runPebrelJson for the daemon event loop: never blocks HTTP/reconcile.
-// Keep synchronous runPebrelJson only for startup/admin paths (`ensureApproverTab`,
-// whose synchronous contract is pinned by tests).
-function runPebrelJsonAsync(args, timeoutMs = 8000) {
+// Async twin of runPebrelJson for the daemon event loop.
+function runPebrelJsonAsync(args, timeoutMs = 8000, env = process.env) {
   return new Promise((resolve) => {
     execFile(
       getPebrelCli(),
       args,
-      { encoding: "utf8", windowsHide: true, timeout: timeoutMs },
+      { encoding: "utf8", windowsHide: true, timeout: timeoutMs, env },
       (err, stdout, stderr) => {
         try {
           const response = JSON.parse(stdout);
@@ -433,9 +440,12 @@ export async function startDaemon({
   unattended = null,
   sessionId = null,
   pebrelSnapshotFn = null,
+  memberAgentLaunch = null,
+  pebrelReadViewportFn = null,
   pebrelTabCloseFn = null,
   pebrelSubscribeFn = null,
   pebrelRuntimeClient = null,
+  agentSessions = null,
   attentionStaleMs = null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (h) => clearTimeout(h),
@@ -483,7 +493,7 @@ export async function startDaemon({
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
   const paneOwnership = mount?.paneOwnership;
   const unmountPanes = paneOwnership?.attach(store, mount.id);
-  const rpcSessions = mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null;
+  const rpcSessions = agentSessions ?? (mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null);
   const refreshPaneOwnership = async () => {
     if (!paneOwnership) return;
     const response = await (ipc?.list() ?? invokePaneFn(pebrelListFn || defaultListPanes));
@@ -497,11 +507,27 @@ export async function startDaemon({
   };
   if (paneOwnership && ipc) ipc.on("instance", (instance) => paneOwnership.observe(instance));
   const maxWakeDelay = wakeBackoff(wakeMaxDelayMs);
-  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit });
+  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit, excludePaused: true });
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
   const reviewRoute = () => route("review");
+  // PM seat identity is independent of collaboration_routes.review: that route is a
+  // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
+  // must not widen session protection to a QA/worker reviewer or drop the real PM.
+  const isPmRole = (member) =>
+    /^(?:product manager|pm|产研主管|产品经理)$/i.test(String(member?.role || ""));
+  // Session protection matches each seat independently: the stable `pm` id and an
+  // explicit PM role are both protected, so a coexisting `acting-pm` cannot take
+  // over the single-seat resolution and leave `pm` exposed to an auto reset.
+  const isPmSeat = (member) =>
+    Boolean(member) && (String(member.id) === "pm" || isPmRole(member));
+  // Single-PM selection kept for callers that need one seat; protection above does
+  // not use it because it can only ever return one of several PM seats.
+  const pmSeatId = () => {
+    const byRole = store.listMembers().find(isPmRole)?.id;
+    return byRole ?? store.getMember("pm")?.id ?? null;
+  };
   const token = crypto.randomBytes(24).toString("hex");
 
   // P22: members.repo_root was added by the P22-2 migration but upsertMember()
@@ -515,19 +541,8 @@ export async function startDaemon({
     } catch {}
   }
 
-  // Approver liveness: the approver tab is launched outside the team flow, so its
-  // pane binding lives in `approver.json`. Mirror it into the members table.
+  // The approver's optional pane binding lives alongside its HTTP guard config.
   const approverCfgPath = approverConfigPath || path.join(v2Dir, "approver.json");
-
-  function readApproverPaneId() {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8").replace(/^\uFEFF/, ""));
-      const id = Number(cfg?.conpty_pane_id);
-      return Number.isInteger(id) && id > 0 ? id : null;
-    } catch {
-      return null;
-    }
-  }
 
   function approverSeed() {
     try {
@@ -543,6 +558,8 @@ export async function startDaemon({
     return String(approverSeed()?.id || "approver");
   }
 
+  const isApproverSeat = (id) => id === "approver" || id === approverId();
+
   // Restart spec: explicit launch flag > last known guard_spec > team.json > default.
   function approverRestartSpec() {
     const explicit = String(approverSpec || "").trim();
@@ -550,12 +567,12 @@ export async function startDaemon({
     try {
       const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8"));
       const guard = String(cfg?.guard_spec || "").trim();
-      if (guard) return guard;
+      if (guard && guard !== "off") return guard;
     } catch {}
     try {
       const team = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8"));
       const guard = typeof team?.llm_guard === "string" ? team.llm_guard.trim() : "";
-      if (guard) return guard;
+      if (guard && guard !== "off") return guard;
     } catch {}
     const seed = approverSeed();
     if (seed) return `${seed.cli || parseGuardSpec().cli}:${seed.model || "default"}:${seed.effort || parseGuardSpec().effort}`;
@@ -594,19 +611,16 @@ export async function startDaemon({
       if (!m || typeof m.id !== "string" || !m.id) continue;
       wanted.add(m.id);
       try {
+        const pinned = store.db.prepare("SELECT 1 FROM member_quota WHERE member_id = ? AND (phase <> 'active' OR active_key IS NOT NULL)").get(m.id);
         store.upsertMember({
           id: m.id,
           role: m.role,
-          cli: m.cli,
-          model: m.model || "default",
-          mode: m.mode ?? null,
-          effort: m.effort ?? null,
-          worktree: m.worktree ?? null,
-          branch: m.branch ?? null,
+          ...(!pinned ? { cli: m.cli, model: m.model || "default", mode: m.mode ?? null,
+            effort: m.effort ?? null, worktree: m.worktree ?? null, branch: m.branch ?? null } : {}),
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
-          ...(!mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
-          ...(!mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
+          ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
+          ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
       } catch {}
     }
@@ -618,12 +632,6 @@ export async function startDaemon({
     setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
   }
 
-  let approverPaneId = mount ? null : readApproverPaneId();
-  if (approverPaneId != null) {
-    try {
-      store.upsertMember(approverMemberFields(approverPaneId, null));
-    } catch {}
-  }
   // Pane helpers are async: injected fns (tests) may return sync values or Promises;
   // thrown/rejected calls degrade to `{ok:false}` instead of escaping.
   async function invokePaneFn(fn, ...args) {
@@ -648,13 +656,26 @@ export async function startDaemon({
   const fetchPanes = async () => {
     const response = await invokePaneFn(pebrelListFn || defaultListPanes);
     if (response?.ok) {
-      paneOwnership?.observe(response.result);
+      if (paneOwnership && response.result?.instance_generation && !paneOwnership.observe(response.result)) {
+        return { ok: false, error: "stale_pebrel_instance" };
+      }
       if (rpcSessions && response.result?.panes) response.result.panes = await rpcSessions.decorate(response.result.panes);
     }
     return response;
   };
   const listPanes = () => retryPaneTransport(fetchPanes);
   const sendKeyToPane = (paneId, windowId, key) => invokePaneFn(pebrelSendKeyFn || defaultSendKeyToPane, paneId, windowId, key);
+  const memberManagement = createMemberManagement({
+    store, readTeam: readTeamJson, approverId, rpcSessions, root: absRoot, reviewRoute,
+    writeTeam: (team) => writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(team, null, 2) + "\n", 0o644),
+    probe: async () => {
+      const listed = await invokePaneFn(pebrelListFn || defaultListPanes);
+      if (listed?.result?.instance_generation || pebrelListFn) return listed;
+      return runPebrelJsonAsync(["ctl", "snapshot"], 4000);
+    },
+    closePane: enablePebrel ? closeRecoveryPane : null, sendKeyToPane, reclaimMemberWorktree,
+    onChange: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})), emit: emitDaemonEvent,
+  });
   const waitPaneAdvance = (paneId, windowId, afterSeq, timeoutMs) =>
     invokePaneFn(pebrelWaitFn || defaultWaitPaneAdvance, paneId, windowId, afterSeq, timeoutMs);
 
@@ -724,6 +745,7 @@ export async function startDaemon({
   let conptyTurns = 0;
   let conptyInFlight = 0;
   async function defaultConptyJudge(conptyPaneId, req, guardSpec) {
+    if (!conpty.acceptsJudgment(conptyPaneId)) return { ok: false, error: "approver_conpty_unavailable" };
     conptyInFlight += 1;
     try {
       return await conptyJudgeInner(conptyPaneId, req, guardSpec);
@@ -1076,7 +1098,7 @@ export async function startDaemon({
   } catch {}
 
   const approver = new ResidentApprover({
-    configPath: approverConfigPath || path.join(v2Dir, "approver.json"),
+    configPath: approverCfgPath,
     allowedRoots: [absRoot, absBus, path.dirname(absRoot)],
     conptyJudgeFn: defaultConptyJudge,
     fetchImpl,
@@ -1504,7 +1526,7 @@ export async function startDaemon({
   function approvalConfigPayload() {
     const cfg = approver.getConfig();
     const timeout = effectiveTimeoutSec();
-    const paneId = readApproverPaneId();
+    const conptyState = conpty.payload();
     let bridgeStat = null;
     try {
       bridgeStat = attention.bridge_status();
@@ -1518,7 +1540,7 @@ export async function startDaemon({
       ok: true,
       mode: cfg.mode,
       approval_mode: cfg.mode,
-      mode_source: modeInit.source,
+      mode_source: hotMode ? "hot" : modeInit.source,
       policy: cfg.policy,
       approval_policy: cfg.policy,
       config: { mode: cfg.mode, policy: cfg.policy },
@@ -1529,69 +1551,107 @@ export async function startDaemon({
         timeout_action: "deny",
       },
       session_id: sessId,
-      conpty_pane_id: cfg.mode === "smart" ? paneId : null,
+      approval_engine: { state: "online", mode: cfg.mode },
+      conpty: conptyState,
+      conpty_pane_id: conptyState.pane_id,
       stats: { ...(cfg.stats || {}), attention: { bridge: bridgeStats } },
     };
   }
 
-  // Leaving `smart` disposes the approver Tab without touching guard_spec/HTTP config.
-  // State machine: single-pane tab -> close; multi-pane tab -> park; failures -> parked.
-  async function disposeApproverPane(targetMode) {
-    if (targetMode === "smart") {
-      if (enablePebrel && readApproverPaneId() == null) {
-        setImmediate(() => {
-          try {
-            ensureApproverTab({
-              root: absRoot,
-              bus: absBus,
-              group: approverRestartGroup(),
-              spec: approverRestartSpec(),
-            });
-          } catch (err) {
-            console.warn(`[orch-daemon] ensureApproverTab(smart): ${err?.message || err}`);
-          }
-        });
-        return { action: "launch_scheduled", pane_id: null };
-      }
-      return { action: "kept", pane_id: readApproverPaneId() };
+  let approverRuntimeCaps = null;
+  async function approverRuntime() {
+    // Pin every mutation to the same authenticated endpoint as its verification
+    // snapshot, including WSL callers using the native CLI over interop.
+    let run = approverRunner;
+    if (!run && !pebrelSnapshotFn) {
+      if (injectedRuntime || pebrelRuntimeClient) return null;
+      const endpoint = await resolveRuntimeEndpoint();
+      if (!endpoint) return null;
+      const wslenv = String(process.env.WSLENV || "").split(":").filter((name) => name && name.split("/")[0] !== "PEBREL_RUNTIME_ENDPOINT");
+      wslenv.push("PEBREL_RUNTIME_ENDPOINT");
+      const env = { ...process.env, WSLENV: wslenv.join(":"), PEBREL_RUNTIME_ENDPOINT: `${endpoint.port} ${endpoint.token}` };
+      run = (args, timeout) => runPebrelJsonAsync(args, timeout, env);
     }
-    const paneId = readApproverPaneId();
-    try {
-      const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8").replace(/^\uFEFF/, ""));
-      cfg.conpty_pane_id = null;
-      fs.writeFileSync(approverCfgPath, JSON.stringify(cfg, null, 2));
-    } catch {}
-    try {
-      store.upsertMember({ id: approverId(), state: "offline", pane_id: null, window_id: null });
-    } catch {}
-    if (paneId == null) return { action: "none", pane_id: null };
-    const deadline = Date.now() + 2000;
-    while (conptyInFlight > 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 100));
+    const snapshotFn = pebrelSnapshotFn || (() => run(["ctl", "snapshot"], 4000));
+    const result = await invokePaneFn(snapshotFn);
+    const snapshot = result?.result;
+    if (!result?.ok || !Array.isArray(snapshot?.windows) || !approverPaneIdentity(snapshot, null, null)) return null;
+    paneOwnership?.observe(snapshot);
+    let capabilities;
+    if (approverRunner || pebrelSnapshotFn) {
+      capabilities = { launch: Boolean(run), close: Boolean(pebrelPaneCloseFn || run) };
+    } else {
+      if (approverRuntimeCaps?.generation !== snapshot.instance_generation) {
+        const described = await invokePaneFn(run, ["ctl", "describe"], 4000);
+        if (described?.ok && Array.isArray(described.result?.capabilities)) {
+          approverRuntimeCaps = { generation: snapshot.instance_generation, methods: new Set(described.result.capabilities) };
+        }
+      }
+      const methods = approverRuntimeCaps?.generation === snapshot.instance_generation ? approverRuntimeCaps.methods : null;
+      capabilities = { launch: methods?.has("tab.new"), close: methods?.has("pane.close") };
     }
-    if (!enablePebrel) return { action: "offline", pane_id: paneId };
-    let windowId = null;
-    let windowPaneCount = 0;
-    try {
-      const pr = await listPanes();
-      for (const p of pr?.result?.panes || []) {
-        if (Number(p.pane_id) === Number(paneId)) windowId = p.window_id ?? null;
+    return { run, snapshot, snapshotFn, capabilities };
+  }
+
+  const conpty = new ApproverConpty({
+    enabled: enablePebrel,
+    configPath: approverCfgPath,
+    write: writeFileAtomicMode,
+    getMode: currentMode,
+    runtime: approverRuntime,
+    launch: ({ run }) => ensureApproverTab({ root: absRoot, group: approverRestartGroup(), spec: approverRestartSpec(), runCli: run }),
+    close: async ({ run, snapshotFn }, target) => {
+      const deadline = Date.now() + 2000;
+      while (conptyInFlight > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+      const latest = await invokePaneFn(snapshotFn);
+      if (!latest?.ok || !Array.isArray(latest.result?.windows) || !approverPaneIdentity(latest.result, null, null)) return false;
+      if (!findApproverPane(latest.result, target)) return true;
+      const args = ["pane", "close", String(target.pane_id), "--window", String(target.window_id), "--force"];
+      const result = await invokePaneFn(pebrelPaneCloseFn || run, args, 6000);
+      if (result?.ok && result.result?.action?.closed === true) return true;
+      const checked = await invokePaneFn(snapshotFn);
+      return Boolean(checked?.ok && Array.isArray(checked.result?.windows)
+        && approverPaneIdentity(checked.result, null, null) && !findApproverPane(checked.result, target));
+    },
+    recoverLegacy: (id) => {
+      const member = store.getMember(approverId());
+      return member?.pane_id === id && member.window_id != null && member.pebrel_generation
+        ? approverPaneIdentity({ process_id: member.pebrel_process_id, instance_generation: member.pebrel_generation }, id, member.window_id)
+        : null;
+    },
+    onBinding: (target) => {
+      const id = approverId();
+      const existing = store.getMember(id);
+      const paneId = target?.pane_id ?? null;
+      const windowId = target?.window_id ?? null;
+      if (id !== "approver" && store.getMember("approver")?.pane_id != null) {
+        store.upsertMember({ id: "approver", pane_id: null, window_id: null, state: "offline" });
       }
-      if (windowId != null) {
-        windowPaneCount = (pr?.result?.panes || []).filter((p) => Number(p.window_id) === Number(windowId)).length;
+      if ((existing || target) && (existing?.pane_id !== paneId || existing?.window_id !== windowId || existing?.state !== (target ? "idle" : "offline"))) {
+        store.upsertMember({ ...approverMemberFields(paneId, windowId, id),
+          pebrel_generation: target?.instance_generation, pebrel_process_id: target?.process_id });
       }
-    } catch {}
-    if (windowId != null && windowPaneCount > 1) {
-      return { action: "multi_pane_tab_preserved", pane_id: paneId, window_id: windowId };
-    }
-    try {
-      const closeFn = pebrelTabCloseFn || null;
-      if (typeof closeFn === "function") {
-        const r = await invokePaneFn(closeFn, paneId, windowId);
-        if (r?.ok !== false) return { action: "closed", pane_id: paneId, window_id: windowId };
+      if (approver.config.conptyPaneId !== paneId) {
+        approver.reloadConfig();
+        conptyTurns = 0;
       }
-    } catch {}
-    return { action: "close_failed_parked", pane_id: paneId, window_id: windowId };
+    },
+    onChange: (state) => emitDaemonEvent("approval.conpty_changed", "config", "approval", { conpty: state }),
+  });
+
+  function disposeApproverPane(targetMode, prevMode, action) {
+    if (action === "park" || (!action && targetMode === prevMode)) return { action: "kept", pane_id: conpty.payload().pane_id };
+    if (action) return conpty.change(action);
+    if (targetMode === "smart" && enablePebrel) return conpty.change("open");
+    if (prevMode === "smart" && conpty.payload().pane_id != null) return conpty.change("close");
+    return { action: "kept", pane_id: conpty.payload().pane_id };
+  }
+
+  function sendApprovalConfig(res, paneResult, extras = {}) {
+    return sendJson(res, paneResult.status || 200, {
+      ...approvalConfigPayload(), ...extras, approver_pane_result: paneResult,
+      ...(paneResult.error ? { ok: false, error: paneResult.error } : {}),
+    });
   }
 
   // P16-4a fake-connection watchdog: a stale bridge re-enables the legacy pane scan
@@ -1682,20 +1742,28 @@ export async function startDaemon({
       nowFn,
     });
     let observation = 0;
-    async function observePanes(paneMap, completeSnapshot = false) {
+    async function observePanes(paneMap, completeSnapshot = false, instance = {}) {
       const revision = ++observation;
+      const bindings = memberManagement.revision;
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
+      if (revision !== observation || bindings !== memberManagement.revision) return;
+      rememberPaneSnapshot(panes, instance);
+      await observeQuotaPanes(latestPaneById, instance);
       if (revision !== observation) return;
-      rememberPaneSnapshot(panes);
       collaboration.syncJobs();
-      ledger.observe(latestPaneById, { completeSnapshot });
+      ledger.observe(latestPaneById, { completeSnapshot, skipMember: (id) => memberQuota.frozen(id) });
+      const pane = latestPaneById.get(conpty.payload().pane_id);
+      if (!conpty.available || (conpty.paneId != null && (!pane || pane.exited))) void conpty.refresh();
       attention.dispatcher.onPaneSnapshot(latestPaneById);
       try { engine?.onPaneSnapshot(latestPaneById); } catch {}
     }
     const legacyBridge = new PebrelEventBridge({
       spawnFn: pebrelSubscribeFn || spawn,
       getPebrelCli,
-      onPaneSnapshot: (panes, complete) => { void observePanes(panes, complete).catch(() => {}); },
+      onPaneSnapshot: (panes, complete, snapshot) => {
+        if (conpty.target && snapshot?.instance_generation && !findApproverPane(snapshot, conpty.target)) void conpty.refresh();
+        void observePanes(panes, complete, snapshot).catch(() => {});
+      },
       onScheduleReconcile: () => {
         setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
       },
@@ -1708,8 +1776,8 @@ export async function startDaemon({
       nowFn,
       ...(jitterFn ? { jitterFn } : {}),
     });
-    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed }) => {
-      void observePanes(panes, true).catch(() => {});
+    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed, instance }) => {
+      void observePanes(panes, true, instance).catch(() => {});
       if (changed) setImmediate(() => reconcile({ scanPanes: true }).catch(() => {}));
     }) ?? legacyBridge;
     attention.bridge_status = () => attention.bridge.status;
@@ -1718,8 +1786,127 @@ export async function startDaemon({
   // ---------------- P26: native recovery engine + companion scripts ----------------
   // Wiring only; all logic lives in recovery-engine.mjs / script-runner.mjs (P26-2/P26-3).
   let latestPaneById = new Map();
-  function rememberPaneSnapshot(paneMap) {
+  let latestRuntimeInstance = {};
+  function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
+  function protectedMember(member) {
+    const seed = memberSeed(member.id);
+    return member.is_coordinator || seed?.is_coordinator || seed?.is_approver || seed?.on_leave ||
+      ["lead", "approver", approverId()].includes(member.id) || /^(?:ceo|主控)$/i.test(member.role);
+  }
+  function sameMemberBinding(member) {
+    const latest = store.getMember(member.id);
+    return latest && ["pane_id", "window_id", "pebrel_generation", "pebrel_process_id", "worktree", "cli", "model"]
+      .every((field) => latest[field] === member[field]);
+  }
+  async function liveScreen(pane) {
+    if (pebrelReadViewportFn) return pebrelReadViewportFn(pane);
+    if (!ipc || ipc.legacy) return null;
+    const result = await ipc.client.request("pane.read", { pane_id: pane.pane_id, window_id: pane.window_id, lines: 1, screen: true });
+    return result?.ok ? result.result?.screen?.rows?.map((row) => row.map(([text]) => text).join("")).join("\n") ?? null : null;
+  }
+  async function observeQuotaPanes(panes, instance) {
+    const members = store.listMembers().filter((member) => member.pane_id != null);
+    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id), instance)));
+  }
+  const memberQuota = new MemberQuota({ store, now: nowFn, random: jitterFn ?? Math.random, runtime: {
+    seed: memberSeed,
+    protected: protectedMember,
+    currentPane: (member, pane, instance) => sameMemberBinding(member) && bindingMatches(member, instance, pane) &&
+      instance.instance_generation === latestRuntimeInstance.instance_generation && instance.process_id === latestRuntimeInstance.process_id &&
+      paneIdentity(latestPaneById.get(pane.pane_id)) === paneIdentity(pane) &&
+      latestPaneById.get(pane.pane_id)?.state_change_seq === pane.state_change_seq,
+    readViewport: liveScreen,
+    sameBinding: sameMemberBinding,
+    unbindTurn: (id) => {
+      const active = ledger.active(id);
+      if (active) ledger.end(id, active.turn_epoch, "member_suspended");
+    },
+    validate: (member, target) => {
+      if (!enablePebrel) throw memberOperationError("member_runtime_unavailable", 503);
+      const seed = memberSeed(member.id);
+      if (seed?.on_leave || (target && (!seed || protectedMember(member)))) {
+        throw memberOperationError("member_not_configured", 403);
+      }
+      if (memberManagement.isDismissing(member.id) || residentRecoveryInFlight.has(member.id)) throw memberOperationError("member_action_in_progress");
+      if (store.listApprovals("pending").some((item) => item.member_id === member.id || (member.pane_id != null && item.pane_id === member.pane_id))) {
+        throw memberOperationError("member_has_pending_approval");
+      }
+      const pane = latestPaneById.get(member.pane_id);
+      if (target && paneIdentity(pane) && ["running", "attention", "waiting-input"].includes(pane.task_state)) {
+        throw memberOperationError("member_agent_busy");
+      }
+    },
+    inspect: async (member, expectedIdentity) => {
+      const response = await listPanes();
+      if (!response?.ok || !Array.isArray(response.result?.panes)) throw memberOperationError("member_runtime_unavailable", 503);
+      const pane = uniquePaneIds(response.result.panes).get(member.pane_id);
+      if (pane?.ambiguous) throw memberOperationError("ambiguous_member_pane");
+      if (!pane || pane.exited || (response.result.instance_generation && member.pebrel_generation &&
+          response.result.instance_generation !== member.pebrel_generation) || isBareShell(pane)) return null;
+      if (!bindingMatches(member, response.result, pane) || !paneIdentity(pane) ||
+          (expectedIdentity && paneIdentity(pane) !== expectedIdentity) || normalizeCliName(pane.agent.kind) !== normalizeCliName(member.cli)) {
+        throw memberOperationError("stale_agent_session");
+      }
+      if (!settled(pane)) throw memberOperationError("member_agent_not_ready");
+      if (!pane.rpc_session) {
+        const screen = await liveScreen(pane);
+        if (!isTuiReady(member.cli, screen) || parseAttentionScreen(screen)?.highlighted) {
+          throw memberOperationError("member_agent_not_ready");
+        }
+      }
+      return { ...pane, pebrel_generation: response.result.instance_generation, pebrel_process_id: response.result.process_id };
+    },
+    launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
+      mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
+      rpcSessions, useRpc: memberSeed(member.id)?.transport === "rpc", close: discardMemberAgent,
+      openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
+        ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
+    }),
+    bind: (member, candidate, commit) => store.upsertMember({ id: member.id, ...candidate.configuration,
+      pane_id: candidate.pane_id, window_id: candidate.window_id, pebrel_generation: candidate.pebrel_generation,
+      pebrel_process_id: candidate.pebrel_process_id, state: store.getMember(member.id)?.current_job_id ? "running" : "idle",
+    }, { verifiedPane: true, afterSave: commit }),
+    handoff: async (member, candidate, current) => {
+      const job = member.current_job_id ? store.getJob(member.current_job_id) : null;
+      const latest = store.db.prepare("SELECT thread_id FROM turns WHERE member_id = ? ORDER BY turn_epoch DESC LIMIT 1").get(member.id);
+      const pending = ledger.pending(member.id).pending_obligations;
+      const threadId = latest?.thread_id ?? pending[0]?.thread_id ?? (job ? `run:${job.run_id}` : "general");
+      const { snapshot } = protocol.context(threadId);
+      const text = ["[Pebrel 会话恢复] 以下为当前任务上下文。请保留上下文，等待下一次编排投递后再继续执行。",
+        `成员 ${member.id} / ${member.role} · Thread ${threadId}`, job && formatDispatch(job),
+        snapshot && `Working snapshot:\n${snapshot}`].filter(Boolean).join("\n\n");
+      if (!current()) throw memberOperationError("stale_member_action");
+      const result = candidate.rpc_candidate ? await rpcSessions.candidateCommand(member.id, candidate, "send_turn", {
+        text, context: candidate.agent.session_id,
+      }) : await sendTurn(candidate, text);
+      if (!result?.ok) throw memberOperationError("member_context_delivery_failed", 502);
+      if (!current()) throw memberOperationError("stale_member_action");
+      const active = ledger.active(member.id);
+      if (active) ledger.end(member.id, active.turn_epoch, "member_suspended");
+      return threadId;
+    },
+    verifyCandidate: (candidate) => verifyMemberCandidate(candidate, listPanes, rpcSessions),
+    close: discardMemberAgent,
+    released: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})),
+  } });
+  const memberQuotaTimer = setInterval(() => memberQuota.tick(), 2000);
+  memberQuotaTimer.unref?.();
+
+  async function discardMemberAgent(candidate) {
+    if (candidate.rpc_session) await rpcSessions?.candidateCommand(candidate.member_id, candidate, "close");
+    const response = await listPanes();
+    if (!response?.ok) throw memberOperationError("member_runtime_unavailable", 503);
+    if (!candidate.pebrel_generation || response.result?.instance_generation !== candidate.pebrel_generation) return;
+    const pane = uniquePaneIds(response.result.panes || []).get(candidate.pane_id);
+    if (bindingMatches(candidate, response.result, pane) &&
+        (!candidate.agent || paneIdentity(pane) === paneIdentity(candidate) || (candidate.rpc_session && !pane.agent))) {
+      const closed = await closeRecoveryPane(pane.pane_id, pane.window_id, { force: true });
+      if (!closed?.ok) throw memberOperationError("member_candidate_cleanup_failed", 502);
+    }
+  }
+  function rememberPaneSnapshot(paneMap, instance) {
     if (!paneMap) return;
+    latestRuntimeInstance = { process_id: instance?.process_id, instance_generation: instance?.instance_generation };
     const panes = Array.isArray(paneMap)
       ? paneMap
       : paneMap instanceof Map
@@ -1813,9 +2000,12 @@ export async function startDaemon({
         const r = await readPane(paneId, windowId, lines);
         return r?.result?.text || "";
       },
-      sendToPane: (paneId, windowId, text) => sendToPane(paneId, windowId, text),
+      sendToPane: (paneId, windowId, text) => {
+        const member = store.getMemberByPane(paneId);
+        return member && memberQuota.frozen(member.id) ? { ok: false, error: "member_delivery_paused" } : sendToPane(paneId, windowId, text);
+      },
       getJob: (id) => store.getJob(id),
-      getMember: (id) => store.getMember(id),
+      getMember: (id) => memberQuota.frozen(id) ? null : store.getMember(id),
       hasPendingAsk: (memberId, windowMs) => {
         const since = new Date(nowFn() - (Number(windowMs) || 300_000)).toISOString();
         const row = store.db
@@ -1877,7 +2067,7 @@ export async function startDaemon({
   function currentResidentSeed(incident) {
     if (residentRecoveryPaused || shuttingDown || !store.hasResidentLoss(incident.member_id, incident.loss_id)) return null;
     const member = store.getMember(incident.member_id);
-    if (member?.state !== "offline" || member.pane_id != null) return null;
+    if (memberQuota.frozen(incident.member_id) || member?.state !== "offline" || member.pane_id != null) return null;
     return residentSeed(member, readTeamJson());
   }
 
@@ -2012,7 +2202,7 @@ export async function startDaemon({
       try {
         await refreshPaneOwnership();
         const pr = await listPanes();
-        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || []);
+        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || [], pr.result);
       } catch {}
     }
     try {
@@ -2458,6 +2648,75 @@ export async function startDaemon({
     return "project";
   }
 
+  // Trusted session identity comes from the Runtime pane snapshot, never from
+  // client-supplied arguments. A member without an observed pane session cannot
+  // be de-duplicated safely, so the skeleton is not inlined for it.
+  function memberSessionIdentity(memberId) {
+    const member = store.getMember(memberId);
+    if (!member || member.pane_id == null) return { member, session_id: null, source: null };
+    const pane = latestPaneById.get(Number(member.pane_id));
+    if (!pane || pane.exited === true) return { member, session_id: null, source: null, pane: pane || null };
+    const sessionId = pane.agent?.session_id ? String(pane.agent.session_id) : "";
+    return { member, session_id: sessionId || null, source: sessionId ? "runtime_pane" : null, pane };
+  }
+
+  function filterSkeletonLines(content) {
+    const kept = [];
+    let redacted = 0;
+    for (const line of String(content ?? "").split(/\r?\n/)) {
+      if (line.trim() && detectSecrets(line, [token])) { redacted += 1; continue; }
+      kept.push(line);
+    }
+    return { lines: kept, redacted };
+  }
+
+  // Project MEMORY.md is inlined on the first team_inbox call of each trusted
+  // runtime session, capped at MAX_SKELETON_LINES. Existing inbox package,
+  // obligations and memory_hint semantics are untouched; this adds one field.
+  function projectMemoryForInbox(memberId) {
+    const identity = memberSessionIdentity(memberId);
+    const base = { path: "memory/MEMORY.md", session_id: identity.session_id, source: identity.source };
+    if (!identity.session_id) return { ...base, injected: false, reason: "no_trusted_session" };
+    if (store.inboxMemoryInjected(memberId, identity.session_id)) return { ...base, injected: false, reason: "already_injected" };
+    const skeleton = readSkeleton(absBus);
+    if (!skeleton.exists) return { ...base, injected: false, reason: "memory_missing" };
+    const filtered = filterSkeletonLines(skeleton.content);
+    const truncated = filtered.lines.length > MAX_SKELETON_LINES;
+    const lines = filtered.lines.slice(0, MAX_SKELETON_LINES);
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    if (!lines.some((line) => line.trim())) {
+      return { ...base, injected: false, reason: "memory_empty", redacted_lines: filtered.redacted };
+    }
+    const content = lines.join("\n");
+    const contentHash = crypto.createHash("sha256").update(content).digest("hex");
+    if (!store.markInboxMemoryInjected(memberId, identity.session_id, { source: "memory/MEMORY.md", lineCount: lines.length, contentHash })) {
+      return { ...base, injected: false, reason: "already_injected" };
+    }
+    return { ...base, injected: true, reason: "first_inbox", line_count: lines.length,
+      truncated, redacted_lines: filtered.redacted, content };
+  }
+
+  // Effective session-cache state for one member: the trusted pane session id
+  // plus the latest turn activity recorded for that session generation.
+  function sessionCacheState(member, pane, now = nowFn()) {
+    const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+    if (!member || !sessionId) {
+      return { session_id: sessionId, enabled: false, hot: false, expiring: false, expired: false,
+        reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
+    }
+    const team = readTeamJson();
+    const teamMember = Array.isArray(team?.members) ? team.members.find((m) => m?.id === member.id) || null : null;
+    const state = resolveSessionCache({
+      member,
+      teamMember,
+      sessionReset: startupConfig.session_reset,
+      catalog: loadCatalog(),
+      activity_ms: store.sessionActivity(member.id, sessionId),
+      now,
+    });
+    return { ...state, session_id: sessionId };
+  }
+
   // Rework reasons are captured as candidate memories (never auto-active).
   function buildReworkCandidate(job, reason) {
     const cleanReason = String(reason || "").trim();
@@ -2582,25 +2841,6 @@ export async function startDaemon({
       if (src && src[key] !== undefined && src[key] !== null) out[key] = src[key];
     }
     return out;
-  }
-
-  // P22-5 member-remove: release the pane first (Windows handle order), then
-  // reclaim the member worktree in safe mode — dirty/unmerged slots are kept.
-  async function releaseMemberPane(member) {
-    const paneId = Number(member?.pane_id);
-    if (!enablePebrel || !Number.isInteger(paneId) || paneId <= 0) return { skipped: true };
-    try {
-      await sendKeyToPane(paneId, member.window_id, "c");
-    } catch {}
-    await new Promise((r) => setTimeout(r, 700));
-    let closed;
-    try {
-      closed = await closeRecoveryPane(paneId, member.window_id);
-    } catch (err) {
-      closed = { ok: false, error: String(err?.message || err) };
-    }
-    await new Promise((r) => setTimeout(r, 900));
-    return closed;
   }
 
   async function reclaimMemberWorktree(member) {
@@ -2785,11 +3025,40 @@ export async function startDaemon({
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   let reconciling = false;
+  // Accepted-but-unobserved session resets: Runtime may report the old session
+  // for a while after accepting /new or new_session. While it does, the work
+  // stays queued and an accepted request is never resent on timeout. Definite
+  // failures retry immediately; ambiguous results retry only after the window
+  // and only against the identity Runtime reports.
   const contextResets = new Map();
+  const RESET_CONFIRM_WINDOW_MS = 5000;
+  function isDefiniteTransportFailure(result) {
+    return Boolean(result?.error) && (result.error.uncertain === false
+      || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
+        "cannot_target_remote_pane", "input_in_progress"].includes(result.error.code));
+  }
   function isWakeIdle(member, pane) {
     return enablePebrel
-      ? pane && !pane.exited && !pane.rpc_paused && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase())
+      ? settled(pane)
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
+  }
+  // Same-Run hot-session affinity: only idle eligible seats are considered and a
+  // miss falls straight back to roster order, so affinity never waits on a busy
+  // member. The session generation (pane agent session_id) plus the latest turn
+  // activity in that generation are the trusted cold/hot signals.
+  function pickRunAffinityCandidate(job, candidates, paneById, now = nowFn()) {
+    const threadId = `run:${job.run_id}`;
+    let best = null;
+    for (const member of candidates) {
+      const pane = paneById.get(Number(member.pane_id));
+      const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+      if (!sessionId || ledger.lastThread(member.id, sessionId) !== threadId) continue;
+      const cache = sessionCacheState(member, pane, now);
+      if (!cache.hot) continue;
+      const activity = store.sessionActivity(member.id, sessionId) ?? 0;
+      if (!best || activity > best.activity) best = { member, activity };
+    }
+    return best?.member || null;
   }
 
   let stopping = false;
@@ -2826,11 +3095,18 @@ export async function startDaemon({
       let paneById = new Map(!scanPanes ? latestPaneById : undefined);
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
+        const bindings = memberManagement.revision;
         const pr = await listPanes();
+        if (bindings !== memberManagement.revision) {
+          reconcilePending = true;
+          pendingPaneScan = true;
+          return;
+        }
         if (pr?.ok && Array.isArray(pr.result?.panes)) {
           paneScanOk = true;
           paneById = uniquePaneIds(pr.result.panes);
-          rememberPaneSnapshot(paneById);
+          rememberPaneSnapshot(paneById, pr.result);
+          await observeQuotaPanes(paneById, pr.result);
           try {
             engine?.tick(paneById);
           } catch {}
@@ -2839,51 +3115,18 @@ export async function startDaemon({
 
       collaboration.backfillAsks();
       collaboration.syncJobs();
-      ledger.observe(paneById, { completeSnapshot: paneScanOk });
+      ledger.observe(paneById, { completeSnapshot: paneScanOk, skipMember: (id) => memberQuota.frozen(id) });
+      memberQuota.syncProtocolClocks();
       protocol.tick();
+      if (enablePebrel && scanPanes) void conpty.refresh();
       const members = store.listMembers();
       const memberById = new Map(members.map((m) => [m.id, m]));
 
-      // 0a. Sync the approver binding when the config changes or its pane returns
-      //     after the binding was cleared by reclamation.
-      if (!mount && enablePebrel && scanPanes && paneScanOk) {
-        const cfgPane = readApproverPaneId();
-        const aid = approverId();
-        const curApprover = memberById.get(aid) || memberById.get("approver") || null;
-        const cfgPaneObj = cfgPane != null ? paneById.get(Number(cfgPane)) : null;
-        const approverNeedsRebind =
-          cfgPaneObj &&
-          !cfgPaneObj.exited &&
-          cfgPaneObj.agent != null &&
-          curApprover?.pane_id !== cfgPane;
-        if (cfgPane !== approverPaneId || approverNeedsRebind) {
-          approverPaneId = cfgPane;
-          try {
-            if (cfgPane != null) {
-              const saved = store.upsertMember(
-                approverMemberFields(cfgPane, cfgPaneObj?.window_id ?? null, curApprover?.id || aid),
-              );
-              if (curApprover) {
-                curApprover.state = saved.state;
-                curApprover.pane_id = saved.pane_id;
-                curApprover.window_id = saved.window_id;
-              }
-            } else if (curApprover) {
-              const saved = store.upsertMember({ id: curApprover.id, state: "offline", pane_id: null, window_id: null });
-              curApprover.state = saved.state;
-              curApprover.pane_id = saved.pane_id;
-              curApprover.window_id = saved.window_id;
-            }
-          } catch {}
-        }
-      }
-
-      // 0b. Reconcile member state with the live pane scan. The coordinator can
-      //     use a plain shell. Other members need an agent to recover from offline.
+      // Reconcile general seats after the dedicated approver lifecycle.
       if (enablePebrel && scanPanes && paneScanOk) {
         const team = readTeamJson();
         for (const m of members) {
-          if (m.pane_id == null) continue;
+          if (m.pane_id == null || isApproverSeat(m.id) || memberQuota.frozen(m.id)) continue;
           const pane = paneById.get(Number(m.pane_id));
           if (pane?.ambiguous) continue;
           const paneLost = !pane || pane.exited;
@@ -2902,7 +3145,7 @@ export async function startDaemon({
             } catch {}
             continue;
           }
-          const agentLost = isBareShell(pane);
+          const agentLost = isBareShell(pane) && !memberManagement.isExplicit(m);
           if (!paneLost && (!agentLost || isCoordinator)) continue;
           const oldPaneId = m.pane_id;
           const reason = paneLost ? "member_pane_lost" : "member_agent_lost";
@@ -3004,11 +3247,13 @@ export async function startDaemon({
       }
 
       // 2. Reserve one dispatchable job per eligible member in priority order.
+      //    Same-role idle seats prefer a hot session already in this Run; ties go
+      //    to the most recently active session, otherwise existing roster order.
       const readyJobs = store.selectDispatchableJobs().filter((job) => protocol.canDispatch(job.run_id));
       const jobByMember = new Map();
       for (const job of readyJobs) {
-        const candidate = members.find((m) => {
-          if (jobByMember.has(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
+        const eligible = members.filter((m) => {
+          if (jobByMember.has(m.id) || memberQuota.frozen(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) return false;
           if (m.pane_id == null || m.current_job_id) return false;
           const roleMatch =
@@ -3018,6 +3263,7 @@ export async function startDaemon({
             (job.role === "qa" && /qa|测试/i.test(`${m.id} ${m.role}`));
           return roleMatch && isWakeIdle(m, paneById.get(Number(m.pane_id)));
         });
+        const candidate = pickRunAffinityCandidate(job, eligible, paneById) || eligible[0];
         if (candidate) jobByMember.set(candidate.id, job);
       }
 
@@ -3026,20 +3272,21 @@ export async function startDaemon({
       for (const toId of targetIds) {
         if (stopping) break;
         const target = store.getMember(toId);
-        if (!target || target.pane_id == null || ledger.active(toId)) continue;
+        if (!target || target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
         const paneId = Number(target.pane_id);
         const pane = paneById.get(paneId);
         if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
           && Number(target.window_id) !== Number(pane.window_id))) continue;
         const winId = target.window_id ?? pane?.window_id;
-        const stillBound = () => Number(store.getMember(toId)?.pane_id) === paneId;
+        const stillBound = () => !memberQuota.frozen(toId) && sameMemberBinding(target);
         const refreshPane = async () => {
           const result = await listPanes();
           return result?.ok ? uniquePaneIds(result.result?.panes || []).get(paneId) : null;
         };
         let expectedPane = pane;
         let job = target.current_job_id ? null : jobByMember.get(toId);
-        const next = dueWakes(toId)[0];
+        const pendingWakes = dueWakes(toId);
+        const next = pendingWakes[0];
         if (next?.kind === "obligation" || (next && job && next.thread_id !== `run:${job.run_id}`)) job = null;
         let jobSync = null;
         if (job && target.worktree) {
@@ -3050,43 +3297,87 @@ export async function startDaemon({
           expectedPane = await refreshPane();
           if (!isWakeIdle(target, expectedPane) || !stillBound() || (winId != null && expectedPane.window_id !== winId)) continue;
         }
+        // TTL/cache reset happens before a new round is dispatched or woken, so
+        // no dispatch message or wake is produced against a session that must be
+        // reset first. A failed transport reset keeps the work queued for retry.
+        const prospectiveThread = job ? `run:${job.run_id}` : dueWakes(toId)[0]?.thread_id;
+        if (!prospectiveThread) continue;
+        const context = protocol.context(prospectiveThread);
+        const session = expectedPane?.agent?.session_id;
+        const previous = session ? ledger.lastThread(toId, session) : null;
+        const switchThread = Boolean(previous && previous !== prospectiveThread);
+        const explicit = Boolean(protocol.get(prospectiveThread));
+        const permanentProtected = String(target.id) === "lead" || Boolean(target.is_coordinator);
+        const pmSeat = isPmSeat(target);
+        const cache = sessionCacheState(target, expectedPane);
+        // PM seats keep cross-Thread/cross-Run protection while the cache is hot;
+        // an expiring/expired cache (ttlReset) overrides it. lead/coordinator are
+        // exempt from every automatic reset regardless of cache state.
+        const ttlReset = enablePebrel && cache.reset_due;
+        const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
+        const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
+        const contextReset = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
+          || (explicit && !previous && expectedPane?.task_state === "finished");
+        const resetRequired = !protectedSeat && !restoredContext && (contextReset || ttlReset);
+        const inFlightReset = contextResets.get(toId);
+        const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
+        const resetPending = resetOnSamePane && inFlightReset.session === session;
+        const resetObserved = resetOnSamePane && Boolean(session) && inFlightReset.session !== session;
+        const resetWindowElapsed = resetPending && nowFn() - inFlightReset.sentAt >= RESET_CONFIRM_WINDOW_MS;
+        const resetAccepted = resetPending && inFlightReset.accepted === true;
+        if (resetObserved || (resetPending && !resetRequired)) contextResets.delete(toId);
+        // The previous reset was accepted but Runtime still reports the same
+        // session: keep the dispatch and wake queued and never resend because of
+        // a timeout. Only unconfirmed requests may retry after the window.
+        if (enablePebrel && resetPending && resetRequired && (resetAccepted || !resetWindowElapsed)) continue;
+        if (enablePebrel && resetRequired && !resetObserved) {
+          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
+          const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
+          if (!canReset) {
+            if (contextReset) {
+              auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
+              continue;
+            }
+            // TTL-only reset without a usable transport must not strand the work.
+            auditSkippedSessionReset("scheduler:cache-ttl", toId, target.cli, "cache_ttl_reset_unavailable");
+          } else {
+            const marker = resetPending ? inFlightReset : { paneId, session, sentAt: 0, attempts: 0, accepted: false };
+            marker.sentAt = nowFn();
+            marker.attempts += 1;
+            marker.accepted = false;
+            contextResets.set(toId, marker);
+            const reset = expectedPane.rpc_session
+              ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
+              : await sendToPane(paneId, winId, command);
+            // Definite transport failures stay retryable on the next reconcile.
+            // An ambiguous result stays unconfirmed and may be retried only after
+            // the confirmation window, based on the identity Runtime reports.
+            if (!reset?.ok) {
+              if (isDefiniteTransportFailure(reset)) contextResets.delete(toId);
+              continue;
+            }
+            marker.accepted = true;
+            if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
+            expectedPane = await refreshPane();
+            if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
+                || expectedPane.agent.session_id === session) continue;
+            contextResets.delete(toId);
+          }
+        }
+        if (!stillBound() || stopping) continue;
         if (job && !store.getMember(toId)?.current_job_id) {
           try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
         const items = dueWakes(toId);
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
-        const context = protocol.context(threadId);
-        const session = expectedPane?.agent?.session_id;
-        const previous = session ? ledger.lastThread(toId, session) : null;
-        const switchThread = Boolean(previous && previous !== threadId);
-        const inFlightReset = contextResets.get(toId);
-        const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
-        const explicit = Boolean(protocol.get(threadId));
-        const resetRequired = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished");
-        if (enablePebrel && !resetFinished && resetRequired) {
-          if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
-          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
-          if ((!command && !expectedPane?.rpc_session) || !session) {
-            contextResets.set(toId, { paneId, session });
-            auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
-            continue;
-          }
-          contextResets.set(toId, { paneId, session });
-          const reset = expectedPane.rpc_session
-            ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
-            : await sendToPane(paneId, winId, command);
-          if (!reset?.ok) continue;
-          if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
-          expectedPane = await refreshPane();
-          if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
-              || expectedPane.agent.session_id === session) continue;
-        }
-        contextResets.delete(toId);
-        if (!stillBound() || stopping) continue;
-        const work = dueWakes(toId).filter((item) => item.thread_id === threadId);
+        const work = items.filter((item) => item.thread_id === threadId);
         if (!work.length) continue;
+        if (enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
+          const screen = await liveScreen(expectedPane).catch(() => null);
+          if (!stillBound() || stopping) continue;
+          memberQuota.rememberTurn(target, expectedPane, screen);
+        }
         const protectedWork = work.some((item) => item.kind === "obligation");
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
         store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
@@ -3111,7 +3402,10 @@ export async function startDaemon({
           store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
             decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
         }
-        if (sent?.ok) keepalive.counts.delete(toId);
+        if (sent?.ok) {
+          memberQuota.clearHandoff(toId);
+          keepalive.counts.delete(toId);
+        }
       }
     } finally {
       reconciling = false;
@@ -3153,7 +3447,32 @@ export async function startDaemon({
       return sendJson(res, 401, { ok: false, error: "unauthorized" });
     }
 
+    const scopedMember = req.headers["x-orch-member"];
+    const sessionKey = req.headers["x-orch-member-session"];
+    const requireCurrentMember = (id) => {
+      if ((sessionKey && scopedMember !== id) || (id && !memberQuota.authorize(id, sessionKey))) {
+        throw memberOperationError("stale_or_paused_member_session", 403);
+      }
+    };
     try {
+      if (req.method === "POST" && pathname === "/member-session/ready") {
+        if (!scopedMember || !sessionKey || !memberQuota.acknowledgeMcp(scopedMember, sessionKey)) {
+          throw memberOperationError("stale_member_session", 403);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (scopedMember) requireCurrentMember(scopedMember);
+      const memberAction = pathname.match(/^\/members\/([a-z0-9][a-z0-9_-]{0,63})\/(retry-quota|switch-agent)$/i);
+      if (req.method === "POST" && memberAction) {
+        if (scopedMember || url.searchParams.has("member") || authHeader !== `Bearer ${token}`) {
+          throw memberOperationError("member_action_forbidden", 403);
+        }
+        const [, id, action] = memberAction;
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw memberOperationError("invalid_request", 400);
+        const result = action === "retry-quota" ? await memberQuota.retry(id) : await memberQuota.switch(id, body);
+        return sendJson(res, 200, result);
+      }
       // P26: native recovery + companion scripts
       if (pathname === "/recovery" || pathname.startsWith("/recovery/")) {
         return await handleRecoveryRoute(req, res, url);
@@ -3168,6 +3487,7 @@ export async function startDaemon({
       }
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"));
+        snap.members = snap.members.map((member) => memberQuota.view(member));
         try {
           const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
           const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
@@ -3176,7 +3496,7 @@ export async function startDaemon({
             snap.members = snap.members.map((m) => ({ ...m, on_leave: onLeave.has(m.id), rpc: Boolean(rpcSessions?.wantsRpc(m.id)) }));
           }
         } catch {}
-        return sendJson(res, 200, { ok: true, ...snap });
+        return sendJson(res, 200, { ok: true, ...snap, approval_config: approvalConfigPayload() });
       }
       if (req.method === "GET" && pathname === "/events") {
         const since = Number(url.searchParams.get("since") || 0);
@@ -3207,15 +3527,40 @@ export async function startDaemon({
 
       // Members
       if (req.method === "GET" && pathname === "/members") {
-        return sendJson(res, 200, { ok: true, members: store.listMembers() });
+        return sendJson(res, 200, { ok: true, members: store.listMembers().map((member) => memberQuota.view(member)) });
+      }
+      const bindMemberMatch = pathname.match(/^\/members\/([^/]+)\/bind$/);
+      if (req.method === "POST" && bindMemberMatch) {
+        const id = decodeURIComponent(bindMemberMatch[1]);
+        const body = await readJsonBody(req);
+        if (memberQuota.frozen(id)) throw memberOperationError("member_delivery_paused");
+        const before = store.getMember(id);
+        const result = await memberManagement.bind(id, body);
+        if (before && !samePaneBinding(before, result.member)) memberQuota.cancel(id);
+        return sendJson(res, 200, { ok: true, ...result });
       }
       if (req.method === "POST" && pathname === "/members") {
-        const body = await readJsonBody(req);
-        if (body.pane_id != null) await refreshPaneOwnership();
-        const existed = body.id ? Boolean(store.getMember(body.id)) : false;
-        const member = store.upsertMember(body);
+        let body = await readJsonBody(req);
+        const before = store.getMember(body.id);
+        const pinned = memberQuota.get(body.id);
+        if (body.roster_sync && (pinned?.active_key || memberQuota.frozen(body.id))) {
+          body = { id: body.id, role: body.role, persona: body.persona, is_coordinator: body.is_coordinator };
+        } else if (memberQuota.frozen(body.id)) {
+          throw memberOperationError("member_delivery_paused");
+        }
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
+        const verifiedPane = !paneOwnership && body.pane_id != null && body.window_id != null && Boolean(body.pebrel_generation);
+        if (verifiedPane) await memberManagement.verify(body);
+        else if (body.pane_id != null) await refreshPaneOwnership();
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
+        const existed = Boolean(before);
+        const member = store.upsertMember(body, { verifiedPane });
+        if (before && body.pane_id != null && !samePaneBinding(before, member)) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
-        if (body.pane_id != null) await rpcSessions?.start(member, member.worktree || absRoot);
+        if (body.pane_id != null) {
+          memberManagement.changed(member.id);
+          await rpcSessions?.start(member, member.worktree || absRoot);
+        }
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
@@ -3239,29 +3584,10 @@ export async function startDaemon({
         if (mid !== "approver" && mid !== wanted) {
           return sendJson(res, 400, { ok: false, error: "unsupported_member_restart" });
         }
-        try {
-          const paneId = ensureApproverTab({
-            root: absRoot,
-            bus: absBus,
-            group: approverRestartGroup(),
-            spec: approverRestartSpec(),
-            label: "v2/审批员",
-            runCli: approverRunner || runPebrelJson,
-          });
-          if (paneId == null) {
-            return sendJson(res, 502, { ok: false, error: "approver_restart_failed" });
-          }
-          await refreshPaneOwnership();
-          approverPaneId = paneId;
-          const member = store.upsertMember(approverMemberFields(paneId, null, wanted === mid ? mid : "approver"));
-          return sendJson(res, 200, { ok: true, member });
-        } catch (err) {
-          return sendJson(res, 502, {
-            ok: false,
-            error: "approver_restart_failed",
-            detail: String(err?.message || err).slice(0, 300),
-          });
-        }
+        return await conpty.serialize(async () => {
+          const result = await conpty.change("open");
+          return sendApprovalConfig(res, result, { member: store.getMember(wanted) });
+        });
       }
       if (req.method === "POST" && pathname === "/members/stop-team") {
         const body = await readJsonBody(req);
@@ -3278,6 +3604,7 @@ export async function startDaemon({
             remaining.push({ member_id: member.id, pane_id: member.pane_id });
             continue;
           }
+          memberQuota.cancel(member.id);
           requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
         }
         return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs });
@@ -3288,6 +3615,7 @@ export async function startDaemon({
       const stopMemberMatch = pathname.match(/^\/members\/([^/]+)\/stop$/);
       if (req.method === "POST" && stopMemberMatch) {
         const mid = decodeURIComponent(stopMemberMatch[1]);
+        if (memberManagement.isDismissing(mid)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
         const existing = store.getMember(mid);
         if (!existing) return sendJson(res, 404, { ok: false, error: "member_not_found" });
         if (existing.is_coordinator || mid === "lead") {
@@ -3296,6 +3624,7 @@ export async function startDaemon({
         if (mid === "approver" || mid === approverId()) {
           return sendJson(res, 409, { ok: false, error: "approver_protected" });
         }
+        memberQuota.cancel(mid);
         await rpcSessions?.close(mid);
         const result = store.stopMember(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
@@ -3303,40 +3632,14 @@ export async function startDaemon({
           ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },
         });
       }
-      const delMemberMatch = pathname.match(/^\/members\/([^/]+)$/);
-      if (req.method === "DELETE" && delMemberMatch) {
-        const mid = decodeURIComponent(delMemberMatch[1]);
-        const existing = store.getMember(mid);
-        const resObj = store.removeMember(mid, { requeueRunningJobs: true });
-        let worktree = null;
-        if (resObj.removed && existing?.worktree && !existing.is_coordinator) {
-          await releaseMemberPane(existing);
-          try {
-            worktree = await reclaimMemberWorktree(existing);
-          } catch (err) {
-            worktree = { removed: false, preserved: true, reason: "reclaim_error", error: String(err?.message || err).slice(0, 300) };
-          }
-        }
-        {
-          const reviewer = reviewRoute();
-          if (reviewer && resObj.removed && mid !== reviewer) {
-            const rqNote = resObj.requeued_jobs.length ? `；已自动释放并重新入队任务: ${resObj.requeued_jobs.join(",")}` : "";
-            const wtNote = worktree
-              ? worktree.removed
-                ? "；worktree 已安全回收"
-                : `；worktree 已保留（${worktree.reason || "preserved"}${worktree.patch_backup ? `，补丁: ${worktree.patch_backup}` : ""}）`
-              : "";
-            store.sendMessage({
-              thread_id: "general",
-              from_id: "system",
-              to_id: reviewer,
-              kind: "system",
-              body: `[团队变动] 移除成员 ${mid} (${resObj.member?.role || mid})${rqNote}${wtNote}`,
-            });
-          }
-          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        }
-        return sendJson(res, 200, { ok: true, ...resObj, worktree });
+      const dismissMatch = req.method === "POST" ? pathname.match(/^\/members\/([^/]+)\/dismiss$/) : null;
+      const delMemberMatch = req.method === "DELETE" ? pathname.match(/^\/members\/([^/]+)$/) : null;
+      if (dismissMatch || delMemberMatch) {
+        const mid = decodeURIComponent((dismissMatch || delMemberMatch)[1]);
+        if (memberQuota.inFlight.has(mid)) throw memberOperationError("member_action_in_progress");
+        const result = await memberManagement.remove(mid, { dismiss: Boolean(dismissMatch) });
+        if (result.removed) memberQuota.cancel(mid);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       // ---------------- Wave2: WSL federation endpoints (spec §3.3) ----------------
@@ -3354,7 +3657,9 @@ export async function startDaemon({
         const teamDoc = body && typeof body === "object" && body.team && typeof body.team === "object" ? body.team : body;
         const errors = validateTeam(teamDoc);
         if (errors.length > 0) return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
-        const next = { ...teamDoc, updated_at: new Date().toISOString() };
+        const next = { ...teamDoc, dismissed_member_ids: dismissedRosterIds({
+          ...teamDoc, dismissed_member_ids: dismissedRosterIds(readTeamJson()),
+        }), updated_at: new Date().toISOString() };
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
         engine.configure(loadOrchConfig(absBus).recovery);
         for (const member of next.members || []) {
@@ -3449,11 +3754,12 @@ export async function startDaemon({
       if (req.method === "GET" && inboxMatch) {
         const includeAcked = url.searchParams.get("all") === "1";
         const member = decodeURIComponent(inboxMatch[1]);
+        requireCurrentMember(member);
         const pkg = url.searchParams.get("seen") === "1"
           ? collaboration.inbox(member, { include_acked: includeAcked })
           : store.packageInbox(member, { include_acked: includeAcked });
         const enriched = enrichInboxWithMemories(member, pkg);
-        return sendJson(res, 200, { ok: true, ...pkg, ...enriched });
+        return sendJson(res, 200, { ok: true, ...pkg, ...enriched, project_memory: projectMemoryForInbox(member) });
       }
       if (req.method === "GET" && pathname === "/inbox-page") {
         try {
@@ -3498,7 +3804,9 @@ export async function startDaemon({
       const ackMatch = pathname.match(/^\/messages\/([^/]+)\/ack$/);
       if (req.method === "POST" && ackMatch) {
         const body = await readJsonBody(req);
-        const message = store.ackMessage(decodeURIComponent(ackMatch[1]), body.actor_id || null);
+        const messageId = decodeURIComponent(ackMatch[1]);
+        requireCurrentMember(store.getMessage(messageId)?.to_id ?? body.actor_id);
+        const message = store.ackMessage(messageId, body.actor_id || null);
         return sendJson(res, 200, { ok: true, message });
       }
       const repMatch = pathname.match(/^\/messages\/([^/]+)\/replies$/);
@@ -3753,6 +4061,7 @@ export async function startDaemon({
       const claimMatch = pathname.match(/^\/jobs\/([^/]+)\/claim$/);
       if (req.method === "POST" && claimMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.claimJob(decodeURIComponent(claimMatch[1]), body.member_id);
         const enriched = enrichInboxWithMemories(body.member_id, { jobs: [job] });
         return sendJson(res, 200, { ok: true, job, ...enriched });
@@ -3760,13 +4069,16 @@ export async function startDaemon({
       const jobAckMatch = pathname.match(/^\/jobs\/([^/]+)\/ack$/);
       if (req.method === "POST" && jobAckMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.ackJob(decodeURIComponent(jobAckMatch[1]), body.member_id, body.assigned_at);
         return sendJson(res, 200, { ok: true, job });
       }
       const compMatch = pathname.match(/^\/jobs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch) {
         const body = await readJsonBody(req);
-        const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body);
+        const touchedJob = store.getJob(decodeURIComponent(compMatch[1]));
+        if (touchedJob?.assigned_to && memberQuota.get(touchedJob.assigned_to)) requireCurrentMember(touchedJob.assigned_to);
+        const resObj = await completeJobWithPreflight(touchedJob?.id ?? decodeURIComponent(compMatch[1]), body);
         notifyJobCompletion(resObj.job);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, ...resObj });
@@ -3828,6 +4140,11 @@ export async function startDaemon({
       if (req.method === "GET" && pathname === "/approval/config") {
         return sendJson(res, 200, approvalConfigPayload());
       }
+      if (req.method === "PUT" && pathname === "/approval/conpty") {
+        const body = await readJsonBody(req);
+        if (typeof body?.enabled !== "boolean") throw approvalError("invalid_approver_conpty_enabled");
+        return await conpty.serialize(async () => sendApprovalConfig(res, await conpty.change(body.enabled ? "open" : "close")));
+      }
       if (req.method === "PUT" && pathname === "/approval/config") {
         const body = await readJsonBody(req);
         let nextMode = body?.mode ?? body?.approval_mode ?? null;
@@ -3839,76 +4156,55 @@ export async function startDaemon({
         if (body?.policy !== undefined || body?.approval_policy !== undefined) {
           policyPatch = validateApprovalPolicyInput(body.policy ?? body.approval_policy);
         }
-        const prev = approver.getConfig();
-        if (nextMode) hotMode = true;
-        const targetMode = nextMode || prev.mode;
-        if (policyPatch) hotApprovalPolicy = { ...hotApprovalPolicy, ...policyPatch };
-        if (nextMode || policyPatch) {
-          approver.setConfig({
-            ...(nextMode ? { mode: targetMode } : {}),
-            ...(policyPatch ? { policy: { ...prev.policy, ...policyPatch } } : {}),
-          });
-        }
-        // Persist (atomic-ish) into team.json; never touches pending approvals.
-        if (nextMode || policyPatch) {
-          try {
-            const teamPath = path.join(absBus, "team.json");
-            let team = {};
-            try {
-              team = JSON.parse(fs.readFileSync(teamPath, "utf8").replace(/^\uFEFF/, ""));
-            } catch {}
-            if (nextMode) team.approval_mode = targetMode;
-            if (policyPatch) {
-              const merged = { ...(team.approval_policy || {}), ...policyPatch };
-              if (merged.unattended !== undefined) {
-                merged.unattended_mode = merged.unattended === true;
-                delete merged.unattended;
-              }
-              team.approval_policy = merged;
-            }
-            const tmp = `${teamPath}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, JSON.stringify(team, null, 2));
-            fs.renameSync(tmp, teamPath);
-          } catch (err) {
-            throw approvalError("team_write_failed", String(err?.message || err));
+        const paneAction = body?.approver_pane_action ?? null;
+        if (paneAction != null && !APPROVER_PANE_ACTIONS.has(paneAction)) throw approvalError("invalid_approver_pane_action");
+        return await conpty.serialize(async () => {
+          const prev = approver.getConfig();
+          const targetMode = nextMode || prev.mode;
+          if (paneAction === "open" && targetMode !== "smart") {
+            return sendApprovalConfig(res, conpty.failure(409, "approver_conpty_mode_unsupported"));
           }
-        }
-        let approverPaneResult = { action: "kept" };
-        if (nextMode && nextMode !== prev.mode) {
-          approverPaneResult = await disposeApproverPane(targetMode);
-          auditApprovalDecision({
-            actor: "human:approval-config",
-            action: "approval_mode_change",
-            target: "team.json",
-            decision: targetMode,
-            rule: `prev=${prev.mode}`,
-            layer: "L0-config",
-            detail: `source=hot pane=${approverPaneResult.action}`,
-          });
-          emitDaemonEvent("approval.mode_changed", "config", "approval", {
-            prev_mode: prev.mode,
-            mode: targetMode,
-            approver_pane_result: approverPaneResult,
-          });
-        } else if (policyPatch) {
-          auditApprovalDecision({
-            actor: "human:approval-config",
-            action: "approval_policy_change",
-            target: "team.json",
-            decision: "updated",
-            rule: Object.keys(policyPatch).join(","),
-            layer: "L0-config",
-          });
-          emitDaemonEvent("approval.mode_changed", "config", "approval", {
-            prev_mode: prev.mode,
-            mode: targetMode,
-            policy_updated: true,
-          });
-        }
-        return sendJson(res, 200, {
-          ...approvalConfigPayload(),
-          prev_mode: prev.mode,
-          approver_pane_result: approverPaneResult,
+          if (nextMode || policyPatch) {
+            try {
+              const teamPath = path.join(absBus, "team.json");
+              const team = readTeamJson() || {};
+              if (nextMode) team.approval_mode = targetMode;
+              if (policyPatch) team.approval_policy = { ...normalizeApprovalPolicy(team.approval_policy), ...policyPatch };
+              writeFileAtomicMode(teamPath, JSON.stringify(team, null, 2), 0o644);
+            } catch (err) {
+              return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: String(err?.message || err) });
+            }
+            if (nextMode) hotMode = true;
+            if (policyPatch) hotApprovalPolicy = { ...hotApprovalPolicy, ...policyPatch };
+            approver.setConfig({
+              ...(nextMode ? { mode: targetMode } : {}),
+              ...(policyPatch ? { policy: { ...prev.policy, ...policyPatch } } : {}),
+            });
+          }
+          const paneResult = await disposeApproverPane(targetMode, prev.mode, paneAction);
+          const modeChanged = targetMode !== prev.mode;
+          if (modeChanged || policyPatch) {
+            auditApprovalDecision({
+              actor: "human:approval-config",
+              action: modeChanged ? "approval_mode_change" : "approval_policy_change",
+              target: "team.json",
+              decision: modeChanged ? targetMode : "updated",
+              rule: modeChanged ? `prev=${prev.mode}` : Object.keys(policyPatch).join(","),
+              layer: "L0-config",
+              ...(modeChanged ? { detail: `source=hot pane=${paneResult.action}` } : {}),
+            });
+            emitDaemonEvent("approval.mode_changed", "config", "approval", {
+              prev_mode: prev.mode,
+              mode: targetMode,
+              ...(modeChanged ? { approver_pane_result: paneResult } : { policy_updated: true }),
+            });
+          }
+          conpty.publish();
+          if (!paneAction && modeChanged && targetMode === "smart") {
+            // A mode change can succeed even when its optional fallback could not open.
+            return sendJson(res, 200, { ...approvalConfigPayload(), prev_mode: prev.mode, approver_pane_result: paneResult });
+          }
+          return sendApprovalConfig(res, paneResult, { prev_mode: prev.mode });
         });
       }
       if (req.method === "GET" && pathname === "/approval/allowlist") {
@@ -4101,6 +4397,7 @@ export async function startDaemon({
       // Manual reconcile trigger
       if (req.method === "POST" && pathname === "/reconcile") {
         await reconcile({ scanPanes: enablePebrel });
+        await conpty.refresh();
         return sendJson(res, 200, { ok: true, seq: store.latestSeq() });
       }
 
@@ -4147,6 +4444,7 @@ export async function startDaemon({
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
         }
         if (method === "tools/call") {
+          requireCurrentMember(memberId);
           const tn = params?.name;
           const ta = params?.arguments || {};
           let resultObj;
@@ -4162,7 +4460,7 @@ export async function startDaemon({
           };
           if (tn === "config_show") resultObj = queryConfig("show", ta.cli);
           else if (tn === "config_validate") resultObj = queryConfig("validate");
-          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers() };
+          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers().map((member) => memberQuota.view(member)) };
           else if (tn === "team_send") {
             try {
               resultObj = { ok: true, message: collaboration.send(memberId, ta) };
@@ -4172,7 +4470,7 @@ export async function startDaemon({
             }
           } else if (tn === "team_inbox") {
             const pkg = collaboration.inbox(memberId, ta);
-            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg) };
+            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg), project_memory: projectMemoryForInbox(memberId) };
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"
@@ -4196,6 +4494,7 @@ export async function startDaemon({
             resultObj = { ok: true, job: claimedJob, ...enriched };
           } else if (tn === "job_ack") {
             try {
+              requireCurrentMember(ta.member_id || memberId);
               resultObj = { ok: true, job: store.ackJob(ta.job_id, ta.member_id || memberId, ta.assigned_at) };
             } catch (err) {
               if (!err?.code) throw err;
@@ -4481,6 +4780,13 @@ export async function startDaemon({
   const bridgeCli = getPebrelCli();
   const bridgeCliReady =
     Boolean(ipc || pebrelSubscribeFn) || wslRuntime || (path.isAbsolute(bridgeCli) && fs.existsSync(bridgeCli));
+  if (enablePebrel && ipc) {
+    ipc.on("process_exit", ({ pane_id }) => { if (pane_id === conpty.paneId) void conpty.refresh(); });
+    ipc.on("instance", ({ instance_generation }) => {
+      if (conpty.target && conpty.target.instance_generation !== instance_generation) void conpty.refresh();
+    });
+  }
+  void conpty.start(approverSpec !== "off");
   if (enablePebrel && attention.bridge && bridgeCliReady) {
     try {
       attention.bridge.start();
@@ -4533,6 +4839,7 @@ export async function startDaemon({
     const targets = new Set();
     let sent = 0;
     for (const m of members) {
+      if (memberQuota.frozen(m.id)) continue;
       if (!isKeepaliveTarget(m)) {
         keepalive.counts.delete(m.id);
         continue;
@@ -4588,6 +4895,8 @@ export async function startDaemon({
     clearInterval(fallbackTimer);
     if (rpcTimer) clearInterval(rpcTimer);
     clearInterval(recoveryTimer);
+    clearInterval(memberQuotaTimer);
+    await memberQuota.stop();
     if (sweepTimer) clearInterval(sweepTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (hubTimer) clearInterval(hubTimer);
@@ -4608,8 +4917,8 @@ export async function startDaemon({
     }
     unsubEvents();
     unsubDistill();
-    contextResets.clear();
     memoryHitCache.clear();
+    contextResets.clear();
     distillNotified.clear();
     try {
       attention.dispatcher?.stopAll();
@@ -4625,6 +4934,7 @@ export async function startDaemon({
     sseClients.clear();
     if (server) await new Promise((r) => server.close(r));
     if (reconciling || reconcileQueued) await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
+    await conpty.queue;
     unmountPanes?.();
     store.close();
     if (mount && readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
@@ -4655,6 +4965,7 @@ export async function startDaemon({
     meta,
     reconcile,
     stop,
+    memberQuota,
     recovery: engine,
     scripts: scriptSupervisor,
     recoveryTick,
@@ -4728,17 +5039,8 @@ function validateApprovalPolicyInput(input) {
   return normalizeApprovalPolicy(policy);
 }
 
-function paneIsLive(runCli, paneId) {
-  try {
-    const r = runCli(["pane", "list"]);
-    if (!r?.ok) return false;
-    return (r.result?.panes || []).some((p) => Number(p.id) === Number(paneId));
-  } catch {
-    return false;
-  }
-}
-
-function createApproverTab({ root, group, spec, label = null, windowId = null, runCli = runPebrelJson }) {
+export async function ensureApproverTab({ root, group, spec, label = "v2/审批员", runCli } = {}) {
+  if (typeof runCli !== "function") return null;
   const parsed = parseGuardSpec(spec);
   prepareWorkerAgent(parsed.cli, "approver");
   const cmd = buildResidentGuardArgs(parsed);
@@ -4755,14 +5057,13 @@ function createApproverTab({ root, group, spec, label = null, windowId = null, r
     const a = ["tab", "new"];
     const tabCwd = wslWrap ? wslWrap.tabCwd : root;
     if (tabCwd) a.push("--cwd", tabCwd);
-    if (windowId != null) a.push("--window", String(windowId));
     if (withGroup && group) a.push("--group", String(group));
     a.push("--command", ...(wslWrap ? wslWrap.argv : cmd));
     return a;
   };
-  let r = runCli(makeArgs(true), 12000);
+  let r = await runCli(makeArgs(true), 12000);
   if ((!r?.ok || !r.result?.action?.pane_id) && group && /--group|unknown field/i.test(String(r?.error || ""))) {
-    r = runCli(makeArgs(false), 12000);
+    r = await runCli(makeArgs(false), 12000);
   }
   const paneId = r?.result?.action?.pane_id;
   if (!r?.ok || paneId == null) {
@@ -4770,44 +5071,17 @@ function createApproverTab({ root, group, spec, label = null, windowId = null, r
     return null;
   }
   const wId = r.result.action.window_id;
-  const win = (r.result.snapshot?.windows || []).find((w) => Number(w.id) === Number(wId));
+  const snapshot = r.result.snapshot;
+  const target = approverPaneIdentity(snapshot, paneId, wId);
+  if (!target || !findApproverPane(snapshot, target)) return null;
+  const win = snapshot.windows.find((w) => Number(w.id) === Number(wId));
   const tab = (win?.tabs || []).find((t) => (t.panes || []).some((p) => Number(p.id) === Number(paneId)));
   if (tab && label) {
     const renameArgs = ["tab", "rename", String(tab.index), label];
     if (wId != null) renameArgs.push("--window", String(wId));
-    runCli(renameArgs, 5000);
+    await runCli(renameArgs, 5000);
   }
-  return Number(paneId);
-}
-
-// Ensure the resident approver tab exists (reuse a live pane, else create one).
-export function ensureApproverTab({ root, bus, group, spec, label = "v2/审批员", runCli = runPebrelJson } = {}) {
-  const rawSpec = String(spec || "").trim();
-  if (rawSpec === "off") return null;
-  const effective = rawSpec || DEFAULT_RESIDENT_GUARD;
-  const v2Dir = path.join(bus, "v2");
-  fs.mkdirSync(v2Dir, { recursive: true });
-  const aprCfgPath = path.join(v2Dir, "approver.json");
-  let cfg = {};
-  try {
-    cfg = JSON.parse(fs.readFileSync(aprCfgPath, "utf8")) || {};
-  } catch {}
-  if (cfg.conpty_pane_id != null && paneIsLive(runCli, cfg.conpty_pane_id)) {
-    return Number(cfg.conpty_pane_id);
-  }
-  const paneId = createApproverTab({ root, group, spec: effective, label, runCli });
-  if (paneId == null) return null;
-  const parsed = parseGuardSpec(effective);
-  fs.writeFileSync(
-    aprCfgPath,
-    JSON.stringify(
-      { ...cfg, conpty_pane_id: paneId, guard_spec: `${parsed.cli}:${parsed.model}:${parsed.effort}` },
-      null,
-      2,
-    ),
-    "utf8",
-  );
-  return paneId;
+  return { target, guardSpec: `${parsed.cli}:${parsed.model}:${parsed.effort}` };
 }
 
 function launchDaemonTab(args) {
@@ -4862,22 +5136,12 @@ function launchDaemonTab(args) {
     return r;
   };
 
-  // 1. Optional resident ConPTY Approver Tab (default: agy:gemini-4-hydrogen-low:low)
-  let approverPaneId = null;
-  if (args["approver-spec"] !== "off") {
-    approverPaneId = ensureApproverTab({
-      root,
-      bus,
-      group: targetGroup,
-      spec: args["approver-spec"] || DEFAULT_RESIDENT_GUARD,
-      label: `${slug}/审批员`,
-      runCli: runPebrelJson,
-    });
-  }
-
-  // 2. Launch orch-daemon in its own Pebrel tab
+  // The daemon starts and reconciles its own approver pane after it has loaded the bus.
   const daemonCmd = [process.execPath, "--disable-warning=ExperimentalWarning", SCRIPT_PATH, "--root", root, "--bus", bus];
   if (args.port != null) daemonCmd.push("--port", String(args.port));
+  if (args["approver-spec"] != null) daemonCmd.push("--approver-tab", String(args["approver-spec"]));
+  if (targetGroup) daemonCmd.push("--group", targetGroup);
+  if (args["approval-mode"] != null) daemonCmd.push("--approval-mode", String(args["approval-mode"]));
   const created = createTabSafe(daemonCmd);
   if (!created?.ok || !created.result?.action?.pane_id) {
     console.log(JSON.stringify({ ok: false, error: created?.error || "tab_new_failed" }));
@@ -4899,7 +5163,7 @@ function launchDaemonTab(args) {
         ok: true,
         window_id: wId,
         daemon_pane_id: daemonPaneId,
-        approver_pane_id: approverPaneId,
+        approver_pane_id: null,
         bus_dir: bus,
         focused_back: Boolean(!args["no-focus-back"] && callerPane),
       },
@@ -4950,14 +5214,6 @@ if (isMain(import.meta.url)) {
   const unattended =
     args.unattended === true ||
     (args.unattended != null && /^(1|true|yes|on)$/i.test(String(args.unattended)));
-  const requestedMode = effectiveOrchConfig(loadOrchConfig(bus), { approvalMode: approvalModeRaw }).mode;
-  if (enablePebrel && approverSpec && requestedMode === "smart") {
-    try {
-      ensureApproverTab({ root, bus, group, spec: approverSpec });
-    } catch (err) {
-      console.warn(`[orch-daemon] ensureApproverTab: ${err?.message || err}`);
-    }
-  }
 
   startDaemon({
     busDir: bus,

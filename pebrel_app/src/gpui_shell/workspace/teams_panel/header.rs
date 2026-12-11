@@ -425,9 +425,11 @@ impl TeamsPanel {
         let legacy = match feedback.source {
             FeedbackSource::Decision => "teams-decision-error",
             FeedbackSource::Control => "teams-control-error",
+            FeedbackSource::QuotaRetry => "teams-quota-retry-error",
             FeedbackSource::Restart => "teams-restart-error",
             FeedbackSource::Bind => "teams-bind-error",
             FeedbackSource::Stop => "teams-stop-member-error",
+            FeedbackSource::Approval => "teams-approval-control-error",
             FeedbackSource::Notice => "teams-control-notice",
             FeedbackSource::Snapshot => "teams-error",
         };

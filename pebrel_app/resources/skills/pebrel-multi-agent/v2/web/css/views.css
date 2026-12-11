@@ -4386,6 +4386,40 @@ button.dep:focus-visible {
   color: var(--warn);
 }
 
+.mode-chip.ok {
+  border-color: var(--ok-border);
+  background: var(--ok-subtle);
+  color: var(--ok);
+}
+
+.mode-chip.pending {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.conpty-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.conpty-control .btn {
+  height: 26px;
+}
+
+.offline-degraded {
+  display: block;
+}
+
+.card-menu-root .menu-item[disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .mode-note {
   display: flex;
   align-items: center;

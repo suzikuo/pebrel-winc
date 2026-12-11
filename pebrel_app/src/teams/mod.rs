@@ -259,6 +259,49 @@ impl HubClient {
         self.get_json(&format!("/api/projects/{}/snapshot", encode_path_segment(project_id)))
     }
 
+    /// Effective approval settings: built-in engine state, mode and the ConPTY
+    /// fallback pane. The hub answers this offline too (with `daemon_offline`).
+    pub fn approval_config(&self, project_id: &str) -> Result<ApprovalConfig, HubError> {
+        self.get_json(&format!(
+            "/api/projects/{}/approval/config",
+            encode_path_segment(project_id)
+        ))
+    }
+
+    /// Open or close the approver ConPTY fallback pane (`PUT /approval/conpty`).
+    /// The response is the refreshed approval config so the caller can render
+    /// the new state without a second round-trip.
+    pub fn set_approval_conpty(
+        &self,
+        project_id: &str,
+        enabled: bool,
+    ) -> Result<ApprovalConfig, HubError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/approval/conpty",
+            encode_path_segment(project_id)
+        ));
+        let response = self.execute("PUT", &url, Some(&body))?;
+        serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
+    }
+
+    /// Bind one member to the pane the user is looking at. The hub resolves the
+    /// focused pane server-side; the Runtime verifies it before the binding lands.
+    pub fn bind_member_current(
+        &self,
+        project_id: &str,
+        member_id: &str,
+    ) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/bind",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
     /// Markdown reports under `<bus>/v2/runs/<run>/`, grouped by run.
     pub fn list_reports(&self, project_id: &str) -> Result<Vec<ReportRun>, HubError> {
         let response: ReportsResponse = self
@@ -345,6 +388,16 @@ impl HubClient {
     pub fn restart_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
         let url = self.url(&format!(
             "/api/projects/{}/members/{}/restart",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
+    pub fn retry_member_quota(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/retry-quota",
             encode_path_segment(project_id),
             encode_path_segment(member_id)
         ));
@@ -1079,6 +1132,20 @@ pub struct TeamSnapshot {
     /// Managed-script counters and rows from `/snapshot`; optional like above.
     #[serde(default)]
     pub scripts_summary: ScriptsSummary,
+    /// `daemon` for a live snapshot, `local` when the hub answered from
+    /// `team.json` plus the read-only history database.
+    #[serde(default)]
+    pub source: String,
+    /// True when the project daemon is not running and the hub degraded.
+    #[serde(default)]
+    pub daemon_offline: bool,
+    #[serde(default)]
+    pub daemon_status: String,
+    #[serde(default)]
+    pub degraded: bool,
+    /// Degradation codes (`history_missing`, `roster_invalid`, …).
+    #[serde(default)]
+    pub degradation: Vec<String>,
 }
 
 /// Self-healing counters shown in the overview watcher strip (spec §5.2).
@@ -1153,7 +1220,7 @@ pub struct ScriptItem {
     pub last_error: String,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Member {
     #[serde(default)]
     pub id: String,
@@ -1170,9 +1237,66 @@ pub struct Member {
     #[serde(default)]
     pub is_coordinator: bool,
     #[serde(default)]
+    pub is_approver: bool,
+    #[serde(default)]
     pub on_leave: bool,
     #[serde(default)]
     pub rpc: bool,
+    #[serde(default)]
+    pub resume_at: Option<String>,
+    #[serde(default)]
+    pub agent_action_error: Option<String>,
+}
+
+impl Member {
+    pub fn quota_paused(&self) -> bool {
+        self.state == "quota_paused"
+    }
+}
+
+/// Effective approval settings returned by the hub (`GET /approval/config`).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ApprovalConfig {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub approval_mode: String,
+    #[serde(default)]
+    pub mode_source: String,
+    #[serde(default)]
+    pub approval_engine: ApprovalEngine,
+    #[serde(default)]
+    pub conpty: ApprovalConpty,
+    #[serde(default)]
+    pub daemon_offline: bool,
+}
+
+/// State of the daemon's built-in approval engine.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ApprovalEngine {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Fallback ConPTY pane bound to the approval engine.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ApprovalConpty {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub pane_id: Option<i64>,
+    #[serde(default)]
+    pub runtime_available: bool,
+    #[serde(default)]
+    pub can_open: bool,
+    #[serde(default)]
+    pub can_close: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -1229,6 +1353,9 @@ pub struct Job {
     pub assigned_at: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Row came from the read-only history database of an offline snapshot.
+    #[serde(default)]
+    pub historical: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]

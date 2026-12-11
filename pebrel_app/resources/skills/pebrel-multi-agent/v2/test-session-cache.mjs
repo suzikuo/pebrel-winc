@@ -1,0 +1,713 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { startDaemon } from "./orch-daemon.mjs";
+import { classifySessionCache, resolveCacheTtl } from "./cache-policy.mjs";
+import { effectiveOrchConfig, loadOrchConfig } from "./orch-config.mjs";
+import { validateTeam } from "./orch-hub.mjs";
+import { loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
+
+// Keep isolated invocations from discovering the user's real Pebrel CLI or Hub.
+process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
+process.env.ORCH_HUB_DISCOVERY = "0";
+
+const success = { ok: true };
+
+async function fixture(t, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-cache-"));
+  const panes = new Map();
+  const sends = [];
+  const rpcCalls = [];
+  let now = Date.parse("2026-12-10T12:00:00.000Z");
+  let daemon;
+  const controls = {
+    root,
+    bus: path.join(root, ".agent-bus"),
+    sends,
+    rpcCalls,
+    panes,
+    failReset: false,
+    ambiguousReset: false,
+    holdReset: false,
+    holdRpcReset: false,
+    now: () => now,
+    advance: (ms) => { now += ms; },
+    list: () => ({ ok: true, result: { panes: [...panes.values()] } }),
+    bind(id, paneId, role = id, { lifecycle = true, rpcSession = null, taskState = "idle" } = {}) {
+      panes.set(paneId, {
+        pane_id: paneId,
+        task_state: taskState,
+        state_change_seq: 1,
+        agent: lifecycle ? { session_id: `session-${paneId}` } : {},
+        ...(rpcSession ? { rpc_session: rpcSession } : {}),
+      });
+      daemon.store.upsertMember({ id, role, cli: "pi", pane_id: paneId });
+    },
+    paneState(paneId, state) {
+      const pane = panes.get(paneId);
+      pane.task_state = state;
+      pane.state_change_seq += 1;
+    },
+    newSession(paneId) {
+      const pane = panes.get(paneId);
+      pane.agent.session_id += "-new";
+      pane.state_change_seq += 1;
+    },
+    writeMemory(lines) {
+      const dir = path.join(root, ".agent-bus", "memory");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "MEMORY.md"), `${lines.join("\n")}\n`);
+    },
+    turn(memberId, sessionId, threadId, at) {
+      const member = daemon.store.getMember(memberId);
+      daemon.store.ensureThread({
+        id: threadId,
+        run_id: threadId.startsWith("run:") ? threadId.slice(4) : null,
+        created_by: "test",
+      });
+      daemon.store.db.prepare(`INSERT INTO turns
+        (thread_id, member_id, pane_id, session_id, start_seq, started_at, ended_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(threadId, memberId, Number(member.pane_id), sessionId, 1, at - 500, at);
+    },
+    async mcp(member, name, args = {}) {
+      const res = await fetch(`${daemon.meta.url}/mcp?member=${member}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      const rpc = await res.json();
+      return JSON.parse(rpc.result.content[0].text);
+    },
+    get daemon() { return daemon; },
+  };
+  daemon = await startDaemon({
+    projectRoot: root,
+    hubUrl: "",
+    hubMetaDir: path.join(root, "no-hub"),
+    keepaliveEnabled: false,
+    nowFn: () => now,
+    pebrelListFn: () => controls.list(),
+    pebrelSendFn: (paneId, _windowId, text) => {
+      sends.push({ paneId, text });
+      if (text === "/new") {
+        if (controls.failReset) return { ok: false, error: { code: "pane_not_found" } };
+        if (controls.ambiguousReset) return { ok: false, error: { code: "timeout", uncertain: true } };
+        if (controls.holdReset) return success;
+        const pane = panes.get(paneId);
+        if (pane?.agent) pane.agent.session_id += "-new";
+        if (pane) {
+          pane.task_state = "idle";
+          pane.state_change_seq += 1;
+        }
+      }
+      return success;
+    },
+    pebrelReadFn: () => success,
+    pebrelWaitFn: () => success,
+    agentSessions: {
+      decorate: async (panes) => panes,
+      wantsRpc: () => false,
+      command: async (memberId, name, args) => {
+        rpcCalls.push({ memberId, name, args });
+        if (name === "new_session") {
+          if (controls.holdRpcReset) return success;
+          const member = daemon.store.getMember(memberId);
+          const pane = panes.get(Number(member?.pane_id));
+          if (pane?.agent) {
+            pane.agent.session_id += "-rpc";
+            pane.state_change_seq += 1;
+          }
+        }
+        return success;
+      },
+    },
+    ...options,
+  });
+  t.after(async () => {
+    await daemon?.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return controls;
+}
+
+function obligation(receipt, kind) {
+  const row = receipt.pending_obligations.find((candidate) => candidate.kind === kind);
+  assert.ok(row?.turn_epoch, JSON.stringify(receipt));
+  return { obligation_id: row.id, turn_epoch: row.turn_epoch };
+}
+
+// ---------------- cache-policy (pure) ----------------
+
+const catalog = {
+  clis: {
+    pi: {
+      cache_ttl_ms: 111_000,
+      models: { items: [{ id: "m1", full: "full-m1", aliases: ["alias-m1"], cache_ttl_ms: 222_000 }] },
+    },
+  },
+};
+
+test("cache TTL precedence is member > model-catalog > model-policy > cli-catalog > cli-policy > baseline", () => {
+  const sessionReset = {
+    cache_ttl_ms: 300_000,
+    cache_ttl_by_cli: { pi: 444_000 },
+    cache_ttl_by_model: { "pi:m1": 333_000, m2: 335_000 },
+  };
+  const member = { cli: "pi", model: "alias-m1" };
+  assert.deepEqual(resolveCacheTtl({ member, teamMember: { cache_ttl_ms: 999_000 }, sessionReset, catalog }),
+    { cache_ttl_ms: 999_000, cache_ttl_source: "member:team.json" });
+  assert.deepEqual(resolveCacheTtl({ member, sessionReset, catalog }),
+    { cache_ttl_ms: 222_000, cache_ttl_source: "model:cli-catalog" });
+  assert.deepEqual(resolveCacheTtl({ member: { cli: "pi", model: "m1" }, sessionReset, catalog: null }),
+    { cache_ttl_ms: 333_000, cache_ttl_source: "model:policy.json" });
+  assert.deepEqual(resolveCacheTtl({ member: { cli: "pi", model: "other" }, sessionReset, catalog }),
+    { cache_ttl_ms: 111_000, cache_ttl_source: "cli:cli-catalog" });
+  assert.deepEqual(resolveCacheTtl({ member: { cli: "pi", model: "other" }, sessionReset, catalog: null }),
+    { cache_ttl_ms: 444_000, cache_ttl_source: "cli:policy.json" });
+  assert.deepEqual(resolveCacheTtl({ member: { cli: "qodercli", model: "x" }, sessionReset, catalog: null }),
+    { cache_ttl_ms: 300_000, cache_ttl_source: "baseline" });
+  // Invalid overrides never win over a valid lower-precedence source.
+  assert.deepEqual(resolveCacheTtl({
+    member: { cli: "pi", model: "other" },
+    teamMember: { cache_ttl_ms: 0 },
+    sessionReset: { ...sessionReset, cache_ttl_by_cli: { pi: -1 } },
+    catalog: null,
+  }), { cache_ttl_ms: 300_000, cache_ttl_source: "baseline" });
+});
+
+test("cache classification distinguishes hot, expiring, expired and disabled sessions", () => {
+  const base = { ttl_ms: 300_000, expiry_lead_ms: 30_000, on_expiry: true, now: 1_000_000 };
+  assert.deepEqual(classifySessionCache({ ...base, activity_ms: 800_000 }), {
+    enabled: true, ttl_ms: 300_000, expiry_lead_ms: 30_000, on_expiry: true,
+    age_ms: 200_000, remaining_ms: 100_000, hot: true, expiring: false, expired: false, reset_due: false,
+  });
+  const expiring = classifySessionCache({ ...base, activity_ms: 720_000 });
+  assert.equal(expiring.hot, false);
+  assert.equal(expiring.expiring, true);
+  assert.equal(expiring.reset_due, true);
+  assert.equal(classifySessionCache({ ...base, on_expiry: false, activity_ms: 720_000 }).reset_due, false);
+  const expired = classifySessionCache({ ...base, activity_ms: 600_000 });
+  assert.equal(expired.expired, true);
+  assert.equal(expired.hot, false);
+  const disabled = classifySessionCache({ ...base, activity_ms: null });
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.reset_due, false);
+});
+
+// ---------------- effective config + validation ----------------
+
+test("effective config exposes baseline, per-CLI/model maps and per-member overrides", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-cache-config-"));
+  try {
+    fs.writeFileSync(path.join(root, "policy.json"), JSON.stringify({
+      schema_version: 1,
+      session_reset: { cache_ttl_ms: 240_000, cache_expiry_lead_ms: 15_000, on_expiry: true, cache_ttl_by_cli: { pi: 180_000 } },
+    }));
+    fs.writeFileSync(path.join(root, "team.json"), JSON.stringify({
+      team_name: "cache",
+      members: [{ id: "dev", role: "dev", cli: "pi", model: "default", cache_ttl_ms: 77_000 }],
+    }));
+    const config = loadOrchConfig(root);
+    assert.deepEqual(config.errors, []);
+    const effective = effectiveOrchConfig(config);
+    assert.equal(effective.cache_ttl.baseline_ms, 240_000);
+    assert.equal(effective.cache_ttl.expiry_lead_ms, 15_000);
+    assert.deepEqual(effective.cache_ttl.by_cli, { pi: 180_000 });
+    assert.deepEqual(effective.cache_ttl.members.dev, { cache_ttl_ms: 77_000, source: "member:team.json" });
+    assert.equal(effective.session_reset.cache_ttl_ms, 240_000);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid cache overrides are reported instead of silently applied", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-cache-invalid-"));
+  try {
+    fs.writeFileSync(path.join(root, "policy.json"), JSON.stringify({
+      schema_version: 1,
+      session_reset: { cache_ttl_ms: "fast", cache_ttl_by_cli: { pi: 0 } },
+    }));
+    const config = loadOrchConfig(root);
+    const paths = config.errors.map((error) => error.path);
+    assert.ok(paths.includes("policy.json.session_reset.cache_ttl_ms"), JSON.stringify(config.errors));
+    assert.ok(paths.includes("policy.json.session_reset.cache_ttl_by_cli"), JSON.stringify(config.errors));
+    assert.equal(effectiveOrchConfig(config).cache_ttl.baseline_ms, 300_000);
+
+    const teamErrors = validateTeam({ members: [{ id: "dev", role: "dev", cache_ttl_ms: -1 }] });
+    assert.ok(teamErrors.some((error) => error.path.endsWith("cache_ttl_ms")), JSON.stringify(teamErrors));
+
+    const badCatalog = structuredClone(loadCatalog());
+    badCatalog.clis.pi.cache_ttl_ms = 0;
+    badCatalog.clis.pi.models.items[0].cache_ttl_ms = "slow";
+    const catalogErrors = validateCatalog(badCatalog);
+    assert.ok(catalogErrors.errors.some((line) => line.includes("cache_ttl_ms")), JSON.stringify(catalogErrors));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------- first-inbox MEMORY.md injection ----------------
+
+test("the first inbox of a trusted session inlines MEMORY.md once; repeats and concurrent reads do not", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  await f.daemon.reconcile();
+  f.writeMemory(["# Project memory", "- run tests with node --test", "- never touch production bus"]);
+
+  const first = await f.mcp("dev", "team_inbox");
+  assert.equal(first.project_memory.injected, true, JSON.stringify(first.project_memory));
+  assert.equal(first.project_memory.reason, "first_inbox");
+  assert.equal(first.project_memory.path, "memory/MEMORY.md");
+  assert.equal(first.project_memory.session_id, "session-10");
+  assert.equal(first.project_memory.source, "runtime_pane");
+  assert.match(first.project_memory.content, /never touch production bus/);
+
+  const repeat = await f.mcp("dev", "team_inbox");
+  assert.equal(repeat.project_memory.injected, false);
+  assert.equal(repeat.project_memory.reason, "already_injected");
+
+  f.bind("dev2", 11, "dev");
+  await f.daemon.reconcile();
+  const [a, b] = await Promise.all([f.mcp("dev2", "team_inbox"), f.mcp("dev2", "team_inbox")]);
+  assert.equal([a, b].filter((result) => result.project_memory.injected).length, 1);
+  assert.equal([a, b].filter((result) => result.project_memory.reason === "already_injected").length, 1);
+
+  // Each seat keeps its own first-inbox record for the same project file.
+  const seats = await f.mcp("dev", "team_inbox");
+  assert.equal(seats.project_memory.injected, false);
+});
+
+test("oversized memory is truncated, missing memory and untrusted seats are skipped, secrets filtered", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  f.bind("shell", 12, "dev", { lifecycle: false });
+  await f.daemon.reconcile();
+
+  const missing = await f.mcp("dev", "team_inbox");
+  assert.equal(missing.project_memory.injected, false);
+  assert.equal(missing.project_memory.reason, "memory_missing");
+
+  const untrusted = await f.mcp("shell", "team_inbox");
+  assert.equal(untrusted.project_memory.injected, false);
+  assert.equal(untrusted.project_memory.reason, "no_trusted_session");
+
+  const lines = Array.from({ length: 100 }, (_, i) => `line-${i + 1}`);
+  lines.push(`token ghp_${"A".repeat(24)}`);
+  f.writeMemory(lines);
+  const injected = await f.mcp("dev", "team_inbox");
+  assert.equal(injected.project_memory.injected, true);
+  assert.equal(injected.project_memory.truncated, true);
+  assert.equal(injected.project_memory.redacted_lines, 1);
+  assert.equal(injected.project_memory.line_count, 80);
+  assert.match(injected.project_memory.content, /^line-1$/m);
+  assert.match(injected.project_memory.content, /^line-80$/m);
+  assert.doesNotMatch(injected.project_memory.content, /line-81/);
+  assert.doesNotMatch(injected.project_memory.content, /ghp_/);
+});
+
+test("a PTY /new session regains the skeleton on its first inbox", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10, "dev");
+  await f.daemon.reconcile();
+  f.writeMemory(["- fresh session rule"]);
+  assert.equal((await f.mcp("dev", "team_inbox")).project_memory.injected, true);
+
+  f.newSession(10);
+  await f.daemon.reconcile();
+  const again = await f.mcp("dev", "team_inbox");
+  assert.equal(again.project_memory.injected, true);
+  assert.equal(again.project_memory.session_id, "session-10-new");
+  assert.match(again.project_memory.content, /fresh session rule/);
+});
+
+test("two projects inject their own MEMORY.md from their own bus", async (t) => {
+  const a = await fixture(t);
+  const b = await fixture(t);
+  a.bind("dev", 10, "dev");
+  b.bind("dev", 10, "dev");
+  await a.daemon.reconcile();
+  await b.daemon.reconcile();
+  a.writeMemory(["- PROJECT-ALPHA rule"]);
+  b.writeMemory(["- PROJECT-BETA rule"]);
+
+  const alpha = await a.mcp("dev", "team_inbox");
+  const beta = await b.mcp("dev", "team_inbox");
+  assert.match(alpha.project_memory.content, /PROJECT-ALPHA/);
+  assert.doesNotMatch(alpha.project_memory.content, /PROJECT-BETA/);
+  assert.match(beta.project_memory.content, /PROJECT-BETA/);
+  assert.doesNotMatch(beta.project_memory.content, /PROJECT-ALPHA/);
+});
+
+// ---------------- TTL reset and session protection ----------------
+
+test("a hot PM and lead keep their sessions across Threads; two PM seats are both protected", async (t) => {
+  const f = await fixture(t);
+  f.bind("lead", 1, "lead");
+  f.bind("pm", 2, "pm");
+  f.bind("acting-pm", 3, "产品经理");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 60_000);
+  f.turn("acting-pm", "session-3", "run:old", f.now() - 60_000);
+  f.turn("lead", "session-1", "run:old", f.now() - 400_000);
+  const pm = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "next round" });
+  const acting = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "acting-pm", body: "next round" });
+  const lead = store.sendMessage({ thread_id: "run:new", from_id: "pm", to_id: "lead", body: "status" });
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 0, JSON.stringify(f.sends));
+  assert.equal(store.getMessage(pm.id).status, "delivered");
+  assert.equal(store.getMessage(acting.id).status, "delivered");
+  assert.equal(store.getMessage(lead.id).status, "delivered");
+});
+
+test("an expiring PM cache resets before the wake is delivered", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends[0].text, "/new");
+  assert.equal(f.panes.get(2).agent.session_id, "session-2-new");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.ok(f.sends.slice(1).some((send) => send.text !== "/new"));
+});
+
+test("an expired PM cache resets before a new-round job is dispatched", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 400_000);
+  store.createRun({ id: "run", title: "TTL" });
+  store.enqueueJob({ id: "pm-round", run_id: "run", title: "pm-round", role: "pm" });
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends[0].text, "/new");
+  assert.equal(store.getJob("pm-round").assigned_to, "pm");
+  assert.ok(f.sends.length >= 2, JSON.stringify(f.sends));
+});
+
+test("a hot normal reviewer is still reset when its Thread changes", async (t) => {
+  const f = await fixture(t);
+  f.bind("qa", 4, "qa");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("qa", "session-4", "run:old", f.now() - 30_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "qa", body: "review next" });
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends[0].text, "/new");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+});
+
+test("a Pi RPC new_session resets an expired seat and its first inbox re-injects memory", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 5, "dev", { rpcSession: "rpc-5" });
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.writeMemory(["- rpc session rule"]);
+  f.turn("dev", "session-5", "run:old", f.now() - 400_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "dev", body: "next task" });
+
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls[0].name, "new_session");
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(f.panes.get(5).agent.session_id, "session-5-rpc");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.length, 0, "RPC resets do not type a TUI command");
+
+  const inbox = await f.mcp("dev", "team_inbox");
+  assert.equal(inbox.project_memory.injected, true);
+  assert.equal(inbox.project_memory.session_id, "session-5-rpc");
+  assert.match(inbox.project_memory.content, /rpc session rule/);
+});
+
+test("a failed session reset keeps the wake queued and active turns are not interrupted", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  f.failReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.sends[0].text, "/new");
+  assert.equal(f.panes.get(2).agent.session_id, "session-2");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+  assert.equal(f.sends.length, 1, "no wake is emitted before the reset succeeds");
+
+  f.failReset = false;
+  await f.daemon.reconcile();
+  assert.equal(f.panes.get(2).agent.session_id, "session-2-new");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+
+  // The delivered wake opened a turn, so the seat stays out of the wake loop
+  // until that turn ends instead of being interrupted mid-round.
+  const busy = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "while active" });
+  await f.daemon.reconcile();
+  assert.equal(store.getMessage(busy.id).status, "queued");
+});
+
+test("a PTY reset accepted before the snapshot updates is confirmed once, then the wake is delivered to the new session", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  // Runtime accepts /new but keeps reporting the old idle session for now.
+  f.holdReset = true;
+  await f.daemon.reconcile();
+  assert.deepEqual(f.sends.map((send) => send.text), ["/new"]);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "no second reset while the old identity is reported");
+  assert.equal(store.getMessage(msg.id).status, "queued", "the wake waits for the new identity");
+
+  f.holdReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "observing the new identity does not reset again");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  const wake = f.sends.at(-1);
+  assert.notEqual(wake.text, "/new");
+  assert.match(wake.text, /new round/);
+});
+
+test("a Pi RPC new_session accepted before the snapshot updates is confirmed once, then the wake is delivered", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 5, "dev", { rpcSession: "rpc-5" });
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("dev", "session-5", "run:old", f.now() - 400_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "dev", body: "next task" });
+
+  f.holdRpcReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 0);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1, "no second RPC reset while the old identity is reported");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.holdRpcReset = false;
+  f.newSession(5);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.length, 0);
+});
+
+test("an accepted PTY reset waits past the confirmation window without resending, then delivers once", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  f.holdReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "an accepted reset is not resent after the window");
+  assert.equal(store.getMessage(msg.id).status, "queued", "the pending wake stays recoverable");
+
+  f.holdReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.match(f.sends.at(-1).text, /new round/);
+});
+
+test("an accepted Pi RPC reset waits past the confirmation window without resending, then delivers once", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 5, "dev", { rpcSession: "rpc-5" });
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("dev", "session-5", "run:old", f.now() - 400_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "dev", body: "next task" });
+
+  f.holdRpcReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1, "an accepted RPC reset is not resent after the window");
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 0);
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.holdRpcReset = false;
+  f.newSession(5);
+  await f.daemon.reconcile();
+  assert.equal(f.rpcCalls.filter((call) => call.name === "new_session").length, 1);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+});
+
+test("an ambiguous PTY reset retries only after the window and keeps the wake recoverable", async (t) => {
+  const f = await fixture(t);
+  f.bind("pm", 2, "pm");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("pm", "session-2", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "lead", to_id: "pm", body: "new round" });
+
+  f.ambiguousReset = true;
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "no retry inside the window");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.advance(5001);
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 2, "an unconfirmed reset may retry after the window");
+  assert.equal(store.getMessage(msg.id).status, "queued");
+
+  f.ambiguousReset = false;
+  f.newSession(2);
+  await f.daemon.reconcile();
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 2);
+});
+
+// ---------------- same-Run hot session affinity ----------------
+
+test("scheduling prefers the same-Run hot session over a more recent other-Run session", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev-a", 1, "dev");
+  f.bind("dev-b", 2, "dev");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Affinity" });
+  f.turn("dev-a", "session-1", "run:run", f.now() - 60_000);
+  f.turn("dev-b", "session-2", "run:old", f.now() - 10_000);
+  store.enqueueJob({ id: "task", run_id: "run", title: "task", role: "dev" });
+
+  await f.daemon.reconcile();
+  assert.equal(store.getJob("task").assigned_to, "dev-a");
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 0);
+});
+
+test("multiple hot same-Run sessions tie-break on the most recent activity", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev-a", 1, "dev");
+  f.bind("dev-b", 2, "dev");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Affinity" });
+  f.turn("dev-a", "session-1", "run:run", f.now() - 50_000);
+  f.turn("dev-b", "session-2", "run:run", f.now() - 10_000);
+  store.enqueueJob({ id: "task", run_id: "run", title: "task", role: "dev" });
+
+  await f.daemon.reconcile();
+  assert.equal(store.getJob("task").assigned_to, "dev-b");
+});
+
+test("a non-hot same-Run seat falls back to roster order and resets before dispatch", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev-a", 1, "dev");
+  f.bind("dev-b", 2, "dev");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Affinity" });
+  f.turn("dev-a", "session-1", "run:run", f.now() - 400_000);
+  f.turn("dev-b", "session-2", "run:old", f.now() - 10_000);
+  store.enqueueJob({ id: "task", run_id: "run", title: "task", role: "dev" });
+
+  await f.daemon.reconcile();
+  assert.equal(store.getJob("task").assigned_to, "dev-a");
+  // An expired same-Run seat is not hotted by affinity but still resets before
+  // its new task, and the hot other-Run seat is not preferred.
+  assert.equal(f.sends[0].text, "/new");
+  assert.ok(f.sends.slice(1).every((send) => send.paneId === 1), JSON.stringify(f.sends));
+});
+
+test("a busy same-Run hot seat is skipped and the idle seat receives the job immediately", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev-a", 1, "dev", { taskState: "running" });
+  f.bind("dev-b", 2, "dev");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Affinity" });
+  f.turn("dev-a", "session-1", "run:run", f.now() - 10_000);
+  store.enqueueJob({ id: "task", run_id: "run", title: "task", role: "dev" });
+
+  await f.daemon.reconcile();
+  const job = store.getJob("task");
+  assert.equal(job.assigned_to, "dev-b");
+  assert.ok(f.sends.every((send) => send.paneId === 2), JSON.stringify(f.sends));
+});
+
+test("a unique idle seat still takes a cross-Run job", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev-c", 3, "dev");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Affinity" });
+  f.turn("dev-c", "session-3", "run:old", f.now() - 10_000);
+  store.enqueueJob({ id: "task", run_id: "run", title: "task", role: "dev" });
+
+  await f.daemon.reconcile();
+  assert.equal(store.getJob("task").assigned_to, "dev-c");
+});
+
+// ---------------- summary-only delivery ----------------
+
+test("a summary-only turn artifact (no report_path) still enters PM review", async (t) => {
+  const f = await fixture(t);
+  f.bind("builder", 10, "dev");
+  f.bind("reviewer", 11, "review");
+  const { store } = f.daemon;
+  store.createRun({ id: "run", title: "Summary delivery" });
+  store.enqueueJob({ id: "feature", run_id: "run", title: "feature", role: "dev" });
+
+  await f.daemon.reconcile();
+  const artifact = obligation(await f.mcp("builder", "team_inbox"), "job_artifact");
+  const summary = [
+    "SHA: 05c37c2b",
+    "Files: v2/orch-daemon.mjs, v2/cache-policy.mjs",
+    "Verify: node --test v2/test-session-cache.mjs (pass)",
+    "Risks: none",
+  ].join("\n");
+  const delivery = await f.mcp("builder", "submit_turn_artifact", { ...artifact, body: summary });
+  assert.equal(delivery.job.state, "review");
+  assert.equal(delivery.job.summary, summary);
+  assert.ok(delivery.job.report_path == null);
+
+  f.paneState(10, "running");
+  await f.daemon.reconcile();
+  f.paneState(10, "finished");
+  await f.daemon.reconcile();
+  const review = obligation(await f.mcp("reviewer", "team_inbox"), "job_review");
+  const approved = await f.mcp("reviewer", "approve_review", review);
+  assert.equal(approved.job.state, "done");
+
+  // An explicit report path keeps working and takes precedence in the summary slot.
+  store.createRun({ id: "run2", title: "Explicit path" });
+  store.enqueueJob({ id: "feature2", run_id: "run2", title: "feature2", role: "dev" });
+  await f.daemon.reconcile();
+  const second = obligation(await f.mcp("builder", "team_inbox"), "job_artifact");
+  const withPath = await f.mcp("builder", "submit_turn_artifact", { ...second, body: "see report", report_path: "report.md" });
+  assert.equal(withPath.job.state, "review");
+  assert.equal(withPath.job.report_path, "report.md");
+});
