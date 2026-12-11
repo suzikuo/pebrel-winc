@@ -126,9 +126,35 @@ export class ProtocolEngine {
       WHERE threads.run_id = ?`).get(runId);
   }
 
+  openObligations(threadId) {
+    return this.db.prepare(`SELECT id, member_id, state, actions_json, generation FROM obligations
+      WHERE kind = 'protocol' AND thread_id = ? AND state IN ('open','escalated') ORDER BY created_at`).all(threadId)
+      .map((row) => ({ id: row.id, member_id: row.member_id, state: row.state, actions: JSON.parse(row.actions_json),
+        generation: row.generation }));
+  }
+
   describe(row) {
+    const definition = JSON.parse(row.definition_json);
+    const participants = JSON.parse(row.participants_json);
+    const visits = JSON.parse(row.visits_json || "{}");
+    const thread = this.store.getThread(row.thread_id);
+    const state = Object.hasOwn(definition.states, row.state) ? definition.states[row.state] : null;
+    const ownersByState = {};
+    for (const [name, candidate] of Object.entries(definition.states)) ownersByState[name] = owners(row, candidate);
+    const current = state
+      ? { owner: state.owner ?? null, executor: state.executor ?? null, quorum: state.quorum ?? "any:1",
+        owners: owners(row, state), allowed_actions: state.allowed_actions ?? [], transitions: state.transitions,
+        max_rounds: state.max_rounds ?? null, timeout_ms: state.timeout_ms ?? null, visits: visits[row.state] ?? 0 }
+      : { terminal: true, owners: [], allowed_actions: [], transitions: {} };
     return { thread_id: row.thread_id, state: row.state, revision: row.revision, paused: Boolean(row.paused),
-      protocol: JSON.parse(row.definition_json).id, participants: JSON.parse(row.participants_json), moderator: row.moderator };
+      protocol: definition.id, participants, moderator: row.moderator, run_id: thread?.run_id ?? null,
+      title: thread?.title ?? null, context_mode: definition.context_mode, entered_at: row.entered_at,
+      initial: definition.initial, terminals: definition.terminals, states: definition.states,
+      visits, owners_by_state: ownersByState, current, obligations: this.openObligations(row.thread_id) };
+  }
+
+  list() {
+    return this.db.prepare("SELECT * FROM thread_protocols ORDER BY entered_at DESC").all().map((row) => this.describe(row));
   }
 
   enter(emit, row, next, override = false) {

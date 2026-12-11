@@ -31,6 +31,7 @@ import {
 } from "./render/project.js";
 import { renderJobs, renderJobModal } from "./render/jobs.js";
 import { renderDag } from "./render/dag.js";
+import { renderProtocolPanel, renderOverrideDrawer, resolveSelectedProtocol, protocolThreads } from "./render/protocol.js";
 import { renderMemoryInner } from "./render/memory.js";
 import { createCommandPalette } from "./render/cmdk.js";
 import {
@@ -253,10 +254,11 @@ function currentRoute() {
   return { name: "overview" };
 }
 
-const DETAIL_TABS = ["overview", "jobs", "messages", "approvals", "team", "reports", "merge", "watchers", "memory"];
+const DETAIL_TABS = ["overview", "jobs", "protocol", "messages", "approvals", "team", "reports", "merge", "watchers", "memory"];
 const TAB_LABELS = {
   overview: "概览与成员",
   jobs: "任务池",
+  protocol: "协议状态机",
   messages: "消息流",
   team: "团队配置",
   reports: "报告库",
@@ -674,6 +676,14 @@ async function loadDetail(id) {
     watchers: null,
     watchersDeepLink: state.route.name === "detail" ? state.route.script || "" : "",
     jobsView: "list",
+    dagRunId: "",
+    dagSelectedId: "",
+    protocolThreadId: null,
+    protocolNodeId: null,
+    protocolError: "",
+    protocolOverrideOpen: false,
+    protocolOverrideBusy: false,
+    protocolOverrideError: "",
     memory: null,
     memoryLoaded: false,
     memoryLoading: false,
@@ -710,7 +720,11 @@ function paintDetail() {
   if (d.team && d.teamBaseline == null) d.teamBaseline = teamSignature(d);
   if (d.team) paintTeamDirtyBar(d);
   if (d.team) applyTeamFieldErrors(d);
-  if (!state.approvalsDrawer && !d.terminal) paintDrawer(d.report);
+  if (!state.approvalsDrawer && !d.terminal) {
+    if (d.protocolOverrideOpen) {
+      if (!document.getElementById("protocol-override-form")) paintProtocolOverride();
+    } else paintDrawer(d.report);
+  }
 }
 
 function patchHero(d) {
@@ -733,6 +747,7 @@ function patchTabs(d) {
   const counts = {
     overview: Array.isArray(snap?.members) ? snap.members.length : 0,
     jobs: Array.isArray(snap?.jobs) ? snap.jobs.length : 0,
+    protocol: Array.isArray(snap?.protocols) ? snap.protocols.length : 0,
     messages: Array.isArray(snap?.recent_messages) ? snap.recent_messages.length : 0,
     approvals: (d.approvals ?? snap?.pending_approvals)?.length || 0,
     team: Array.isArray(d.team?.members) ? d.team.members.length : Array.isArray(snap?.members) ? snap.members.length : 0,
@@ -772,6 +787,7 @@ function paintActiveTab() {
   });
   if (tab === "overview") patchMembers(d);
   else if (tab === "jobs") patchJobs(d);
+  else if (tab === "protocol") patchProtocol(d);
   else if (tab === "messages") patchMessages(d);
   else if (tab === "reports") paintReportReader(d);
   else if (tab === "merge") paintMerge(d);
@@ -822,7 +838,13 @@ function patchJobs(d, { force = false } = {}) {
     return;
   }
   if (d.jobsView === "dag") {
-    patchMarkup(el, renderDag(d.snapshot, { docs: d.docIndex }));
+    if (d.dagSelectedId && !d.snapshot.jobs?.some((job) => job.id === d.dagSelectedId)) d.dagSelectedId = "";
+    patchMarkup(el, renderDag(d.snapshot, {
+      docs: d.docIndex,
+      protocols: d.snapshot.protocols,
+      runId: d.dagRunId,
+      selectedId: d.dagSelectedId,
+    }));
     return;
   }
   if (d.jobEditId && !d.snapshot.jobs?.some((job) => job.id === d.jobEditId)) {
@@ -903,6 +925,260 @@ function highlightDag(id) {
   svg
     .querySelectorAll(".dag-edge")
     .forEach((el) => el.classList.toggle("is-related", related.has(el.dataset.from) && related.has(el.dataset.to)));
+}
+
+function setDagRun(d, runId) {
+  if (!d) return;
+  d.dagRunId = runId || "";
+  d.dagSelectedId = "";
+  d.jobsView = "dag";
+  $$(".jobs-view-seg [data-view]").forEach((btn) => {
+    const on = btn.dataset.view === "dag";
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  patchJobs(d, { force: true });
+}
+
+function selectDagJob(d, id) {
+  if (!d || !id) return;
+  d.dagSelectedId = id;
+  d.jobsView = "dag";
+  patchJobs(d, { force: true });
+}
+
+/* ---------- protocol state machine + human override ---------- */
+
+function mergeProtocols(d, protocols) {
+  if (!d?.snapshot) return;
+  const list = Array.isArray(d.snapshot.protocols) ? d.snapshot.protocols : (d.snapshot.protocols = []);
+  for (const protocol of Array.isArray(protocols) ? protocols : [protocols]) {
+    if (!protocol?.thread_id) continue;
+    const idx = list.findIndex((p) => p.thread_id === protocol.thread_id);
+    if (idx >= 0) list[idx] = protocol;
+    else list.push(protocol);
+  }
+}
+
+function patchProtocol(d, { force = false } = {}) {
+  const el = document.getElementById("protocol-inner");
+  if (!el) return;
+  const active = document.activeElement;
+  if (!force && active && active.tagName === "SELECT" && el.contains(active)) return;
+  const focusedNode = active?.matches?.(".proto-node") ? active.dataset.state : "";
+  const list = protocolThreads(d);
+  const selected = resolveSelectedProtocol(d);
+  if (selected) {
+    d.protocolThreadId = selected.thread_id;
+    const known = Object.hasOwn(selected.states || {}, d.protocolNodeId) || (selected.terminals || []).includes(d.protocolNodeId);
+    if (d.protocolNodeId && !known) d.protocolNodeId = null;
+  } else {
+    d.protocolNodeId = null;
+  }
+  patchMarkup(el, renderProtocolPanel(d));
+  if (focusedNode) focusProtocolNode(focusedNode);
+  if (!list.length) d.protocolThreadId = null;
+}
+
+function focusProtocolNode(name) {
+  if (!name) return;
+  requestAnimationFrame(() => {
+    const node = [...document.querySelectorAll(".protocol-svg .proto-node")].find((el) => el.dataset.state === name);
+    node?.focus({ preventScroll: false });
+  });
+}
+
+async function refreshProtocolData(d) {
+  if (!d) return;
+  const selected = resolveSelectedProtocol(d);
+  d.protocolError = "";
+  try {
+    const snap = await api(`/api/projects/${encodePathPart(d.id)}/snapshot`);
+    if (state.detail !== d) return;
+    d.snapshot = snap;
+    d.offline = false;
+    d.snapshotError = "";
+    if (selected) {
+      const res = await api(
+        `/api/projects/${encodePathPart(d.id)}/threads/${encodeURIComponent(selected.thread_id)}/protocol`
+      );
+      if (state.detail !== d) return;
+      if (res?.protocol) mergeProtocols(d, res.protocol);
+    }
+  } catch (err) {
+    if (state.detail !== d) return;
+    if (err.status === 502) d.offline = true;
+    else if (err.status !== 401) d.protocolError = errMessage(err);
+  }
+  patchProtocol(d, { force: true });
+  patchTabs(d);
+  paintOfflineBanner(d);
+}
+
+function paintProtocolOverride({ focus = false } = {}) {
+  const d = state.detail;
+  const root = document.getElementById("drawer-root");
+  if (!root || !d) return;
+  const selected = resolveSelectedProtocol(d);
+  if (!d.protocolOverrideOpen || !selected) {
+    root.innerHTML = "";
+    document.body.classList.remove("drawer-open");
+    return;
+  }
+  root.innerHTML = renderOverrideDrawer(d, selected);
+  document.body.classList.add("drawer-open");
+  if (focus) requestAnimationFrame(() => root.querySelector('select[name="state"]')?.focus());
+}
+
+function openProtocolOverride(d) {
+  if (!d) return;
+  const selected = resolveSelectedProtocol(d);
+  if (!selected) {
+    toast("请先选择协议 Thread", "warn");
+    return;
+  }
+  closeFloatMenu();
+  d.report = null;
+  if (d.terminal) {
+    d.terminal = null;
+    stopTerminalTimer();
+  }
+  d.protocolOverrideOpen = true;
+  d.protocolOverrideError = "";
+  d.protocolOverrideBusy = false;
+  paintProtocolOverride({ focus: true });
+}
+
+function closeProtocolOverride({ restoreFocus = true } = {}) {
+  const d = state.detail;
+  if (d) {
+    d.protocolOverrideOpen = false;
+    d.protocolOverrideError = "";
+    d.protocolOverrideBusy = false;
+  }
+  const root = document.getElementById("drawer-root");
+  if (root) root.innerHTML = "";
+  document.body.classList.remove("drawer-open");
+  if (restoreFocus) {
+    requestAnimationFrame(() => document.querySelector('[data-action="protocol-override-open"]')?.focus());
+  }
+}
+
+function overrideStatus(message, tone = "") {
+  const el = document.getElementById("protocol-override-status");
+  if (!el) return;
+  el.textContent = message || "";
+  el.classList.toggle("hidden", !message);
+  el.classList.remove("warn", "error", "ok");
+  if (tone) el.classList.add(tone);
+}
+
+function overrideBusy(d, busy) {
+  if (d) d.protocolOverrideBusy = busy;
+  const btn = document.querySelector('#protocol-override-form button[type="submit"]');
+  if (!btn) return;
+  btn.disabled = busy;
+  btn.textContent = busy ? "提交中…" : "提交人工干预";
+}
+
+function collectOverrideBody(form) {
+  const participants = {};
+  for (const row of form.querySelectorAll('[data-role="protocol-participant"]')) {
+    const member = row.querySelector('[name="participant-member"]').value.trim();
+    const role = row.querySelector('[name="participant-role"]').value.trim();
+    if (!member && !role) continue;
+    if (!member || !role) throw new Error("每个参与者都需要成员 id 与角色");
+    if (!/^[\w-]+$/.test(role)) throw new Error(`角色「${role}」只能包含字母、数字、下划线和短横线`);
+    if (Object.hasOwn(participants, member)) throw new Error(`参与者 ${member} 重复`);
+    participants[member] = role;
+  }
+  const state = form.querySelector('[name="state"]').value;
+  if (!state) throw new Error("请选择目标状态");
+  return {
+    state,
+    participants,
+    moderator: form.querySelector('[name="moderator"]').value || null,
+    revision: Number(form.dataset.revision),
+  };
+}
+
+async function submitProtocolOverride(form) {
+  const d = state.detail;
+  const selected = resolveSelectedProtocol(d);
+  if (!d || !selected) return;
+  let body;
+  try {
+    body = collectOverrideBody(form);
+  } catch (err) {
+    overrideStatus(err.message, "error");
+    return;
+  }
+  overrideBusy(d, true);
+  overrideStatus("正在提交人工干预…");
+  try {
+    const res = await api(
+      `/api/projects/${encodePathPart(d.id)}/threads/${encodeURIComponent(selected.thread_id)}/human_override`,
+      { method: "POST", body }
+    );
+    if (state.detail !== d) return;
+    if (res?.protocol) mergeProtocols(d, res.protocol);
+    d.protocolThreadId = selected.thread_id;
+    d.protocolNodeId = res?.protocol?.state || d.protocolNodeId;
+    overrideBusy(d, false);
+    d.protocolOverrideOpen = false;
+    closeProtocolOverride({ restoreFocus: false });
+    patchProtocol(d, { force: true });
+    patchTabs(d);
+    toast(`已切换到 ${res?.protocol?.state || body.state}`, "ok");
+    refreshSnapshot(d, { silent: true });
+  } catch (err) {
+    if (state.detail !== d) return;
+    overrideBusy(d, false);
+    if (err.status === 409 || err.code === "stale_protocol_revision") {
+      let latest = null;
+      try {
+        const res = await api(
+          `/api/projects/${encodePathPart(d.id)}/threads/${encodeURIComponent(selected.thread_id)}/protocol`
+        );
+        latest = res?.protocol || null;
+      } catch {}
+      if (state.detail !== d) return;
+      if (latest) {
+        mergeProtocols(d, latest);
+        form.dataset.revision = String(latest.revision);
+        patchProtocol(d, { force: false });
+      }
+      overrideStatus(
+        `并发冲突：协议已被他人更新（revision ${latest?.revision ?? "?"}）。本地输入已保留，请核对最新状态与参与者后决定是否重新提交。`,
+        "warn"
+      );
+      return;
+    }
+    if (err.status === 403) {
+      overrideStatus("当前会话无权执行人工干预（需要 PM/审批权限）。", "error");
+      return;
+    }
+    if (err.status === 502) {
+      d.offline = true;
+      overrideStatus("daemon 离线，提交未生效；本地输入已保留，恢复后可重试。", "warn");
+      return;
+    }
+    overrideStatus(`提交失败：${errMessage(err)}`, "error");
+  }
+}
+
+function addParticipantRow() {
+  const rows = document.querySelector('#protocol-override-form .proto-participant-rows');
+  if (!rows) return;
+  const row = document.createElement("div");
+  row.className = "proto-participant-row";
+  row.dataset.role = "protocol-participant";
+  row.innerHTML = `
+    <input class="input" name="participant-member" value="" list="protocol-member-list" placeholder="成员 id" autocomplete="off">
+    <input class="input" name="participant-role" value="" placeholder="角色" autocomplete="off">
+    <button type="button" class="btn btn-ghost icon-btn danger-text" data-action="protocol-participant-remove" title="移除参与者">${icon("trash")}</button>`;
+  rows.append(row);
+  row.querySelector('[name="participant-member"]')?.focus();
 }
 
 /* ---------- team memory tab (MEMORY.md + memories + gc) ---------- */
@@ -1085,6 +1361,7 @@ function paintSnapshotSections(d) {
   const tab = normalizeTab(d.tab || state.route.tab);
   if (tab === "overview") patchMembers(d);
   else if (tab === "jobs") patchJobs(d);
+  else if (tab === "protocol") patchProtocol(d);
   else if (tab === "messages") patchMessages(d);
   else if (tab === "approvals") paintProjectApprovals(d);
   else if (tab === "merge") paintMerge(d);
@@ -3084,6 +3361,7 @@ function connectSse(reset = false) {
   es.addEventListener("open", () => {
     esAttempt = 0;
     setConn("online", "实时已连接");
+    if (state.detail && state.route.name === "detail") scheduleSnapshotRefresh();
   });
   es.addEventListener("hello", (ev) => onHello(safeJsonParse(ev.data)));
   es.addEventListener("projects", (ev) => onProjectsEvent(safeJsonParse(ev.data)));
@@ -3159,6 +3437,10 @@ function onDaemonEvent(ev) {
     refreshApprovalsSoon();
     if (kind === "approval.mode_changed") scheduleApprovalConfigRefresh();
     scheduleAllowlistRefresh();
+    return;
+  }
+  if (kind.startsWith("protocol.") || kind.startsWith("obligation.")) {
+    scheduleSnapshotRefresh();
     return;
   }
   if (kind.startsWith("recovery.") || kind.startsWith("script.")) {
@@ -4799,6 +5081,59 @@ async function onDocumentClick(e) {
     case "jobs-view":
       if (state.detail) setJobsView(state.detail, el.dataset.view);
       break;
+    case "dag-select": {
+      const d = state.detail;
+      if (!d || !el.dataset.id) break;
+      selectDagJob(d, el.dataset.id);
+      break;
+    }
+    case "dag-run": {
+      const d = state.detail;
+      if (!d) break;
+      setDagRun(d, el.dataset.run || "");
+      break;
+    }
+    case "dag-protocol": {
+      const d = state.detail;
+      if (!d || !el.dataset.thread) break;
+      d.protocolThreadId = el.dataset.thread;
+      d.protocolNodeId = null;
+      await setDetailTab("protocol");
+      patchProtocol(d, { force: true });
+      break;
+    }
+    case "protocol-node": {
+      const d = state.detail;
+      if (!d || !el.dataset.state) break;
+      d.protocolNodeId = el.dataset.state;
+      patchProtocol(d, { force: true });
+      focusProtocolNode(el.dataset.state);
+      break;
+    }
+    case "protocol-refresh":
+      await refreshProtocolData(state.detail);
+      break;
+    case "protocol-open-dag": {
+      const d = state.detail;
+      if (!d) break;
+      d.dagRunId = el.dataset.run || "";
+      d.dagSelectedId = "";
+      await setDetailTab("jobs");
+      setJobsView(d, "dag");
+      break;
+    }
+    case "protocol-override-open":
+      openProtocolOverride(state.detail);
+      break;
+    case "protocol-override-close":
+      closeProtocolOverride();
+      break;
+    case "protocol-participant-add":
+      addParticipantRow();
+      break;
+    case "protocol-participant-remove":
+      el.closest('[data-role="protocol-participant"]')?.remove();
+      break;
     case "dag-open": {
       const d = state.detail;
       if (!d) break;
@@ -5109,6 +5444,16 @@ function bindGlobalEvents() {
       patchMessages(d);
       return;
     }
+    if (e.target?.matches?.('[data-role="protocol-thread"]')) {
+      const d = state.detail;
+      if (!d) return;
+      d.protocolThreadId = e.target.value || null;
+      d.protocolNodeId = null;
+      d.protocolError = "";
+      patchProtocol(d, { force: true });
+      requestAnimationFrame(() => document.querySelector('[data-role="protocol-thread"]')?.focus());
+      return;
+    }
     if (e.target?.matches?.('#compose-form select[name="thread_id"]')) {
       const d = state.detail;
       if (!d) return;
@@ -5168,6 +5513,9 @@ function bindGlobalEvents() {
     } else if (e.target?.matches?.("#script-editor-form")) {
       e.preventDefault();
       submitScriptEditor(e.target);
+    } else if (e.target?.matches?.("#protocol-override-form")) {
+      e.preventDefault();
+      submitProtocolOverride(e.target);
     } else if (e.target?.classList?.contains("job-edit-form")) {
       e.preventDefault();
       saveJobEdit(e.target.querySelector('[data-action="job-edit-save"]'));
@@ -5196,7 +5544,7 @@ function bindGlobalEvents() {
       return;
     }
     if (cmdk?.isOpen()) return;
-    if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[1-8]$/.test(e.key)) {
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[1-9]$/.test(e.key)) {
       const t = e.target;
       const typing = t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
       if (!typing && state.route.name === "detail" && state.detail) {
@@ -5208,12 +5556,33 @@ function bindGlobalEvents() {
         }
       }
     }
+    const graphNode = e.target?.closest?.(".proto-node, .dag-node");
+    if (graphNode && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", " "].includes(e.key)) {
+      const isProto = graphNode.classList.contains("proto-node");
+      const nodes = [...document.querySelectorAll(isProto ? ".protocol-svg .proto-node" : ".dag-svg .dag-node")];
+      if (nodes.length) {
+        e.preventDefault();
+        if (e.key === "Enter" || e.key === " ") {
+          graphNode.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          return;
+        }
+        const idx = nodes.indexOf(graphNode);
+        const step = e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1;
+        nodes[(idx + step + nodes.length) % nodes.length]?.focus();
+        return;
+      }
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && e.target?.closest?.(".job-edit-form")) {
       e.preventDefault();
       e.target.closest(".job-edit-form").requestSubmit();
       return;
     }
     if (e.key === "Escape") {
+      if (state.detail?.protocolOverrideOpen) {
+        e.preventDefault();
+        closeProtocolOverride();
+        return;
+      }
       if (e.target?.closest?.(".job-edit-form")) {
         e.preventDefault();
         e.stopPropagation();

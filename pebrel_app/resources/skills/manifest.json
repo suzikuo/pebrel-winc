@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.4",
+      "version": "2.8.5",
       "files": {
         "SKILL.md": {
           "sha256": "370552fcb033a008e069daf827e7e2a527f29e62fddbb8116b47bc1766758955",
@@ -144,8 +144,8 @@
           "len": 13095
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "b76c6a63174a1e3bd5c7ac13a1c36a9edf91d9c69bdd6815e892cd2dba13b073",
-          "len": 216915
+          "sha256": "51ab01ca4d56ceebbe27b6569d52b1784c3f795afa2dab22d08ac2f1bc31301b",
+          "len": 217248
         },
         "v2/orch-hub.mjs": {
           "sha256": "a7a979a573cf858f44454750efcc72d2291ab440c6af4b1140ec1c1b796c5f09",
@@ -200,8 +200,8 @@
           "len": 2129
         },
         "v2/protocol-engine.mjs": {
-          "sha256": "5c9b3192fb3504a27dac25451afbc14d929a0ce82d88f676314f78f57d7d38c9",
-          "len": 14063
+          "sha256": "197d052c37c5ee16701adb77018811100ccefc82fa438d50f5f9aefb50468803",
+          "len": 15810
         },
         "v2/protocols/brainstorm.json": {
           "sha256": "c4fda82d32db749b31420cd95d588913aa4b0f2d2e193edd71c3577be4cc7737",
@@ -248,8 +248,8 @@
           "len": 9071
         },
         "v2/web/app.js": {
-          "sha256": "7db67438873d01082d9281639cb283e6303ea3f653b37895029f9c4f8023be0d",
-          "len": 176556
+          "sha256": "124168ef8d2369855dcbe2ccc6eacfb5895a16dc019a7ef417273320889cb6fa",
+          "len": 189663
         },
         "v2/web/css/base.css": {
           "sha256": "5e7ca10c9f876df668fa6063d4aa17c0b866fa531669113662fe5b5ec7b3a70f",
@@ -264,8 +264,8 @@
           "len": 3376
         },
         "v2/web/css/views.css": {
-          "sha256": "50f503ef3b31a355d73371de3ab568932f056784b1121a641cac7b042eee7fc9",
-          "len": 99501
+          "sha256": "ba24e5a6f4c2b4cae65791a9ce477b9bc1da3fedddc8bc892e501e3b1b9a21ee",
+          "len": 113689
         },
         "v2/web/icons/icon.svg": {
           "sha256": "c6bfa525bfaf8d1308b7211ddc06387fcddadcbb6e6023a9afe34a6afb83ef13",
@@ -292,8 +292,8 @@
           "len": 5337
         },
         "v2/web/render/dag.js": {
-          "sha256": "d435b118f5b37fd4b3569ea6e8c3464f695dc531b3496d30154d04cac70079a5",
-          "len": 6888
+          "sha256": "73fc8eafdd1299d42daae36e34da9d7cd881c21d11475f0e941ff686f950ae81",
+          "len": 17953
         },
         "v2/web/render/dialog.js": {
           "sha256": "f5458cb9b121adf5ba1fe1f689dd2f011e3313b2d34cb2d59ae0ae74118da9b1",
@@ -332,8 +332,12 @@
           "len": 3065
         },
         "v2/web/render/project.js": {
-          "sha256": "e1ce4ddbc4846ea0623a8f0171353d950f7f81d15c117aa106ffaa87ea20b840",
-          "len": 39222
+          "sha256": "934772a25029007c56090a9d8eff0f5aff42c8dff092f61d399c66e964536e77",
+          "len": 39750
+        },
+        "v2/web/render/protocol.js": {
+          "sha256": "36bd65a623e39ab13e96854a087150ef73858aaa46023f17f382095e005e7dae",
+          "len": 26475
         },
         "v2/web/render/run.js": {
           "sha256": "274ab0d6fe02d3ee970daab90a6eb2b8c16b1a3b4054beae9dc2ddcd5a24a95b",
