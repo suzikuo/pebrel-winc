@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.5",
+      "version": "2.8.6",
       "files": {
         "SKILL.md": {
           "sha256": "370552fcb033a008e069daf827e7e2a527f29e62fddbb8116b47bc1766758955",
@@ -248,8 +248,8 @@
           "len": 9071
         },
         "v2/web/app.js": {
-          "sha256": "124168ef8d2369855dcbe2ccc6eacfb5895a16dc019a7ef417273320889cb6fa",
-          "len": 189663
+          "sha256": "59781a0db226ed617874d111e674e7b682a9aae6ffec58944b14eaaca3a727e7",
+          "len": 189604
         },
         "v2/web/css/base.css": {
           "sha256": "5e7ca10c9f876df668fa6063d4aa17c0b866fa531669113662fe5b5ec7b3a70f",
@@ -336,8 +336,8 @@
           "len": 39750
         },
         "v2/web/render/protocol.js": {
-          "sha256": "36bd65a623e39ab13e96854a087150ef73858aaa46023f17f382095e005e7dae",
-          "len": 26475
+          "sha256": "7e16a5f4311d4dd0bdf3ab8f53b17d5357b8ea55177122752241591776e371a7",
+          "len": 28443
         },
         "v2/web/render/run.js": {
           "sha256": "274ab0d6fe02d3ee970daab90a6eb2b8c16b1a3b4054beae9dc2ddcd5a24a95b",

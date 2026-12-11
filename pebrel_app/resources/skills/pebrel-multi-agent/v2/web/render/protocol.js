@@ -1,4 +1,4 @@
-import { esc, icon, fmtNum, fmtTime } from "./dom.js";
+import { esc, icon, fmtNum, fmtTime, encodePathPart } from "./dom.js";
 
 const NODE_W = 178;
 const NODE_H = 68;
@@ -55,6 +55,45 @@ export function resolveSelectedProtocol(d) {
   const list = protocolThreads(d);
   if (list.length === 0) return null;
   return list.find((p) => p.thread_id === d.protocolThreadId) || list[0];
+}
+
+// Keeps the panel diff-based even while the Thread <select> has focus, so SSE
+// snapshots still update the graph and obligations without stealing the caret.
+export function applyProtocolPatch(d, { active = null, patch = () => {}, focusNode = () => {} } = {}) {
+  const focusedNode = active?.matches?.(".proto-node") ? active.dataset.state : "";
+  const list = protocolThreads(d);
+  const selected = resolveSelectedProtocol(d);
+  if (selected) {
+    d.protocolThreadId = selected.thread_id;
+    const known = Object.hasOwn(selected.states || {}, d.protocolNodeId) || (selected.terminals || []).includes(d.protocolNodeId);
+    if (d.protocolNodeId && !known) d.protocolNodeId = null;
+  } else {
+    d.protocolNodeId = null;
+  }
+  patch();
+  if (focusedNode) focusNode(focusedNode);
+  if (!list.length) d.protocolThreadId = null;
+  return selected;
+}
+
+// The override draft is bound to the project/thread/revision captured when the
+// drawer opened; later Thread selection changes must never retarget the write.
+export function overrideRequest(detail, form, body = {}) {
+  const projectId = form?.dataset?.project || "";
+  const threadId = form?.dataset?.thread || "";
+  if (!projectId || !threadId) return { error: "干预草稿缺少目标项目或 Thread，请重新打开人工干预。" };
+  if (detail?.id && projectId !== detail.id) return { error: "项目已切换，请重新打开人工干预。" };
+  const rawRevision = form?.dataset?.revision;
+  const revision = rawRevision == null || rawRevision === "" ? null : Number(rawRevision);
+  const base = `/api/projects/${encodePathPart(projectId)}/threads/${encodeURIComponent(threadId)}`;
+  return {
+    projectId,
+    threadId,
+    revision: Number.isFinite(revision) ? revision : null,
+    path: `${base}/human_override`,
+    protocolPath: `${base}/protocol`,
+    body: { ...body, revision: Number.isFinite(revision) ? revision : body?.revision },
+  };
 }
 
 function stateEntries(protocol) {
@@ -506,7 +545,7 @@ export function renderOverrideDrawer(d, protocol) {
         <button type="button" class="btn btn-ghost icon-btn" data-action="protocol-override-close" aria-label="关闭">${icon("x")}</button>
       </header>
       <form id="protocol-override-form" class="protocol-override-form" autocomplete="off"
-        data-thread="${esc(protocol.thread_id)}" data-revision="${esc(protocol.revision)}">
+        data-project="${esc(d?.id || "")}" data-thread="${esc(protocol.thread_id)}" data-revision="${esc(protocol.revision)}">
         <div id="protocol-override-status" class="form-status${error ? "" : " hidden"}" role="status">${esc(error)}</div>
         <label class="field"><span>目标状态</span>
           <select name="state">${options

@@ -10,6 +10,8 @@ import {
   renderProtocolPanel,
   resolveSelectedProtocol,
   protocolLayout,
+  applyProtocolPatch,
+  overrideRequest,
 } from "./web/render/protocol.js";
 
 process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
@@ -320,4 +322,97 @@ test("DAG drill-down filters by Run, explains protocol gates, external deps and 
   });
   assert.match(gated, /协议门禁/);
   assert.match(gated, /任务池暂不可分派/);
+});
+
+function liveProtocol(state, revision, member) {
+  return {
+    thread_id: "alpha",
+    title: "Alpha",
+    protocol: "review-pair",
+    state,
+    revision,
+    paused: false,
+    participants: { dev: "impl", qa: "review" },
+    moderator: null,
+    context_mode: "sticky",
+    initial: "implementing",
+    terminals: ["approved", "aborted"],
+    visits: state === "reviewing" ? { implementing: 1, reviewing: 1 } : { implementing: 1 },
+    states: {
+      implementing: { owner: "role:impl", quorum: "any:1", allowed_actions: ["submit_draft"], transitions: { submit_draft: "reviewing" } },
+      reviewing: { owner: "role:review", quorum: "any:1", allowed_actions: ["approve_delivery"], transitions: { approve_delivery: "approved" } },
+    },
+    owners_by_state: { implementing: ["dev"], reviewing: ["qa"] },
+    current: {
+      owner: state === "implementing" ? "role:impl" : "role:review",
+      owners: [member],
+      allowed_actions: state === "implementing" ? ["submit_draft"] : ["approve_delivery"],
+      transitions: state === "implementing" ? { submit_draft: "reviewing" } : { approve_delivery: "approved" },
+      quorum: "any:1",
+      visits: 1,
+    },
+    obligations: [{ id: `o-${state}`, member_id: member, state: "open", actions: ["submit_turn_artifact"], generation: String(revision) }],
+    entered_at: Date.now(),
+  };
+}
+
+test("focused Thread selector still converges graph and obligations on a new snapshot", () => {
+  const d = {
+    id: "p1",
+    protocolThreadId: "alpha",
+    protocolNodeId: "implementing",
+    snapshot: { protocols: [liveProtocol("implementing", 7, "dev")], members: [{ id: "dev", role: "impl" }, { id: "qa", role: "review" }] },
+  };
+  const focusedSelect = { tagName: "SELECT", matches: () => false, dataset: {} };
+  let html = "";
+  const render = () => { html = renderProtocolPanel(d); };
+
+  applyProtocolPatch(d, { active: focusedSelect, patch: render, focusNode: () => {} });
+  assert.match(html, /revision 7/);
+  assert.match(html, /class="proto-node[^"]*is-current[^"]*"[^>]*data-state="implementing"/);
+  assert.match(html, /<b>dev<\/b>/);
+
+  // SSE snapshot: revision 7 implementing -> revision 8 reviewing, selector still focused.
+  d.snapshot.protocols = [liveProtocol("reviewing", 8, "qa")];
+  const selected = applyProtocolPatch(d, { active: focusedSelect, patch: render, focusNode: () => {} });
+  assert.equal(selected.thread_id, "alpha");
+  assert.equal(d.protocolThreadId, "alpha");
+  assert.match(html, /revision 8/);
+  assert.match(html, /class="proto-node[^"]*is-current[^"]*"[^>]*data-state="reviewing"/);
+  assert.match(html, /<b>qa<\/b>/);
+  assert.doesNotMatch(html, /<b>dev<\/b>/);
+});
+
+test("override draft stays bound to its opening project, Thread and revision", () => {
+  const d = {
+    id: "p1",
+    protocolThreadId: "beta",
+    snapshot: { protocols: [liveProtocol("implementing", 7, "dev")], members: [{ id: "dev" }, { id: "qa" }] },
+  };
+  const alpha = { ...liveProtocol("implementing", 7, "dev"), thread_id: "beta", title: "Beta" };
+  const drawer = renderOverrideDrawer(d, alpha);
+  assert.match(drawer, /data-project="p1"/);
+  assert.match(drawer, /data-thread="beta"/);
+
+  const form = { dataset: { project: "p1", thread: "alpha", revision: "7" } };
+  const body = { state: "aborted", participants: { dev: "impl" }, moderator: null, revision: 7 };
+  const request = overrideRequest(d, form, body);
+  assert.equal(request.threadId, "alpha");
+  assert.equal(request.projectId, "p1");
+  assert.match(request.path, /\/threads\/alpha\/human_override$/);
+  assert.doesNotMatch(request.path, /beta/);
+  assert.equal(request.body.revision, 7);
+  assert.deepEqual(request.body.participants, { dev: "impl" });
+
+  // 409 refresh: only the revision advances; the Target and local input stay put.
+  form.dataset.revision = "8";
+  const retry = overrideRequest(d, form, { ...body });
+  assert.equal(retry.threadId, "alpha");
+  assert.equal(retry.body.revision, 8);
+  assert.deepEqual(retry.body.participants, { dev: "impl" });
+  assert.match(retry.protocolPath, /\/threads\/alpha\/protocol$/);
+
+  // A project switch invalidates the draft instead of writing elsewhere.
+  assert.match(overrideRequest({ ...d, id: "p2" }, form, body).error, /项目已切换/);
+  assert.match(overrideRequest(d, { dataset: {} }, body).error, /重新打开/);
 });

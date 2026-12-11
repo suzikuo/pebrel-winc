@@ -31,7 +31,13 @@ import {
 } from "./render/project.js";
 import { renderJobs, renderJobModal } from "./render/jobs.js";
 import { renderDag } from "./render/dag.js";
-import { renderProtocolPanel, renderOverrideDrawer, resolveSelectedProtocol, protocolThreads } from "./render/protocol.js";
+import {
+  renderProtocolPanel,
+  renderOverrideDrawer,
+  resolveSelectedProtocol,
+  applyProtocolPatch,
+  overrideRequest,
+} from "./render/protocol.js";
 import { renderMemoryInner } from "./render/memory.js";
 import { createCommandPalette } from "./render/cmdk.js";
 import {
@@ -960,24 +966,25 @@ function mergeProtocols(d, protocols) {
   }
 }
 
-function patchProtocol(d, { force = false } = {}) {
+function patchProtocol(d) {
   const el = document.getElementById("protocol-inner");
   if (!el) return;
   const active = document.activeElement;
-  if (!force && active && active.tagName === "SELECT" && el.contains(active)) return;
-  const focusedNode = active?.matches?.(".proto-node") ? active.dataset.state : "";
-  const list = protocolThreads(d);
-  const selected = resolveSelectedProtocol(d);
-  if (selected) {
-    d.protocolThreadId = selected.thread_id;
-    const known = Object.hasOwn(selected.states || {}, d.protocolNodeId) || (selected.terminals || []).includes(d.protocolNodeId);
-    if (d.protocolNodeId && !known) d.protocolNodeId = null;
-  } else {
-    d.protocolNodeId = null;
+  const threadFocus = active?.matches?.('[data-role="protocol-thread"]') && el.contains(active) ? active.value : null;
+  applyProtocolPatch(d, {
+    active,
+    patch: () => patchMarkup(el, renderProtocolPanel(d)),
+    focusNode: focusProtocolNode,
+  });
+  if (threadFocus != null) {
+    requestAnimationFrame(() => {
+      const select = document.querySelector('#protocol-inner [data-role="protocol-thread"]');
+      if (!select || document.activeElement === select) return;
+      if (document.activeElement && document.activeElement !== document.body) return;
+      if ([...select.options].some((option) => option.value === threadFocus)) select.value = threadFocus;
+      select.focus({ preventScroll: true });
+    });
   }
-  patchMarkup(el, renderProtocolPanel(d));
-  if (focusedNode) focusProtocolNode(focusedNode);
-  if (!list.length) d.protocolThreadId = null;
 }
 
 function focusProtocolNode(name) {
@@ -1010,7 +1017,7 @@ async function refreshProtocolData(d) {
     if (err.status === 502) d.offline = true;
     else if (err.status !== 401) d.protocolError = errMessage(err);
   }
-  patchProtocol(d, { force: true });
+  patchProtocol(d);
   patchTabs(d);
   paintOfflineBanner(d);
 }
@@ -1104,8 +1111,7 @@ function collectOverrideBody(form) {
 
 async function submitProtocolOverride(form) {
   const d = state.detail;
-  const selected = resolveSelectedProtocol(d);
-  if (!d || !selected) return;
+  if (!d) return;
   let body;
   try {
     body = collectOverrideBody(form);
@@ -1113,23 +1119,27 @@ async function submitProtocolOverride(form) {
     overrideStatus(err.message, "error");
     return;
   }
+  const target = overrideRequest(d, form, body);
+  if (target.error) {
+    overrideStatus(target.error, "error");
+    return;
+  }
   overrideBusy(d, true);
   overrideStatus("正在提交人工干预…");
   try {
-    const res = await api(
-      `/api/projects/${encodePathPart(d.id)}/threads/${encodeURIComponent(selected.thread_id)}/human_override`,
-      { method: "POST", body }
-    );
+    const res = await api(target.path, { method: "POST", body: target.body });
     if (state.detail !== d) return;
     if (res?.protocol) mergeProtocols(d, res.protocol);
-    d.protocolThreadId = selected.thread_id;
-    d.protocolNodeId = res?.protocol?.state || d.protocolNodeId;
+    if (resolveSelectedProtocol(d)?.thread_id === target.threadId) {
+      d.protocolThreadId = target.threadId;
+      d.protocolNodeId = res?.protocol?.state || d.protocolNodeId;
+    }
     overrideBusy(d, false);
     d.protocolOverrideOpen = false;
     closeProtocolOverride({ restoreFocus: false });
-    patchProtocol(d, { force: true });
+    patchProtocol(d);
     patchTabs(d);
-    toast(`已切换到 ${res?.protocol?.state || body.state}`, "ok");
+    toast(`Thread ${target.threadId} 已切换到 ${res?.protocol?.state || body.state}`, "ok");
     refreshSnapshot(d, { silent: true });
   } catch (err) {
     if (state.detail !== d) return;
@@ -1137,19 +1147,17 @@ async function submitProtocolOverride(form) {
     if (err.status === 409 || err.code === "stale_protocol_revision") {
       let latest = null;
       try {
-        const res = await api(
-          `/api/projects/${encodePathPart(d.id)}/threads/${encodeURIComponent(selected.thread_id)}/protocol`
-        );
+        const res = await api(target.protocolPath);
         latest = res?.protocol || null;
       } catch {}
       if (state.detail !== d) return;
       if (latest) {
         mergeProtocols(d, latest);
         form.dataset.revision = String(latest.revision);
-        patchProtocol(d, { force: false });
+        patchProtocol(d);
       }
       overrideStatus(
-        `并发冲突：协议已被他人更新（revision ${latest?.revision ?? "?"}）。本地输入已保留，请核对最新状态与参与者后决定是否重新提交。`,
+        `并发冲突：Thread ${target.threadId} 的协议已被他人更新（revision ${latest?.revision ?? "?"}）。本地输入已保留，请核对最新状态与参与者后决定是否重新提交。`,
         "warn"
       );
       return;
@@ -5099,14 +5107,14 @@ async function onDocumentClick(e) {
       d.protocolThreadId = el.dataset.thread;
       d.protocolNodeId = null;
       await setDetailTab("protocol");
-      patchProtocol(d, { force: true });
+      patchProtocol(d);
       break;
     }
     case "protocol-node": {
       const d = state.detail;
       if (!d || !el.dataset.state) break;
       d.protocolNodeId = el.dataset.state;
-      patchProtocol(d, { force: true });
+      patchProtocol(d);
       focusProtocolNode(el.dataset.state);
       break;
     }
@@ -5450,7 +5458,7 @@ function bindGlobalEvents() {
       d.protocolThreadId = e.target.value || null;
       d.protocolNodeId = null;
       d.protocolError = "";
-      patchProtocol(d, { force: true });
+      patchProtocol(d);
       requestAnimationFrame(() => document.querySelector('[data-role="protocol-thread"]')?.focus());
       return;
     }
