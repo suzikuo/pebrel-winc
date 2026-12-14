@@ -1,5 +1,5 @@
 use log::{debug, warn};
-use winit::raw_window_handle::RawDisplayHandle;
+use raw_window_handle::RawDisplayHandle;
 
 use pebrel_terminal::term::ClipboardType;
 

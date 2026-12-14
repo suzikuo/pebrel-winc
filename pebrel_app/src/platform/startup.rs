@@ -383,7 +383,7 @@ pub(crate) fn normal_position(
 pub(crate) fn place_configured_window(window: &gpui::Window, desired: (i32, i32)) -> bool {
     #[cfg(windows)]
     {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
         let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
         place_normal_window(handle.hwnd.get(), desired)

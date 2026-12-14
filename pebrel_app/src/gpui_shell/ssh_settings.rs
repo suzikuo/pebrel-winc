@@ -1314,7 +1314,7 @@ impl SettingsPane {
 fn ssh_key_dialog_owner(window: &Window) -> usize {
     #[cfg(windows)]
     {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         HasWindowHandle::window_handle(window)
             .ok()
             .and_then(|handle| match handle.as_raw() {

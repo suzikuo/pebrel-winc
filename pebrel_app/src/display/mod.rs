@@ -19,7 +19,7 @@ use glutin::surface::{Surface, SwapInterval, WindowSurface};
 use log::{debug, info, warn};
 use parking_lot::MutexGuard;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::raw_window_handle::RawWindowHandle;
+use raw_window_handle::RawWindowHandle;
 use winit::window::{CursorIcon, Theme as WinitTheme};
 
 use crossfont::{Rasterize, Size as FontSize};

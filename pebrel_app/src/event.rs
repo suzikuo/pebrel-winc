@@ -24,7 +24,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Event as WinitEvent, Ime, Modifiers, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy};
-use winit::raw_window_handle::HasDisplayHandle;
+use raw_window_handle::HasDisplayHandle;
 use winit::window::WindowId;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers as HotKeyModifiers};

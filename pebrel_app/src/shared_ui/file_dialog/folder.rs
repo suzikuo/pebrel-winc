@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 #[cfg(feature = "legacy-shell")]
-use winit::raw_window_handle::RawWindowHandle;
+use raw_window_handle::RawWindowHandle;
 
 const FILE_OPEN_DIALOG_IID: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
 const SHELL_ITEM_IID: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);

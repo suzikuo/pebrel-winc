@@ -166,7 +166,8 @@ image = { version = "0.25.8", default-features = false, features = ["bmp", "gif"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha1 = "0.11.0"
 
-raw-window-handle = { version = "=0.6.2", optional = true }
+# Native window and display handles are shared across shells, including builds without video.
+raw-window-handle = "=0.6.2"
 naga = { version = "=29.0.4", optional = true, features = ["wgsl-in", "glsl-in", "wgsl-out", "hlsl-out"] }
 gif = { version = "=0.14.2", optional = true }
 
@@ -372,7 +373,6 @@ video-background = [
     "dep:libloading",
     "gpui-shell",
     "dep:anyhow",
-    "dep:raw-window-handle",
     "windows/Win32_Media_MediaFoundation",
     "dep:objc2-av-foundation",
     "dep:objc2-quartz-core",

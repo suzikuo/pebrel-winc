@@ -1,6 +1,6 @@
 //! 主线程窗口显隐适配；窗口实体和 PTY 始终由现有工作区持有。
 use gpui::Window;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn is_wayland(window: &Window) -> bool {

@@ -126,7 +126,7 @@ pub(crate) fn apply_windows_accent_policy(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     #[repr(C)]
     #[derive(Clone, Copy)]

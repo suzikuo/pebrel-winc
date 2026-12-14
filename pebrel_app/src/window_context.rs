@@ -20,7 +20,7 @@ use serde_json as json;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Event as WinitEvent, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::raw_window_handle::HasDisplayHandle;
+use raw_window_handle::HasDisplayHandle;
 use winit::window::WindowId;
 
 use pebrel_terminal::event::{Event as TerminalEvent, Notify};

@@ -34,7 +34,7 @@ pub(crate) fn capture(window: &Window) -> io::Result<ClientFrame> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, IsIconic, PW_RENDERFULLCONTENT,
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     struct Capture {
         window: HWND,

@@ -88,7 +88,7 @@ fn prompt_options(kind: PickerKind, title: &'static str) -> gpui::PathPromptOpti
 
 #[cfg(all(windows, not(test)))]
 fn native_owner(window: &Window) -> usize {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     HasWindowHandle::window_handle(window)
         .ok()

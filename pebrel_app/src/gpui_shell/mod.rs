@@ -467,7 +467,7 @@ pub(crate) fn reveal_all_windows(cx: &mut App) {
 /// 图标按窗口 DPI 各挂一份，资源与句柄缓存由 `app_icon` 管理。
 #[cfg(windows)]
 pub(crate) fn set_native_window_icon(window: &gpui::Window) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -500,7 +500,7 @@ pub(crate) fn apply_app_icon(variant: pebrel_settings::AppIconName, cx: &mut App
 
 #[cfg(windows)]
 fn native_show(window: &gpui::Window, show: bool) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return false;

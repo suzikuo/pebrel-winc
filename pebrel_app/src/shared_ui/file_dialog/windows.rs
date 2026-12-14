@@ -8,7 +8,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 #[cfg(feature = "legacy-shell")]
-use winit::raw_window_handle::RawWindowHandle;
+use raw_window_handle::RawWindowHandle;
 
 #[cfg(feature = "legacy-shell")]
 use super::Window;

@@ -16,7 +16,7 @@ impl EffectActivity {
             active: window.is_window_active(),
             #[cfg(windows)]
             native: {
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 HasWindowHandle::window_handle(window)
                     .ok()
                     .and_then(|handle| {

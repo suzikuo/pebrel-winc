@@ -8,7 +8,7 @@ use objc2_app_kit::{
     NSWindowDidExitFullScreenNotification, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSRect, ns_string};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;

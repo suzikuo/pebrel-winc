@@ -20,7 +20,7 @@ pub(crate) fn present_then_show(handle: AnyWindowHandle, cx: &mut App) {
     #[cfg(windows)]
     cx.spawn(async move |cx| {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_PAINT};
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         let hwnd = handle.update(cx, |_, window, _| {
             let native = HasWindowHandle::window_handle(window).ok()?;

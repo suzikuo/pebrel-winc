@@ -1527,7 +1527,7 @@ impl NebulaWorkspace {
 
 #[cfg(windows)]
 pub(super) fn native_hwnd(window: &Window) -> Option<isize> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
     Some(handle.hwnd.get())

@@ -36,7 +36,7 @@ pub(crate) fn application_id(_fallback: &str) -> String {
 pub(crate) fn native_test_window_id(_window: &Window) -> Option<(&'static str, u32)> {
     #[cfg(target_os = "linux")]
     {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         match HasWindowHandle::window_handle(_window).ok()?.as_raw() {
             RawWindowHandle::Xcb(handle) => return Some(("x11", handle.window.get())),
             RawWindowHandle::Wayland(handle) => {
