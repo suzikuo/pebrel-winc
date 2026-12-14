@@ -208,11 +208,11 @@ function formatClock(date = new Date()) {
 }
 
 // ---------------------------------------------------------------------------
-// Audit log parsing & detail-mode key handling (preauth.mjs audit.log)
+// Audit log parsing & detail-mode key handling (v2/approval-preauth.mjs audit.log)
 // ---------------------------------------------------------------------------
 
 function unescapeAuditField(value) {
-  // preauth.mjs escapes `\`, `"`, and newlines; collapse the escaped newlines to spaces.
+  // v2/approval-preauth.mjs escapes `\`, `"`, and newlines; collapse the escaped newlines to spaces.
   return String(value ?? "").replace(/\\(["\\nrt])/g, (_m, ch) =>
     ch === "n" || ch === "r" || ch === "t" ? " " : ch,
   );

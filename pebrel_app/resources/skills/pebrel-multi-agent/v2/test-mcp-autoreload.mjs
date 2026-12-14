@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { writeMcpConfigFile } from "./orch.mjs";
-import { buildCliArgv } from "../scripts/team.mjs";
+import { buildCliArgv } from "./team.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 process.env.ORCH_HUB_DISCOVERY = "0";

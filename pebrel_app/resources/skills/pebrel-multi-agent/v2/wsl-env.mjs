@@ -1,5 +1,5 @@
 // WSL adapter layer (zero-dependency, pure helpers).
-// Shared by scripts/team.mjs, v2/orch-daemon.mjs, v2/board.mjs (and later Wave2
+// Shared by v2/team.mjs, v2/orch-daemon.mjs, v2/board.mjs (and later Wave2
 // orch-hub/orch-mcp). All Windows behaviour is preserved byte-for-byte: every
 // WSL-specific branch is gated behind isWsl()/opts.wsl.
 

@@ -69,4 +69,4 @@
 
 ## 11. `member-single-restart` — 离线成员单点一键重启（含审批员）
 - **目标**：当单个成员或审批员掉线（`offline`）时，无需停掉重建整个团队，支持在右侧栏和 Web 面板的离线成员卡片上点「↻ 重启」单独拉起并重新绑定 `pane_id`。
-- **范围**：`v2/orch-hub.mjs` 新增 `POST /api/projects/:id/members/:memberId/restart`（普通成员走 `team.mjs spawn`，审批员重拉 ConPTY Tab 并回写 `orch-daemon`）；Pebrel 右侧栏与 Web 面板为 `offline` 成员卡片展示一键重启按钮。
+- **范围**：`v2/orch-hub.mjs` 新增 `POST /api/projects/:id/members/:memberId/restart`（普通成员走 `v2/team.mjs spawn`，审批员重拉 ConPTY Tab 并回写 `orch-daemon`）；Pebrel 右侧栏与 Web 面板为 `offline` 成员卡片展示一键重启按钮。

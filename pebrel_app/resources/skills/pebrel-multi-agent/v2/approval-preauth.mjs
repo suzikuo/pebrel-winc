@@ -3,13 +3,13 @@
 //   off (L0)      - always deny
 //   mailbox (L1)  - allow file writes inside worker mailbox dir + safe read-only commands
 //   worktree (L2) - L1 + file writes inside isolated worker worktree + safe local test/build commands
-// Appends every allow to <task-dir>/audit.log. Exportable for zero-spawn use by coord-wait.mjs.
+// Approval fast-path helpers shared by the v2 approval engine; audit logging remains available to focused callers.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isMain } from "./is-main.mjs";
-import { DEFAULT_POLICY } from "../v2/orch-config.mjs";
+import { isMain } from "../scripts/is-main.mjs";
+import { DEFAULT_POLICY } from "./orch-config.mjs";
 
 const VALID_POLICIES = new Set(["off", "mailbox", "worktree"]);
 
@@ -482,7 +482,7 @@ if (isMain(import.meta.url)) {
   const taskDir = args["task-dir"] ? path.resolve(String(args["task-dir"])) : null;
   if (!taskDir) {
     console.error(
-      'Usage: node preauth.mjs --task-dir <dir> [--policy off|mailbox|worktree | --enable] [--kind file-write|command|generic] [--target <path>] [--prompt "<text>"] [--scope <dir>] [--worktree <dir>] [--read-root <dir>]',
+      'Usage: node v2/approval-preauth.mjs --task-dir <dir> [--policy off|mailbox|worktree | --enable] [--kind file-write|command|generic] [--target <path>] [--prompt "<text>"] [--scope <dir>] [--worktree <dir>] [--read-root <dir>]',
     );
     process.exit(2);
   }

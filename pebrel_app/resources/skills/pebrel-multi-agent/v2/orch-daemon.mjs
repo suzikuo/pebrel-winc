@@ -49,7 +49,7 @@ import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
 import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
-import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
+import { parseAttentionScreen } from "./attention-screen.mjs";
 import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
@@ -417,7 +417,7 @@ export async function startDaemon({
   pebrelReadFn = null,
   pebrelListFn = null,
   pebrelPaneCloseFn = null,
-  teamSpawnScript = path.join(path.dirname(SCRIPT_PATH), "..", "scripts", "team.mjs"),
+  teamSpawnScript = path.join(path.dirname(SCRIPT_PATH), "team.mjs"),
   pebrelSendKeyFn = null,
   pebrelWaitFn = null,
   leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || 30_000,

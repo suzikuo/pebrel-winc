@@ -10,7 +10,7 @@
 | `references/policy.json` | 审批、预授权列表、审批层阈值、会话重置、保活及临时工默认策略 |
 | `<项目>/.agent-bus/policy.json` | 项目对默认策略的覆盖。字段见 `references/policy.schema.json` |
 | `<项目>/.agent-bus/team.json` | 项目成员、回退 CLI、工作区配置及现有 `approval_mode`、`approval_policy` 覆盖 |
-| `team-templates.json` | 可用 `team.mjs templates` 查询的角色和成员预设 |
+| `team-templates.json` | 可用 `v2/team.mjs templates` 查询的角色和成员预设 |
 
 策略按 **内置默认值 → 项目 `policy.json` → `team.json` → 环境变量 → daemon 启动参数 → 审批热更新** 生效。`team.json` 的 `approval_policy` 对应 `policy.json` 的 `approval`，兼容旧字段 `unattended`。会话重置、保活及审批层阈值在 daemon 启动时读取，存量工作席位的提问限制在下次启动其 CLI 时应用。在线查询显示已加载的运行值，校验读取当前磁盘文件。
 
@@ -96,9 +96,9 @@
 | 目的 | 入口（常用最小参数签名，常规操作无需先查 `--help`） |
 | --- | --- |
 | 看身份、进度与任务 | `orch whoami` · `orch status` · `orch job-list [--run <id>] [--state <s>]` |
-| 查配置和 CLI 能力 | `orch config show [--cli <name>]` · `orch config validate` · `team.mjs models --cli <c>` |
-| 建队与调整阵容 | `team.mjs show\|templates --root <dir>` · `team.mjs init --root <dir> --template <full-dev\|lean\|review-pair>` · `team.mjs add --root <dir> --id <id> --role <r> --cli <c> --model <m> [--mode auto]` |
-| 启动工位与绑定 | `team.mjs spawn --root <dir> --role <id> --cwd <dir> [--window <w>] [--prompt "..."]` · `orch member-add --id <id> --role <r> --pane <n>` |
+| 查配置和 CLI 能力 | `orch config show [--cli <name>]` · `orch config validate` · `v2/team.mjs models --cli <c>` |
+| 建队与调整阵容 | `v2/team.mjs show\|templates --root <dir>` · `v2/team.mjs init --root <dir> --template <full-dev\|lean\|review-pair>` · `v2/team.mjs add --root <dir> --id <id> --role <r> --cli <c> --model <m> [--mode auto]` |
+| 启动工位与绑定 | `v2/team.mjs spawn --root <dir> --role <id> --cwd <dir> [--window <w>] [--prompt "..."]` · `orch member-add --id <id> --role <r> --pane <n>` |
 | 建 Run / 入池 / 发消息 | `orch run-create --id <run> --title <t> --root <dir>` · `orch job-add --run <run> --id <job> --title <t> --role <r> [--brief <path>]` · `orch send --from <id> --to <id> --body <text>` |
 | 启动任务池、看板与 Hub | `node v2/orch-daemon.mjs --launch tab --root <dir> --bus <dir>/.agent-bus` · `node v2/board.mjs --launch split --bus <dir>/.agent-bus` · `orch hub start` |
 | MCP 收件与交付 | `team_inbox` · `submit_turn_artifact` · `approve_review` · `request_rework` · `reply_ask` |

@@ -6,7 +6,7 @@
 //
 // Security funnel:
 //   1. Never touches coordinator pane or unrelated panes outside manifest/explicit targets.
-//   2. Layer 2 deterministic rules & hard red lines (`preauth.mjs`, 0ms / 0 tokens).
+//   2. Layer 2 deterministic rules & hard red lines (`v2/approval-preauth.mjs`, 0ms / 0 tokens).
 //   3. Layer 3 smallest-model stateless safety referee (`approver` role from team.json, e.g. qodercli:DeepSeek-Flash)
 //      for gray-area commands that passed all hard red lines & path-scope checks.
 //   4. Appends every allow to `<task-dir>/audit.log` (live-rendered in Task Board `5:Audit`)
@@ -18,9 +18,9 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "./is-main.mjs";
-import { evaluatePreauth, recordAuditAllow } from "./preauth.mjs";
+import { evaluatePreauth, recordAuditAllow } from "../v2/approval-preauth.mjs";
 import { parseAttentionScreen, parseLlmGuardSpec, invokeLlmGuard } from "./coord-wait.mjs";
-import { readProjectTeam, resolveApproverSpec } from "./team.mjs";
+import { readProjectTeam, resolveApproverSpec } from "../v2/team.mjs";
 import { defaultGuardSpec, getCli as getCliCapabilities } from "./cli-catalog.mjs";
 import { DEFAULT_POLICY } from "../v2/orch-config.mjs";
 import {

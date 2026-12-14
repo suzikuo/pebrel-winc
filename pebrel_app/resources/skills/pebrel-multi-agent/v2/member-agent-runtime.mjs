@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { buildMemberArgs, getCli, isTuiReady, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
-import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
+import { parseAttentionScreen } from "./attention-screen.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 import { isWsl, wrapWslTabCommand, wslDistro } from "./wsl-env.mjs";
 import { memberOperationError, paneIdentity } from "./member-quota.mjs";
