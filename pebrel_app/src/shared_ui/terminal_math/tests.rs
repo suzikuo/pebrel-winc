@@ -1,4 +1,5 @@
 use super::*;
+use pebrel_terminal::term::cell::Flags;
 
 #[path = "tests/inline_projection.rs"]
 mod inline_projection;
