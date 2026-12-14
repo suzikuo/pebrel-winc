@@ -378,7 +378,7 @@ mod platform {
         }
     }
 
-    fn payload(force: bool) -> Result<Vec<u8>, String> {
+    pub(super) fn payload(force: bool) -> Result<Vec<u8>, String> {
         let manifest: serde_json::Value =
             serde_json::from_str(super::super::official::MANIFEST_JSON)
                 .map_err(|error| format!("embedded manifest: {error}"))?;
