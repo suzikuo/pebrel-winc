@@ -1,7 +1,7 @@
-//! Event-loop proxy bound to a movable terminal pane.
+//! Legacy event delivery for application services and movable terminal panes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
@@ -9,6 +9,51 @@ use winit::window::WindowId;
 use pebrel_terminal::event::{Event as TerminalEvent, EventListener};
 
 use super::{Event, EventType};
+use crate::display::window::Window;
+use crate::message_bar::Message;
+use crate::notify::Notification;
+use crate::runtime_api::RuntimeCallback;
+
+static TOAST_PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
+
+pub(crate) fn init_toast_proxy(proxy: EventLoopProxy<Event>) {
+    let _ = TOAST_PROXY.set(proxy);
+}
+
+/// Flash even when the toast is throttled. Capture only IDs for the WinRT callback.
+pub(crate) fn deliver(window: &Window, notification: &Notification, pane: Option<u64>) {
+    window.set_urgent(true);
+    crate::notify::deliver_legacy(notification, || {
+        let window_id = window.id();
+        let proxy = TOAST_PROXY.get()?.clone();
+        Some(Arc::new(move || {
+            let _ = proxy.send_event(Event::new(EventType::FocusWindow { pane }, window_id));
+        }))
+    });
+}
+
+pub(crate) fn message_sink(proxy: EventLoopProxy<Event>) -> impl Fn(Message) {
+    move |message| {
+        let _ = proxy.send_event(Event::new(EventType::Message(message), None));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn start_hook_server(proxy: EventLoopProxy<Event>) {
+    crate::ai_hook::spawn_pipe_server(move |event| {
+        proxy.send_event(Event::new(EventType::AiHook(event), None)).is_ok()
+    });
+}
+
+pub(crate) fn runtime_sink(proxy: EventLoopProxy<Event>) -> impl Fn(RuntimeCallback) -> bool {
+    move |callback| {
+        let payload = match callback {
+            RuntimeCallback::Attach => EventType::NebulaAttach,
+            RuntimeCallback::Control(dispatch) => EventType::RuntimeControl(dispatch),
+        };
+        proxy.send_event(Event::new(payload, None)).is_ok()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EventProxy {
@@ -38,6 +83,12 @@ impl EventProxy {
             tab_id: self.tab_id,
             payload: event,
         });
+    }
+}
+
+impl crate::ssh_session::SshEventHost for EventProxy {
+    fn ssh_stage(&self, stage: crate::ssh_session::SshStage) {
+        self.send_event(EventType::SshConnect(stage));
     }
 }
 

@@ -13,12 +13,8 @@ use std::time::Instant;
 use std::{env, process};
 
 use log::{Level, LevelFilter};
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
 
 use crate::cli::Options;
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
 #[cfg(feature = "legacy-shell")]
 use crate::message_bar::{Message, MessageType};
 
@@ -93,9 +89,11 @@ pub fn initialize(options: &Options) -> Result<Option<PathBuf>, log::SetLoggerEr
 #[cfg(feature = "legacy-shell")]
 pub fn initialize_legacy(
     options: &Options,
-    event_proxy: EventLoopProxy<Event>,
+    send: impl Fn(Message) + Send + 'static,
 ) -> Result<Option<PathBuf>, log::SetLoggerError> {
-    initialize_logger(options, Logger::new_legacy(event_proxy))
+    let mut logger = Logger::new();
+    logger.message_sink = Some(Mutex::new(Box::new(send)));
+    initialize_logger(options, logger)
 }
 
 fn initialize_logger(
@@ -114,7 +112,7 @@ pub struct Logger {
     logfile: Mutex<OnDemandLogFile>,
     stdout: Mutex<LineWriter<Stdout>>,
     #[cfg(feature = "legacy-shell")]
-    event_proxy: Option<Mutex<EventLoopProxy<Event>>>,
+    message_sink: Option<Mutex<Box<dyn Fn(Message) + Send>>>,
     start: Instant,
 }
 
@@ -127,16 +125,9 @@ impl Logger {
             logfile,
             stdout,
             #[cfg(feature = "legacy-shell")]
-            event_proxy: None,
+            message_sink: None,
             start: Instant::now(),
         }
-    }
-
-    #[cfg(feature = "legacy-shell")]
-    fn new_legacy(event_proxy: EventLoopProxy<Event>) -> Self {
-        let mut logger = Self::new();
-        logger.event_proxy = Some(Mutex::new(event_proxy));
-        logger
     }
 
     fn file_path(&self) -> Option<PathBuf> {
@@ -153,11 +144,8 @@ impl Logger {
             _ => return,
         };
 
-        let Some(event_proxy) = self.event_proxy.as_ref() else { return };
-        let event_proxy = match event_proxy.lock() {
-            Ok(event_proxy) => event_proxy,
-            Err(_) => return,
-        };
+        let Some(sink) = self.message_sink.as_ref() else { return };
+        let Ok(send) = sink.lock() else { return };
 
         // Show the variable in the reader's own shell syntax. On Windows the
         // default shell is PowerShell, where cmd-style `%PEBREL_LOG%` does not
@@ -178,7 +166,7 @@ impl Logger {
         let mut message = Message::new(message, message_type);
         message.set_target(record.target().to_owned());
 
-        let _ = event_proxy.send_event(Event::new(EventType::Message(message), None));
+        send(message);
     }
 }
 

@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
 use crate::provider_test::ProviderTestOutcome;
 
 mod agent_config;
@@ -506,29 +504,6 @@ pub fn test_provider(provider: &AiProvider) -> ProviderTestResult {
         _ => ProviderTestOutcome::HttpStatus { status },
     };
     finish(outcome)
-}
-
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_test(
-    request: ProviderTestRequest,
-    proxy: winit::event_loop::EventLoopProxy<Event>,
-    window_id: winit::window::WindowId,
-) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("pebrel-provider-test".into())
-        .spawn(move || {
-            let result = test_provider(&request.provider);
-            let _ = proxy.send_event(Event::new(
-                EventType::ProviderTestDone {
-                    request_id: request.request_id,
-                    provider_id: result.provider_id,
-                    outcome: result.outcome,
-                    elapsed_ms: result.elapsed_ms,
-                },
-                window_id,
-            ));
-        })
-        .map(|_| ())
 }
 
 #[cfg(test)]

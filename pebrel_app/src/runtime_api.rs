@@ -2,7 +2,7 @@
 //!
 //! The transport is loopback TCP plus a per-instance discovery token. Requests
 //! are JSON Lines so clients in any language can use the API without linking
-//! Rust types. GUI and PTY mutations are dispatched onto winit's event thread;
+//! Rust types. GUI and PTY mutations are dispatched onto the UI event thread;
 //! transport workers only validate, wait, and serialize.
 
 mod agent_api;
@@ -40,8 +40,6 @@ pub(crate) use command::{
     capture_process_tree, validate_chat_message, validate_command_line, validate_paste_text,
     validate_prompt,
 };
-#[cfg(feature = "legacy-shell")]
-pub use server::dispatch_prompt;
 pub(crate) use server::{ENDPOINT_ENV, apply_child_endpoint};
 use server::{Endpoint, endpoint_addr, read_endpoint};
 pub use server::{
@@ -68,14 +66,10 @@ use log::{info, warn};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
 
 use crate::cli::{
     ControlCommand as CliCommand, ControlOptions, ControlSplitDirection, ControlWaitState,
 };
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
 
 pub const PROTOCOL_NAME: &str = "nebula.runtime";
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -818,7 +812,7 @@ impl RuntimeDispatch {
         Self::new(command)
     }
 
-    fn new(command: RuntimeCommand) -> (Arc<Self>, Receiver<Result<Value, ApiError>>) {
+    pub(crate) fn new(command: RuntimeCommand) -> (Arc<Self>, Receiver<Result<Value, ApiError>>) {
         let (reply, receiver) = mpsc::sync_channel(1);
         (Arc::new(Self { command, reply }), receiver)
     }
@@ -828,9 +822,7 @@ impl RuntimeDispatch {
     }
 }
 
-/// Non-winit event loops (GPUI) receive attach / control without an
-/// `EventLoopProxy`. ATTACH is fire-and-forget; control still waits on
-/// [`RuntimeDispatch::respond`].
+/// ATTACH is fire-and-forget. Control waits on [`RuntimeDispatch::respond`].
 #[derive(Clone)]
 pub enum RuntimeCallback {
     Attach,
@@ -839,17 +831,18 @@ pub enum RuntimeCallback {
 
 #[derive(Clone)]
 enum EventSink {
-    #[cfg(feature = "legacy-shell")]
-    Winit(EventLoopProxy<Event>),
+    /// A rejected enqueue must roll back prepared worktrees before waiting for a reply.
+    #[cfg(any(test, feature = "legacy-shell"))]
+    Checked(Arc<dyn Fn(RuntimeCallback) -> bool + Send + Sync>),
     Callback(Arc<dyn Fn(RuntimeCallback) + Send + Sync>),
 }
 
 impl EventSink {
     fn emit_attach(&self) {
         match self {
-            #[cfg(feature = "legacy-shell")]
-            Self::Winit(proxy) => {
-                let _ = proxy.send_event(Event::new(EventType::NebulaAttach, None));
+            #[cfg(any(test, feature = "legacy-shell"))]
+            Self::Checked(send) => {
+                send(RuntimeCallback::Attach);
             },
             Self::Callback(callback) => callback(RuntimeCallback::Attach),
         }
@@ -857,10 +850,8 @@ impl EventSink {
 
     fn emit_control(&self, dispatch: Arc<RuntimeDispatch>) -> bool {
         match self {
-            #[cfg(feature = "legacy-shell")]
-            Self::Winit(proxy) => {
-                proxy.send_event(Event::new(EventType::RuntimeControl(dispatch), None)).is_ok()
-            },
+            #[cfg(any(test, feature = "legacy-shell"))]
+            Self::Checked(send) => send(RuntimeCallback::Control(dispatch)),
             Self::Callback(callback) => {
                 callback(RuntimeCallback::Control(dispatch));
                 true

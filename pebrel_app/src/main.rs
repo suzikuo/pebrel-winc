@@ -455,8 +455,11 @@ fn nebula(mut options: Options) -> Result<(), Box<dyn Error>> {
     boot_trace("event loop built");
 
     // Initialize the logger as soon as possible as to capture output from other subsystems.
-    let log_file = logging::initialize_legacy(&options, window_event_loop.create_proxy())
-        .expect("Unable to initialize logger");
+    let log_file = logging::initialize_legacy(
+        &options,
+        event::proxy::message_sink(window_event_loop.create_proxy()),
+    )
+    .expect("Unable to initialize logger");
 
     info!("Welcome to Nebula");
     info!("Version {}", env!("VERSION"));
@@ -466,13 +469,13 @@ fn nebula(mut options: Options) -> Result<(), Box<dyn Error>> {
     // the settings guard installs claude's hooks / codex's notify now and
     // re-installs them whenever another tool (ccswitch…) rewrites the config.
     // The notify proxy powers toast click-to-focus. See ai_hook / notify.
-    notify::init_proxy(window_event_loop.create_proxy());
-    update_check::spawn_once(window_event_loop.create_proxy());
+    event::proxy::init_toast_proxy(window_event_loop.create_proxy());
+    update_check::spawn_once(event::proxy::message_sink(window_event_loop.create_proxy()));
     #[cfg(windows)]
     let _ai_config_guard = ai_hook::spawn_config_guard();
     #[cfg(windows)]
     {
-        ai_hook::spawn_server(window_event_loop.create_proxy());
+        event::proxy::start_hook_server(window_event_loop.create_proxy());
         // 托盘 attention（T1-3）：常驻图标 + agent 状态菜单。开关读原始
         // 设置存储——事件循环还没有任何窗口/Display 可问。
         tray::init(window_event_loop.create_proxy());
@@ -553,8 +556,10 @@ fn nebula(mut options: Options) -> Result<(), Box<dyn Error>> {
 
     // Serve both the legacy attach verb and the versioned runtime API for the
     // lifetime of the event loop; dropping it removes the discovery file.
-    let _runtime_server =
-        runtime_api::RuntimeServer::spawn(window_event_loop.create_proxy(), runtime_hub);
+    let _runtime_server = runtime_api::RuntimeServer::spawn_checked(
+        event::proxy::runtime_sink(window_event_loop.create_proxy()),
+        runtime_hub,
+    );
 
     // Start event loop and block until shutdown.
     let result = processor.run(window_event_loop);

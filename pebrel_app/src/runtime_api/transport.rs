@@ -609,6 +609,39 @@ mod wire_tests {
     use super::*;
 
     #[test]
+    fn rejected_control_is_unavailable_even_if_the_reply_channel_closes() {
+        let sink = EventSink::Checked(Arc::new(|event| {
+            assert!(matches!(event, RuntimeCallback::Control(_)));
+            false
+        }));
+        let error = dispatch_runtime_command(RuntimeCommand::Snapshot, &sink, &RuntimeHub::new())
+            .unwrap_err();
+        assert_eq!(error.code, "runtime_unavailable");
+    }
+
+    #[test]
+    fn attach_is_fire_and_forget_and_control_keeps_its_reply() {
+        let (tx, rx) = mpsc::channel();
+        let sink = EventSink::Checked(Arc::new(move |event| match event {
+            RuntimeCallback::Attach => {
+                tx.send("attach").unwrap();
+                false
+            },
+            RuntimeCallback::Control(dispatch) => {
+                assert!(matches!(dispatch.command, RuntimeCommand::Snapshot));
+                tx.send("control").unwrap();
+                dispatch.respond(Ok(json!({ "ready": true })));
+                true
+            },
+        }));
+        sink.emit_attach();
+        let result =
+            dispatch_runtime_command(RuntimeCommand::Snapshot, &sink, &RuntimeHub::new()).unwrap();
+        assert_eq!(result, json!({ "ready": true }));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["attach", "control"]);
+    }
+
+    #[test]
     fn rejected_worker_releases_its_slot_before_the_next_connection() {
         let active = Arc::new(AtomicUsize::new(0));
         let mut running = std::iter::repeat_with(|| ActiveClient::try_acquire(&active).unwrap())

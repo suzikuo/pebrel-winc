@@ -172,9 +172,7 @@ struct GitHubReleaseAsset {
 /// Kick off the once-per-process background check. The legacy shell displays
 /// the result in its message bar.
 #[cfg(feature = "legacy-shell")]
-pub fn spawn_once(proxy: winit::event_loop::EventLoopProxy<crate::event::Event>) {
-    use crate::event::{Event, EventType};
-
+pub fn spawn_once(send: impl FnOnce(Message) + Send + 'static) {
     if crate::platform::distribution::require_release_check().is_err()
         || !pebrel_settings::RuntimeSettings::load().auto_check_updates
     {
@@ -201,10 +199,7 @@ pub fn spawn_once(proxy: winit::event_loop::EventLoopProxy<crate::event::Event>)
             return;
         }
         let text = format!("Pebrel v{latest} 已发布（当前 v{current}），下载：{RELEASES_PAGE}");
-        let _ = proxy.send_event(Event::new(
-            EventType::Message(Message::new(text, MessageType::Warning)),
-            None,
-        ));
+        send(Message::new(text, MessageType::Warning));
     });
     if let Err(error) = spawned {
         log::debug!("update-check: thread spawn failed: {error}");

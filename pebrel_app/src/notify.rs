@@ -26,7 +26,9 @@
 
 #[cfg(any(feature = "gpui-shell", test))]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(feature = "gpui-shell")]
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -38,26 +40,6 @@ pub(crate) fn notification_now() -> Instant {
         return now;
     }
     Instant::now()
-}
-
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
-
-#[cfg(feature = "legacy-shell")]
-use crate::display::window::Window;
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
-
-/// Event-loop proxy for toast click handlers. A click lands on a WinRT
-/// threadpool thread, which can only talk to the app through user events.
-/// Set once at boot, before the first toast can exist.
-#[cfg(feature = "legacy-shell")]
-static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
-
-/// Install the proxy used by toast activation (click-to-focus).
-#[cfg(feature = "legacy-shell")]
-pub fn init_proxy(proxy: EventLoopProxy<Event>) {
-    let _ = PROXY.set(proxy);
 }
 
 use crate::platform::notifications::ToastActivation;
@@ -512,34 +494,19 @@ pub(crate) fn deliver_gpui_with_choices(
     spawn_actionable_toast(title, body, application_activation(Some(pane_id)), actions);
 }
 
-/// Deliver `notification` for a window that is currently unfocused.
-///
-/// Policy lives at the call sites: they only call this when the window is
-/// NOT focused (a focused user already sees the pane; the visual bell covers
-/// that case). Delivery is taskbar attention + a real system toast (which
-/// carries its own sound), the native Windows notification-center channel.
-///
-/// `pane` names the pane the event came from, when known: clicking the toast
-/// then focuses the window AND surfaces that pane's tab (mac-style).
+/// Legacy windows flash the taskbar before calling this global toast gate.
 #[cfg(feature = "legacy-shell")]
-pub fn deliver(window: &Window, notification: &Notification, pane: Option<u64>) {
-    // Taskbar flash / attention request (winit wraps FlashWindowEx). Always
-    // fires: it is idempotent, silent, and the shell coalesces repeats.
-    window.set_urgent(true);
-
+pub(crate) fn deliver_legacy(
+    notification: &Notification,
+    activation: impl FnOnce() -> Option<ToastActivation>,
+) {
     if throttled() {
         log::debug!("notify: toast suppressed by throttle: {notification:?}");
         return;
     }
 
     let (title, body) = notification.toast_text();
-    let window_id = window.id();
-    let activation = PROXY.get().map(|proxy| {
-        let proxy = proxy.clone();
-        Arc::new(move || {
-            let _ = proxy.send_event(Event::new(EventType::FocusWindow { pane }, window_id));
-        }) as ToastActivation
-    });
+    let activation = activation();
     log::debug!("notify: toast source: {notification:?}");
     // Fire-and-forget worker: the WinRT show() is a cross-process RPC (can
     // take tens of ms — an eternity for the event loop), and notifications

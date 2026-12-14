@@ -1904,7 +1904,7 @@ impl WindowContext {
             if self.display.window.has_focus() {
                 let program =
                     self.pane(pane_id).and_then(|p| p.nebula_state.running_program.clone());
-                crate::notify::deliver(
+                crate::event::proxy::deliver(
                     &self.display.window,
                     &crate::notify::Notification::Bell { program },
                     Some(pane_id),

@@ -14,13 +14,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use log::{info, warn};
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
 use zeroize::Zeroizing;
 
 use crate::ai_providers::ProviderKind;
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
 
 /// 配置文件名（位于 `nebula_data_dir()`）。独立于 `nebula_settings.txt`：
 /// 设置页整存整取那份文件，手工加进去的陌生键会在下次保存时被抹掉；
@@ -301,25 +297,9 @@ chars>\",\"danger\":<bool>}. Write \"explain\" in the same human language as the
 data, force-pushes, rewrites history, kills processes, or changes system state. If no sensible \
 fix exists, reply {\"command\":\"\",\"explain\":\"<one-line reason>\",\"danger\":false}.";
 
-/// Fire one fix request on a background thread; the outcome (a fix, or None
-/// for "stay silent") lands back on the main loop as [`EventType::AiFixReady`].
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_fix_request(proxy: EventLoopProxy<Event>, cfg: AssistantConfig, req: FixRequest) {
-    let spawned = std::thread::Builder::new().name("nebula-ai-fix".into()).spawn(move || {
-        let fix = request_fix(&cfg, &req);
-        let _ = proxy.send_event(Event::new(
-            EventType::AiFixReady { pane: req.pane, seq: req.seq, fix },
-            None,
-        ));
-    });
-    if let Err(err) = spawned {
-        warn!("assistant: spawn failed: {err}");
-    }
-}
-
 /// 请求失败时不打断终端工作流，但必须把原因写进日志，否则静默功能失效后
 /// 没有可供诊断的证据。
-fn request_fix(cfg: &AssistantConfig, req: &FixRequest) -> Option<AiFix> {
+pub(crate) fn request_fix(cfg: &AssistantConfig, req: &FixRequest) -> Option<AiFix> {
     let Some(target) = request_target(cfg) else {
         info!("assistant: no usable enabled provider or fallback API key");
         return None;

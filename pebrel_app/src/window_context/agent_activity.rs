@@ -98,7 +98,7 @@ impl WindowContext {
                 }
             }
             if !self.display.window.has_focus() || background_tab {
-                crate::notify::deliver(&self.display.window, &notification, Some(pane_id));
+                crate::event::proxy::deliver(&self.display.window, &notification, Some(pane_id));
             }
         }
         self.dirty = true;
@@ -144,7 +144,7 @@ impl WindowContext {
                     && started.elapsed() >= crate::notify::COMMAND_NOTIFY_MIN
                     && !self.display.window.has_focus()
                 {
-                    crate::notify::deliver(
+                    crate::event::proxy::deliver(
                         &self.display.window,
                         &crate::notify::Notification::CommandDone {
                             duration: started.elapsed(),
@@ -197,7 +197,7 @@ impl WindowContext {
                 state.agent_activity.hook_seen(),
             ) && !self.display.window.has_focus()
             {
-                crate::notify::deliver(
+                crate::event::proxy::deliver(
                     &self.display.window,
                     &crate::notify::Notification::AiTurn { program, message: None, attention },
                     Some(pane.id),

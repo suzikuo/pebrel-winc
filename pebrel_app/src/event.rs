@@ -69,11 +69,12 @@ mod agent_runtime;
 mod inline_image;
 mod input_state;
 mod link_open;
-mod proxy;
+pub(crate) mod proxy;
 mod quick_hotkey;
 mod runtime_control;
 mod search_state;
 mod types;
+mod workers;
 
 pub use input_state::{ClickState, Mouse, TouchPurpose, TouchZoom};
 pub use proxy::EventProxy;
@@ -1616,7 +1617,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 
     fn nebula_proxy_test(&mut self) {
         let Some(request_id) = self.display.take_proxy_test_request() else { return };
-        if let Err(err) = crate::ssh_session::spawn_proxy_test(
+        if let Err(err) = workers::spawn_proxy_test(
             request_id,
             self.event_proxy.clone(),
             self.display.window.id(),
@@ -1635,7 +1636,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         let Some(request) = self.display.take_provider_test_request() else { return };
         let request_id = request.request_id;
         let provider_id = request.provider.id.clone();
-        if let Err(err) = crate::ai_providers::spawn_test(
+        if let Err(err) = workers::spawn_provider_test(
             request,
             self.event_proxy.clone(),
             self.display.window.id(),
@@ -1663,11 +1664,9 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         let Some(request) = self.display.take_ssh_test_request() else { return };
         let request_id = request.request_id;
         let destination = request.destination.clone();
-        if let Err(err) = crate::ssh_session::spawn_test(
-            request,
-            self.event_proxy.clone(),
-            self.display.window.id(),
-        ) {
+        if let Err(err) =
+            workers::spawn_ssh_test(request, self.event_proxy.clone(), self.display.window.id())
+        {
             self.display.ssh_test_done(
                 request_id,
                 &destination,
@@ -2257,7 +2256,7 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
             let proxy = self.event_proxy.clone();
             let pane_id = self.pane_id;
             crate::ssh_sftp::upload_clipboard_image(destination.to_owned(), png, move |remote| {
-                crate::runtime_api::dispatch_prompt(&proxy, pane_id, remote);
+                workers::dispatch_prompt(&proxy, pane_id, remote);
             });
             return true;
         }
@@ -2700,7 +2699,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
             output_tail: crate::ai_assistant::redact_secrets(&self.grid_output_tail(24, 2000)),
         };
         self.ctx.nebula_state.ai_fix = Some(crate::ai_assistant::AiFixState::Pending { seq });
-        crate::ai_assistant::spawn_fix_request(self.ctx.event_proxy.clone(), cfg, request);
+        workers::spawn_fix_request(self.ctx.event_proxy.clone(), cfg, request);
         self.ctx.mark_dirty();
     }
 
@@ -2998,7 +2997,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                                     },
                                 }
                                 if !self.ctx.display.window.has_focus() {
-                                    crate::notify::deliver(
+                                    proxy::deliver(
                                         &self.ctx.display.window,
                                         &crate::notify::Notification::CommandDone {
                                             duration,
@@ -3023,7 +3022,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         // Program-initiated (OSC 9) notifications only matter
                         // when the user isn't already looking at the pane.
                         if !self.ctx.display.window.has_focus() {
-                            crate::notify::deliver(
+                            proxy::deliver(
                                 &self.ctx.display.window,
                                 &crate::notify::Notification::Text {
                                     body,
@@ -3048,7 +3047,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                         // cached flag is updated by WindowEvent::Focused, which may
                         // arrive AFTER the BEL if the user switches windows quickly.
                         if !self.ctx.display.window.has_focus() {
-                            crate::notify::deliver(
+                            proxy::deliver(
                                 &self.ctx.display.window,
                                 &crate::notify::Notification::Bell {
                                     program: self.ctx.nebula_state.running_program.clone(),
