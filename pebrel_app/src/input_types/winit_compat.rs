@@ -1,10 +1,6 @@
-use serde::Deserialize;
-use serde::de::IntoDeserializer;
-use serde::de::value::Error as ValueError;
-use winit::keyboard::{Key, KeyLocation as WinitKeyLocation, NamedKey, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
+use winit::keyboard::{Key, KeyLocation as WinitKeyLocation, PhysicalKey};
 
-use super::{BindingKey, BindingKeyValue, BindingPhysicalKey, KeyLocation};
+use super::{BindingKeyValue, BindingPhysicalKey, KeyLocation};
 
 /// Convert a Winit logical key into the app-owned binding value.
 pub(crate) fn binding_key_value_from_winit(key: &Key) -> BindingKeyValue {
@@ -16,17 +12,6 @@ pub(crate) fn binding_key_value_from_winit(key: &Key) -> BindingKeyValue {
     }
 }
 
-/// Parse a named or dead key name through Winit's complete key vocabulary.
-pub(crate) fn binding_key_value_from_winit_name(name: &str) -> Result<BindingKeyValue, ValueError> {
-    if name.starts_with("Dead") {
-        let key = Key::deserialize(name.into_deserializer())?;
-        Ok(binding_key_value_from_winit(&key))
-    } else {
-        let named = NamedKey::deserialize(name.into_deserializer())?;
-        Ok(BindingKeyValue::named(format!("{named:?}")))
-    }
-}
-
 /// Convert a Winit physical key into the app-owned binding identity.
 pub(crate) fn binding_physical_key_from_winit(key: PhysicalKey) -> BindingPhysicalKey {
     match key {
@@ -35,11 +20,6 @@ pub(crate) fn binding_physical_key_from_winit(key: PhysicalKey) -> BindingPhysic
             BindingPhysicalKey::Unidentified(format!("{native:?}"))
         },
     }
-}
-
-/// Decode numeric config bindings through one platform-specific scancode path.
-pub(crate) fn binding_key_from_scancode(scancode: u32) -> BindingKey {
-    BindingKey::Scancode(binding_physical_key_from_winit(PhysicalKey::from_scancode(scancode)))
 }
 
 /// Map frontend key positions into the app-owned matching behavior.

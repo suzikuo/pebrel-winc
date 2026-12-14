@@ -15,9 +15,7 @@ pub use crate::input_types::{
     KeyLocation,
 };
 
-use crate::input_types::winit_compat::{
-    binding_key_from_scancode, binding_key_value_from_winit_name,
-};
+use self::scancodes::binding_key_from_scancode;
 use crate::input_types::{BindingModifiers as ModifiersState, BindingMouseButton as MouseButton};
 use pebrel_terminal::term::TermMode;
 use pebrel_terminal::vi_mode::ViMotion;
@@ -451,6 +449,8 @@ pub enum MouseEvent {
 }
 
 mod defaults;
+mod key_names;
+mod scancodes;
 pub use defaults::{default_key_bindings, default_mouse_bindings};
 
 impl<'a> Deserialize<'a> for BindingKey {
@@ -521,8 +521,7 @@ impl<'a> Deserialize<'a> for BindingKey {
                         "Numpad9" => (BindingKeyValue::character("9"), KeyLocation::Numpad),
                         "Numpad0" => (BindingKeyValue::character("0"), KeyLocation::Numpad),
                         _ => (
-                            binding_key_value_from_winit_name(&keycode)
-                                .map_err(D::Error::custom)?,
+                            key_names::parse(&keycode).map_err(D::Error::custom)?,
                             KeyLocation::Any,
                         ),
                     }
@@ -1044,6 +1043,60 @@ mod tests {
                 trigger: Default::default(),
             }
         }
+    }
+
+    #[test]
+    fn legacy_aliases_keep_exact_locations_and_character_case_folding() {
+        let parse = |name: &str| toml::Value::String(name.into()).try_into::<BindingKey>().unwrap();
+        assert!(matches!(
+            parse("Return"),
+            BindingKey::Keycode { key: BindingKeyValue::Named(key), location: KeyLocation::Standard }
+                if key == "Enter"
+        ));
+        assert!(matches!(
+            parse("Numpad1"),
+            BindingKey::Keycode { key: BindingKeyValue::Character(key), location: KeyLocation::Numpad }
+                if key == "1"
+        ));
+        assert!(matches!(
+            parse("Up"),
+            BindingKey::Keycode { key: BindingKeyValue::Named(key), location: KeyLocation::Any }
+                if key == "ArrowUp"
+        ));
+        assert!(matches!(
+            parse("É"),
+            BindingKey::Keycode { key: BindingKeyValue::Character(key), location: KeyLocation::Any }
+                if key == "é"
+        ));
+    }
+
+    #[test]
+    fn invalid_binding_names_and_out_of_range_scancodes_still_fail() {
+        for invalid in ["Dead", "DeadKey", "arrowup", "UnknownName", ""] {
+            assert!(toml::Value::String(invalid.into()).try_into::<BindingKey>().is_err());
+        }
+        for value in [-1, i64::from(u32::MAX) + 1] {
+            assert!(toml::Value::Integer(value).try_into::<BindingKey>().is_err());
+            assert!(
+                toml::from_str::<KeyBinding>(&format!("key = {value}\naction = \"Copy\"")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_binding_matches_the_platform_digit_event() {
+        let digit = if cfg!(target_os = "macos") { 0x12 } else { 2 };
+        let binding: KeyBinding =
+            toml::from_str(&format!("key = {digit}\naction = \"Copy\"")).unwrap();
+        let matches = |code| {
+            binding.is_triggered_by(
+                BindingMode::empty(),
+                ModifiersState::empty(),
+                &BindingKey::Scancode(BindingPhysicalKey::code(code)),
+            )
+        };
+        assert!(matches("Digit1"));
+        assert!(!matches("Numpad1"));
     }
 
     #[test]

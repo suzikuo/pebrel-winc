@@ -6,6 +6,7 @@
 use bitflags::bitflags;
 
 pub(crate) mod terminal;
+#[cfg(feature = "legacy-shell")]
 pub(crate) mod winit_compat;
 
 bitflags! {
