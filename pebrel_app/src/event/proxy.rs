@@ -20,6 +20,20 @@ pub(crate) fn init_toast_proxy(proxy: EventLoopProxy<Event>) {
     let _ = TOAST_PROXY.set(proxy);
 }
 
+/// 托盘动作经旧壳事件循环路由：保留来源窗口 id，裸显示落到第一扇窗。
+#[cfg(windows)]
+pub(crate) fn init_tray_proxy(proxy: EventLoopProxy<Event>) {
+    crate::tray::set_action_handler(move |action| {
+        let (pane, window) = match action {
+            crate::tray::TrayAction::Focus { pane, route } => {
+                (pane, route.map(|route| WindowId::from(route.raw())))
+            },
+            crate::tray::TrayAction::Quit => return,
+        };
+        let _ = proxy.send_event(Event::new(EventType::FocusWindow { pane }, window));
+    });
+}
+
 /// Flash even when the toast is throttled. Capture only IDs for the WinRT callback.
 pub(crate) fn deliver(window: &Window, notification: &Notification, pane: Option<u64>) {
     window.set_urgent(true);

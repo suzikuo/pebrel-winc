@@ -24,7 +24,7 @@ impl WindowContext {
                     format!("{program} · {place}")
                 };
                 Some(crate::tray::TrayAgent {
-                    window: self.display.window.id(),
+                    route: crate::tray::TrayRoute::new(self.display.window.id().into()),
                     pane: pane.id,
                     label,
                     needs_attention: state.needs_attention,

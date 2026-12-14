@@ -115,6 +115,8 @@ mod runtime_resize_tests;
 mod tab_launch_tests;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod transfer_tests;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tray_tests;
 
 /// 新窗口的首帧内容。只有进程的第一个窗口恢复全局 session；其它窗口必须
 /// 明确创建一个新终端或暂时保持空白，不能把同一份 session 重放多次。

@@ -3,35 +3,53 @@
 //! 终端最常见的姿态是「压在别的窗口底下跑着 agent」：任务栏闪烁会被忽略、
 //! toast 会过期，而托盘图标一直在。任一 agent 停下来等输入时图标翻转成
 //! attention 态（右上角小橙点），右键菜单列出所有 agent pane 与状态，点击
-//! 直达来源 pane——复用 toast 点击同一条 [`EventType::FocusWindow`] 路径，
-//! 因此聚焦语义（还原最小化、选中 tab、聚焦 pane）与通知横幅完全一致。
+//! 直达来源 pane——由宿主壳体路由到对应窗口的同一条聚焦语义。
 //!
 //! # 线程模型
 //!
 //! `Shell_NotifyIconW` 的回调消息需要一个窗口收；不能挂在 winit 的窗口上
 //! （fork 治理红线：不往窗口层塞策略）。托盘因此拥有自己的线程：一扇永不
 //! 显示的 Win32 窗口 + 独立消息泵。app 侧只做两件事——把 agent 清单写进
-//! [`STATE`]、`PostMessageW` 摇醒托盘线程；托盘线程反向只通过
-//! `EventLoopProxy` 发用户事件。两个方向都不共享锁跨越阻塞调用。
+//! [`STATE`]、`PostMessageW` 摇醒托盘线程；托盘线程反向只通过注册的
+//! [`TrayAction`] 回调把用户动作交回所属壳体。两个方向都不共享锁跨越阻塞调用。
 //!
 //! 状态推送挂在既有的 1 Hz chrome 时钟（与会话自动保存同一节拍）：托盘是
 //! 环境信息面，秒级延迟无感，换来的是零新增定时器与天然去抖。
 
-use winit::window::WindowId;
-
 /// GPUI 托盘动作：聚焦某个 pane，或真正退出驻留进程。
-/// 旧壳 `tray::init(EventLoopProxy)` 路径不使用此枚举，菜单也没有「退出」。
+/// 旧壳回调路径不使用此枚举，菜单也没有「退出」。
 #[derive(Debug, Clone, Copy)]
 pub enum GpuiTrayCommand {
     Focus(Option<u64>),
     Quit,
 }
 
+/// 壳体私有的窗口路由令牌：旧壳编码宿主窗口 id，GPUI 托盘不使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrayRoute(u64);
+
+impl TrayRoute {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// 托盘交回壳体的动作。事件循环细节由各壳体的回调处理器决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Focus { pane: Option<u64>, route: Option<TrayRoute> },
+    Quit,
+}
+
 /// 托盘菜单里的一行：一个正在跑 AI CLI 的 pane。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayAgent {
-    /// 宿主窗口（点击后 `FocusWindow` 的路由目标）。
-    pub window: WindowId,
+    /// 宿主壳体的路由令牌；旧壳用它把焦点送回来源窗口。
+    pub route: TrayRoute,
     pub pane: u64,
     /// 菜单文案：「claude · nebula」（程序名 + cwd 尾段）。
     pub label: String,
@@ -46,14 +64,14 @@ pub(crate) fn menu_language() -> crate::i18n::UiLanguage {
 }
 
 #[cfg(all(windows, feature = "legacy-shell"))]
-pub use win::init;
+pub(crate) fn set_action_handler(handler: impl Fn(TrayAction) + Send + Sync + 'static) {
+    win::set_action_handler(false, handler);
+}
 #[cfg(all(windows, feature = "gpui-shell"))]
 pub use win::init_gpui;
 #[cfg(windows)]
 pub use win::{refresh_app_icon, set_enabled, shutdown, update};
 
-#[cfg(all(not(windows), feature = "legacy-shell"))]
-pub fn init(_proxy: winit::event_loop::EventLoopProxy<crate::event::Event>) {}
 #[cfg(not(windows))]
 pub use crate::platform::tray_native::{
     init_gpui, refresh_app_icon, set_enabled, shutdown, update,
@@ -65,12 +83,7 @@ mod win {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    #[cfg(feature = "legacy-shell")]
-    use winit::event_loop::EventLoopProxy;
-
     use super::TrayAgent;
-    #[cfg(feature = "legacy-shell")]
-    use crate::event::{Event, EventType};
     use crate::i18n::{Message, UiLanguage};
 
     /// 托盘回调（lParam 携带鼠标消息；未 SETVERSION 的经典 v0 语义，
@@ -86,7 +99,7 @@ mod win {
 
     /// 菜单命令 id 的起点；`MENU_AGENT_BASE + i` = 聚焦第 i 个 agent。
     const MENU_AGENT_BASE: usize = 1000;
-    /// 「显示 Nebula」——没有 agent 时托盘仍要能把窗口捞回来。
+    /// 「显示 Pebrel」——没有 agent 时托盘仍要能把窗口捞回来。
     const MENU_SHOW: usize = 1;
     /// GPUI 驻留：hide 之后可能只剩托盘，需要一条真退出。旧壳没有此项。
     const MENU_QUIT: usize = 2;
@@ -96,11 +109,13 @@ mod win {
         enabled: bool,
     }
 
-    #[cfg(feature = "legacy-shell")]
-    static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
-    /// GPUI 主窗没有 winit `EventLoopProxy`：点击托盘时走命令回调。
-    static GPUI_COMMAND: OnceLock<Box<dyn Fn(super::GpuiTrayCommand) + Send + Sync>> =
-        OnceLock::new();
+    struct ActionSink {
+        include_quit: bool,
+        handler: Box<dyn Fn(super::TrayAction) + Send + Sync>,
+    }
+
+    /// 宿主壳体的动作回调：GPUI 映射为命令，旧壳映射为窗口事件。
+    static ACTIONS: OnceLock<ActionSink> = OnceLock::new();
     static STATE: Mutex<Shared> = Mutex::new(Shared { agents: Vec::new(), enabled: false });
     /// 托盘窗口句柄（isize 形态跨线程存取；0 = 线程未起或窗口未建）。
     static HWND: AtomicIsize = AtomicIsize::new(0);
@@ -112,16 +127,24 @@ mod win {
         STATE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 装好事件代理。真正的线程按需（首次启用）才起。
-    #[cfg(feature = "legacy-shell")]
-    pub fn init(proxy: EventLoopProxy<Event>) {
-        let _ = PROXY.set(proxy);
+    pub(super) fn set_action_handler(
+        include_quit: bool,
+        handler: impl Fn(super::TrayAction) + Send + Sync + 'static,
+    ) {
+        let _ = ACTIONS.set(ActionSink { include_quit, handler: Box::new(handler) });
     }
 
     /// GPUI 主窗：点击托盘时发 [`super::GpuiTrayCommand`]。
     #[cfg_attr(not(feature = "gpui-shell"), allow(dead_code))]
     pub fn init_gpui(on_command: impl Fn(super::GpuiTrayCommand) + Send + Sync + 'static) {
-        let _ = GPUI_COMMAND.set(Box::new(on_command));
+        set_action_handler(true, move |action| on_command(gpui_command(action)));
+    }
+
+    fn gpui_command(action: super::TrayAction) -> super::GpuiTrayCommand {
+        match action {
+            super::TrayAction::Focus { pane, .. } => super::GpuiTrayCommand::Focus(pane),
+            super::TrayAction::Quit => super::GpuiTrayCommand::Quit,
+        }
     }
 
     /// 开/关托盘图标（设置·高级）。开 = 保证线程在跑并 NIM_ADD；
@@ -135,15 +158,19 @@ mod win {
     }
 
     /// 发布最新 agent 清单。内容没变就不打扰托盘线程（1 Hz 调用方无需去抖）。
+    /// 关闭期间仍保留最新清单，下次启用时菜单与提示不用等下一拍。
     pub fn update(agents: Vec<TrayAgent>) {
-        {
+        let enabled = {
             let mut shared = state();
-            if !shared.enabled || shared.agents == agents {
+            if shared.agents == agents {
                 return;
             }
             shared.agents = agents;
+            shared.enabled
+        };
+        if enabled {
+            post(WM_APP_REFRESH);
         }
-        post(WM_APP_REFRESH);
     }
 
     /// 进程退出前删掉图标。best-effort：托盘线程没起过就什么都不用做。
@@ -336,24 +363,20 @@ mod win {
         send_focus(target);
     }
 
+    fn focus_action(agent: Option<&TrayAgent>) -> super::TrayAction {
+        match agent {
+            Some(agent) => {
+                super::TrayAction::Focus { pane: Some(agent.pane), route: Some(agent.route) }
+            },
+            // 没有 agent：把第一扇窗捞到前台（旧壳对 None 窗口 id 的
+            // FocusWindow 就是这个语义）。
+            None => super::TrayAction::Focus { pane: None, route: None },
+        }
+    }
+
     fn send_focus(agent: Option<TrayAgent>) {
-        if let Some(command) = GPUI_COMMAND.get() {
-            command(super::GpuiTrayCommand::Focus(agent.as_ref().map(|agent| agent.pane)));
-            return;
-        }
-        #[cfg(feature = "legacy-shell")]
-        {
-            let Some(proxy) = PROXY.get() else { return };
-            let event = match agent {
-                Some(agent) => {
-                    Event::new(EventType::FocusWindow { pane: Some(agent.pane) }, agent.window)
-                },
-                // 没有 agent：把第一扇窗捞到前台（processor 对 None 窗口 id 的
-                // FocusWindow 就是这个语义）。
-                None => Event::new(EventType::FocusWindow { pane: None }, None),
-            };
-            let _ = proxy.send_event(event);
-        }
+        let Some(sink) = ACTIONS.get() else { return };
+        (sink.handler)(focus_action(agent.as_ref()));
     }
 
     fn build_menu(
@@ -392,7 +415,7 @@ mod win {
             let show = wide(language.text(Message::TrayShow));
             AppendMenuW(menu, MF_STRING, MENU_SHOW, show.as_ptr());
             // 旧壳没有托盘「退出」：真退出是 window+detached 都空。GPUI hide
-            // 之后可能只剩托盘，所以只在 GPUI 回调路径上加这一项。
+            // 之后可能只剩托盘，所以只在支持退出的壳体回调路径上加这一项。
             if include_quit {
                 let quit = wide(language.text(Message::TrayQuit));
                 AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
@@ -415,7 +438,8 @@ mod win {
         // SAFETY: 菜单由本函数持有/销毁。SetForegroundWindow + WM_NULL 保留
         // TrackPopupMenu 在托盘场景中点外部收合的行为。
         unsafe {
-            let menu = build_menu(&agents, GPUI_COMMAND.get().is_some(), super::menu_language());
+            let include_quit = ACTIONS.get().is_some_and(|sink| sink.include_quit);
+            let menu = build_menu(&agents, include_quit, super::menu_language());
             if menu.is_null() {
                 return;
             }
@@ -437,8 +461,8 @@ mod win {
             if cmd == MENU_SHOW {
                 send_focus(None);
             } else if cmd == MENU_QUIT {
-                if let Some(command) = GPUI_COMMAND.get() {
-                    command(super::GpuiTrayCommand::Quit);
+                if let Some(sink) = ACTIONS.get() {
+                    (sink.handler)(super::TrayAction::Quit);
                 }
             } else if cmd >= MENU_AGENT_BASE {
                 send_focus(agents.get(cmd - MENU_AGENT_BASE).cloned());
@@ -674,13 +698,13 @@ mod win {
         fn native_tray_menu_omits_empty_agent_group_and_preserves_commands() {
             let agents = [
                 TrayAgent {
-                    window: winit::window::WindowId::dummy(),
+                    route: super::super::TrayRoute::default(),
                     pane: 11,
                     label: "Codex".into(),
                     needs_attention: false,
                 },
                 TrayAgent {
-                    window: winit::window::WindowId::dummy(),
+                    route: super::super::TrayRoute::default(),
                     pane: 22,
                     label: "Claude".into(),
                     needs_attention: true,
@@ -731,7 +755,7 @@ mod win {
         #[test]
         fn native_tray_menu_follows_ui_language() {
             let agents = [TrayAgent {
-                window: winit::window::WindowId::dummy(),
+                route: super::super::TrayRoute::default(),
                 pane: 22,
                 label: "Claude".into(),
                 needs_attention: true,
@@ -754,6 +778,25 @@ mod win {
             assert_eq!(text(0), "● Claude — waiting for input");
             assert_eq!(text(2), "Show Pebrel");
             assert_eq!(text(3), "Quit");
+        }
+
+        #[test]
+        fn tray_focus_action_preserves_route_and_shells_map_actions_independently() {
+            use crate::tray::{GpuiTrayCommand, TrayAction, TrayRoute};
+
+            let route = TrayRoute::new(7);
+            let agent =
+                TrayAgent { route, pane: 11, label: "Codex".into(), needs_attention: false };
+            let focused = TrayAction::Focus { pane: Some(11), route: Some(route) };
+            assert_eq!(focus_action(Some(&agent)), focused);
+            assert_eq!(focus_action(None), TrayAction::Focus { pane: None, route: None });
+            // GPUI 不消费旧壳路由令牌，只按 pane 聚焦；退出动作原样透传。
+            assert!(matches!(gpui_command(focused), GpuiTrayCommand::Focus(Some(11))));
+            assert!(matches!(
+                gpui_command(TrayAction::Focus { pane: None, route: None }),
+                GpuiTrayCommand::Focus(None)
+            ));
+            assert!(matches!(gpui_command(TrayAction::Quit), GpuiTrayCommand::Quit));
         }
     }
 }

@@ -1205,7 +1205,6 @@ impl NebulaWorkspace {
     }
 
     fn tray_agents(&self, cx: &App) -> Vec<crate::tray::TrayAgent> {
-        let window = winit::window::WindowId::dummy();
         let mut agents = Vec::new();
         for tab in &self.tabs {
             let WorkspaceTab::Terminal { panes, .. } = tab else { continue };
@@ -1224,7 +1223,7 @@ impl NebulaWorkspace {
                     format!("{} · {place}", agent.display_name)
                 };
                 agents.push(crate::tray::TrayAgent {
-                    window,
+                    route: crate::tray::TrayRoute::default(),
                     pane: pane.id,
                     label,
                     needs_attention: view.runtime_task_state() == RuntimeTaskState::Attention,

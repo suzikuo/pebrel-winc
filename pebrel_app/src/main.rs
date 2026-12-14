@@ -478,7 +478,7 @@ fn nebula(mut options: Options) -> Result<(), Box<dyn Error>> {
         event::proxy::start_hook_server(window_event_loop.create_proxy());
         // 托盘 attention（T1-3）：常驻图标 + agent 状态菜单。开关读原始
         // 设置存储——事件循环还没有任何窗口/Display 可问。
-        tray::init(window_event_loop.create_proxy());
+        event::proxy::init_tray_proxy(window_event_loop.create_proxy());
         tray::set_enabled(display::tray_enabled());
     }
 
