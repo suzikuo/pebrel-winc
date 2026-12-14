@@ -714,6 +714,7 @@ mod tests {
             std::fs::write(directory.path().join(name).join("child file.txt"), b"").unwrap();
         }
         std::fs::write(directory.path().join("repo other.txt"), b"").unwrap();
+        std::fs::write(directory.path().join("run.py"), b"").unwrap();
         let session = Session::default();
         for (program, syntax) in [
             ("sh", ShellSyntax::Posix),
@@ -733,6 +734,7 @@ mod tests {
                     "cat 'a...b/ch",
                     "cat \"'quote/ch",
                     "cat '~/ch",
+                    "python ru",
                 ] {
                     if syntax == ShellSyntax::Cmd && line.contains('\'') {
                         continue;
@@ -760,6 +762,9 @@ mod tests {
                     let decoded = CommandContext::parse(&accepted, accepted.len(), syntax).unwrap();
                     let target = directory.path().join(decoded.prefix());
                     assert!(target.exists(), "{program}: {accepted}");
+                    if line == "python ru" {
+                        assert_eq!(accepted, "python run.py", "{program} {style:?}");
+                    }
                     assert_eq!(
                         item.kind,
                         if target.is_dir() {

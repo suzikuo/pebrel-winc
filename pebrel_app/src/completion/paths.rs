@@ -11,7 +11,7 @@ pub(crate) fn complete(
     input: &Input<'_>,
     syntax: ShellSyntax,
     history: &DirectoryHistory,
-    style: crate::display::CompletionStyle,
+    _style: crate::display::CompletionStyle,
     semantic: Option<&Context>,
     cancelled: &dyn Fn() -> bool,
 ) -> (Vec<SemanticSuggestion>, Option<String>) {
@@ -95,27 +95,6 @@ pub(crate) fn complete(
     if !std::path::Path::new(prefix).has_root() && cwd.is_empty() {
         return (Vec::new(), None);
     }
-    let mut candidates = Vec::new();
-    // 旧访问记录仍可优先补到深层目录，但必须经过同一转义规则。
-    if semantic.is_none_or(|context| context.directories.is_empty())
-        && want_dir
-        && prefix
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | ':' | '.' | '_' | '-'))
-        && let Some(suffix) = history.hint_with_cancel(&format!("cd {prefix}"), &cwd, cancelled)
-        && let Some(candidate) = make(
-            &crate::platform::local_paths::completion_spelling(
-                &format!("{prefix}{suffix}"),
-                syntax,
-            ),
-            true,
-        )
-    {
-        candidates.push(candidate);
-        if style != crate::display::CompletionStyle::Popup {
-            return if cancelled() { (Vec::new(), None) } else { (candidates, None) };
-        }
-    }
     let options = CompletionOptions {
         case_sensitive: crate::platform::local_paths::completion_case_sensitive(),
         ..Default::default()
@@ -131,7 +110,11 @@ pub(crate) fn complete(
     if cancelled() {
         return (Vec::new(), None);
     }
-    let matches = if want_dir { history.rank_file_suggestions(matches, &cwd) } else { matches };
+    // File history may rank existing file matches. Directory hints are added
+    // after direct cwd matches below, so an older nested visit cannot become
+    // the default over a matching child directory.
+    let matches = if want_dir { matches } else { history.rank_file_suggestions(matches, &cwd) };
+    let mut candidates: Vec<SemanticSuggestion> = Vec::new();
     for item in matches.into_iter().take_while(|_| !cancelled()) {
         let path = crate::platform::local_paths::completion_spelling(&item.path, syntax);
         if let Some(candidate) = make(&path, item.is_dir)
@@ -142,6 +125,26 @@ pub(crate) fn complete(
         if candidates.len() == 256 {
             break;
         }
+    }
+    // Keep useful deeper directory hints, but let real cwd matches be the
+    // default and first items in both inline and popup completion.
+    if candidates.len() < 256
+        && semantic.is_none_or(|context| context.directories.is_empty())
+        && want_dir
+        && prefix
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | ':' | '.' | '_' | '-'))
+        && let Some(suffix) = history.hint_with_cancel(&format!("cd {prefix}"), &cwd, cancelled)
+        && let Some(candidate) = make(
+            &crate::platform::local_paths::completion_spelling(
+                &format!("{prefix}{suffix}"),
+                syntax,
+            ),
+            true,
+        )
+        && !candidates.iter().any(|seen| seen.suggestion.value == candidate.suggestion.value)
+    {
+        candidates.push(candidate);
     }
     if cancelled() { (Vec::new(), None) } else { (candidates, None) }
 }

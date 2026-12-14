@@ -394,8 +394,33 @@ pub(crate) fn calculate(
         return result;
     }
 
-    // History first: newest command that extends the whole line (indexed
-    // prefix lookup — scales with matches, not history size).
+    // Resolve local filesystem matches before consulting command history. A
+    // real path must remain the default even when a previous command extends
+    // the same input. Keep the result for the fallback below to avoid a second
+    // directory scan when there is no match.
+    let local_paths = input.env.is_this_machine().then(|| {
+        crate::completion::paths::complete(
+            input,
+            syntax,
+            sources.directories,
+            sources.style,
+            None,
+            cancelled,
+        )
+    });
+    if let Some((paths, pending)) = local_paths.as_ref() {
+        let mut local = semantic_candidates(line, sources.style, paths.clone());
+        local.pending_remote_dir.clone_from(pending);
+        if !local.suggestion.is_empty() || !local.completion_items.is_empty() {
+            return local;
+        }
+    }
+
+    if cancelled() {
+        return result;
+    }
+
+    // History is the fallback when no local path can be accepted.
     if let Some(rem) = sources.history.hint(&input.env.history_scope(), line, cancelled) {
         result.suggestion = rem;
         nebula_debug_log(format!("suggest_result kind=history rem={:?}", result.suggestion));
@@ -425,14 +450,16 @@ pub(crate) fn calculate(
         }
     }
 
-    let (paths, pending) = crate::completion::paths::complete(
-        input,
-        syntax,
-        sources.directories,
-        sources.style,
-        None,
-        cancelled,
-    );
+    let (paths, pending) = local_paths.unwrap_or_else(|| {
+        crate::completion::paths::complete(
+            input,
+            syntax,
+            sources.directories,
+            sources.style,
+            None,
+            cancelled,
+        )
+    });
     result = semantic_candidates(line, sources.style, paths);
     result.pending_remote_dir = pending;
     result
@@ -543,9 +570,9 @@ pub(crate) fn semantic_candidates_at(
     result
 }
 
-/// Fill `result.completion_items` for the popup style: the same sources as
-/// the ghost hint (history → directory history → PATH commands → file
-/// system), but keeping several candidates each instead of the first hit.
+/// Fill `result.completion_items` for popup style. Local paths lead the list
+/// so the default Tab acceptance agrees with the inline ghost; history and
+/// PATH commands remain available as later choices.
 fn suggest_collect(
     sources: &SuggestSources<'_>,
     input: &Input<'_>,
@@ -564,7 +591,11 @@ fn suggest_collect(
         if item.insert.is_empty() {
             return;
         }
-        if items.iter().any(|seen| seen.insert == item.insert && seen.kind == item.kind) {
+        if items.iter().any(|seen| {
+            seen.insert == item.insert
+                && seen.replace_chars == item.replace_chars
+                && seen.replace_after_chars == item.replace_after_chars
+        }) {
             return;
         }
         if items.len() < POPUP_LIMIT {
@@ -572,7 +603,25 @@ fn suggest_collect(
         }
     };
 
-    // Whole-line history matches, newest first.
+    // Local paths enter before the shared popup cap, so many PATH commands
+    // cannot crowd out a real file that the user can accept from this input.
+    let paths_first = input.env.is_this_machine();
+    if paths_first {
+        let (paths, pending) = crate::completion::paths::complete(
+            input,
+            syntax,
+            sources.directories,
+            sources.style,
+            None,
+            cancelled,
+        );
+        result.pending_remote_dir = pending;
+        for item in semantic_candidates(line, CompletionStyle::Popup, paths).completion_items {
+            push(&mut items, item);
+        }
+    }
+
+    // Whole-line history matches, newest first, remain explicitly selectable.
     for full in sources.history.search(&input.env.history_scope(), line, cancelled) {
         let (replace_chars, insert) = popup_edit(line, &full);
         push(
@@ -621,17 +670,19 @@ fn suggest_collect(
         }
     }
 
-    let (paths, pending) = crate::completion::paths::complete(
-        input,
-        syntax,
-        sources.directories,
-        sources.style,
-        None,
-        cancelled,
-    );
-    result.pending_remote_dir = pending;
-    for item in semantic_candidates(line, CompletionStyle::Popup, paths).completion_items {
-        push(&mut items, item);
+    if !paths_first {
+        let (paths, pending) = crate::completion::paths::complete(
+            input,
+            syntax,
+            sources.directories,
+            sources.style,
+            None,
+            cancelled,
+        );
+        result.pending_remote_dir = pending;
+        for item in semantic_candidates(line, CompletionStyle::Popup, paths).completion_items {
+            push(&mut items, item);
+        }
     }
 
     nebula_debug_log(format!("suggest_result kind=popup line={:?} items={}", line, items.len()));
@@ -643,6 +694,185 @@ mod tests {
     use super::*;
     use crate::directory_history::DirectoryHistory;
     use crate::nebula_history::NebulaHistory;
+
+    #[test]
+    fn real_local_paths_precede_command_history_in_every_completion_style() {
+        use crate::nebula_history::HistoryScope;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("run-local.ps1"), b"").unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let mut fixture = Fixture::new();
+        fixture.history.record(&HistoryScope::Local, "./run-old.ps1 --force", &cwd);
+        fixture.history.record(&HistoryScope::Local, "./run-local.ps1", &cwd);
+        fixture.history.record(&HistoryScope::Local, "python run-old.ps1 --force", &cwd);
+
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "./ru" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            if style == CompletionStyle::Popup {
+                assert_eq!(result.completion_items[0].insert, "n-local.ps1", "{style:?}");
+                assert_eq!(
+                    result
+                        .completion_items
+                        .iter()
+                        .filter(|item| item.insert == "n-local.ps1")
+                        .count(),
+                    1,
+                    "identical path and history edits collapse to the path item"
+                );
+                assert_eq!(result.completion_items[0].kind, NebulaCompletionKind::File);
+                assert!(
+                    result.completion_items.iter().any(|item| item.insert == "n-old.ps1 --force"),
+                    "the history choice remains explicitly selectable"
+                );
+            } else {
+                assert_eq!(result.suggestion, "n-local.ps1", "{style:?}");
+                assert_eq!(
+                    result.suggestion_edit.as_ref().map(|item| item.kind),
+                    Some(NebulaCompletionKind::File),
+                    "inline acceptance must carry the selected file edit"
+                );
+            }
+
+            let argument = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "python ru" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            if style == CompletionStyle::Popup {
+                assert_eq!(argument.completion_items[0].insert, "n-local.ps1", "{style:?}");
+                assert!(
+                    argument.completion_items.iter().any(|item| item.insert == "n-old.ps1 --force")
+                );
+            } else {
+                assert_eq!(argument.suggestion, "n-local.ps1", "{style:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_script_path_precedes_matching_history() {
+        use crate::nebula_history::HistoryScope;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("run-local.ps1"), b"").unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let mut fixture = Fixture::new();
+        fixture.history.record(&HistoryScope::Local, r".\run-old.ps1 --force", &cwd);
+
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: r".\ru" },
+                ShellSyntax::PowerShell,
+                &|| false,
+            );
+            if style == CompletionStyle::Popup {
+                assert_eq!(result.completion_items[0].insert, "n-local.ps1", "{style:?}");
+                assert!(
+                    result.completion_items.iter().any(|item| item.insert == "n-old.ps1 --force")
+                );
+            } else {
+                assert_eq!(result.suggestion, "n-local.ps1", "{style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_child_directory_precedes_a_recent_nested_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join("build-local");
+        let nested = local.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let fixture = Fixture::new();
+        assert!(fixture.directories.record(nested.to_str().unwrap()));
+
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "cd bu" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            if style == CompletionStyle::Popup {
+                assert_eq!(result.completion_items[0].insert, "ild-local/", "{style:?}");
+                assert!(result.completion_items.iter().any(|item| item.insert.contains("nested")));
+            } else {
+                assert_eq!(result.suggestion, "ild-local/", "{style:?}");
+                assert_eq!(
+                    result.suggestion_edit.as_ref().map(|item| item.kind),
+                    Some(NebulaCompletionKind::Dir)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_path_survives_the_popup_limit_ahead_of_history_and_path_commands() {
+        use crate::nebula_history::HistoryScope;
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("run-local.ps1"), b"").unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let mut fixture = Fixture::new();
+        for index in 0..8 {
+            fixture.history.record(
+                &HistoryScope::Local,
+                &format!("ru-history-{index:03} --force"),
+                &cwd,
+            );
+        }
+        *fixture.commands.lock().unwrap() =
+            (0..248).map(|index| format!("ru-tool-{index:03}")).collect();
+
+        let result = calculate(
+            &fixture.sources(CompletionStyle::Popup),
+            &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "ru" },
+            ShellSyntax::Posix,
+            &|| false,
+        );
+        assert_eq!(result.completion_items.len(), 256);
+        assert_eq!(result.completion_items[0].insert, "n-local.ps1");
+        assert_eq!(
+            result
+                .completion_items
+                .iter()
+                .filter(|item| item.kind == NebulaCompletionKind::History)
+                .count(),
+            8
+        );
+    }
+
+    #[test]
+    fn unmatched_local_path_keeps_the_existing_history_fallback() {
+        use crate::nebula_history::HistoryScope;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let mut fixture = Fixture::new();
+        fixture.history.record(&HistoryScope::Local, "./missing-old.ps1 --force", &cwd);
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "./miss" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            if style == CompletionStyle::Popup {
+                assert_eq!(result.completion_items[0].insert, "ing-old.ps1 --force");
+            } else {
+                assert_eq!(result.suggestion, "ing-old.ps1 --force", "{style:?}");
+            }
+        }
+    }
 
     #[test]
     fn filesystem_completion_does_not_hold_the_shared_history_lock() {
