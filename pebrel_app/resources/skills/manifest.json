@@ -39,10 +39,6 @@
           "sha256": "53b6ce5d4905939b2c273a04654b49327f245f7d54494c257630729897d0ae83",
           "len": 4467
         },
-        "scripts/approvals-store.mjs": {
-          "sha256": "a1641717ed7b6368baefa3dec302f1bc9e0f1a109a068a77a6cda7169a9b0136",
-          "len": 13184
-        },
         "scripts/build-lock.mjs": {
           "sha256": "d6a0b1a6991007aade0f63dbb2323a46893da892e056c78ff8bb2c1f2776f4d0",
           "len": 5586
@@ -50,10 +46,6 @@
         "scripts/cli-catalog.mjs": {
           "sha256": "0a96b845d46de4c45ab7072509d578ff73511aa838fe7bcbb9f695d9706cf112",
           "len": 22606
-        },
-        "scripts/coord-wait.mjs": {
-          "sha256": "08f3eed77d6c81e2f845c60d2959ac0d20f86a7a40ac859df254c4035acd27f5",
-          "len": 19623
         },
         "scripts/git-exclude.mjs": {
           "sha256": "f1dc435246291dcaf65ecac4069d62b1682b844390a8b6a8467a9174378390de",
