@@ -20,12 +20,5 @@ moved nebula_hook pebrel_hook
 moved nebula_gpui pebrel_gpui
 moved nebula_settings pebrel_settings
 moved nebula_split pebrel_split
-pebrel_app/src/display/chrome.rs 2442
-pebrel_app/src/display/command_palette.rs 3935
-pebrel_app/src/display/markdown_view.rs 2067
-pebrel_app/src/display/mod.rs 11150
-pebrel_app/src/display/settings.rs 8434
-pebrel_app/src/event.rs 3594
 pebrel_app/src/gpui_shell/workspace.rs 4798
-pebrel_app/src/window_context.rs 3735
 pebrel_terminal/src/term/mod.rs 2713
