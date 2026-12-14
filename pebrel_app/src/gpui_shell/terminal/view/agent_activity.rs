@@ -140,19 +140,6 @@ impl TerminalView {
             }
         }
 
-        // Only the owner may publish answers or replace the resumable identity.
-        if self.ssh_destination.is_none()
-            && self.exited.is_none()
-            && self.answers.observe(event, self.pane_id)
-            && let Some(reader) = &self.answer_reader
-        {
-            reader.update(cx, |reader, cx| reader.answer_arrived(cx));
-        }
-        if event.kind == AiHookKind::NeedsAttention
-            && let Some(reader) = &self.answer_reader
-        {
-            reader.update(cx, |reader, cx| reader.needs_attention(cx));
-        }
         if let Some(id) = event.session_id.as_deref()
             && let Err(error) =
                 crate::ai_sessions::record_hook_session(&event.source, id, &self.cwd, None)

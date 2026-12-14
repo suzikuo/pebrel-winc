@@ -293,9 +293,8 @@ impl WorktreeTransaction {
 /// 一个新控制台——在默认终端应用会托管新控制台的机器上，那就是**每跑一条
 /// git 弹一扇窗口**。worktree 操作会连着跑好几条，用户看到的就是一串窗口。
 ///
-/// 名字里的 `hidden` 不是装饰：`gpui_shell::code_tab` 里已有一个签名完全不同的
-/// `git_command(location, args)`，两个同名函数隔着模块互不相识，改错地方就是
-/// 又一次漏 flag。
+/// 名字里的 `hidden` 不是装饰：别的模块也有签名相近的 git 子进程 helper，
+/// 两个同名函数隔着模块互不相识，改错地方就是又一次漏 flag。
 fn hidden_git_command() -> Command {
     let mut command = Command::new("git");
     crate::platform::process::hidden_command(&mut command);

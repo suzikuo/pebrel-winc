@@ -55,7 +55,7 @@ features = ["global_shortcuts", "settings"]
 [dependencies.gpui-component]
 version = "=0.5.2"
 optional = true
-# 代码查看 tab 的 tree-sitter 语法高亮语言包（不开只有 JSON）。
+# 终端原生结果中代码块高亮的 tree-sitter 语言包。
 features = ["tree-sitter-languages"]
 
 [dependencies.gpui-component-assets]
@@ -100,16 +100,13 @@ clap = { version = "4.2.7", features = ["derive", "env"] }
 # 世代；lock 里已有该版本，零新增下载。
 hmac = "0.13"
 glob = "0.3.4"
-html-escape = "0.2.14"
 home = "0.5.5"
 libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
 notify = "8.0.0"
 parking_lot = "0.12.0"
 polling = "3.11.0"
-# Markdown viewer: CommonMark + GFM (tables / task lists / strikethrough)
-# event parser; `display::markdown_view` renders the folded block AST.
-pulldown-cmark = { version = "0.13", default-features = false }
+# 终端原生 markdown 结果渲染（表格、标题拆分）。
 markdown = "=1.0.0"
 # rsa 不能省：云厂商控制台下载的 .pem（PKCS#1）与 OpenSSH 容器里的 RSA
 # 私钥都靠它解析；缺失时 load_secret_key 直接 UnsupportedKeyType。
@@ -147,9 +144,8 @@ subtle = "2.6"
 global-hotkey = "0.8.0"
 getrandom = "0.3.3"
 regex = "1.13.1"
-# `image` 被 GPUI 壳的文档 tab、行内图片、数学视图无条件使用，必须是
-# 无条件依赖；此前按 `cfg(not(target_os = "macos"))` 排除会让 macOS 目标在
-# 编译期找不到 crate（2026-09-02 交叉 check 首个暴露的问题）。
+# 终端行内图片、剪贴板图片与应用图标在 macOS/Linux 也需无条件可用，
+# 不能按 `cfg(not(target_os = "macos"))` 排除。
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha1 = "0.11.0"

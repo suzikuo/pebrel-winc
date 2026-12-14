@@ -452,6 +452,7 @@ impl SettingsPane {
         {
             card = card.child(feedback_line(Some(index), result, cx));
         }
+        card
     }
 
     fn broken_plugin_row(

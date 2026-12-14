@@ -193,52 +193,6 @@ fn editor_surfaces_follow_a_custom_document_palette(cx: &mut TestAppContext) {
 
 const SELECTED_TEXT: &str = "alpha beta gamma delta";
 
-#[gpui::test]
-fn source_editor_keeps_find_and_copy_usable_when_the_theme_changes(cx: &mut TestAppContext) {
-    use crate::gpui_shell::file_editor::TextFileView;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("source.txt");
-    let source = "alpha beta\nalpha gamma\n";
-    std::fs::write(&path, source).unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        crate::gpui_shell::file_editor::init(cx);
-        apply_reader_theme(ThemeName::MintLight, cx);
-    });
-    let mut file = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| TextFileView::new(path, window, cx));
-        file = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    let content = cx.debug_bounds("file-source-content").unwrap();
-    cx.simulate_click(content.origin + point(px(100.0), px(20.0)), Modifiers::default());
-    let modifier = if crate::platform::Platform::current() == crate::platform::Platform::MacOS {
-        "cmd"
-    } else {
-        "ctrl"
-    };
-    cx.simulate_keystrokes(&format!("{modifier}-f"));
-    cx.simulate_input("alpha");
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        apply_reader_theme(ThemeName::Nord, cx);
-        window.refresh();
-        let _ = window.draw(cx);
-    });
-    cx.simulate_keystrokes("enter");
-    cx.simulate_keystrokes("escape");
-    cx.simulate_click(content.origin + point(px(100.0), px(20.0)), Modifiers::default());
-    cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-c"));
-    cx.run_until_parked();
-    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), source);
-    assert!(!file.unwrap().read_with(cx, |view, _| view.is_dirty()));
-}
-
 struct ReaderSelectionFixture {
     text: Entity<TextViewState>,
     width: f32,

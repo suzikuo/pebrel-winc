@@ -331,40 +331,6 @@ impl SettingsPane {
                 this.on_proxy_address_event(event, window, cx);
             },
         ));
-        let provider_store = crate::ai_providers::load();
-        let active_provider = provider_store
-            .providers
-            .iter()
-            .find(|provider| provider.id == provider_store.active_id)
-            .or_else(|| provider_store.providers.first())
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::ai_providers::AiProvider::preset(
-                    crate::ai_providers::ProviderKind::Custom,
-                    "custom-1",
-                )
-            });
-        let provider_values = [
-            active_provider.name,
-            active_provider.note,
-            active_provider.website_url,
-            active_provider.base_url,
-            active_provider.model,
-        ];
-        let provider_placeholders = provider_input_placeholders(language);
-        let provider_inputs: Vec<Entity<InputState>> = provider_values
-            .into_iter()
-            .zip(provider_placeholders)
-            .map(|(value, placeholder)| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(placeholder).default_value(value)
-                })
-            })
-            .collect();
-
-        let provider_ui = super::providers::ProviderUi::new(window, cx);
-        subscriptions.extend(provider_ui.subscribe(&provider_inputs, window, cx));
-
         // 远端备份的非密文槽位输入（容量按最多槽位的协议 S3 = 4）；值在
         // 构造体内按当前协议回填。
         let backup_remote_inputs: Vec<Entity<InputState>> =
@@ -631,14 +597,6 @@ impl SettingsPane {
             proxy_protocol_select,
             proxy_test_seq: 0,
             proxy_test_status: crate::display::ProxyTestStatus::Idle,
-            provider_store,
-            provider_ui,
-            provider_inputs,
-            provider_status: None,
-            provider_test_seq: 0,
-            provider_test_running: false,
-            provider_key_task: None,
-            provider_codex_confirm: None,
             ssh_library,
             ssh_hosts: crate::gpui_shell::ssh_hosts::SshHostLists::load(),
             ssh_username_input,

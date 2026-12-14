@@ -455,14 +455,6 @@ fn open_workspace_window_with_visibility(
             )
         });
         workspace.update(cx, |workspace, _| workspace.window_hidden = start_hidden);
-        if runtime_window_id == 1
-            && let Ok(path) = std::env::var("PEBREL_GPUI_OPEN_DOC")
-            && !path.is_empty()
-        {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_document_at_startup(path.into(), window, cx);
-            });
-        }
         *workspace_out.borrow_mut() = Some(workspace.clone());
         // Workspace surfaces already supply their own alpha. Root's default
         // theme fill would composite a second copy behind every surface.
@@ -1079,9 +1071,6 @@ fn dispatch_runtime(dispatch: Arc<RuntimeDispatch>, cx: &mut App) {
             return;
         },
     };
-    if super::runtime_tabs::dispatch_read(&dispatch, &entry.workspace, cx) {
-        return;
-    }
     if super::runtime_conversation::dispatch_read(&dispatch, &entry.workspace, cx) {
         return;
     }

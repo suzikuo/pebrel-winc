@@ -152,9 +152,6 @@ impl NebulaWorkspace {
     }
 
     fn queue_or_answer_runtime(&mut self, dispatch: Arc<RuntimeDispatch>, cx: &mut Context<Self>) {
-        if super::runtime_tabs::dispatch_read(&dispatch, &cx.entity().downgrade(), cx) {
-            return;
-        }
         match &dispatch.command {
             RuntimeCommand::NewWindow { .. } => {
                 dispatch.respond(Err(ApiError::new(
@@ -1019,14 +1016,11 @@ impl NebulaWorkspace {
                         )
                     },
                     WorkspaceTab::Settings { .. } => ("settings", None, None, None, Vec::new()),
-                    WorkspaceTab::Image { .. } => ("image", None, None, None, Vec::new()),
-                    WorkspaceTab::Document { .. } => ("document", None, None, None, Vec::new()),
-                    WorkspaceTab::Code { .. } => ("code", None, None, None, Vec::new()),
                 };
                 RuntimeTab {
                     tab_id: self.tab_meta.get(index).map(|meta| meta.runtime_id.0.clone()),
                     group_id: self.tab_group_at(index),
-                    file: tab.runtime_file_info(cx),
+                    file: None,
                     index,
                     active: index == self.active,
                     label: self.tab_title(index, cx).to_string(),

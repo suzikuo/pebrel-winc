@@ -29,7 +29,7 @@ fn is_agent_command(command: &str) -> bool {
 impl TerminalView {
     fn output_hover_allowed(&self, mode: TermMode) -> bool {
         self.output_visible && self.cursor_window_active
-            && self.answer_reader.is_none() && self.reading.panel.is_none()
+            && self.reading.panel.is_none()
             && !self.selecting
             && self.scrollbar_drag.is_none() && !suggest::popup_active(&self.suggest)
             && !mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)

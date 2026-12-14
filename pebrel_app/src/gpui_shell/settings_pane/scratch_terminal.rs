@@ -203,7 +203,6 @@ mod tests {
         std::fs::write(source.path().join("plugin.toml"), manifest).unwrap();
         let config = tempfile::tempdir().unwrap();
         let plugins_root = config.path().join("plugins");
-        let themes_root = config.path().join("themes");
         let library = Library::new(&plugins_root);
         library.install(source.path(), &[Grant::WorkspaceUi]).unwrap();
         let mut listing = Some(Ok(library.list().unwrap()));
@@ -219,7 +218,7 @@ mod tests {
             let pane = cx.new(|cx| SettingsPane::new(window, cx));
             pane.update(cx, |pane, cx| {
                 pane.active_section = PLUGINS_SECTION;
-                pane.plugins = PluginsState::with_roots(plugins_root.clone(), themes_root.clone());
+                pane.plugins = PluginsState::with_roots(plugins_root.clone());
                 pane.plugins.listing = listing.take();
                 pane.persist(
                     &[(ScratchTerminal::SHORTCUT, ScratchTerminal::DEFAULT_SHORTCUT.into())],

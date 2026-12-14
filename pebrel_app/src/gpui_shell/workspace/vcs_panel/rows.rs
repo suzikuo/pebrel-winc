@@ -204,8 +204,6 @@ impl NebulaWorkspace {
                 let resolve_path = relative_path.clone();
                 let diff_path = relative_path.clone();
                 let menu_path = relative_path.clone();
-                let merge_button_path = relative_path.clone();
-                let merge_open_path = relative_path.clone();
                 let discard_armed = discard_confirm.as_deref() == Some(relative_path.as_str());
                 let git_discard = ops == RowOps::Unstaged && *status != '?';
                 let svn_revert = ops == RowOps::Svn && !matches!(*status, '?' | 'C');
@@ -407,35 +405,13 @@ impl NebulaWorkspace {
                             )),
                         )
                     })
-                    .when(ops == RowOps::Conflict && is_git, |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!(
-                                "git-resolve-{section_id}-{index}"
-                            )))
-                            .icon(
-                                Icon::new(Icon::empty())
-                                    .path(crate::gpui_shell::assets::nav::VCS_CONFLICT),
-                            )
-                            .ghost()
-                            .xsmall()
-                            .tooltip(language.text(Message::VcsResolveInMergeEditor))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_git_merge_tab(merge_button_path.clone(), window, cx);
-                                },
-                            )),
-                        )
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.side_panel.selected = Some(path.clone());
                         cx.notify();
                     }))
-                    .on_double_click(cx.listener(move |this, _, window, cx| {
-                        if ops == RowOps::Conflict && is_git {
-                            this.open_git_merge_tab(merge_open_path.clone(), window, cx);
-                        } else if !svn_diff || !this.side_panel.svn_diff_path(&diff_path) {
-                            // Git 与未版本化 SVN 文件仍走现有文档路由。
-                            this.open_document_path(open_path.clone(), window, cx);
+                    .on_double_click(cx.listener(move |this, _, _window, _cx| {
+                        if !svn_diff || !this.side_panel.svn_diff_path(&diff_path) {
+                            let _ = crate::file_uri::open_local_path(&open_path);
                         }
                     }))
                     .into_any_element()

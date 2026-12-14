@@ -74,13 +74,26 @@ mod tests {
     }
 }
 
+fn contains_uncontrolled_media(node: &Node) -> bool {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if matches!(node, Node::Image(_) | Node::ImageReference(_) | Node::Html(_)) {
+            return true;
+        }
+        if let Some(children) = node.children() {
+            pending.extend(children);
+        }
+    }
+    false
+}
+
 pub(super) fn extensions(owner: gpui::WeakEntity<NativeResult>) -> MarkdownExtensions {
     let code_owner = owner.clone();
     let table_owner = owner.clone();
     MarkdownExtensions::default()
         .block_parser(|node, context| {
             let raw = context.node_source(node)?;
-            if super::super::answer_reader::contains_uncontrolled_media(node) {
+            if contains_uncontrolled_media(node) {
                 return Some(
                     MarkdownNode::new("native-literal", ())
                         .text(raw.to_owned())

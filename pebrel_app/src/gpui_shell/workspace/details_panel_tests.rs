@@ -2,12 +2,11 @@ use super::*;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
 
 fn open(
-    path: std::path::PathBuf,
+    _path: std::path::PathBuf,
     cx: &mut TestAppContext,
 ) -> (Entity<NebulaWorkspace>, VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         cx.set_reduce_motion(true);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
@@ -27,7 +26,6 @@ fn open(
             )
         });
         view.update(cx, |view, cx| {
-            view.open_document_path(path, window, cx);
             view.side_panel.open = true;
             cx.notify();
         });
@@ -40,7 +38,7 @@ fn open(
 }
 
 #[test]
-fn width_limits_keep_room_for_the_document_without_losing_preference() {
+fn width_limits_keep_room_for_the_sidebar_without_losing_preference() {
     assert_eq!(panel_width(320.0, 1400.0), 320.0);
     assert_eq!(panel_width(1000.0, 1400.0), MAX_WIDTH);
     assert_eq!(panel_width(-1.0, 1400.0), MIN_WIDTH);
@@ -89,7 +87,7 @@ fn switching_to_instant_removes_closed_panel_geometry(cx: &mut TestAppContext) {
             assert!(!view.side_panel.open);
             assert!(!view.side_panel_anim_armed);
         });
-        workspace.update(&mut cx, |view, cx| view.toggle_document_details(cx));
+        workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("workspace-details-slot").unwrap().size.width > px(0.0));
     }
@@ -124,7 +122,6 @@ fn file_path_edit_navigates_and_keeps_the_last_directory_on_error_or_escape(
     let process_cwd = std::env::current_dir().unwrap();
     let (workspace, mut cx) = open(path, cx);
     workspace.update(&mut cx, |view, cx| {
-        view.details_panel.section = None;
         view.side_panel.view = PanelView::Files;
         view.side_panel.set_custom_root(directory.path().to_path_buf());
         cx.notify();
@@ -302,17 +299,24 @@ fn sidebar_tabs_keep_square_hit_targets_and_files_precedes_git(cx: &mut TestAppC
     let path = directory.path().join("controls.md");
     std::fs::write(&path, "# Heading").unwrap();
     let (workspace, mut cx) = open(path, cx);
+    workspace.update(&mut cx, |view, cx| {
+        view.side_panel.view = PanelView::Git;
+        cx.notify();
+    });
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    for id in ["details-info", "side-panel-files", "side-panel-git"] {
+    for id in ["side-panel-files", "side-panel-teams"] {
         let bounds = cx.debug_bounds(id).unwrap();
         assert_eq!(bounds.size.width, px(32.0), "{id}: {bounds:?}");
         assert_eq!(bounds.size.height, px(32.0), "{id}: {bounds:?}");
     }
+    let git_selected = cx.debug_bounds("side-panel-git").unwrap();
+    assert_eq!(git_selected.size.height, px(32.0), "side-panel-git: {git_selected:?}");
+    assert!(git_selected.size.width > px(32.0), "side-panel-git: {git_selected:?}");
     assert!(cx.debug_bounds("workspace-details-close").is_none());
     let files = cx.debug_bounds("side-panel-files").unwrap();
-    assert!(files.right() <= cx.debug_bounds("side-panel-git").unwrap().left());
+    assert!(files.right() <= git_selected.left());
     let corner = point(files.left() + px(3.0), files.top() + px(3.0));
     cx.simulate_mouse_down(corner, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(corner, MouseButton::Left, Modifiers::default());
@@ -320,9 +324,11 @@ fn sidebar_tabs_keep_square_hit_targets_and_files_precedes_git(cx: &mut TestAppC
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    assert!(workspace.read_with(&cx, |view, cx| view.active_document_section(cx).is_none()));
-    assert_eq!(cx.debug_bounds("details-outline").unwrap().size.width, px(32.0));
+    workspace.read_with(&cx, |view, _| assert_eq!(view.side_panel.view, PanelView::Files));
     assert!(cx.debug_bounds("side-panel-files").unwrap().size.width > px(32.0));
+    let git_unselected = cx.debug_bounds("side-panel-git").unwrap();
+    assert_eq!(git_unselected.size.width, px(32.0), "side-panel-git: {git_unselected:?}");
+    assert_eq!(git_unselected.size.height, px(32.0), "side-panel-git: {git_unselected:?}");
     // 真实打开、悬停和反复切换过滤按钮，覆盖组件内外重复注册 hover 的崩溃路径。
     for id in ["file-search-match-case", "file-search-whole-word", "file-search-regex"] {
         let enabled = |view: &NebulaWorkspace| {
@@ -377,7 +383,7 @@ fn right_sidebar_stops_at_minimum_then_closes_on_release_and_reopens_at_previous
     cx.simulate_mouse_up(close, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     assert!(!workspace.read_with(&cx, |view, _| view.side_panel.open));
-    workspace.update(&mut cx, |view, cx| view.toggle_document_details(cx));
+    workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
     assert_eq!(workspace.read_with(&cx, |view, _| view.details_panel.width), original);
 }
 
@@ -501,11 +507,20 @@ fn hub_tab_opens_in_the_background_with_the_foreground_command(cx: &mut TestAppC
     let path = directory.path().join("hub.md");
     std::fs::write(&path, "# Heading").unwrap();
     let (workspace, mut cx) = open(path, cx);
+    let initial_tab = LaunchSession::Command {
+        name: "work".to_owned(),
+        program: "pebrel-test-missing-node".to_owned(),
+        args: Vec::new(),
+    };
     cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.open_board_terminal_tab(initial_tab, "work".to_owned(), window, cx)
+        });
         let _ = window.draw(cx);
     });
 
     let before = workspace.read_with(&cx, |view, _| (view.tabs.len(), view.active));
+    assert_eq!(before.0, 1, "one foreground tab must exist before inserting a background tab");
     // A missing program exercises the tab identity without launching a real hub.
     let launch = LaunchSession::Command {
         name: "orch".to_owned(),
@@ -595,27 +610,25 @@ fn board_tab_opens_in_the_foreground_with_the_board_command(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn document_outline_and_files_share_one_slot_and_one_width(cx: &mut TestAppContext) {
+fn files_and_git_share_one_slot_and_one_width(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tabs.md");
-    std::fs::write(&path, "# Heading\n\nBody").unwrap();
+    std::fs::write(&path, "# Heading
+
+Body").unwrap();
     let (workspace, mut cx) = open(path, cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             view.details_panel.width = 380.0;
-            view.select_document_section(DocumentSection::Outline, cx);
+            view.select_side_panel_view(PanelView::Files, cx);
         });
         let _ = window.draw(cx);
     });
-    let outline = cx.debug_bounds("markdown-outline-list").unwrap();
     let slot = cx.debug_bounds("workspace-details-slot").unwrap();
-    assert!(outline.left() >= slot.left());
     let width = slot.size.width;
     cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| view.toggle_file_tree(cx));
+        workspace.update(cx, |view, cx| view.select_side_panel_view(PanelView::Git, cx));
         let _ = window.draw(cx);
     });
-    assert!(workspace.read_with(&cx, |view, cx| view.active_document_section(cx).is_none()));
-    assert!(cx.debug_bounds("markdown-outline-list").is_none());
     assert_eq!(cx.debug_bounds("workspace-details-slot").unwrap().size.width, width);
 }

@@ -237,10 +237,6 @@ pub struct NebulaPaneState {
     /// 两个阶段。
     pub finished_at: Option<std::time::Instant>,
     pub pending_ssh_host: Option<String>,
-    /// 助手错误恢复的建议条状态（spec 001）；`None` = 无条。
-    pub ai_fix: Option<crate::ai_assistant::AiFixState>,
-    /// 上次触发修复请求的时刻，实施 [`crate::ai_assistant::COOLDOWN`] 频控。
-    pub ai_fix_cooldown: Option<std::time::Instant>,
 }
 
 /// 一个 AI CLI 对话的身份：哪家 CLI + 它自己上报的会话 id。来源必须和

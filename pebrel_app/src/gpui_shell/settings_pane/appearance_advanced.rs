@@ -4,7 +4,7 @@ use super::*;
 impl SettingsPane {
     pub(super) fn appearance_advanced_settings(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let language = crate::gpui_shell::config::ui_language(cx);

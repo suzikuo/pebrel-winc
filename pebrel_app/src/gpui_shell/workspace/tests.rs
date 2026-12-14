@@ -937,7 +937,6 @@ mod boot_breaker_tests {
     fn unconfirmed_agent_target_does_not_pin_the_boot_breaker(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::init(cx);
             cx.set_reduce_motion(true);
             windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());

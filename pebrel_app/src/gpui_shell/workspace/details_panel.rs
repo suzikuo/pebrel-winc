@@ -1,9 +1,8 @@
-//! One workspace-owned sidebar for files, VCS and the active document.
+//! One workspace-owned sidebar for files, VCS and Teams.
 //! Content views own their data; this module owns selection, geometry and gestures.
 
 use super::*;
 use crate::display::side_panel::PanelView;
-use crate::gpui_shell::file_editor::{DocumentDetails, DocumentSection, TextFileView};
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
 
@@ -17,19 +16,15 @@ const MAX_WIDTH: f32 = 560.0;
 const RESIZE_HIT_WIDTH: f32 = 8.0;
 const HEADER_CONTROL_SIZE: f32 = 32.0;
 
-/// Header tab indexes; Info/Outline only exist while a document is open.
-const TAB_INFO: u8 = 0;
-const TAB_OUTLINE: u8 = 1;
-const TAB_FILES: u8 = 2;
-const TAB_GIT: u8 = 3;
-const TAB_TEAMS: u8 = 4;
+/// Header tab indexes for the drawer surfaces.
+const TAB_FILES: u8 = 0;
+const TAB_GIT: u8 = 1;
+const TAB_TEAMS: u8 = 2;
 
 pub(super) struct DetailsPanelState {
-    pub(super) section: Option<DocumentSection>,
     width: f32,
     closing_width: Option<f32>,
     resize: Option<super::sidebar_resize::ResizeDrag>,
-    document: Option<(Entity<TextFileView>, Entity<DocumentDetails>)>,
     tab: Option<u8>,
     previous_tab: Option<u8>,
     transition: u64,
@@ -40,7 +35,7 @@ pub(super) struct DetailsPanelState {
     teams_board_subscription: Option<Subscription>,
     teams_document_subscription: Option<Subscription>,
     /// Last terminal pane the user had focused. The Teams drawer keeps polling
-    /// while a document tab is active, and starting a team must still bind the
+    /// while Settings is open, and starting a team must still bind the
     /// coordinator to that terminal instead of guessing or spawning a Tab.
     pub(super) last_terminal_pane: Option<i64>,
 }
@@ -48,11 +43,9 @@ pub(super) struct DetailsPanelState {
 impl Default for DetailsPanelState {
     fn default() -> Self {
         Self {
-            section: Some(DocumentSection::Outline),
             width: DEFAULT_WIDTH,
             closing_width: None,
             resize: None,
-            document: None,
             tab: None,
             previous_tab: None,
             transition: 0,
@@ -68,7 +61,7 @@ impl Default for DetailsPanelState {
 }
 
 fn panel_width(preferred: f32, available: f32) -> f32 {
-    // Preserve a useful document/terminal area in narrow windows. Do not change
+    // Preserve a useful sidebar/terminal area in narrow windows. Do not change
     // the preferred width when the window temporarily gets smaller.
     let maximum = (available * 0.46).clamp(160.0, MAX_WIDTH);
     preferred.clamp(MIN_WIDTH.min(maximum), maximum)
@@ -122,97 +115,26 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
-    fn active_details_document(&self, _cx: &App) -> Option<Entity<TextFileView>> {
-        if self.settings_open {
-            return None;
-        }
-        match self.tabs.get(self.active) {
-            Some(WorkspaceTab::Document { view, .. }) => Some(view.clone()),
-            _ => None,
-        }
-    }
-
-    pub(super) fn active_document_section(&self, cx: &App) -> Option<DocumentSection> {
-        let document = self.active_details_document(cx)?;
-        self.details_panel.section.filter(|section| {
-            *section != DocumentSection::Outline || document.read(cx).has_outline()
-        })
-    }
-
-    pub(super) fn sync_document_details(&mut self, cx: &mut Context<Self>) {
-        let document = self.active_details_document(cx);
-        if document.as_ref() != self.details_panel.document.as_ref().map(|(file, _)| file) {
-            self.details_panel.resize = None;
-            self.details_panel.document = document.clone().map(|file| {
-                let section = self.details_panel.section.unwrap_or(DocumentSection::Outline);
-                let panel = cx.new(|cx| DocumentDetails::new(file.clone(), section, cx));
-                (file, panel)
-            });
-        }
-        if let Some((file, panel)) = &self.details_panel.document {
-            let open = self.side_panel.open;
-            file.update(cx, |view, cx| view.host_details(open, cx));
-            if let Some(section) = self.active_document_section(cx) {
-                panel.update(cx, |view, cx| view.set_section(section, cx));
-            }
-        }
-        if !self.side_panel.open || self.reader_focus_active(cx) {
-            self.details_panel.resize = None;
-        }
-    }
-
-    pub(super) fn toggle_document_details(&mut self, cx: &mut Context<Self>) {
-        if self.side_panel.open {
-            self.toggle_side_panel(self.side_panel.view, cx);
-        } else {
-            self.select_document_section(DocumentSection::Outline, cx);
-        }
-    }
-
     pub(super) fn render_right_sidebar_button(
         &self,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        let visible = self.side_panel.open && !self.reader_focus_active(cx);
+        let visible = self.side_panel.open;
         toolbar_button("toggle-right-sidebar", IconName::PanelRight, disabled)
             .debug_selector(|| "toggle-right-sidebar".to_owned())
             .selected(visible)
             .when(visible, |button| button.bg(cx.theme().secondary))
             .tooltip(crate::gpui_shell::config::ui_language(cx).text(Message::EditorRightSidebar))
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.reader_focus_active(cx) {
-                    this.clear_reader_focus(cx);
-                    if !this.side_panel.open {
-                        this.toggle_side_panel(this.side_panel.view, cx);
-                    }
-                } else {
-                    this.toggle_side_panel(this.side_panel.view, cx);
-                }
+                this.toggle_side_panel(this.side_panel.view, cx);
             }))
-    }
-
-    fn select_document_section(&mut self, section: DocumentSection, cx: &mut Context<Self>) {
-        let Some(file) = self.active_details_document(cx) else { return };
-        let section = if section == DocumentSection::Outline && !file.read(cx).has_outline() {
-            DocumentSection::Info
-        } else {
-            section
-        };
-        if !self.side_panel.open {
-            self.toggle_side_panel(self.side_panel.view, cx);
-        }
-        self.details_panel.section = Some(section);
-        self.details_panel.teams_open = false;
-        self.file_tree_menu = None;
-        cx.notify();
     }
 
     fn select_teams_section(&mut self, cx: &mut Context<Self>) {
         if !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
-        self.details_panel.section = None;
         self.details_panel.teams_open = true;
         self.file_tree_menu = None;
         cx.notify();
@@ -281,17 +203,17 @@ impl NebulaWorkspace {
                 );
             },
         ));
-        // Briefs, reports and team.json open in native document tabs; the
-        // workspace owns the routing, the panel only names the path.
+        // Briefs, reports and team.json open with the system default app;
+        // the workspace owns the routing and the panel only names the path.
         self.details_panel.teams_document_subscription = Some(cx.subscribe_in(
             &panel,
             window,
-            |this,
+            |_this,
              _: &Entity<super::teams_panel::TeamsPanel>,
              event: &super::teams_panel::OpenDocumentRequested,
-             window,
-             cx| {
-                this.open_document_path(event.path.clone(), window, cx);
+             _window,
+             _cx| {
+                open_in_file_manager(&event.path);
             },
         ));
         self.details_panel.teams = Some(panel.clone());
@@ -317,8 +239,8 @@ impl NebulaWorkspace {
         if active_pane.is_some() {
             self.details_panel.last_terminal_pane = active_pane;
         }
-        // A document/image tab can be active while the Teams drawer stays open;
-        // fall back to the last focused terminal so start/bind keep working.
+        // Settings can be open while the Teams drawer stays visible; fall back
+        // to the last focused terminal so start/bind keep working.
         let pane_id = active_pane.or(self.details_panel.last_terminal_pane);
         let group = self.active_tab_group_name();
         let panel = self.ensure_teams_panel(window, cx);
@@ -328,16 +250,11 @@ impl NebulaWorkspace {
         });
     }
 
-    fn details_tab(&self, cx: &App) -> u8 {
+    fn details_tab(&self, _cx: &App) -> u8 {
         if self.details_panel.teams_open {
             return TAB_TEAMS;
         }
-        match self.active_document_section(cx) {
-            Some(DocumentSection::Info) => TAB_INFO,
-            Some(DocumentSection::Outline) => TAB_OUTLINE,
-            None if self.side_panel.view == PanelView::Files => TAB_FILES,
-            None => TAB_GIT,
-        }
+        if self.side_panel.view == PanelView::Files { TAB_FILES } else { TAB_GIT }
     }
 
     fn render_details_header(
@@ -347,29 +264,12 @@ impl NebulaWorkspace {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let document = self.active_details_document(cx);
         let vcs_name = match self.side_panel.vcs() {
             Some(crate::display::side_panel::VcsKind::Svn)
             | Some(crate::display::side_panel::VcsKind::SvnRepository) => "SVN",
             _ => "Git",
         };
         let mut tabs = Vec::new();
-        if let Some(document) = &document {
-            tabs.push((
-                TAB_INFO,
-                "details-info",
-                language.text(Message::EditorInfo),
-                IconName::Info,
-            ));
-            if document.read(cx).has_outline() {
-                tabs.push((
-                    TAB_OUTLINE,
-                    "details-outline",
-                    language.text(Message::EditorOutline),
-                    IconName::Menu,
-                ));
-            }
-        }
         tabs.push((
             TAB_FILES,
             "side-panel-files",
@@ -454,11 +354,8 @@ impl NebulaWorkspace {
                         return;
                     }
                     match index {
-                        TAB_INFO => view.select_document_section(DocumentSection::Info, cx),
-                        TAB_OUTLINE => view.select_document_section(DocumentSection::Outline, cx),
                         TAB_TEAMS => view.select_teams_section(cx),
                         _ => {
-                            view.details_panel.section = None;
                             view.details_panel.teams_open = false;
                             view.select_side_panel_view(
                                 if index == TAB_FILES { PanelView::Files } else { PanelView::Git },
@@ -513,17 +410,14 @@ impl NebulaWorkspace {
         } else {
             panel_width(self.details_panel.width, f32::from(window.viewport_size().width))
         };
-        let section = self.active_document_section(cx);
-        let remote = open && section.is_none() && self.route_remote_browser(window, cx);
+        let remote = open && self.route_remote_browser(window, cx);
         let teams_open = self.details_panel.teams_open;
-        let panel = if teams_open && section.is_none() {
+        let panel = if teams_open {
             self.details_panel
                 .teams
                 .as_ref()
                 .map(|panel| panel.clone().into_any_element())
                 .unwrap_or_else(|| div().into_any_element())
-        } else if section.is_some() {
-            self.details_panel.document.as_ref().unwrap().1.clone().into_any_element()
         } else {
             match self.side_panel.view {
                 PanelView::Files if remote => self.render_remote_files(cx),
@@ -596,7 +490,7 @@ impl NebulaWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.side_panel.open || self.reader_focus_active(cx) || self.settings_open {
+        if !self.side_panel.open || self.settings_open {
             return None;
         }
         let width = if self.details_panel.resize.is_some() {

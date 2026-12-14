@@ -27,9 +27,6 @@ impl NebulaWorkspace {
                     None => return,
                 },
                 Some(WorkspaceTab::Settings { view, .. }) => view.read(cx).focus_handle(cx),
-                Some(WorkspaceTab::Document { view, .. }) => view.read(cx).focus_handle(cx),
-                Some(WorkspaceTab::Code { view, .. }) => view.read(cx).focus_handle(cx),
-                Some(WorkspaceTab::Image { view }) => view.read(cx).focus_handle(cx),
                 None => return,
             }
         };
@@ -54,7 +51,6 @@ impl NebulaWorkspace {
         }
         if ix < self.tabs.len() {
             self.cancel_pane_drag(cx);
-            self.clear_reader_focus(cx);
             self.active = ix;
             if let Some(meta) = self.tab_meta.get_mut(ix) {
                 meta.has_bell = false;
@@ -62,8 +58,8 @@ impl NebulaWorkspace {
             self.reveal_active_tab();
             if let Some(WorkspaceTab::Terminal { panes, focused, .. }) = self.tabs.get(ix) {
                 // Remember the terminal the user actually switched to; the Teams
-                // drawer reuses it as the coordinator pane after a detour into a
-                // document tab.
+                // drawer reuses it as the coordinator pane after a detour into
+                // settings.
                 self.details_panel.last_terminal_pane = i64::try_from(*focused).ok();
                 for pane in panes {
                     pane.view.update(cx, |view, cx| view.release_staggered_startup_command(cx));

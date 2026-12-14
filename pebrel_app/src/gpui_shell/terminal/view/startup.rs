@@ -360,8 +360,6 @@ impl TerminalView {
             session,
             focus_handle,
 
-            answers: crate::assistant_answer::AnswerInbox::default(),
-            answer_reader: None,
             reading: super::super::reading::ReadingState::default(),
             confirmation: super::super::confirmation::ConfirmationState::default(),
             font: mono_font(&families[0], FontWeight::NORMAL, FontStyle::Normal, ligatures),

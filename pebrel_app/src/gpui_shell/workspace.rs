@@ -34,9 +34,7 @@ use gpui::{
 };
 
 use crate::display::color::Rgb;
-use crate::gpui_shell::code_tab::CodeTabViewEvent;
 use crate::gpui_shell::config::tab_reveal_instant;
-use crate::gpui_shell::doc_tabs::DocTabViewEvent;
 use crate::gpui_shell::prelude::*;
 use crate::gpui_shell::settings_pane::{SettingsPane, SettingsPaneEvent};
 use crate::gpui_shell::terminal::view::{SidebarActivity, TerminalView, TerminalViewEvent};
@@ -55,7 +53,6 @@ use keyboard_bindings::{
     STATIC_DEFAULT_COMBOS, custom_workspace_binding, default_workspace_bindings, gpui_binding_combo,
 };
 mod details_panel;
-mod documents;
 mod export;
 mod file_tree;
 mod hub_tab;
@@ -226,27 +223,6 @@ enum WorkspaceTab {
         view: Entity<SettingsPane>,
         _subscription: Subscription,
     },
-    /// 只读图片查看 tab（文件树双击图片进入；旧壳 open_image_tab 同形态）。
-    Image {
-        view: Entity<crate::gpui_shell::doc_tabs::ImageTabView>,
-    },
-    /// Markdown/文本文档 tab（文件树双击可读文本进入；旧壳 doc tab 同形态）。
-    Document {
-        view: Entity<crate::gpui_shell::doc_tabs::DocTabView>,
-        _subscription: Subscription,
-    },
-    /// 源码查看 tab（tree-sitter 高亮 + 行级虚拟化，只读）。
-    Code {
-        view: Entity<crate::gpui_shell::code_tab::CodeTabView>,
-        _subscription: Subscription,
-    },
-}
-
-/// Temporary reader focus state. It belongs to the active document session,
-/// not to runtime settings: entering focus hides surrounding chrome and exit
-/// restores exactly what was visible before the document took focus.
-struct ReaderFocusState {
-    file: Entity<crate::gpui_shell::doc_tabs::DocTabView>,
 }
 
 impl WorkspaceTab {
@@ -684,9 +660,6 @@ pub struct NebulaWorkspace {
     sidebar_resizing: Option<sidebar_resize::ResizeDrag>,
     sidebar_closing_width: Option<f32>,
     _sidebar_resize_keys: Subscription,
-    /// Markdown reader focus is a temporary presentation mode. The entity key
-    /// makes it safe across tab reordering and prevents a stale global bool.
-    reader_focus: Option<ReaderFocusState>,
     /// Split 节点视口的帧记录（拖拽换算与提交吸附用）。
     split_bounds: SplitBoundsStore,
     /// pane 矩形的帧记录（ctrl+alt+方向 的最近邻导航用）。
@@ -965,7 +938,6 @@ impl NebulaWorkspace {
             sidebar_resizing: None,
             sidebar_closing_width: None,
             _sidebar_resize_keys: Self::subscribe_sidebar_resize_cancel(window, cx),
-            reader_focus: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: PaneBoundsStore::default(),
             window_backdrop: window_titlebar::WindowBackdrop::new(),
@@ -1488,17 +1460,10 @@ impl NebulaWorkspace {
     /// 整 tab 关闭（侧栏 ×）逐 pane 回收会话；最后一个 tab 按驻留设置关窗。
     /// 实体引用清零后 `TerminalView::drop` 再兜底。
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_file_tab_close(ix, window, cx) {
-            return;
-        }
         self.finish_close_tab(ix, window, cx);
     }
 
     fn finish_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // Focus mode is scoped to the current document view. Closing any tab
-        // must first restore workspace chrome so an old entity cannot leave the
-        // next active tab in an immersive layout.
-        self.clear_reader_focus(cx);
         let Some((tab, _meta)) = self.remove_tab_at(ix) else { return };
         if let WorkspaceTab::Terminal { panes, .. } = &tab {
             let mut bounds = self.pane_bounds.borrow_mut();

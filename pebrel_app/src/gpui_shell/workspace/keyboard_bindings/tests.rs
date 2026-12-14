@@ -296,17 +296,9 @@ mod dispatch {
         cx: &mut TestAppContext,
     ) -> (tempfile::TempDir, Entity<NebulaWorkspace>, VisualTestContext) {
         let directory = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..count)
-            .map(|index| {
-                let path = directory.path().join(format!("tab-{index}.txt"));
-                std::fs::write(&path, "fixture\n").unwrap();
-                path
-            })
-            .collect();
         let hub = crate::runtime_api::RuntimeHub::new();
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::file_editor::init(cx);
             init(cx);
             windowing::initialize(cx, hub.clone());
         });
@@ -325,18 +317,39 @@ mod dispatch {
                 )
             });
             workspace.update(cx, |workspace, cx| {
-                // Exercise real workspace tabs without spawning a Shell or
-                // altering the machine's saved shortcuts/session.
+                // Exercise real workspace tabs with a failed launch so no PTY
+                // enters GPUI's test scheduler and no saved shortcut is altered.
                 workspace.update_keybinds(Vec::new(), cx);
-                for path in paths {
-                    let view = cx
-                        .new(|cx| crate::gpui_shell::code_tab::CodeTabView::new(path, window, cx));
-                    let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                for index in 0..count {
+                    let pane = workspace.new_pane(
+                        (80, 24),
+                        crate::gpui_shell::terminal::view::TerminalLaunch::Local {
+                            cwd: Some(directory.path().into()),
+                            shell: Some(pebrel_terminal::tty::Shell::new(
+                                "pebrel-test-missing-shell-executable".into(),
+                                vec![],
+                            )),
+                            shell_name: None,
+                        },
+                        None,
+                        window,
+                        cx,
+                    );
+                    let focused = pane.id;
                     workspace.insert_tab_at(
                         workspace.tabs.len(),
-                        WorkspaceTab::Code { view, _subscription: subscription },
-                        TabMeta::default(),
+                        WorkspaceTab::Terminal {
+                            panes: vec![pane],
+                            tree: SplitTree::leaf(focused),
+                            focused,
+                            zoomed: false,
+                            broadcast: false,
+                        },
+                        TabMeta { custom_name: Some(format!("fixture-{index}")), ..TabMeta::default() },
                     );
+                }
+                if count > 0 {
+                    workspace.active = 0;
                 }
                 workspace.focus_active(window, cx);
             });
@@ -356,19 +369,17 @@ mod dispatch {
             let workspace = workspace.read(cx);
             assert_eq!(workspace.active, index);
             assert!(!workspace.settings_open);
-            let WorkspaceTab::Code { view, .. } = &workspace.tabs[index] else {
-                panic!("expected the selected fixture tab");
-            };
-            assert!(view.read(cx).focus_handle(cx).is_focused(window));
+            let view = workspace.tabs[index].focused_view().expect("expected the selected fixture tab");
+            assert!(view.read(cx).focus_handle.is_focused(window));
         });
     }
 
     #[gpui::test]
-    fn image_tabs_dispatch_default_and_custom_new_close_shortcuts(cx: &mut TestAppContext) {
+    fn terminal_tabs_dispatch_default_and_custom_new_close_shortcuts(cx: &mut TestAppContext) {
         // Keep real key dispatch and tab transitions, but replace shell selection
         // with a failed launch so no PTY thread enters GPUI's test scheduler.
-        struct ImageShortcutHost(Entity<NebulaWorkspace>);
-        impl Render for ImageShortcutHost {
+        struct TerminalShortcutHost(Entity<NebulaWorkspace>);
+        impl Render for TerminalShortcutHost {
             fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
                 let workspace = self.0.clone();
                 div()
@@ -377,7 +388,7 @@ mod dispatch {
                         workspace.update(cx, |workspace, cx| {
                             workspace.add_terminal_with(
                                 crate::session::LaunchSession::Shell {
-                                    name: "image shortcut fixture".into(),
+                                    name: "shortcut fixture".into(),
                                     program: "pebrel-test-missing-shell-executable".into(),
                                     args: Vec::new(),
                                 },
@@ -393,27 +404,21 @@ mod dispatch {
             }
         }
 
-        let (directory, workspace, mut cx) = open_workspace(1, cx);
+        let (_directory, workspace, mut cx) = open_workspace(1, cx);
         cx.update(|_, cx| {
             crate::gpui_shell::terminal::init(cx);
         });
         cx.update(|window, cx| {
             window.replace_root(cx, |window, cx| {
-                let host = cx.new(|_| ImageShortcutHost(workspace.clone()));
+                let host = cx.new(|_| TerminalShortcutHost(workspace.clone()));
                 Root::new(host, window, cx)
             });
         });
-        let image = directory.path().join("image.png");
-        image::RgbaImage::from_pixel(20, 20, image::Rgba([50, 80, 120, 255])).save(&image).unwrap();
-        let broken = directory.path().join("broken.png");
-        std::fs::write(&broken, b"not an image").unwrap();
 
         for position in
             [pebrel_settings::TabsPositionName::Sidebar, pebrel_settings::TabsPositionName::Top]
         {
-            for (path, custom) in
-                [(&image, false), (&image, true), (&broken, false), (&broken, true)]
-            {
+            for custom in [false, true] {
                 cx.update(|window, cx| {
                     workspace.update(cx, |workspace, cx| {
                         workspace.tabs_position = position;
@@ -428,31 +433,21 @@ mod dispatch {
                             },
                             cx,
                         );
-                        workspace.open_document_path(path.clone(), window, cx);
                     });
                 });
                 cx.run_until_parked();
                 press(if custom { "alt-n" } else { "ctrl-shift-t" }, &mut cx);
                 workspace.read_with(&cx, |workspace, _| {
-                    assert_eq!(workspace.tabs.len(), 3, "new tab from {path:?}, {position:?}");
+                    assert_eq!(workspace.tabs.len(), 2, "new tab at {position:?}");
                     assert!(workspace.tabs[workspace.active].is_terminal());
                 });
 
-                // Returning by keyboard must focus the image again, including
-                // when its background decoder reported an error.
                 press("alt-2", &mut cx);
                 assert_eq!(workspace.read_with(&cx, |workspace, _| workspace.active), 1);
                 press(if custom { "alt-w" } else { "ctrl-shift-w" }, &mut cx);
                 workspace.read_with(&cx, |workspace, _| {
-                    assert_eq!(workspace.tabs.len(), 2, "close image from {position:?}");
-                    assert!(
-                        !workspace.tabs.iter().any(|tab| matches!(tab, WorkspaceTab::Image { .. }))
-                    );
+                    assert_eq!(workspace.tabs.len(), 1, "close fixture from {position:?}");
                 });
-                cx.update(|window, cx| {
-                    workspace.update(cx, |workspace, cx| workspace.close_tab(1, window, cx));
-                });
-                cx.run_until_parked();
                 assert_active(&workspace, 0, &mut cx);
             }
         }

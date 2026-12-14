@@ -13,7 +13,7 @@ pub(super) const SECTION_IDS: [&str; 14] = [
     "application",
     "appearance",
     "profiles",
-    "providers",
+    "",
     "ssh",
     "network",
     "interaction",
@@ -49,7 +49,7 @@ pub(super) const SECTION_SEARCH_TERMS: [crate::i18n::Message; 14] = [
 /// 下标，不复制设置状态或路由。
 pub(super) const NAV_GROUPS: [(&str, &[usize]); 3] = [
     ("workspace", &[0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7]),
-    ("connections", &[3, 4, 5]),
+    ("connections", &[4, 5]),
     ("system", &[8, 9]),
 ];
 
@@ -73,7 +73,7 @@ pub(super) fn section_label(index: usize, language: crate::display::UiLanguage) 
 }
 
 pub(super) fn is_nav_section_visible(index: usize) -> bool {
-    index < SECTION_IDS.len() && index != 3 && !SECTION_IDS[index].is_empty()
+    index < SECTION_IDS.len() && !SECTION_IDS[index].is_empty()
 }
 
 pub(super) fn visible_nav_sections() -> impl Iterator<Item = usize> {

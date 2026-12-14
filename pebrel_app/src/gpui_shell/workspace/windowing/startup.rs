@@ -164,7 +164,6 @@ mod startup_tests {
         .unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::super::init(cx);
             cx.set_global(crate::gpui_shell::config::Settings::load(
                 pebrel_settings::ThemeName::Nord,
@@ -265,7 +264,6 @@ mod startup_tests {
             .expect("persist the launch settings consumed by the workspace");
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::super::init(cx);
             initialize(cx, crate::runtime_api::RuntimeHub::new());
         });
@@ -333,7 +331,6 @@ mod startup_tests {
         let (_shell_sender, shell_events) = std::sync::mpsc::channel();
         let pane = cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::super::init(cx);
             initialize(cx, hub);
             open_initial_window(

@@ -26,13 +26,8 @@ impl Render for NebulaWorkspace {
             self.sidebar_logo_images = images;
             self.sidebar_logo_target_px = sidebar_logo_target_px;
         }
-        // Some tab-open/restore paths assign `active` directly. Clear a focus
-        // record tied to a different entity before deriving layout booleans.
-        self.clear_stale_reader_focus(cx);
-        self.sync_document_activity(window, cx);
         self.sync_terminal_activity(cx);
         self.sync_scratch_terminals(cx);
-        self.sync_document_details(cx);
         if !self.sidebar_collapsed {
             self.sidebar_closing_width = None;
         }
@@ -50,15 +45,6 @@ impl Render for NebulaWorkspace {
                 Some(WorkspaceTab::Settings { view, .. }) => {
                     Some(gpui::IntoElement::into_any_element(view.clone()))
                 },
-                Some(WorkspaceTab::Image { view }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
-                Some(WorkspaceTab::Document { view, .. }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
-                Some(WorkspaceTab::Code { view, .. }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
                 None => None,
             }
         };
@@ -71,7 +57,6 @@ impl Render for NebulaWorkspace {
             crate::gpui_shell::theme::card_content_bg(cx)
         };
         let top_tabs = self.tabs_position == pebrel_settings::TabsPositionName::Top;
-        let reader_focus = self.reader_focus_active(cx);
         // dock 预览：被拖 tab 悬于终端区时高亮目标半区（松手即挂到那侧）。
         let dock_preview = self
             .tab_drag
@@ -290,7 +275,7 @@ impl Render for NebulaWorkspace {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .when(!top_tabs && !settings_active && !reader_focus, |row| {
+                    .when(!top_tabs && !settings_active, |row| {
                         row.child(self.render_sidebar_slot(window, cx))
                     })
                     .child(if settings_active {
@@ -363,7 +348,7 @@ impl Render for NebulaWorkspace {
                                 .inset_0(),
                             )
                     })
-                    .when(!settings_active && !reader_focus, |row| {
+                    .when(!settings_active, |row| {
                         row.child(self.render_side_panel_slot(window, cx))
                     }),
             )

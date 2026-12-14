@@ -27,7 +27,6 @@ fn native_command_dialog_paste() {
                 pebrel_settings::ThemeName::Nord,
             ));
             crate::gpui_shell::theme::apply_chrome_theme(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::init(cx);
             windowing::initialize(cx, hub.clone());
             let mut workspace = None;

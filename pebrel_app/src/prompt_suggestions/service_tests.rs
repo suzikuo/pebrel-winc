@@ -1,5 +1,5 @@
 use super::*;
-use crate::ai_providers::{AiProvider, ProviderKind};
+use crate::prompt_suggestions::provider::{PredictionProvider, ProviderKind};
 use std::io::{BufRead, BufReader, Read, Write};
 
 fn request(turn: &str) -> Request {
@@ -15,7 +15,7 @@ fn request(turn: &str) -> Request {
 #[test]
 fn repeated_turns_and_provider_changes_never_publish_another_prediction() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut provider = AiProvider::preset(ProviderKind::Custom, "service-fixture");
+    let mut provider = PredictionProvider::preset(ProviderKind::Custom, "service-fixture");
     provider.enabled = true;
     provider.model = "fixture-model".into();
     provider.wire_api = "responses".into();

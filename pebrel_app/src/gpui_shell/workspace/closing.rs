@@ -93,15 +93,12 @@ impl NebulaWorkspace {
         if persist_session && self.keep_session_on_close(window, cx) {
             return false;
         }
-        if self.guard_file_window_close(window, cx) {
-            return false;
-        }
-        self.close_window_after_documents(window, cx)
+        self.finalize_window_close(window, cx)
     }
 
-    /// Continue after document save/discard confirmation. A true result lets
-    /// the caller remove the window; false means cancellation or an async close.
-    pub(super) fn close_window_after_documents(
+    /// Continue after running-process confirmation. A true result lets the
+    /// caller remove the window; false means cancellation or an async close.
+    pub(super) fn finalize_window_close(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -164,15 +161,6 @@ impl NebulaWorkspace {
     fn finish_close_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.window_close_pending = true;
         let panes = self.prepare_session_save(cx);
-        let approved_drafts: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| tab.file_editor(cx))
-            .map(|file| {
-                let draft = file.read(cx).draft(cx);
-                (file, draft)
-            })
-            .collect();
         let handle = self.window_handle;
         cx.spawn(async move |this, cx| {
             let ready = wait_for_session_ids(&panes, cx).await;
@@ -185,25 +173,6 @@ impl NebulaWorkspace {
             }
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |workspace, cx| {
-                    if workspace.tabs.iter().filter_map(|tab| tab.file_editor(cx)).any(|file| {
-                        let view = file.read(cx);
-                        view.is_saving()
-                            || (view.is_dirty()
-                                && !approved_drafts.iter().any(|(approved, draft)| {
-                                    approved == &file && *draft == view.draft(cx)
-                                }))
-                    }) {
-                        workspace.window_close_pending = false;
-                        let language = crate::gpui_shell::config::ui_language(cx);
-                        crate::gpui_shell::toast::banner(
-                            window,
-                            cx,
-                            crate::display::ToastKind::Warning,
-                            language.text(crate::i18n::Message::UpdateDraftChanged),
-                        );
-                        cx.notify();
-                        return;
-                    }
                     if workspace.save_clean_window_session(window, cx).is_err() {
                         workspace.window_close_pending = false;
                         let language = crate::gpui_shell::config::ui_language(cx);
@@ -245,7 +214,7 @@ impl NebulaWorkspace {
 }
 
 /// Missing provider metadata must not make closing impossible. Consent covers
-/// missing identities only: draft approval and durable-save failures still block.
+/// missing identities only: durable-save failures still block.
 pub(super) async fn confirm_incomplete_session(
     handle: gpui::AnyWindowHandle,
     cx: &mut gpui::AsyncApp,

@@ -63,7 +63,6 @@ impl TerminalView {
         // A C marker in OMP's message redraw belongs to the existing foreground command.
         if !(self.agent_activity.hook_seen() || self.command_running && self.local_omp_foreground())
         {
-            self.answers.begin_command();
             // Shell capture covers wrappers/WSL until a hook owns the session.
             // A late OSC 133;C must not replace an already identified Agent.
             let identity = crate::ai_agents::AgentKind::parse_command(&self.suggest.last_committed)
@@ -137,7 +136,6 @@ impl TerminalView {
             self.interactive_login = false;
             self.command_started = None;
             self.confirmation.invalidate();
-            self.answer_reader = None;
             self.sync_program_progress(cx);
         }
         cx.emit(TerminalViewEvent::TitleChanged);
@@ -156,7 +154,6 @@ impl TerminalView {
         self.recovery.command_ended();
         self.active_codex_profile = None;
         self.active_launch_options = None;
-        self.answers.close();
         let program_changed = self.running_program.take().is_some();
         let title_changed = self.ai_session.take().is_some() || program_changed;
         if title_changed {

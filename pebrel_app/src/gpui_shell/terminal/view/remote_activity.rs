@@ -131,7 +131,6 @@ impl TerminalView {
         self.ai_session = None;
         self.title = "shell".into();
         self.confirmation.observe_waiting(false);
-        self.answers.close();
         self.agent_activity.reset();
         if let Some(session) = &self.session {
             session.term.lock().set_redraw_anchor_enabled(false);

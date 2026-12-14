@@ -112,9 +112,6 @@ impl NebulaWorkspace {
         use super::super::WorkspaceTab;
         let view = self.tabs.get(self.active).and_then(|tab| match tab {
             WorkspaceTab::Terminal { .. } => tab.focused_view().map(Entity::entity_id),
-            WorkspaceTab::Document { view, .. } => Some(view.entity_id()),
-            WorkspaceTab::Code { view, .. } => Some(view.entity_id()),
-            WorkspaceTab::Image { view } => Some(view.entity_id()),
             WorkspaceTab::Settings { view, .. } => Some(view.entity_id()),
         });
         PathOrigin {

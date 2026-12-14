@@ -991,7 +991,7 @@ impl NebulaWorkspace {
         let settings_accent = cx.theme().primary;
         let (settings_fill, settings_border) =
             if cx.theme().is_dark() { (0.16, 0.34) } else { (0.14, 0.30) };
-        let sidebar_visible = !self.sidebar_collapsed && !self.reader_focus_active(cx);
+        let sidebar_visible = !self.sidebar_collapsed;
         let language = crate::gpui_shell::config::ui_language(cx);
         let port_forward_button = self.render_port_forward_button(cx);
         let broadcast_button = self.render_toolbar_broadcast(cx);
@@ -1015,11 +1015,7 @@ impl NebulaWorkspace {
                             .when(sidebar_visible, |button| button.bg(secondary))
                             .tooltip(language.text(Message::ChromeToggleSidebar))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.reader_focus_active(cx) {
-                                    this.clear_reader_focus(cx);
-                                } else {
-                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                }
+                                this.sidebar_collapsed = !this.sidebar_collapsed;
                                 this.sidebar_fold_armed = !tab_reveal_instant(cx);
                                 cx.notify();
                             })),

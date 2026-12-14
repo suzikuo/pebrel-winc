@@ -126,18 +126,6 @@ pub(super) fn localized_select_labels(
     labels.into_iter().map(SharedString::from).collect()
 }
 
-pub(super) fn provider_input_placeholders(
-    language: crate::display::UiLanguage,
-) -> [&'static str; 5] {
-    [
-        language.text(crate::i18n::Message::SettingsOptionProviderName),
-        language.text(crate::i18n::Message::SettingsOptionNoteSpacesAllowed),
-        language.text(crate::i18n::Message::SettingsOptionOfficialWebsite),
-        language.text(crate::i18n::Message::SettingsOptionApiEndpoint),
-        language.text(crate::i18n::Message::SettingsOptionDefaultModel),
-    ]
-}
-
 pub(super) fn localized_input_placeholder(
     key: &str,
     language: crate::display::UiLanguage,

@@ -15,16 +15,12 @@ pub(crate) mod command_palette;
 pub(crate) mod content;
 #[path = "../shared_ui/context_menu_model.rs"]
 pub(crate) mod context_menu;
-#[path = "../shared_ui/document_model.rs"]
-mod document_model;
 #[path = "../shared_ui/file_dialog.rs"]
 pub(crate) mod file_dialog;
 #[path = "../shared_ui/file_operations.rs"]
 mod file_operations;
 #[path = "../shared_ui/hint.rs"]
 pub(crate) mod hint;
-#[path = "../shared_ui/image_viewer.rs"]
-pub mod image_viewer;
 #[path = "../shared_ui/input_state.rs"]
 mod input_state;
 #[path = "../shared_ui/keymap.rs"]
@@ -70,10 +66,6 @@ pub use state::{
 pub use suggest_engine::SuggestEnv;
 pub use toast_kind::ToastKind;
 pub use ui::theme::NebulaTheme;
-
-pub mod markdown_view {
-    pub use super::document_model::viewable_file;
-}
 
 pub use background_color_model::BgPickerPart;
 pub(crate) use background_color_model::{BACKGROUND_SWATCHES, hsv_to_rgb, rgb_to_hsv};

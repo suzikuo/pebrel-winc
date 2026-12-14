@@ -132,10 +132,7 @@ pub(super) fn matching_sections(query: &str, language: crate::display::UiLanguag
     }
 
     let tokens = query.split_whitespace().collect::<Vec<_>>();
-    // Keep prediction/model configuration reachable by deliberate search while
-    // hiding the provider entry from the default sidebar. Route IDs stay stable.
     let mut matches = visible_nav_sections()
-        .chain(std::iter::once(3))
         .filter_map(|index| {
             let message = SECTION_SEARCH_TERMS[index];
             let haystack = format!(
@@ -277,20 +274,16 @@ mod tests {
         assert_eq!(matching_sections("透度", zh).first(), Some(&1));
         assert!(matching_sections("no such setting", en).is_empty());
         assert_eq!(matching_sections("", en), visible_nav_sections().collect::<Vec<_>>());
-        assert!(matching_sections("AI", en).contains(&3));
-        assert_eq!(matching_sections("API Providers", en), vec![3]);
-        assert_eq!(matching_sections("供应商", zh), vec![3]);
         assert_eq!(matching_sections("Agents", en), vec![10]);
     }
 
+
     #[test]
-    fn prediction_search_uses_the_existing_provider_route() {
+    fn provider_search_no_longer_reaches_a_removed_route() {
         for &language in crate::display::UiLanguage::ALL {
-            for query in ["prediction", "prompt suggestions", "补齐", "预测"] {
-                assert_eq!(matching_sections(query, language), vec![3], "{query}");
+            for query in ["prediction", "prompt suggestions", "API Providers", "供应商", "补齐", "预测"] {
+                assert!(!matching_sections(query, language).contains(&3), "{query}");
             }
-            assert!(!matching_sections("shell", language).contains(&3));
-            assert!(matching_sections("missing prediction control", language).is_empty());
         }
     }
 
@@ -311,8 +304,6 @@ mod tests {
             ("起動ディレクトリ", 2),
             ("踏み台", 4),
             ("キーバインド", 7),
-            ("予測", 3),
-            ("プロンプト", 3),
         ] {
             assert_eq!(
                 matching_sections(query, UiLanguage::JaJp).first(),

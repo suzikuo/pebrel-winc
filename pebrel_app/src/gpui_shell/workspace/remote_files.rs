@@ -514,20 +514,11 @@ impl NebulaWorkspace {
         &mut self,
         row: SftpEntry,
         open: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if open && matches!(row.kind, SftpEntryKind::Directory | SftpEntryKind::Symlink) {
             self.navigate_remote(row.path, cx);
-            return;
-        }
-        if open && row.kind == SftpEntryKind::File {
-            self.open_remote_document(
-                self.remote_browser.destination.clone(),
-                row.path,
-                window,
-                cx,
-            );
             return;
         }
         self.remote_browser.selection.select_only(&row.path);

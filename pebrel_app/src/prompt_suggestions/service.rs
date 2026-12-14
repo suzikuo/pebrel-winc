@@ -40,10 +40,8 @@ impl Snapshot {
         let client = settings
             .enabled
             .then(|| {
-                let mut provider = crate::ai_providers::load()
-                    .providers
-                    .into_iter()
-                    .find(|provider| provider.id == settings.provider_id)?;
+                let mut provider =
+                    super::provider::load_provider(&settings.provider_id)?;
                 provider.model.clone_from(&settings.model);
                 PreparedClient::prepare(provider).ok()
             })

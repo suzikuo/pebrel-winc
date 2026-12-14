@@ -1,5 +1,4 @@
 use super::*;
-#[path = "../document/tests/peer.rs"]
 mod peer;
 
 fn run(future: impl std::future::Future<Output = ()>) {

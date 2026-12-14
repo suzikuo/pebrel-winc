@@ -58,9 +58,6 @@ impl NebulaWorkspace {
             WorkspaceTab::Settings { .. } => crate::gpui_shell::config::ui_language(cx)
                 .text(crate::i18n::Message::CommonSettings)
                 .into(),
-            WorkspaceTab::Image { view } => view.read(cx).title.clone().into(),
-            WorkspaceTab::Document { view, .. } => view.read(cx).tab_title().into(),
-            WorkspaceTab::Code { view, .. } => view.read(cx).tab_title(cx).into(),
             tab @ WorkspaceTab::Terminal { .. } => {
                 // 标签跟随聚焦 pane 的原生 AI 任务名，普通 shell 回退到目录或主机。
                 // 分屏计数**不拼在这里**：这份字符串还要喂给 runtime
@@ -111,17 +108,7 @@ impl NebulaWorkspace {
         let program_glyph = program
             .as_deref()
             .filter(|_| logo_image.is_none())
-            .map(crate::display::program_icon)
-            .or_else(|| match &self.tabs[ix] {
-                WorkspaceTab::Document { .. } => Some("\u{eb1d}"),
-                WorkspaceTab::Code { view, .. } => {
-                    Some(crate::display::side_panel::file_type_icon(&view.read(cx).title))
-                },
-                WorkspaceTab::Image { view } => {
-                    Some(crate::display::side_panel::file_type_icon(&view.read(cx).title))
-                },
-                _ => None,
-            });
+            .map(crate::display::program_icon);
         let meta = self.meta(ix);
         // 分屏 tab 不画 shell 短标：一个 tab 里的 N 个 pane 完全可能跑着不同
         // 的 shell，只贴其中一个（聚焦那个）是误导；数量胶囊「这是一组」才是

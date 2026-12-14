@@ -287,8 +287,9 @@ pub struct AiHookEvent {
     pub(crate) turn_id: Option<String>,
     /// Compaction starts hooks inside an existing turn; it is not an idle edge.
     pub(crate) session_compacted: bool,
-    pub answer: Option<crate::assistant_answer::AssistantAnswer>,
-    pub answer_cwd: Option<std::path::PathBuf>,
+    /// Hash of the full provider answer, used only to keep distinct answers
+    /// from collapsing into one preview-deduplicated event.
+    pub(crate) answer_fingerprint: Option<u64>,
     /// Pane hosting the CLI (from `NEBULA_PANE_ID`); `None` falls back to the
     /// focused pane (only happens when the env was stripped along the way).
     pub pane: Option<u64>,

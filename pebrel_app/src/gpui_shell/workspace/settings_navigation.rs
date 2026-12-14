@@ -3,7 +3,7 @@ use pebrel_settings::TabsPositionName;
 
 use super::{
     NebulaWorkspace, SettingsPane, SettingsPaneEvent, SidebarActivity, TabPresentation,
-    WorkspaceTab, tab_reveal_instant,
+    WorkspaceTab, open_in_file_manager, tab_reveal_instant,
 };
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -78,7 +78,7 @@ impl NebulaWorkspace {
                 self.add_ssh_terminal(host.clone(), window, cx);
             },
             SettingsPaneEvent::InstallAgent(agent) => {
-                if let Some((launch, command)) = crate::ai_providers::install::launch(*agent) {
+                if let Some((launch, command)) = crate::ai_agents::install::launch(*agent) {
                     // 显式本机 shell，绝不沿用焦点 pane 的 SSH/WSL 身份执行安装。
                     self.add_terminal_with(
                         launch,
@@ -91,7 +91,7 @@ impl NebulaWorkspace {
             },
             SettingsPaneEvent::OpenDocument(path) => {
                 self.close_settings(window, cx);
-                self.open_document_path(path.clone(), window, cx);
+                open_in_file_manager(path);
             },
         }
     }
@@ -126,7 +126,6 @@ impl NebulaWorkspace {
         }
 
         if let Some((view, _)) = self.settings_surface.as_ref() {
-            view.update(cx, |view, cx| view.refresh_provider_installations(cx));
             let focus = view.read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }

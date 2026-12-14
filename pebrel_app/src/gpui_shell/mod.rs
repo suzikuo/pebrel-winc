@@ -23,13 +23,10 @@ macro_rules! eprintln {
 }
 
 mod assets;
-pub mod code_tab;
 pub(crate) mod completion_history;
 pub mod config;
 pub(crate) mod copy_feedback;
-pub mod doc_tabs;
 pub mod file_drop;
-mod file_editor;
 mod file_preview;
 mod font_loading;
 pub mod http;
@@ -301,7 +298,6 @@ fn init(cx: &mut App, startup_window: config::StartupWindow) {
 
     // 组件库必须只初始化一次，否则全局 action、菜单和主题状态会重复注册。
     gpui_component::init(cx);
-    file_editor::init(cx);
     // 网络图片加载：gpui 默认 NullHttpClient，markdown 文档里的 http(s)
     // 图源全部失败；换成 ureq 实现（跑在后台 executor）。
     http::register(cx);

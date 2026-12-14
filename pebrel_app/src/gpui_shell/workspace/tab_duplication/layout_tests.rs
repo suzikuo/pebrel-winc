@@ -15,7 +15,6 @@ fn duplicate_bare_wsl_keeps_the_panes_frozen_distribution(cx: &mut TestAppContex
     }
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         cx.set_reduce_motion(true);
@@ -78,7 +77,6 @@ fn duplicate_bare_wsl_keeps_the_panes_frozen_distribution(cx: &mut TestAppContex
 fn duplicate_rebuilds_nested_mixed_layout_with_fresh_sessions(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         cx.set_reduce_motion(true);

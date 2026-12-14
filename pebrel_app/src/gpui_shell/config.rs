@@ -937,7 +937,7 @@ mod tests {
 
         assert_eq!(
             StartupWindow::from_config(&loaded.config).dimensions,
-            Some(Dimensions { columns = 155, lines = 43 })
+            Some(Dimensions { columns: 155, lines: 43 })
         );
     }
 

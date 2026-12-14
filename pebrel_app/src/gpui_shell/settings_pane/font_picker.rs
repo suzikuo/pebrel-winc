@@ -155,7 +155,7 @@ impl SettingsPane {
             });
             cx.spawn(async move |this, cx| {
                 let (system, imported) = task.await;
-                let _ = this.update_in(cx, |pane, window, cx| {
+                let _ = this.update_in(cx, |pane, _window, cx| {
                     pane.font_system = Some(system);
                     for family in imported {
                         if !pane
@@ -167,7 +167,6 @@ impl SettingsPane {
                         }
                     }
                     pane.font_loading = false;
-                    pane.refresh_theme_font_select(window, cx);
                     cx.notify();
                 });
             })

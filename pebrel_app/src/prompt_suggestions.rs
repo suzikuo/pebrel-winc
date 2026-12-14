@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod client;
 pub(crate) mod http;
+pub(super) mod provider;
 pub(crate) mod install;
 pub(crate) mod launcher;
 pub mod service;

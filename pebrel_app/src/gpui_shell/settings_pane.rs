@@ -48,7 +48,6 @@ mod command_history;
 mod cursor_motion;
 mod design;
 mod font_picker;
-mod providers;
 mod reset;
 mod scratch_terminal;
 mod scrolling;
@@ -79,16 +78,13 @@ mod skills_view;
 mod sponsor;
 mod status;
 mod theme_foreground;
-#[cfg(all(test, feature = "gpui-test-support"))]
 
 use localization::*;
 pub(super) use navigation::SETTINGS_NAV_WIDTH;
 use navigation::*;
 use shell_picker::*;
 pub(super) use status::SshStatus;
-use status::{
-    AboutUpdateState, BackupCompletion, BackupStatus, ProviderStatus, TerminalImportError,
-};
+use status::{AboutUpdateState, BackupCompletion, BackupStatus, TerminalImportError};
 
 /// 宿主（workspace）监听：设置已写盘 / 终端目录已变 / 请求打开 SSH 会话。
 pub enum SettingsPaneEvent {
@@ -164,16 +160,6 @@ pub struct SettingsPane {
     pub(super) proxy_protocol_select: SharedSelect,
     pub(super) proxy_test_seq: u64,
     pub(super) proxy_test_status: crate::display::ProxyTestStatus,
-    provider_store: crate::ai_providers::ProviderStore,
-    provider_ui: providers::ProviderUi,
-    /// Name / note / website / endpoint / model. Auth JSON is an ephemeral
-    /// editor draft owned by ProviderUi; secrets never enter ProviderStore.
-    provider_inputs: Vec<Entity<InputState>>,
-    provider_status: Option<ProviderStatus>,
-    provider_test_seq: u64,
-    provider_test_running: bool,
-    provider_key_task: Option<Task<()>>,
-    provider_codex_confirm: Option<String>,
     /// SSH 主机列表（共享三键 + merge 权威）；操作后整体重载防漂移。
     /// SSH 区的行为实现拆在 `ssh_settings.rs`（同类型第二个 impl 块）。
     pub(super) ssh_library: super::ssh_settings::library::HostLibraryState,
@@ -316,11 +302,6 @@ impl SettingsPane {
         }
         self.refresh_shell_items(window, cx);
 
-        for (input, placeholder) in
-            self.provider_inputs.iter().zip(provider_input_placeholders(language))
-        {
-            input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
-        }
         for (input, key) in [
             (&self.ssh_label_input, "ssh_label"),
             (&self.ssh_password_input, "ssh_password"),
@@ -1274,7 +1255,6 @@ impl SettingsPane {
             0 => self.section_home(window, cx),
             1 => self.section_appearance(window, cx),
             2 => self.section_profiles(window, cx),
-            3 => self.section_providers(window, cx),
             4 => self.section_ssh(window, cx),
             5 => self.section_network(cx),
             6 => self.section_interaction(cx),
@@ -1311,7 +1291,6 @@ impl Render for SettingsPane {
         let ssh_editor_modal = self.ssh_editor_modal(window, cx);
         let appearance_picker_modal = self.appearance_picker_modal(window, cx);
         let backup_drawer = self.backup_drawer(window, cx);
-        let provider_drawer = self.provider_drawer(window, cx);
         let application_page = self.active_section == 0;
         let plugins_page = self.active_section == PLUGINS_SECTION;
         let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
@@ -1419,7 +1398,6 @@ impl Render for SettingsPane {
                     ),
             )
             .when_some(backup_drawer, |root, drawer| root.child(drawer))
-            .when_some(provider_drawer, |root, drawer| root.child(drawer))
             .when_some(ssh_editor_modal, |root, modal| root.child(modal))
             .when_some(appearance_picker_modal, |root, modal| root.child(modal))
             .when(font_picker_open, |root| {

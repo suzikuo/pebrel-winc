@@ -310,9 +310,7 @@ pub enum SidebarActivity {
 pub struct TerminalView {
     pub(super) native_results: super::native_results::Views,
     pub(super) character_art: super::character_art::Layout,
-    pub(super) answers: crate::assistant_answer::AnswerInbox,
     confirmation: super::confirmation::ConfirmationState,
-    pub(super) answer_reader: Option<gpui::Entity<super::answer_reader::AnswerReader>>,
     pub(super) reading: super::reading::ReadingState,
     pub pane_id: u64,
     pub session: Option<TerminalSession>,
@@ -1438,7 +1436,7 @@ impl TerminalView {
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        if self.exited.is_some() || self.answer_reader.is_some() {
+        if self.exited.is_some() {
             return;
         }
         // IME 组合和 Windows 原生窗口快捷键不编码、不拦截。GPUI Windows
@@ -1633,15 +1631,10 @@ impl Drop for TerminalView {
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.answer_reader.as_ref().map_or_else(
-            || {
-                // 工作区会在分屏聚焦或标签恢复后延迟设置焦点，搜索输入仍须拥有它。
-                self.reading.panel.as_ref().map_or_else(
-                    || self.focus_handle.clone(),
-                    |panel| panel.input.read(cx).focus_handle(cx),
-                )
-            },
-            |reader| reader.read(cx).focus_handle.clone(),
+        // 工作区会在分屏聚焦或标签恢复后延迟设置焦点，搜索输入仍须拥有它。
+        self.reading.panel.as_ref().map_or_else(
+            || self.focus_handle.clone(),
+            |panel| panel.input.read(cx).focus_handle(cx),
         )
     }
 }
@@ -1691,7 +1684,7 @@ impl gpui::EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.answer_reader.is_some() || !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) {
             return;
         }
         let had_marked_text = self.marked_text.take().is_some();
@@ -1715,7 +1708,7 @@ impl gpui::EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.answer_reader.is_some() || !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) {
             return;
         }
         let marked_text = if new_text.is_empty() { None } else { Some(new_text.to_string()) };
@@ -1749,9 +1742,6 @@ impl gpui::EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(reader) = &self.answer_reader {
-            return div().size_full().child(reader.clone()).into_any_element();
-        }
         // 文件树拖到终端时的落点高亮：强调色压到很低的不透明度，与 hover 的
         // 中性灰区分开——用户要能一眼看出"松手会落在这里"。
         let drop_highlight = cx.theme().accent.opacity(0.18);
@@ -1886,33 +1876,6 @@ impl Render for TerminalView {
     }
 }
 
-impl TerminalView {
-    fn open_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_output_hover(cx);
-        self.reading.cancel_query();
-        self.reading.cancel_copy();
-        self.reading.panel = None;
-        let Some(snapshot) = self.answers.latest.clone() else { return };
-        let reader = cx.new(|cx| super::answer_reader::AnswerReader::new(snapshot, cx));
-        if self.agent_activity.status() == crate::ai_agents::AgentStatus::Blocked {
-            reader.update(cx, |reader, cx| reader.needs_attention(cx));
-        }
-        cx.subscribe_in(
-            &reader,
-            window,
-            |view, _, _: &super::answer_reader::ReaderEvent, window, cx| {
-                view.answer_reader = None;
-                window.focus(&view.focus_handle, cx);
-                cx.notify();
-            },
-        )
-        .detach();
-        let focus = reader.read(cx).focus_handle.clone();
-        window.focus(&focus, cx);
-        self.answer_reader = Some(reader);
-        cx.notify();
-    }
-}
 
 #[cfg(test)]
 mod tests;

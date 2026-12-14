@@ -64,7 +64,7 @@ pub(super) fn dispatch_read(
     let current = source.identity.clone();
     let (before, revision, dispatch) = (*before, revision.clone(), dispatch.clone());
     let work = cx.background_executor().spawn(async move {
-        crate::assistant_answer::conversation::read(source, before, revision.as_deref())
+        crate::runtime_api::transcript::read(source, before, revision.as_deref())
     });
     cx.spawn(async move |cx| {
         let result = work.await.and_then(|page| {

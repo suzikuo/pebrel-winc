@@ -52,7 +52,6 @@ impl SettingsPane {
         let about_last_checked = self.about_last_checked.take();
         let about_update_seq = self.about_update_seq;
         let proxy_test_seq = self.proxy_test_seq.wrapping_add(1);
-        let provider_test_seq = self.provider_test_seq.wrapping_add(1);
         let ssh_editor_seq = self.ssh_editor_seq.wrapping_add(1);
         let ssh_test_seq = self.ssh_test_seq.wrapping_add(1);
         let ssh_undo_seq = self.ssh_undo_seq.wrapping_add(1);
@@ -66,7 +65,6 @@ impl SettingsPane {
         self.about_last_checked = about_last_checked;
         self.about_update_seq = about_update_seq;
         self.proxy_test_seq = proxy_test_seq;
-        self.provider_test_seq = provider_test_seq;
         self.ssh_editor_seq = ssh_editor_seq;
         self.ssh_test_seq = ssh_test_seq;
         self.ssh_undo_seq = ssh_undo_seq;

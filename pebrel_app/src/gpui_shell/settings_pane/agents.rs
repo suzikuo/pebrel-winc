@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::ai_agents::AgentKind;
 use crate::ai_hook::integrations::{self, AgentIntegration};
@@ -17,6 +19,13 @@ type TestOperation = std::sync::Arc<
         + Sync,
 >;
 
+#[derive(Default)]
+struct AgentBrandIcons {
+    target: Option<(u32, bool)>,
+    images: HashMap<AgentKind, Arc<RenderImage>>,
+    task: Option<Task<()>>,
+}
+
 pub(super) struct AgentSettingsState {
     rows: Option<Vec<AgentIntegration>>,
     loading: bool,
@@ -24,6 +33,7 @@ pub(super) struct AgentSettingsState {
     sequence: u64,
     feedback: Option<(AgentKind, Result<bool, String>)>,
     focus: Vec<FocusHandle>,
+    brands: AgentBrandIcons,
     #[cfg(all(test, feature = "gpui-test-support"))]
     test_operation: Option<TestOperation>,
 }
@@ -37,13 +47,85 @@ impl AgentSettingsState {
             sequence: 0,
             feedback: None,
             focus: integrations::AGENTS.iter().map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            brands: AgentBrandIcons::default(),
             #[cfg(all(test, feature = "gpui-test-support"))]
             test_operation: None,
         }
     }
 }
 
+fn brand_source(agent: AgentKind) -> Option<&'static [u8]> {
+    use crate::display::AiLogo;
+    Some(match agent {
+        AgentKind::Hermes => include_bytes!("../../../assets/icons/nebula-agent-hermes.svgz"),
+        AgentKind::Qoder => include_bytes!("../../../../extra/logo/ai_qoder.svgz"),
+        AgentKind::Qwen => include_bytes!("../../../../extra/logo/ai_qwen.svgz"),
+        AgentKind::CodeBuddy => AiLogo::CodeBuddy.svg(),
+        AgentKind::Droid => include_bytes!("../../../../extra/logo/ai_droid.svgz"),
+        AgentKind::Antigravity => AiLogo::Antigravity.svg(),
+        AgentKind::Dsh => AiLogo::DeepSeek.svg(),
+        _ => return None,
+    })
+}
+
 impl SettingsPane {
+    fn prepare_agent_brands(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let target = ((24.0 * window.scale_factor()).ceil() as u32, cx.theme().is_dark());
+        if self.agents.brands.target == Some(target) {
+            return;
+        }
+        self.agents.brands.target = Some(target);
+        self.agents.brands.images.clear();
+        let work = cx.background_executor().spawn(async move {
+            let ink = if target.1 { [224, 228, 236] } else { [40, 45, 55] };
+            [
+                AgentKind::Qoder,
+                AgentKind::Qwen,
+                AgentKind::CodeBuddy,
+                AgentKind::Droid,
+                AgentKind::Antigravity,
+                AgentKind::Hermes,
+                AgentKind::Dsh,
+            ]
+            .into_iter()
+            .filter_map(|agent| {
+                let (mut pixels, width, height) =
+                    crate::display::AiLogo::render_brand(brand_source(agent)?, ink, target.0)?;
+                for pixel in pixels.chunks_exact_mut(4) {
+                    if agent == AgentKind::Dsh {
+                        pixel[..3].copy_from_slice(&ink);
+                    }
+                    if target.1 {
+                        for channel in &mut pixel[..3] {
+                            *channel = (u16::from(*channel) * 86 / 100) as u8;
+                        }
+                    }
+                    pixel.swap(0, 2);
+                }
+                let rgba = image::RgbaImage::from_raw(width, height, pixels)?;
+                Some((agent, Arc::new(RenderImage::new([image::Frame::new(rgba)]))))
+            })
+            .collect::<HashMap<_, _>>()
+        });
+        self.agents.brands.task = Some(cx.spawn(async move |this, cx| {
+            let images = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.agents.brands.target == Some(target) {
+                    this.agents.brands.images = images;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn provider_brand(&self, agent: AgentKind) -> gpui::AnyElement {
+        if let Some(image) = self.agents.brands.images.get(&agent) {
+            img(image.clone()).size(px(24.0)).into_any_element()
+        } else {
+            div().size(px(24.0)).into_any_element()
+        }
+    }
+
     fn refresh_agents(&mut self, cx: &mut Context<Self>) {
         if self.agents.loading || self.agents.busy.is_some() {
             return;

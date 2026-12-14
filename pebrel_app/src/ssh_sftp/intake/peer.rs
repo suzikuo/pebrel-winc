@@ -1,6 +1,5 @@
-//! An in-memory filesystem behind the real SFTP codec, with deterministic I/O faults.
+//! In-memory SFTP peer fixture for SFTP file-intake tests.
 
-use crate::ssh_sftp::document::DocumentOperation;
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
 };
@@ -39,10 +38,6 @@ pub(super) struct Store {
     pub aliases: BTreeMap<String, String>,
     pub fail_writes: bool,
     pub cancel_after_write: Option<crate::ssh_sftp::TaskControl>,
-    pub fail_publish_once: bool,
-    pub edit_before_backup: Option<Vec<u8>>,
-    pub create_after_backup: Option<Vec<u8>>,
-    pub cancel_after_backup: Option<DocumentOperation>,
 }
 
 struct Peer {
@@ -195,27 +190,11 @@ impl russh_sftp::server::Handler for Peer {
 
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
         let mut store = self.store.lock().unwrap();
-        if old.contains("nebula-upload") && new == "/config" && store.fail_publish_once {
-            store.fail_publish_once = false;
-            return Err(StatusCode::Failure);
-        }
         if store.files.contains_key(&new) {
             return Err(StatusCode::Failure);
         }
-        let backup = old == "/config" && new.contains("nebula-backup");
-        if backup && let Some(data) = store.edit_before_backup.take() {
-            store.files.get_mut(&old).unwrap().data = data;
-        }
         let node = store.files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
         store.files.insert(new, node);
-        if backup {
-            if let Some(data) = store.create_after_backup.take() {
-                store.files.insert(old, Node::new(&data));
-            }
-            if let Some(operation) = store.cancel_after_backup.take() {
-                operation.cancel();
-            }
-        }
         Ok(success(id))
     }
 

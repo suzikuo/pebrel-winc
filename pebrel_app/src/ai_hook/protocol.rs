@@ -168,7 +168,14 @@ fn parse_envelope_with_transport(bytes: &[u8], local_transport: bool) -> Option<
             Some("PreToolUse" | "PostToolUse" | "PostToolUseFailure") => {
                 (AiHookKind::ToolComplete, None)
             },
-            Some("Stop") => (AiHookKind::TurnDone, None),
+            Some("Stop") => (
+                AiHookKind::TurnDone,
+                payload
+                    .get("last_assistant_message")
+                    .and_then(Value::as_str)
+                    .filter(|message| !message.trim().is_empty())
+                    .map(|message| truncate(message, TURN_RESULT_MAX_CHARS)),
+            ),
             Some("StopFailure") => (AiHookKind::TurnDone, context_string(&payload, &["error"])),
             Some("SessionEnd") => (AiHookKind::SessionEnd, None),
             // `Notification` 覆盖「权限询问」和「idle 提醒」两类，将来也可能
@@ -346,13 +353,7 @@ fn parse_envelope_with_transport(bytes: &[u8], local_transport: bool) -> Option<
         selection: context_string(&payload, &["selection", "selected_text", "selectedText"]),
         raw_context: sanitized_raw_context(&payload),
     });
-    let answer = crate::assistant_answer::AssistantAnswer::from_hook(&source, &payload);
-    let answer_cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|path| path.len() <= 4096 && !path.chars().any(char::is_control))
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute());
+    let answer_fingerprint = answer_fingerprint(&source, &payload);
     Some(AiHookEvent {
         codex_hooks,
         remote_process: None,
@@ -363,8 +364,7 @@ fn parse_envelope_with_transport(bytes: &[u8], local_transport: bool) -> Option<
         legacy_attention: claude_style(&source)
             && payload.get("hook_event_name").and_then(Value::as_str) == Some("Notification")
             && context_string(&payload, &["notificationType", "notification_type"]).is_none(),
-        answer,
-        answer_cwd,
+        answer_fingerprint,
         pane,
         source,
         kind,
@@ -401,6 +401,25 @@ fn unix_time_ms() -> u64 {
 
 /// 远端会话只能提交事件语义，Pane 身份始终由本地 PTY 通道覆盖，
 /// 防止远端载荷把通知路由到同一窗口中的其他标签页。
+pub(crate) fn answer_fingerprint(source: &str, payload: &Value) -> Option<u64> {
+    let field = match source {
+        "claude" | "dsh" if payload.get("hook_event_name")?.as_str()? == "Stop" => {
+            "last_assistant_message"
+        },
+        "codex" if payload.get("hook_event_name").and_then(Value::as_str) == Some("Stop") => {
+            "last_assistant_message"
+        },
+        "codex" if payload.get("type").and_then(Value::as_str) == Some("agent-turn-complete") => {
+            "last-assistant-message"
+        },
+        _ => return None,
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash as _, Hasher as _};
+    payload.get(field).and_then(Value::as_str).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 pub(crate) fn parse_remote_envelope(bytes: &[u8], pane: Option<u64>) -> Option<AiHookEvent> {
     let mut event = parse_envelope_with_transport(bytes, false)?;
     // Only this entrypoint is reached after SSH/WSL token verification. Ignore

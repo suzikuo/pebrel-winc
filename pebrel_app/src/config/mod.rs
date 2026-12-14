@@ -478,7 +478,8 @@ preset = "neon_vortex"
         )
         .unwrap();
         let values = config.ui.values(Path::new("."));
-        assert!(values.contains(&("background_image".to_owned(), "poster.png".to_owned())));
+        let expected_image = Path::new(".").join("poster.png").to_string_lossy().into_owned();
+        assert!(values.contains(&("background_image".to_owned(), expected_image)));
         assert!(values.contains(&("background_media_kind".to_owned(), "video".to_owned())));
     }
 

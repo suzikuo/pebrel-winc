@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use regex::Regex;
 use serde::Deserialize;
 
+pub mod install;
 pub(crate) mod native_title;
 mod screen_context;
 

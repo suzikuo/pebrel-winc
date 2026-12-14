@@ -10,8 +10,8 @@ fn open_workspace(
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
-        crate::gpui_shell::file_editor::init(cx);
         init(cx);
+        crate::gpui_shell::terminal::init(cx);
         windowing::initialize(cx, hub.clone());
     });
     let mut workspace_out = None;
@@ -31,15 +31,34 @@ fn open_workspace(
         workspace.update(cx, |workspace, cx| {
             workspace.tabs_position = pebrel_settings::TabsPositionName::Top;
             for index in 0..count {
-                let path = directory.path().join(format!("tab-{index}.txt"));
-                std::fs::write(&path, "fixture\n").unwrap();
-                let view =
-                    cx.new(|cx| crate::gpui_shell::code_tab::CodeTabView::new(path, window, cx));
-                let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                let pane = workspace.new_pane(
+                    (80, 24),
+                    crate::gpui_shell::terminal::view::TerminalLaunch::Local {
+                        cwd: Some(directory.path().into()),
+                        shell: Some(pebrel_terminal::tty::Shell::new(
+                            "pebrel-test-missing-shell-executable".into(),
+                            vec![],
+                        )),
+                        shell_name: None,
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+                let focused = pane.id;
                 workspace.insert_tab_at(
                     workspace.tabs.len(),
-                    WorkspaceTab::Code { view, _subscription: subscription },
-                    TabMeta::default(),
+                    WorkspaceTab::Terminal {
+                        panes: vec![pane],
+                        tree: pebrel_split::SplitTree::leaf(focused),
+                        focused,
+                        zoomed: false,
+                        broadcast: false,
+                    },
+                    TabMeta {
+                        custom_name: Some(format!("fixture-{index}")),
+                        ..TabMeta::default()
+                    },
                 );
             }
             workspace.open_settings(window, cx);

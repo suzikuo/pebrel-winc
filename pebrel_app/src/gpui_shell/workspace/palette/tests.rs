@@ -8,7 +8,6 @@ use gpui::{BorrowAppContext as _, TestAppContext};
 fn command_palette_labels_follow_the_active_language(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         let runtime = pebrel_settings::RuntimeSettings::from_raw(&Default::default());
