@@ -2,7 +2,7 @@
 
 use super::*;
 use pebrel_terminal::grid::Grid;
-use pebrel_terminal::term::cell::Cell;
+use pebrel_terminal::term::cell::{Cell, Flags};
 use std::ops::Range;
 
 // Non-text grid content must neither become TeX nor lend its occupied height.
