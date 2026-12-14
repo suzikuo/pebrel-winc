@@ -1,8 +1,7 @@
-//! GPUI 托盘与关窗驻留：旧壳 `tray::` / `keep_session` detach 的对应物。
+//! GPUI 托盘与关窗驻留。
 //!
-//! 旧壳关窗是 `detach_panes`（PTY 仍在进程里）再销毁 HWND；ATTACH 时再
-//! `open_window` 把 pane 接回去。GPUI 用 **hide + mux ATTACH reveal** 对齐
-//! 用户可见行为：关窗不杀 PTY，第二次启动回到同一套会话。
+//! 关窗用 **hide + mux ATTACH reveal** 保留会话：关窗不杀 PTY，第二次启动
+//! 回到同一套会话。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +19,7 @@ use crate::runtime_api::{
     RuntimeSplitDirection, RuntimeTab, RuntimeTaskState, RuntimeWindow,
 };
 
-/// 关窗处置。`tray` 故意不参与：旧壳无托盘也会 detach，GPUI 一律 hide，
+/// 关窗处置。`tray` 故意不参与：`keep_session` 且有内容时一律 hide，
 /// 禁止「没托盘就 minimize」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResidencyCloseAction {
@@ -1142,7 +1141,7 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
-    /// 旧壳 detach：关窗不杀 PTY、不弹忙进程确认。GPUI 用 hide 代替拆 pane。
+    /// 关窗保留会话：不杀 PTY、不弹忙进程确认，用 hide 代替拆 pane。
     pub(super) fn keep_session_on_close(
         &mut self,
         window: &mut Window,
@@ -1223,7 +1222,6 @@ impl NebulaWorkspace {
                     format!("{} · {place}", agent.display_name)
                 };
                 agents.push(crate::tray::TrayAgent {
-                    route: crate::tray::TrayRoute::default(),
                     pane: pane.id,
                     label,
                     needs_attention: view.runtime_task_state() == RuntimeTaskState::Attention,

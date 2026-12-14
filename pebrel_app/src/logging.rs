@@ -1,8 +1,8 @@
 //! Logging for Pebrel.
 //!
-//! The main executable is supposed to call `initialize()` exactly once during
-//! startup. All logging messages are written to stdout, given that their
-//! log-level is sufficient for the level configured in `cli::Options`.
+//! The executable calls `initialize()` once during startup. All logging
+//! messages are written to stdout when their log-level is sufficient for the
+//! level configured in `cli::Options`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, LineWriter, Stdout, Write};
@@ -15,8 +15,6 @@ use std::{env, process};
 use log::{Level, LevelFilter};
 
 use crate::cli::Options;
-#[cfg(feature = "legacy-shell")]
-use crate::message_bar::{Message, MessageType};
 
 /// Logging target for IPC config error messages.
 pub const LOG_TARGET_IPC_CONFIG: &str = "nebula_log_window_config";
@@ -26,9 +24,6 @@ const LOG_PATH_ENV: &str = "PEBREL_LOG";
 
 /// Logging target for config error messages.
 pub const LOG_TARGET_CONFIG: &str = "pebrel_config_derive";
-
-/// Logging target for winit events.
-pub const LOG_TARGET_WINIT: &str = "nebula_winit_event";
 
 /// Name for the environment variable containing extra logging targets.
 ///
@@ -73,27 +68,14 @@ fn extra_log_targets() -> &'static [String] {
 const ALLOWED_TARGETS: &[&str] = &[
     LOG_TARGET_IPC_CONFIG,
     LOG_TARGET_CONFIG,
-    LOG_TARGET_WINIT,
     "pebrel_config_derive",
     "pebrel_terminal",
     "nebula",
-    "crossfont",
 ];
 
 /// Initialize the logger to its defaults.
 pub fn initialize(options: &Options) -> Result<Option<PathBuf>, log::SetLoggerError> {
     initialize_logger(options, Logger::new())
-}
-
-/// Initialize the logger with the legacy shell's message-bar event sink.
-#[cfg(feature = "legacy-shell")]
-pub fn initialize_legacy(
-    options: &Options,
-    send: impl Fn(Message) + Send + 'static,
-) -> Result<Option<PathBuf>, log::SetLoggerError> {
-    let mut logger = Logger::new();
-    logger.message_sink = Some(Mutex::new(Box::new(send)));
-    initialize_logger(options, logger)
 }
 
 fn initialize_logger(
@@ -111,8 +93,6 @@ fn initialize_logger(
 pub struct Logger {
     logfile: Mutex<OnDemandLogFile>,
     stdout: Mutex<LineWriter<Stdout>>,
-    #[cfg(feature = "legacy-shell")]
-    message_sink: Option<Mutex<Box<dyn Fn(Message) + Send>>>,
     start: Instant,
 }
 
@@ -121,52 +101,12 @@ impl Logger {
         let logfile = Mutex::new(OnDemandLogFile::new());
         let stdout = Mutex::new(LineWriter::new(io::stdout()));
 
-        Logger {
-            logfile,
-            stdout,
-            #[cfg(feature = "legacy-shell")]
-            message_sink: None,
-            start: Instant::now(),
-        }
+        Logger { logfile, stdout, start: Instant::now() }
     }
 
     fn file_path(&self) -> Option<PathBuf> {
         let logfile_lock = self.logfile.lock().ok()?;
         Some(logfile_lock.path().clone())
-    }
-
-    /// Log a record to the message bar.
-    #[cfg(feature = "legacy-shell")]
-    fn message_bar_log(&self, record: &log::Record<'_>, logfile_path: &str) {
-        let message_type = match record.level() {
-            Level::Error => MessageType::Error,
-            Level::Warn => MessageType::Warning,
-            _ => return,
-        };
-
-        let Some(sink) = self.message_sink.as_ref() else { return };
-        let Ok(send) = sink.lock() else { return };
-
-        // Show the variable in the reader's own shell syntax. On Windows the
-        // default shell is PowerShell, where cmd-style `%PEBREL_LOG%` does not
-        // expand (issue #36); use `$env:PEBREL_LOG` so a copy-paste resolves.
-        #[cfg(not(windows))]
-        let env_var = format!("${LOG_PATH_ENV}");
-        #[cfg(windows)]
-        let env_var = format!("$env:{LOG_PATH_ENV}");
-
-        let message = format!(
-            "[{}] {}\nSee log at {} ({})",
-            record.level(),
-            record.args(),
-            logfile_path,
-            env_var,
-        );
-
-        let mut message = Message::new(message, message_type);
-        message.set_target(record.target().to_owned());
-
-        send(message);
     }
 }
 
@@ -191,10 +131,6 @@ impl log::Log for Logger {
         if let Ok(mut logfile) = self.logfile.lock() {
             // Write to logfile.
             let _ = logfile.write_all(message.as_ref());
-
-            // Log relevant entries to message bar.
-            #[cfg(feature = "legacy-shell")]
-            self.message_bar_log(record, &logfile.path.to_string_lossy());
         }
 
         // Write to stdout.

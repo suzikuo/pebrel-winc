@@ -120,8 +120,6 @@ const CLAUDE_EVENTS: [&str; 10] = [
 pub use local::{setup_ai_cli, spawn_config_guard};
 #[cfg(windows)]
 pub use windows::spawn_gpui_server;
-#[cfg(all(windows, feature = "legacy-shell"))]
-pub(crate) use windows::spawn_pipe_server;
 
 #[cfg(unix)]
 mod unix;

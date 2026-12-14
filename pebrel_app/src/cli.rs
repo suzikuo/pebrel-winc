@@ -47,8 +47,7 @@ pub struct Options {
     /// Optional on 1.1.0+ `gpui-shell` builds: the GUI already defaults to
     /// GPUI. Kept so existing launchers and scripts keep working.
     #[cfg(feature = "gpui-shell")]
-    #[cfg_attr(feature = "legacy-shell", clap(long, conflicts_with = "legacy_shell"))]
-    #[cfg_attr(not(feature = "legacy-shell"), clap(long))]
+    #[clap(long)]
     pub gpui: bool,
 
     /// Identify a launch from the per-user login item.
@@ -60,13 +59,7 @@ pub struct Options {
     /// Shares settings; leaves the resident instance and saved session untouched.
     #[cfg(feature = "gpui-shell")]
     #[clap(long, conflicts_with_all = ["daemon", "ref_test", "launched_at_login"])]
-    #[cfg_attr(feature = "legacy-shell", clap(conflicts_with = "legacy_shell"))]
     pub new_instance: bool,
-
-    /// Launch the legacy winit shell instead of GPUI.
-    #[cfg(all(feature = "gpui-shell", feature = "legacy-shell"))]
-    #[clap(long = "legacy-shell")]
-    pub legacy_shell: bool,
 
     #[clap(long, value_hint = ValueHint::FilePath, help = "Specify an alternative configuration file.")]
     pub config_file: Option<PathBuf>,
@@ -328,9 +321,6 @@ pub enum Subcommands {
     Pane(PaneOptions),
     /// Inspect and drive the AI agents running in panes: list, send, read, wait.
     Agent(AgentOptions),
-    /// 旧壳的 Unix socket IPC；GPUI 壳的控制面是 `ctl` 与资源动词命令。
-    #[cfg(all(unix, feature = "legacy-shell"))]
-    Msg(MessageOptions),
     Migrate(MigrateOptions),
     /// Validate or create the Pebrel configuration.
     Config(ConfigOptions),
@@ -1256,33 +1246,6 @@ pub enum ControlWaitState {
     Settled,
 }
 
-/// Send a message to the Pebrel socket.
-#[cfg(unix)]
-#[derive(Args, Debug)]
-pub struct MessageOptions {
-    /// IPC socket connection path override.
-    #[clap(short, long, value_hint = ValueHint::FilePath)]
-    pub socket: Option<PathBuf>,
-
-    /// Message which should be sent.
-    #[clap(subcommand)]
-    pub message: SocketMessage,
-}
-
-/// Available socket messages.
-#[cfg(unix)]
-#[derive(Subcommand, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum SocketMessage {
-    /// Create a new window in the same Pebrel process.
-    CreateWindow(WindowOptions),
-
-    /// Update the Pebrel configuration.
-    Config(IpcConfig),
-
-    /// Read runtime Pebrel configuration.
-    GetConfig(IpcGetConfig),
-}
-
 /// Migrate the configuration file.
 #[derive(Args, Clone, Debug)]
 pub struct MigrateOptions {
@@ -1338,36 +1301,6 @@ impl WindowOptions {
     pub fn config_overrides(&self) -> ParsedOptions {
         ParsedOptions::from_options(&self.option)
     }
-}
-
-/// Parameters to the `config` IPC subcommand.
-#[cfg(unix)]
-#[derive(Args, Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
-pub struct IpcConfig {
-    /// Configuration file options [example: 'cursor.style="Beam"'].
-    #[clap(required = true, value_name = "CONFIG_OPTIONS")]
-    pub options: Vec<String>,
-
-    /// Window ID for the new config.
-    ///
-    /// Use `-1` to apply this change to all windows.
-    #[clap(short, long, allow_hyphen_values = true, env = "PEBREL_WINDOW_ID")]
-    pub window_id: Option<i128>,
-
-    /// Clear all runtime configuration changes.
-    #[clap(short, long, conflicts_with = "options")]
-    pub reset: bool,
-}
-
-/// Parameters to the `get-config` IPC subcommand.
-#[cfg(unix)]
-#[derive(Args, Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
-pub struct IpcGetConfig {
-    /// Window ID for the config request.
-    ///
-    /// Use `-1` to get the global config.
-    #[clap(short, long, allow_hyphen_values = true, env = "PEBREL_WINDOW_ID")]
-    pub window_id: Option<i128>,
 }
 
 /// Parsed CLI config overrides.

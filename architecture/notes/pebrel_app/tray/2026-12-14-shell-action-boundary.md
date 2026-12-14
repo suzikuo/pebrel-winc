@@ -3,6 +3,8 @@
 ## Status
 Proposed
 
+Superseded by [GPUI-only tray commands](2026-12-14-gpui-only-tray-commands.md).
+
 ## Context
 The desktop tray is shared by the GPUI shell and the legacy winit shell, while only the legacy shell needs a window identifier and an event-loop proxy to route a click back to its originating window. Keeping those types in the tray module forced the GPUI residency code to fabricate a dummy winit window id and coupled the shared tray to `EventType::FocusWindow`.
 

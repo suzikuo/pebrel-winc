@@ -18,7 +18,7 @@
 //!
 //! Delivery discipline: GPUI macOS delivery uses its asynchronous native service;
 //! other toast RPCs run on a throwaway thread so a slow or
-//! faulty notification stack can never stall the winit event loop — and a
+//! faulty notification stack can never stall the UI event loop — and a
 //! panic there kills that thread, not the terminal. Notifications are
 //! best-effort by contract: every failure degrades to a log line, never to a
 //! crash. A small global throttle keeps a bell-happy background job from
@@ -492,42 +492,6 @@ pub(crate) fn deliver_gpui_with_choices(
         })
         .unwrap_or_default();
     spawn_actionable_toast(title, body, application_activation(Some(pane_id)), actions);
-}
-
-/// Legacy windows flash the taskbar before calling this global toast gate.
-#[cfg(feature = "legacy-shell")]
-pub(crate) fn deliver_legacy(
-    notification: &Notification,
-    activation: impl FnOnce() -> Option<ToastActivation>,
-) {
-    if throttled() {
-        log::debug!("notify: toast suppressed by throttle: {notification:?}");
-        return;
-    }
-
-    let (title, body) = notification.toast_text();
-    let activation = activation();
-    log::debug!("notify: toast source: {notification:?}");
-    // Fire-and-forget worker: the WinRT show() is a cross-process RPC (can
-    // take tens of ms — an eternity for the event loop), and notifications
-    // must never be able to take the terminal down with them.
-    spawn_toast(title, body, activation);
-}
-
-/// Global toast rate limit. Returns true when this one should be dropped.
-#[cfg(feature = "legacy-shell")]
-fn throttled() -> bool {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    // A poisoned lock only means some thread panicked mid-check; the state is
-    // a plain Option, safe to keep using.
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some(at) if at.elapsed() < TOAST_THROTTLE => true,
-        _ => {
-            *last = Some(Instant::now());
-            false
-        },
-    }
 }
 
 /// Raise a native system toast. Best-effort: any failure is logged and

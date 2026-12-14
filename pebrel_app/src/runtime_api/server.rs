@@ -182,14 +182,6 @@ pub struct RuntimeServer {
 }
 
 impl RuntimeServer {
-    #[cfg(feature = "legacy-shell")]
-    pub(crate) fn spawn_checked(
-        send: impl Fn(RuntimeCallback) -> bool + Send + Sync + 'static,
-        hub: RuntimeHub,
-    ) -> Option<Self> {
-        Self::spawn_with_sink(EventSink::Checked(Arc::new(send)), hub)
-    }
-
     /// Deliver events to a frontend that does not report enqueue failures.
     pub fn spawn_callback(
         on_event: impl Fn(RuntimeCallback) + Send + Sync + 'static,

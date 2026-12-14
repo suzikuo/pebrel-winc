@@ -15,13 +15,7 @@ use crate::runtime_api::{ENDPOINT_ENV, RuntimeHub, RuntimeServer, apply_child_en
 #[test]
 fn new_instance_is_opt_in_and_conflicts_with_noninteractive_launch_modes() {
     assert!(!crate::cli::Options::try_parse_from(["pebrel"]).unwrap().new_instance);
-    for conflicting in [
-        "--daemon",
-        "--ref-test",
-        "--launched-at-login",
-        #[cfg(feature = "legacy-shell")]
-        "--legacy-shell",
-    ] {
+    for conflicting in ["--daemon", "--ref-test", "--launched-at-login"] {
         assert!(
             crate::cli::Options::try_parse_from(["pebrel", "--new-instance", conflicting]).is_err()
         );

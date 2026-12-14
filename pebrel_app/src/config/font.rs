@@ -1,7 +1,5 @@
 use std::fmt;
 
-#[cfg(feature = "legacy-shell")]
-use crossfont::Size as CrossfontSize;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -46,12 +44,6 @@ pub struct Font {
 }
 
 impl Font {
-    /// Get a font clone with a size modification.
-    #[cfg(feature = "legacy-shell")]
-    pub fn with_size(self, size: CrossfontSize) -> Font {
-        Font { size: Size(FontSize::new(size.as_pt())), ..self }
-    }
-
     /// Override the primary family while preserving size and spacing. The
     /// secondary faces inherit this family unless the TOML explicitly names
     /// another one.
@@ -59,12 +51,6 @@ impl Font {
         self.normal.family = family.into();
         self.normal.style = Some("Regular".into());
         self
-    }
-
-    #[inline]
-    #[cfg(feature = "legacy-shell")]
-    pub fn size(&self) -> CrossfontSize {
-        CrossfontSize::new(self.size.0.as_pt())
     }
 
     /// Get normal font description.

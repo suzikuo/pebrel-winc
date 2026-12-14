@@ -832,7 +832,7 @@ pub enum RuntimeCallback {
 #[derive(Clone)]
 enum EventSink {
     /// A rejected enqueue must roll back prepared worktrees before waiting for a reply.
-    #[cfg(any(test, feature = "legacy-shell"))]
+    #[cfg(test)]
     Checked(Arc<dyn Fn(RuntimeCallback) -> bool + Send + Sync>),
     Callback(Arc<dyn Fn(RuntimeCallback) + Send + Sync>),
 }
@@ -840,7 +840,7 @@ enum EventSink {
 impl EventSink {
     fn emit_attach(&self) {
         match self {
-            #[cfg(any(test, feature = "legacy-shell"))]
+            #[cfg(test)]
             Self::Checked(send) => {
                 send(RuntimeCallback::Attach);
             },
@@ -850,7 +850,7 @@ impl EventSink {
 
     fn emit_control(&self, dispatch: Arc<RuntimeDispatch>) -> bool {
         match self {
-            #[cfg(any(test, feature = "legacy-shell"))]
+            #[cfg(test)]
             Self::Checked(send) => send(RuntimeCallback::Control(dispatch)),
             Self::Callback(callback) => {
                 callback(RuntimeCallback::Control(dispatch));

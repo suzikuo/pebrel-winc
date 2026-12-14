@@ -5,13 +5,11 @@
 //! GitHub outage all degrade to "no banner", never to an error the user sees.
 
 use std::sync::Mutex;
-#[cfg(any(feature = "gpui-shell", feature = "legacy-shell"))]
+#[cfg(feature = "gpui-shell")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "legacy-shell")]
-use crate::message_bar::{Message, MessageType};
 
 const RELEASES_API: &str = "https://api.github.com/repos/suzikuo/pebrel-winc/releases/latest";
 pub const RELEASES_PAGE: &str = "https://github.com/suzikuo/pebrel-winc/releases";
@@ -169,43 +167,6 @@ struct GitHubReleaseAsset {
     digest: Option<String>,
 }
 
-/// Kick off the once-per-process background check. The legacy shell displays
-/// the result in its message bar.
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_once(send: impl FnOnce(Message) + Send + 'static) {
-    if crate::platform::distribution::require_release_check().is_err()
-        || !pebrel_settings::RuntimeSettings::load().auto_check_updates
-    {
-        return;
-    }
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-        // 等窗口与首个会话安顿好再查，别和启动抢磁盘/网络。
-        std::thread::sleep(Duration::from_secs(12));
-        let release = match fetch_latest_release() {
-            Ok(release) => release,
-            Err(error) => {
-                log::debug!("update-check: {error}");
-                return;
-            },
-        };
-        let latest = release.version;
-        let current = env!("CARGO_PKG_VERSION");
-        if !is_newer(&latest, current) {
-            log::debug!("update-check: v{current} is current (latest v{latest})");
-            return;
-        }
-        let text = format!("Pebrel v{latest} 已发布（当前 v{current}），下载：{RELEASES_PAGE}");
-        send(Message::new(text, MessageType::Warning));
-    });
-    if let Err(error) = spawned {
-        log::debug!("update-check: thread spawn failed: {error}");
-    }
-}
-
 /// GPUI 主壳使用自己的事件循环；检查结果进入现有 shell event pump，先显示
 /// 轻通知，再由用户决定是否打开更新详情弹窗。
 #[cfg(feature = "gpui-shell")]
@@ -239,7 +200,7 @@ pub fn spawn_gpui_once(sender: std::sync::mpsc::Sender<crate::gpui_shell::GpuiSh
         if !pebrel_settings::RuntimeSettings::load().auto_check_updates {
             return;
         }
-        // 对齐旧壳：首屏和首个终端会话稳定后再联网。
+        // 等首屏和首个终端会话稳定后再联网。
         std::thread::sleep(Duration::from_secs(12));
         let result = match check_now() {
             Ok(result) => result,
