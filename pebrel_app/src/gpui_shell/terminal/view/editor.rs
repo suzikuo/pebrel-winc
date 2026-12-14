@@ -298,6 +298,79 @@ mod tests {
 
     #[cfg(feature = "gpui-test-support")]
     #[gpui::test]
+    fn popup_tab_accepts_the_first_path_item_and_keeps_history_explicitly_selectable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::display::{CompletionStyle, NebulaCompletionItem, NebulaCompletionKind};
+
+        let (view, window, receiver) = super::startup_tests::open(cx);
+        view.update(window, |view, cx| {
+            view.completion_style = CompletionStyle::Popup;
+            view.suggest.screen_line = "./ru".into();
+            view.suggest.line_buf = "./ru".into();
+            view.suggest.completion_items = vec![
+                NebulaCompletionItem {
+                    label: "./run-local.ps1".into(),
+                    insert: "n-local.ps1".into(),
+                    replace_chars: 0,
+                    replace_after_chars: 0,
+                    kind: NebulaCompletionKind::File,
+                },
+                NebulaCompletionItem {
+                    label: "./run-old.ps1 --force".into(),
+                    insert: "n-old.ps1 --force".into(),
+                    replace_chars: 0,
+                    replace_after_chars: 0,
+                    kind: NebulaCompletionKind::History,
+                },
+            ];
+            assert!(view.handle_completion_key("tab", cx));
+            assert_eq!(view.suggest.line_buf, "./run-local.ps1");
+        });
+        let first_write: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                Msg::Input(bytes) => Some(bytes.into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(first_write.concat(), b"n-local.ps1");
+
+        view.update(window, |view, cx| {
+            view.suggest.screen_line = "./ru".into();
+            view.suggest.line_buf = "./ru".into();
+            view.suggest.completion_items = vec![
+                NebulaCompletionItem {
+                    label: "./run-local.ps1".into(),
+                    insert: "n-local.ps1".into(),
+                    replace_chars: 0,
+                    replace_after_chars: 0,
+                    kind: NebulaCompletionKind::File,
+                },
+                NebulaCompletionItem {
+                    label: "./run-old.ps1 --force".into(),
+                    insert: "n-old.ps1 --force".into(),
+                    replace_chars: 0,
+                    replace_after_chars: 0,
+                    kind: NebulaCompletionKind::History,
+                },
+            ];
+            view.suggest.completion_selected = Some(1);
+            assert!(view.handle_completion_key("enter", cx));
+            assert_eq!(view.suggest.line_buf, "./run-old.ps1 --force");
+        });
+        let selected_write: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                Msg::Input(bytes) => Some(bytes.into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(selected_write.concat(), b"n-old.ps1 --force");
+    }
+
+    #[cfg(feature = "gpui-test-support")]
+    #[gpui::test]
     fn directory_generation_refresh_keeps_the_visible_c_menu_and_selected_item(
         cx: &mut gpui::TestAppContext,
     ) {
