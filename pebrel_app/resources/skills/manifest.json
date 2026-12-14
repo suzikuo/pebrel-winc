@@ -140,8 +140,8 @@
           "len": 31779
         },
         "v2/keepalive.mjs": {
-          "sha256": "e5191d8f893db072fd93f321bc546ce73fbf14360f5c6b7779765cf42b1dd6ae",
-          "len": 3454
+          "sha256": "55cc749b54bef0c2a463644b39ecd4760da93407d8d74e8ce4674d0e9a8622bb",
+          "len": 3414
         },
         "v2/local-overview.mjs": {
           "sha256": "32e344d38ed1d559d70becf679d2093231f87f4740f2be784af63351f59c4694",
@@ -180,8 +180,8 @@
           "len": 14364
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "dec410ad97a9ef3af5c0f9518af45f2c12d7a89eab456d12912ff67b75b011cd",
-          "len": 242385
+          "sha256": "793a349607389273b97b0a0ba4ecc70850bed01b81147453e09186aab693212a",
+          "len": 242410
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",

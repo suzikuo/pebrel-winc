@@ -35,6 +35,8 @@ async function fixture(t, { policy = null, ...options } = {}) {
     ambiguousReset: false,
     holdReset: false,
     holdRpcReset: false,
+    rpcSendResult: success,
+    beforeRpcSendTurn: null,
     now: () => now,
     advance: (ms) => { now += ms; },
     list: () => ({ ok: true, result: { panes: [...panes.values()] } }),
@@ -44,7 +46,7 @@ async function fixture(t, { policy = null, ...options } = {}) {
         task_state: taskState,
         state_change_seq: 1,
         agent: lifecycle ? { session_id: `session-${paneId}` } : {},
-        ...(rpcSession ? { rpc_session: rpcSession } : {}),
+        ...(rpcSession ? { rpc_session: rpcSession, member_id: id } : {}),
       });
       daemon.store.upsertMember({ id, role, cli: "pi", pane_id: paneId });
     },
@@ -123,6 +125,16 @@ async function fixture(t, { policy = null, ...options } = {}) {
             pane.agent.session_id += "-rpc";
             pane.state_change_seq += 1;
           }
+        }
+        if (name === "send_turn") {
+          controls.beforeRpcSendTurn?.({ memberId, args });
+          const member = daemon?.store.getMember(memberId);
+          const pane = panes.get(Number(member?.pane_id));
+          if (String(args?.id ?? "") !== String(pane?.rpc_session ?? "")
+              || String(args?.context ?? "") !== String(pane?.agent?.session_id ?? "")) {
+            return { ok: false, error: { code: "stale_agent_session", uncertain: false } };
+          }
+          return controls.rpcSendResult;
         }
         return success;
       },
@@ -728,6 +740,119 @@ test("keepalive requires activity in the current PM session and skips expired ca
   assert.equal(f.sends.length, beforeSends + 2);
   assert.equal(auditCount(), 2, "skipping an expired cache adds no success audit");
   assert.equal(store.getMember("pm").last_active_at, beforeExpired, "skipping does not rewarm member activity");
+});
+
+test("keepalive never targets the fallback lead reviewer", async (t) => {
+  const f = await fixture(t, { keepaliveEnabled: true, cacheTtlMs: 300_000 });
+  f.bind("lead", 4, "CEO");
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("lead", "session-4", "run:current", f.now() - 10_000);
+  const beforeActive = store.getMember("lead").last_active_at;
+  const beforeSends = f.sends.length;
+  const auditCount = store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count;
+
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0);
+  assert.equal(f.sends.length, beforeSends);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, auditCount);
+  assert.equal(store.getMember("lead").last_active_at, beforeActive);
+});
+
+test("keepalive never targets lead through an explicit review route", async (t) => {
+  const f = await fixture(t, { keepaliveEnabled: true, cacheTtlMs: 300_000 });
+  fs.writeFileSync(path.join(f.root, ".agent-bus", "team.json"), JSON.stringify({ collaboration_routes: { review: "lead" } }));
+  f.bind("lead", 4, "CEO");
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("lead", "session-4", "run:current", f.now() - 10_000);
+  const beforeActive = store.getMember("lead").last_active_at;
+  const beforeSends = f.sends.length;
+
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0);
+  assert.equal(f.sends.length, beforeSends);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 0);
+  assert.equal(store.getMember("lead").last_active_at, beforeActive);
+});
+
+test("RPC keepalive sends use the verified RPC id and session context", async (t) => {
+  const f = await fixture(t, { keepaliveEnabled: true, keepaliveMaxCount: 8, cacheTtlMs: 300_000 });
+  f.bind("pm", 4, "pm", { rpcSession: "rpc-4" });
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1);
+  assert.equal(f.sends.length, 0, "RPC keepalive must not type into the PTY");
+  const calls = f.rpcCalls.filter((call) => call.name === "send_turn");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].memberId, "pm");
+  assert.equal(calls[0].args.id, "rpc-4");
+  assert.equal(calls[0].args.context, "session-4");
+  assert.match(calls[0].args.text, /1\/8\]/);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 1);
+});
+
+test("stale RPC keepalive identity is rejected without PTY fallback or success accounting", async (t) => {
+  const f = await fixture(t, { keepaliveEnabled: true, keepaliveMaxCount: 8, cacheTtlMs: 300_000 });
+  f.bind("pm", 4, "pm", { rpcSession: "rpc-4" });
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+  const beforeActive = store.getMember("pm").last_active_at;
+  f.beforeRpcSendTurn = () => {
+    f.panes.get(4).rpc_session = "rpc-replacement";
+    f.panes.get(4).agent.session_id = "session-replacement";
+  };
+
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0);
+  assert.equal(f.sends.length, 0);
+  const call = f.rpcCalls.find((entry) => entry.name === "send_turn");
+  assert.equal(call.args.id, "rpc-4");
+  assert.equal(call.args.context, "session-4");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 0);
+  assert.equal(store.getMember("pm").last_active_at, beforeActive);
+
+  f.beforeRpcSendTurn = null;
+  f.panes.get(4).rpc_session = "rpc-4";
+  f.panes.get(4).agent.session_id = "session-4";
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1);
+  const sends = f.rpcCalls.filter((entry) => entry.name === "send_turn");
+  assert.equal(sends.length, 2);
+  assert.match(sends[1].args.text, /1\/8\]/, "rejected stale sends do not consume the success limit");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 1);
+});
+
+test("failed RPC keepalive sends do not fall back or consume success accounting", async (t) => {
+  const f = await fixture(t, { keepaliveEnabled: true, keepaliveMaxCount: 8, cacheTtlMs: 300_000 });
+  f.bind("pm", 4, "pm", { rpcSession: "rpc-4" });
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+  const beforeActive = store.getMember("pm").last_active_at;
+  f.rpcSendResult = { ok: false, error: { code: "rpc_send_failed", uncertain: false } };
+
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.rpcCalls.filter((call) => call.name === "send_turn").length, 1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 0);
+  assert.equal(store.getMember("pm").last_active_at, beforeActive);
+
+  f.rpcSendResult = success;
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1);
+  const sends = f.rpcCalls.filter((call) => call.name === "send_turn");
+  assert.equal(sends.length, 2);
+  assert.match(sends[1].args.text, /1\/8\]/, "failed sends do not consume the success limit");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 1);
 });
 
 test("keepalive skips expired sessions even when automatic expiry reset is disabled", async (t) => {

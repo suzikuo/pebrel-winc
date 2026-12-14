@@ -727,7 +727,7 @@ export async function startDaemon({
     counts: new Map(),
   };
   const isKeepaliveTarget = (m) => {
-    if (!m || m.state !== "idle" || m.current_job_id || m.pane_id == null) return false;
+    if (!m || String(m.id) === "lead" || m.state !== "idle" || m.current_job_id || m.pane_id == null) return false;
     return m.id === reviewRoute() && !m.is_coordinator && !ledger.active(m.id);
   };
 
@@ -4919,7 +4919,7 @@ export async function startDaemon({
     isKeepaliveTarget,
     listPanes,
     sessionCacheState,
-    sendToPane,
+    sendTurn,
     nowFn,
   });
 

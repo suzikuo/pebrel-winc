@@ -10,7 +10,7 @@ export function createKeepaliveTick({
   isKeepaliveTarget,
   listPanes,
   sessionCacheState,
-  sendToPane,
+  sendTurn,
   nowFn,
 }) {
   return async function keepaliveTick() {
@@ -52,7 +52,7 @@ export function createKeepaliveTick({
         `(${jobIds.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""})，无需操作，回复 OK 即可。`;
       let result;
       try {
-        result = await sendToPane(member.pane_id, member.window_id ?? null, text);
+        result = await sendTurn(pane, text);
       } catch {
         result = { ok: false };
       }
