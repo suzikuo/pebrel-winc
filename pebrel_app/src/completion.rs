@@ -229,10 +229,12 @@ impl Request {
             let mut candidates: Vec<pebrel_completions::SemanticSuggestion> =
                 candidates.into_iter().map(Into::into).collect();
             let mut pending = None;
+            let mut history_hint = None;
             if let Some(context) = self.semantic.as_ref().filter(|c| {
                 matches!(c.source, Source::Paths { .. } | Source::RevisionsAndPaths { .. })
             }) {
-                let (paths, demand) = paths::complete(
+                let path_start = candidates.len();
+                let paths = paths::complete(
                     &Input { cwd: &self.cwd, env: &self.env, line: &self.line },
                     self.syntax,
                     &shared().directories,
@@ -240,8 +242,9 @@ impl Request {
                     Some(context),
                     &|| cancellation.is_cancelled(),
                 );
-                candidates.extend(paths);
-                pending = demand;
+                history_hint = paths.history_hint.map(|index| path_start + index);
+                candidates.extend(paths.candidates);
+                pending = paths.pending;
             }
             // 历史只给仍然有效的语义候选提权，不能复活已删除的分支/脚本。
             if !candidates.is_empty() {
@@ -260,7 +263,11 @@ impl Request {
                             recent.strip_prefix(head) == Some(candidate.value.as_str())
                         })
                     }) {
-                        candidates[..=index].rotate_right(1);
+                        // 深层目录提示必须留在真实直接匹配之后；其余命中
+                        // （文件、Git 分支、项目脚本等）仍按历史提权。
+                        if history_hint != Some(index) {
+                            candidates[..=index].rotate_right(1);
+                        }
                     }
                 }
             }
@@ -700,6 +707,45 @@ mod tests {
                     .chain(item.insert.chars())
                     .collect();
                 assert_eq!(accepted, expected, "{style:?}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_directory_history_hint_stays_behind_the_real_child_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("build-local").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        record_directory(nested.to_str().unwrap());
+        // 整行命令历史恰好等于深层候选拼写，语义层曾据此把提示旋转到首位。
+        record_command(&HistoryScope::Local, "cd build-local/nested", &cwd);
+
+        let session = Session::default();
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = session
+                .request_with_syntax(
+                    cwd.clone(),
+                    SuggestEnv::Local,
+                    "cd bu".into(),
+                    "cd bu".len(),
+                    style,
+                    None,
+                    Some(ShellSyntax::Posix),
+                )
+                .calculate(&Cancellation::default());
+            if style == CompletionStyle::Popup {
+                assert_eq!(result.completion_items[0].insert, "ild-local/", "{style:?}");
+                assert!(
+                    result.completion_items.iter().any(|item| item.insert.contains("nested")),
+                    "{style:?}: the deep hint stays explicitly selectable"
+                );
+            } else {
+                assert_eq!(result.suggestion, "ild-local/", "{style:?}");
+                assert_eq!(
+                    result.suggestion_edit.as_ref().map(|item| item.kind),
+                    Some(crate::display::NebulaCompletionKind::Dir)
+                );
             }
         }
     }

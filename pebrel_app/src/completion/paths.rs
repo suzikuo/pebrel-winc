@@ -7,6 +7,15 @@ use pebrel_completions::{CompletionOptions, SemanticSuggestion, Span, Suggestion
 use crate::directory_history::DirectoryHistory;
 use crate::display::suggest_engine::Input;
 
+/// 路径候选及其后续历史提权需要避让的深层提示。
+#[derive(Default)]
+pub(crate) struct Completion {
+    pub candidates: Vec<SemanticSuggestion>,
+    pub pending: Option<String>,
+    /// 追加在真实直接匹配之后的深层目录提示位置。
+    pub history_hint: Option<usize>,
+}
+
 pub(crate) fn complete(
     input: &Input<'_>,
     syntax: ShellSyntax,
@@ -14,16 +23,16 @@ pub(crate) fn complete(
     _style: crate::display::CompletionStyle,
     semantic: Option<&Context>,
     cancelled: &dyn Fn() -> bool,
-) -> (Vec<SemanticSuggestion>, Option<String>) {
+) -> Completion {
     if cancelled() {
-        return (Vec::new(), None);
+        return Completion::default();
     }
     let parsed;
     let context = if let Some(semantic) = semantic {
         semantic.input()
     } else {
         parsed = CommandContext::parse(input.line, input.line.len(), syntax);
-        let Some(context) = parsed.as_ref() else { return (Vec::new(), None) };
+        let Some(context) = parsed.as_ref() else { return Completion::default() };
         context
     };
     let want_dir = semantic.map_or_else(
@@ -40,7 +49,7 @@ pub(crate) fn complete(
             if input.env.is_this_machine() {
                 let path = std::path::Path::new(directory);
                 if !path.is_absolute() && cwd.is_empty() {
-                    return (Vec::new(), None);
+                    return Completion::default();
                 }
                 cwd = std::path::Path::new(&cwd).join(path).to_string_lossy().into_owned();
             } else if directory.starts_with('/') {
@@ -48,7 +57,7 @@ pub(crate) fn complete(
             } else if cwd.starts_with('/') {
                 cwd = format!("{}/{directory}", cwd.trim_end_matches('/'));
             } else {
-                return (Vec::new(), None);
+                return Completion::default();
             }
         }
     }
@@ -67,13 +76,13 @@ pub(crate) fn complete(
         if !input.env.can_query_remote_paths()
             || crate::display::nebula_is_command_position(input.line) && !prefix.contains('/')
         {
-            return (Vec::new(), None);
+            return Completion::default();
         }
         let Some(request) = crate::remote_dirs::path_request(prefix, &cwd) else {
-            return (Vec::new(), None);
+            return Completion::default();
         };
         let Some(entries) = crate::remote_dirs::lookup(input.env, &request.dir) else {
-            return (Vec::new(), Some(request.dir));
+            return Completion { pending: Some(request.dir), ..Default::default() };
         };
         let candidates = crate::remote_dirs::candidates(&request, &entries)
             .into_iter()
@@ -82,18 +91,22 @@ pub(crate) fn complete(
             .filter_map(|(suffix, is_dir)| make(&format!("{prefix}{suffix}"), is_dir))
             .take(256)
             .collect();
-        return if cancelled() { (Vec::new(), None) } else { (candidates, None) };
+        return if cancelled() {
+            Completion::default()
+        } else {
+            Completion { candidates, ..Default::default() }
+        };
     }
     let expanded;
     let prefix = if context.expands_home() {
         expanded = pebrel_completions::file::expand_home(prefix);
-        let Some(expanded) = expanded.as_deref() else { return (Vec::new(), None) };
+        let Some(expanded) = expanded.as_deref() else { return Completion::default() };
         expanded
     } else {
         prefix
     };
     if !std::path::Path::new(prefix).has_root() && cwd.is_empty() {
-        return (Vec::new(), None);
+        return Completion::default();
     }
     let options = CompletionOptions {
         case_sensitive: crate::platform::local_paths::completion_case_sensitive(),
@@ -108,12 +121,11 @@ pub(crate) fn complete(
         cancelled,
     );
     if cancelled() {
-        return (Vec::new(), None);
+        return Completion::default();
     }
-    // File history may rank existing file matches. Directory hints are added
-    // after direct cwd matches below, so an older nested visit cannot become
-    // the default over a matching child directory.
-    let matches = if want_dir { matches } else { history.rank_file_suggestions(matches, &cwd) };
+    // 目录请求按访问频率排列真实直接匹配；普通文件保持补全器的原始顺序，
+    // 不对每个文件候选持有目录历史锁重排。深层提示统一追加在直接匹配之后。
+    let matches = if want_dir { history.rank_file_suggestions(matches, &cwd) } else { matches };
     let mut candidates: Vec<SemanticSuggestion> = Vec::new();
     for item in matches.into_iter().take_while(|_| !cancelled()) {
         let path = crate::platform::local_paths::completion_spelling(&item.path, syntax);
@@ -128,6 +140,7 @@ pub(crate) fn complete(
     }
     // Keep useful deeper directory hints, but let real cwd matches be the
     // default and first items in both inline and popup completion.
+    let mut history_hint = None;
     if candidates.len() < 256
         && semantic.is_none_or(|context| context.directories.is_empty())
         && want_dir
@@ -144,7 +157,12 @@ pub(crate) fn complete(
         )
         && !candidates.iter().any(|seen| seen.suggestion.value == candidate.suggestion.value)
     {
+        history_hint = Some(candidates.len());
         candidates.push(candidate);
     }
-    if cancelled() { (Vec::new(), None) } else { (candidates, None) }
+    if cancelled() {
+        Completion::default()
+    } else {
+        Completion { candidates, pending: None, history_hint }
+    }
 }

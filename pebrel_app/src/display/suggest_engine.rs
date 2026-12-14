@@ -408,9 +408,9 @@ pub(crate) fn calculate(
             cancelled,
         )
     });
-    if let Some((paths, pending)) = local_paths.as_ref() {
-        let mut local = semantic_candidates(line, sources.style, paths.clone());
-        local.pending_remote_dir.clone_from(pending);
+    if let Some(paths) = local_paths.as_ref() {
+        let mut local = semantic_candidates(line, sources.style, paths.candidates.clone());
+        local.pending_remote_dir.clone_from(&paths.pending);
         if !local.suggestion.is_empty() || !local.completion_items.is_empty() {
             return local;
         }
@@ -450,7 +450,7 @@ pub(crate) fn calculate(
         }
     }
 
-    let (paths, pending) = local_paths.unwrap_or_else(|| {
+    let paths = local_paths.unwrap_or_else(|| {
         crate::completion::paths::complete(
             input,
             syntax,
@@ -460,8 +460,8 @@ pub(crate) fn calculate(
             cancelled,
         )
     });
-    result = semantic_candidates(line, sources.style, paths);
-    result.pending_remote_dir = pending;
+    result = semantic_candidates(line, sources.style, paths.candidates);
+    result.pending_remote_dir = paths.pending;
     result
 }
 
@@ -607,7 +607,7 @@ fn suggest_collect(
     // cannot crowd out a real file that the user can accept from this input.
     let paths_first = input.env.is_this_machine();
     if paths_first {
-        let (paths, pending) = crate::completion::paths::complete(
+        let paths = crate::completion::paths::complete(
             input,
             syntax,
             sources.directories,
@@ -615,8 +615,10 @@ fn suggest_collect(
             None,
             cancelled,
         );
-        result.pending_remote_dir = pending;
-        for item in semantic_candidates(line, CompletionStyle::Popup, paths).completion_items {
+        result.pending_remote_dir = paths.pending;
+        for item in
+            semantic_candidates(line, CompletionStyle::Popup, paths.candidates).completion_items
+        {
             push(&mut items, item);
         }
     }
@@ -671,7 +673,7 @@ fn suggest_collect(
     }
 
     if !paths_first {
-        let (paths, pending) = crate::completion::paths::complete(
+        let paths = crate::completion::paths::complete(
             input,
             syntax,
             sources.directories,
@@ -679,8 +681,10 @@ fn suggest_collect(
             None,
             cancelled,
         );
-        result.pending_remote_dir = pending;
-        for item in semantic_candidates(line, CompletionStyle::Popup, paths).completion_items {
+        result.pending_remote_dir = paths.pending;
+        for item in
+            semantic_candidates(line, CompletionStyle::Popup, paths.candidates).completion_items
+        {
             push(&mut items, item);
         }
     }
@@ -812,6 +816,58 @@ mod tests {
                     Some(NebulaCompletionKind::Dir)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn recently_visited_sibling_directory_still_leads_directory_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("build-alpha")).unwrap();
+        std::fs::create_dir(directory.path().join("build-zeta")).unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let fixture = Fixture::new();
+        assert!(fixture.directories.record(directory.path().join("build-zeta").to_str().unwrap()));
+
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "cd build-" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            let first = if style == CompletionStyle::Popup {
+                &result.completion_items[0]
+            } else {
+                result.suggestion_edit.as_ref().unwrap()
+            };
+            assert_eq!(first.insert, "zeta/", "{style:?}");
+        }
+    }
+
+    #[test]
+    fn directory_frecency_does_not_reorder_plain_file_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["run-a.txt", "run-b.txt"] {
+            std::fs::write(directory.path().join(name), b"").unwrap();
+        }
+        std::fs::create_dir(directory.path().join("run-z-dir")).unwrap();
+        let cwd = directory.path().to_string_lossy().into_owned();
+        let fixture = Fixture::new();
+        assert!(fixture.directories.record(directory.path().join("run-z-dir").to_str().unwrap()));
+
+        for style in [CompletionStyle::Inline, CompletionStyle::Popup, CompletionStyle::Hybrid] {
+            let result = calculate(
+                &fixture.sources(style),
+                &Input { cwd: &cwd, env: &SuggestEnv::Local, line: "cat run-" },
+                ShellSyntax::Posix,
+                &|| false,
+            );
+            let first = if style == CompletionStyle::Popup {
+                &result.completion_items[0]
+            } else {
+                result.suggestion_edit.as_ref().unwrap()
+            };
+            assert_eq!(first.insert, "a.txt", "{style:?}");
         }
     }
 
