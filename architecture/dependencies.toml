@@ -1,5 +1,5 @@
 version = 1
-renderer_packages = ["gpui", "gpui_platform", "gpui-component", "gpui-component-assets", "winit", "glutin", "crossfont"]
+renderer_packages = ["gpui", "gpui_platform", "gpui-component", "gpui-component-assets"]
 
 [crates.pebrel_app]
 layer = "application"

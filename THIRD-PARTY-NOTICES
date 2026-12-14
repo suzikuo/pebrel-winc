@@ -67,6 +67,11 @@ Nebula compiles modified forks of both crates; the fork baselines and the
 applied patches are recorded in the workspace Cargo.toml under
 [patch.crates-io].
 
+The persisted keyboard key vocabulary and the Windows, macOS and XKB scan
+code mappings in pebrel_app/src/config/bindings are adapted from winit
+0.30.13 (github.com/rust-windowing/winit), distributed under the Apache
+License 2.0 (full text below).
+
 ---------------------------------------------------------------------
 
                               Apache License
