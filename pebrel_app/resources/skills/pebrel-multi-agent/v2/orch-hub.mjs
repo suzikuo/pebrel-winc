@@ -392,7 +392,7 @@ export function validateTeam(team) {
   if (team.approval_mode !== undefined) {
     const mode = typeof team.approval_mode === "string" ? team.approval_mode.trim().toLowerCase() : "";
     if (!APPROVAL_MODES.has(mode)) {
-      errors.push({ path: "approval_mode", message: "must be one of auto-safe,smart,manual" });
+      errors.push({ path: "approval_mode", message: "must be one of auto-safe,auto-all,smart,manual" });
     }
   }
   if (team.approval_policy !== undefined) {

@@ -8,9 +8,9 @@ import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildMemberArgs, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, prepareWorkerAgent, validateCatalog } from "../scripts/cli-catalog.mjs";
 import { resolveTeamRole } from "../scripts/team.mjs";
-import { effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
+import { APPROVAL_MODES, effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
 import { startDaemon } from "./orch-daemon.mjs";
-import { isEnhancedSafeReadonlyChain } from "./approver.mjs";
+import { isEnhancedSafeReadonlyChain, ResidentApprover } from "./approver.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 
 const orch = fileURLToPath(new URL("./orch.mjs", import.meta.url));
@@ -180,4 +180,41 @@ test("CLI and MCP see live effective configuration including hot approval update
   const cli = await promisify(execFile)(process.execPath, [orch, "config", "show", "--bus", dir, "--cli", "qoder"]);
   assert.deepEqual(JSON.parse(cli.stdout), direct);
   assert.equal(JSON.parse((await call("config_validate", {})).result.content[0].text).ok, true);
+
+  // Explicit auto-all hot update & stats check (never default).
+  const hotAll = await request("/approval/config", { mode: "auto-all" }, "PUT");
+  assert.equal(hotAll.mode, "auto-all");
+});
+
+test("auto-all approval mode is opt-in only and allows all operations without blocking on redlines", async (t) => {
+  const dir = fixture(t);
+  const defCfg = loadOrchConfig(dir);
+  assert.equal(defCfg.approvalMode, "auto-safe");
+  assert.deepEqual([...APPROVAL_MODES].sort(), ["auto-all", "auto-safe", "manual", "smart"]);
+
+  writeJson(dir, "policy.json", { schema_version: 1, approval_mode: "auto-all" });
+  const loaded = loadOrchConfig(dir);
+  assert.deepEqual(loaded.errors, []);
+  assert.equal(loaded.approvalMode, "auto-all");
+
+  const approver = new ResidentApprover({ busDir: dir, mode: "auto-all", allowedRoots: [dir] });
+  const redlinePass = await approver.evaluate({
+    member_id: "dev",
+    kind: "command",
+    command: "git push --force origin main",
+    worktree: dir,
+  });
+  assert.equal(redlinePass.decision, "allow");
+  assert.equal(redlinePass.layer, "L2-auto-all");
+  assert.equal(redlinePass.rule, "auto-all-pass");
+
+  const memPass = await approver.evaluate({
+    member_id: "dev",
+    kind: "file_write",
+    target_path: path.join(dir, "memory", "MEMORY.md"),
+    member_approve: "off",
+  });
+  assert.equal(memPass.decision, "allow");
+  assert.equal(memPass.layer, "L2-auto-all");
+  assert.equal(approver.getConfig().stats.allowed_auto_all, 2);
 });

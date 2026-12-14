@@ -781,8 +781,8 @@ async function approvalCommand(sub, value, busDir, opts) {
       const body = {};
       const rawMode = value && !String(value).startsWith("-") ? String(value).trim().toLowerCase() : null;
       if (rawMode) {
-        if (!["auto-safe", "smart", "manual"].includes(rawMode)) {
-          throw new Error(`invalid approval mode: ${rawMode} (auto-safe|smart|manual)`);
+        if (!["auto-safe", "auto-all", "smart", "manual"].includes(rawMode)) {
+          throw new Error(`invalid approval mode: ${rawMode} (auto-safe|auto-all|smart|manual)`);
         }
         body.mode = rawMode;
       }
@@ -957,7 +957,7 @@ Commands:
   job-edit   --id <job_id> [--title <t>] [--role <r>] [--priority <n>] [--depends a,b] [--brief <path>] [--report <path>] [--summary <text>]   (queued only)
   job-delete --id <job_id> [--reason <text>]   (queued only)
   approve --id <apr_id> [--decision allowed|denied|dismissed] [--similar] [--scope project|member] [--reason <text>]
-  approval mode [auto-safe|smart|manual] [--pane-action close|park] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
+  approval mode [auto-safe|auto-all|smart|manual] [--pane-action close|park] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
   approval allowlist [list | revoke --id <alw_id> | clear]
   config show|validate [--cli <name>] [--offline]  (effective orchestration settings or validation errors)
   approval config [--json]   (print the daemon's effective approval configuration)

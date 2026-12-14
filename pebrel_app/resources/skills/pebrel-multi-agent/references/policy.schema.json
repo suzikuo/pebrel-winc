@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "schema_version": {"const": 1},
-    "approval_mode": {"enum": ["auto-safe", "smart", "manual"]},
+    "approval_mode": {"enum": ["auto-safe", "auto-all", "smart", "manual"]},
     "approval": {"$ref": "#/$defs/approval"},
     "approval_layers": {"$ref": "#/$defs/approvalLayers"},
     "session_reset": {"$ref": "#/$defs/sessionReset"},

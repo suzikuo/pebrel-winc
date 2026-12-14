@@ -216,8 +216,8 @@ export function renderSnapshot(snap, { view = "team", cursor = 0, width = 76, li
     modeBadge = ` ${C.bgSlate}${C.bold}${C.amber}[UNKNOWN]${C.reset}`;
   } else if (approvalConfig) {
     const mode = String(approvalConfig.mode || approvalConfig.approval_mode || "unknown").toLowerCase();
-    const label = mode === "auto-safe" ? "AUTO-SAFE" : mode === "smart" ? "SMART" : mode === "manual" ? "MANUAL" : "UNKNOWN";
-    const bg = mode === "manual" ? C.bgRose : mode === "smart" ? C.bgCyan : mode === "auto-safe" ? C.bgEmerald : C.bgSlate;
+    const label = mode === "auto-safe" ? "AUTO-SAFE" : mode === "auto-all" ? "AUTO-ALL" : mode === "smart" ? "SMART" : mode === "manual" ? "MANUAL" : "UNKNOWN";
+    const bg = mode === "manual" ? C.bgRose : mode === "smart" ? C.bgCyan : mode === "auto-all" ? C.bgAmber : mode === "auto-safe" ? C.bgEmerald : C.bgSlate;
     modeBadge = ` ${bg}${C.bold}[${label}]${C.reset}`;
   }
   const leftHead = `${C.indigo}${C.bold}◆ V2${C.reset} ${C.bold}${C.text}${projectTitle}${C.reset}${modeBadge}`;

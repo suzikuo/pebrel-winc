@@ -600,6 +600,15 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
   const started = await daemon.rpcSessions.start(dev, root);
   assert.ok(started);
 
+  const waitReply = async (permId) => {
+    for (let i = 0; i < 40; i++) {
+      const hit = acpChildren[0].records.find((r) => r.id === permId);
+      if (hit) return hit;
+      await delay(15);
+    }
+    return acpChildren[0].records.find((r) => r.id === permId);
+  };
+
   // 1) Safe command -> auto-safe 0ms allow.
   acpChildren[0].sendServerRequest("p-allow", "session/request_permission", {
     sessionId: started.pane.agent.session_id,
@@ -607,8 +616,7 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
     options: REAL_PERMISSION_OPTIONS,
   });
   await daemon.reconcile();
-  await delay(40);
-  assert.deepEqual(acpChildren[0].records.at(-1).result, { outcome: { outcome: "selected", optionId: "allow" } });
+  assert.deepEqual((await waitReply("p-allow"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
 
   // 2) Redline command (`git push --force`) -> unattended instant deny.
   acpChildren[0].sendServerRequest("p-deny", "session/request_permission", {
@@ -617,8 +625,7 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
     options: REAL_PERMISSION_OPTIONS,
   });
   await daemon.reconcile();
-  await delay(40);
-  assert.deepEqual(acpChildren[0].records.at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
+  assert.deepEqual((await waitReply("p-deny"))?.result, { outcome: { outcome: "selected", optionId: "deny" } });
 
   // 3) Manual mode -> ask creates pending approval, human decides allowed -> ACP allows!
   const modeReq = await fetch(`${daemon.meta.url}/approval/config`, {
@@ -646,8 +653,29 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
     body: JSON.stringify({ status: "allowed", decided_by: "human" }),
   });
   assert.equal((await decideRes.json()).ok, true);
-  await delay(20);
-  assert.deepEqual(acpChildren[0].records.at(-1).result, { outcome: { outcome: "selected", optionId: "allow" } });
+  assert.deepEqual((await waitReply("p-ask"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
+
+  // 4) Explicit auto-all mode -> even redline commands allow in 0ms and write an audit row.
+  const autoAllReq = await fetch(`${daemon.meta.url}/approval/config`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ approval_mode: "auto-all" }),
+  });
+  assert.equal((await autoAllReq.json()).ok, true);
+
+  acpChildren[0].sendServerRequest("p-auto-all", "session/request_permission", {
+    sessionId: started.pane.agent.session_id,
+    toolCall: REAL_PERMISSION_TOOLCALL_REDLINE,
+    options: REAL_PERMISSION_OPTIONS,
+  });
+  await daemon.reconcile();
+  assert.deepEqual((await waitReply("p-auto-all"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
+  assert.equal(daemon.store.listApprovals("pending").length, 0);
+  const auditRows = daemon.store.listAudit(50).filter((row) => row.actor === "acp:L2-auto-all" && row.layer === "L2-auto-all");
+  assert.equal(auditRows.length, 1);
+  assert.equal(auditRows[0].decision, "allowed");
+  assert.equal(auditRows[0].rule, "auto-all-pass");
+  assert.equal(auditRows[0].mode, "auto-all");
 
   // Verify pure mapping helper for file_write too.
   const writeReq = acpToolCallToEvalRequest(
