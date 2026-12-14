@@ -49,6 +49,17 @@ export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = path.dirname(SCRIPT_PATH);
 const HUB_VERSION = "2.3.0";
+
+export function resolveTeamSpawnScriptPath({ wsl = false, env = process.env } = {}) {
+  return wsl
+    ? env.ORCH_WSL_TEAM_SCRIPT || ".agents/skills/pebrel-multi-agent/v2/team.mjs"
+    : env.ORCH_TEAM_SPAWN_SCRIPT || path.join(SCRIPT_DIR, "team.mjs");
+}
+
+export function hasWslDaemonSpawnEndpoint(daemonUrl) {
+  return Boolean(daemonUrl);
+}
+
 const COOKIE_NAME = "pebrel_hub_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const PAIR_TTL_MS = 120_000;
@@ -2361,7 +2372,7 @@ export async function startHub({
   }
 
   function teamScriptPath() {
-    return process.env.ORCH_TEAM_SPAWN_SCRIPT || path.join(SCRIPT_DIR, "..", "scripts", "team.mjs");
+    return resolveTeamSpawnScriptPath();
   }
 
   function lastJsonObject(text) {
@@ -2377,11 +2388,11 @@ export async function startHub({
   }
 
   function wslTeamScript() {
-    return process.env.ORCH_WSL_TEAM_SCRIPT || ".agents/skills/pebrel-multi-agent/scripts/team.mjs";
+    return resolveTeamSpawnScriptPath({ wsl: true });
   }
 
   // WSL spawn path (§3.4): online -> daemon-owned `/members/:id/spawn` (the daemon
-  // owns ConPTY + roster), offline -> team.mjs inside the distro so a socket-dead
+  // owns ConPTY + roster), offline -> v2/team.mjs inside the distro so a socket-dead
   // daemon never blocks the operator from bringing a seat back.
   async function spawnWslMemberTab(project, m, group) {
     const item = { id: m.id, pane_id: null, window_id: null };
@@ -2450,7 +2461,7 @@ export async function startHub({
         pebrel_process_id: snapshot?.process_id, pebrel_generation: snapshot?.instance_generation };
     }
     if (isWslProject(project)) {
-      if (daemonMetaFor(project)?.url) {
+      if (hasWslDaemonSpawnEndpoint(daemonMetaFor(project)?.url)) {
         try {
           const data = await daemonFetch(project, `/members/${encodeURIComponent(String(m.id))}/spawn`, {
             method: "POST",

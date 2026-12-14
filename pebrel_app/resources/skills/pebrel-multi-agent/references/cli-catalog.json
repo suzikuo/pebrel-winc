@@ -1101,7 +1101,7 @@
     {
       "id": "readonly-chain-and-cache",
       "date": "2026-12-04",
-      "summary": "preauth.mjs allows deterministic read-only chains in 0ms; approver-daemon caches LLM allows for 10 minutes.",
+      "summary": "deterministic read-only chains are evaluated by `v2/approval-preauth.mjs` and `v2/approver.mjs` before the optional guard; cached decisions expire after 10 minutes.",
       "rules": [
         "Do not weaken hard red lines (rm, push, reset --hard, secrets, out-of-scope).",
         "Cache key is policy|worktree|command; dangerous commands still re-checked."
@@ -1112,7 +1112,7 @@
       "date": "2026-12-04",
       "summary": "Git Bash and CLI shims have Windows-specific behaviors that break naive scripting.",
       "rules": [
-        "pi needs a powershell shim for direct spawn (team.mjs handles it).",
+        "pi needs a PowerShell shim for direct spawn (`v2/team.mjs` handles it).",
         "MSYS_NO_PATHCONV=1 is required when sending /exit; prefer /quit.",
         "pebrel pane close refuses while an agent is running; exit the TUI first."
       ]

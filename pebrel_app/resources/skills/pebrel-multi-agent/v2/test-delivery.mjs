@@ -503,9 +503,9 @@ test("configured timeout hops to a terminal state and human override cancels aba
   assert.deepEqual(stale.pending_obligations, []);
 });
 
-function threadMessage(store, to_id, thread_id, body = "Check this thread") {
+function threadMessage(store, to_id, thread_id, body = "Check this thread", from_id = "pm") {
   store.ensureThread({ id: thread_id });
-  return store.sendMessage({ from_id: "pm", to_id, thread_id, body });
+  return store.sendMessage({ from_id, to_id, thread_id, body });
 }
 
 function previousTurn(store, memberId, paneId, threadId = "run:old") {
@@ -529,31 +529,40 @@ function protocolThread(store, id, contextMode, snapshot = null) {
 
 const paneSends = (f, paneId) => f.sends.filter(({ paneId: id }) => id === paneId).map(({ text }) => text);
 
-test("lead and coordinator PTY seats keep their session across thread switches while workers still reset", async (t) => {
+test("lead and non-PM coordinator messages stay unread for manual inbox while PM and workers still receive delivery", async (t) => {
   const f = await fixture(t);
   f.bind("lead", 4);
   f.daemon.store.upsertMember({ id: "lead", cli: "agy" });
   f.bind("chair", 5);
   f.daemon.store.upsertMember({ id: "chair", cli: "qodercli", is_coordinator: true });
+  f.bind("pm-seat", 6, "Product Manager");
+  f.daemon.store.upsertMember({ id: "pm-seat", is_coordinator: true });
+  f.bind("pm", 7, "产研主管");
   f.bind("dev", 10);
+  f.bind("qa", 11, "测试");
   const { store, reconcile } = f.daemon;
-  for (const [member, pane] of [["lead", 4], ["chair", 5], ["dev", 10]]) previousTurn(store, member, pane);
-  const leadMsg = threadMessage(store, "lead", "run:lead-next");
-  const chairMsg = threadMessage(store, "chair", "run:chair-next");
-  const devMsg = threadMessage(store, "dev", "run:dev-next");
+  for (const [member, pane] of [["lead", 4], ["chair", 5], ["pm-seat", 6], ["pm", 7], ["dev", 10], ["qa", 11]]) previousTurn(store, member, pane);
+  const messages = new Map([
+    ["lead", threadMessage(store, "lead", "run:lead-next")],
+    ["chair", threadMessage(store, "chair", "run:chair-next")],
+    ["pm-seat", threadMessage(store, "pm-seat", "run:pm-seat")],
+    ["pm", threadMessage(store, "pm", "run:pm-next", "Lead asks PM to review", "lead")],
+    ["dev", threadMessage(store, "dev", "run:dev-next")],
+    ["qa", threadMessage(store, "qa", "run:qa-next")],
+  ]);
   await reconcile();
-  assert.deepEqual(paneSends(f, 4).filter((text) => text === "/clear"), []);
-  assert.equal(paneSends(f, 4).length, 1);
-  assert.match(paneSends(f, 4)[0], new RegExp(leadMsg.id));
-  assert.match(paneSends(f, 4)[0], /Thread run:lead-next/);
-  assert.deepEqual(paneSends(f, 5).filter((text) => text === "/clear"), []);
-  assert.equal(paneSends(f, 5).length, 1);
-  assert.match(paneSends(f, 5)[0], new RegExp(chairMsg.id));
-  assert.equal(paneSends(f, 10)[0], "/new");
-  assert.match(paneSends(f, 10)[1], new RegExp(devMsg.id));
-  assert.equal(store.getMessage(leadMsg.id).status, "delivered");
-  assert.equal(store.getMessage(chairMsg.id).status, "delivered");
-  assert.equal(store.getMessage(devMsg.id).status, "delivered");
+  await reconcile();
+  for (const [member, pane] of [["lead", 4], ["chair", 5]]) {
+    assert.deepEqual(paneSends(f, pane), [], `${member} pane must not be woken`);
+    assert.equal(store.getMessage(messages.get(member).id).status, "queued");
+    const inbox = await f.mcp(member, "team_inbox");
+    assert.ok(inbox.messages.some((item) => item.id === messages.get(member).id), `${member} can read its queued message through team_inbox`);
+    assert.equal(store.getMessage(messages.get(member).id).status, "seen", `${member} manual inbox read applies the existing seen transition`);
+  }
+  for (const [member, pane, expectedSends] of [["pm-seat", 6, 1], ["pm", 7, 1], ["dev", 10, 2], ["qa", 11, 2]]) {
+    assert.equal(paneSends(f, pane).length, expectedSends, `${member} receives normal delivery (including any required reset)`);
+    assert.equal(store.getMessage(messages.get(member).id).status, "delivered");
+  }
 });
 
 function fakeAgentSessions() {
@@ -586,33 +595,40 @@ function fakeAgentSessions() {
   };
 }
 
-test("lead and PM RPC seats skip new_session across runs while workers still recreate", async (t) => {
+test("lead and non-PM coordinator RPC messages stay unread while PM and worker RPC delivery continues", async (t) => {
   const sessions = fakeAgentSessions();
   const f = await fixture(t, { agentSessions: sessions });
   f.bind("lead", 4);
+  f.bind("chair", 5);
+  f.daemon.store.upsertMember({ id: "chair", is_coordinator: true });
   f.bind("pm", 6, "pm");
   f.bind("dev", 10);
-  for (const [member, pane] of [["lead", 4], ["pm", 6], ["dev", 10]]) {
+  for (const [member, pane] of [["lead", 4], ["chair", 5], ["pm", 6], ["dev", 10]]) {
     const state = f.panes.get(pane);
     state.member_id = member;
     state.rpc_session = `rpc-${pane}`;
   }
   const { store, reconcile } = f.daemon;
-  for (const [member, pane] of [["lead", 4], ["pm", 6], ["dev", 10]]) previousTurn(store, member, pane);
-  const leadMsg = threadMessage(store, "lead", "run:lead-rpc");
-  const pmMsg = threadMessage(store, "pm", "run:pm-next");
-  const devMsg = threadMessage(store, "dev", "run:dev-rpc");
+  for (const [member, pane] of [["lead", 4], ["chair", 5], ["pm", 6], ["dev", 10]]) previousTurn(store, member, pane);
+  const messages = new Map([
+    ["lead", threadMessage(store, "lead", "run:lead-rpc")],
+    ["chair", threadMessage(store, "chair", "run:chair-rpc")],
+    ["pm", threadMessage(store, "pm", "run:pm-next", "Lead asks PM to review", "lead")],
+    ["dev", threadMessage(store, "dev", "run:dev-rpc")],
+  ]);
+  await reconcile();
   await reconcile();
   const actions = (member) => sessions.calls.filter((call) => call.memberId === member).map((call) => call.action);
-  assert.deepEqual(actions("lead"), ["send_turn"]);
+  assert.deepEqual(actions("lead"), []);
+  assert.deepEqual(actions("chair"), []);
   assert.deepEqual(actions("pm"), ["send_turn"]);
   assert.deepEqual(actions("dev"), ["new_session", "send_turn"]);
-  assert.equal(paneSends(f, 4).length, 0);
-  assert.equal(paneSends(f, 6).length, 0);
-  assert.equal(paneSends(f, 10).length, 0);
-  assert.match(sessions.sends.find(({ memberId }) => memberId === "lead").text, new RegExp(leadMsg.id));
-  assert.match(sessions.sends.find(({ memberId }) => memberId === "pm").text, new RegExp(pmMsg.id));
-  assert.match(sessions.sends.find(({ memberId }) => memberId === "dev").text, new RegExp(devMsg.id));
+  for (const member of ["lead", "chair"]) {
+    assert.equal(store.getMessage(messages.get(member).id).status, "queued");
+    const inbox = await f.mcp(member, "team_inbox");
+    assert.ok(inbox.messages.some((item) => item.id === messages.get(member).id));
+  }
+  for (const member of ["pm", "dev"]) assert.equal(store.getMessage(messages.get(member).id).status, "delivered");
 });
 
 test("a configured reviewer keeps the real PM protected and the non-PM reviewer isolated", async (t) => {
@@ -709,9 +725,9 @@ test("protected seats skip clean and snapshot resets while workers still isolate
   const cleanDev = threadMessage(store, "dev", "run:clean");
   protocolThread(store, "run:clean", "clean");
   await reconcile();
-  assert.deepEqual(paneSends(f, 4).filter((text) => text === "/clear"), []);
-  assert.equal(paneSends(f, 4).length, 1);
-  assert.match(paneSends(f, 4)[0], new RegExp(cleanLead.id));
+  assert.deepEqual(paneSends(f, 4), []);
+  assert.equal(store.getMessage(cleanLead.id).status, "queued");
+  assert.ok(store.listInbox("lead").some((item) => item.id === cleanLead.id));
   assert.equal(paneSends(f, 10).length, 2);
   assert.equal(paneSends(f, 10)[0], "/new");
   assert.match(paneSends(f, 10)[1], new RegExp(cleanDev.id));
@@ -721,10 +737,9 @@ test("protected seats skip clean and snapshot resets while workers still isolate
   const snapDev = threadMessage(store, "dev", "run:snap");
   protocolThread(store, "run:snap", "snapshot", "SNAP-LEAD");
   await reconcile();
-  const leadSnap = paneSends(f, 4).at(-1);
-  assert.match(leadSnap, new RegExp(snapLead.id));
-  assert.match(leadSnap, /SNAP-LEAD/);
-  assert.deepEqual(paneSends(f, 4).filter((text) => text === "/clear"), []);
+  assert.deepEqual(paneSends(f, 4), []);
+  assert.equal(store.getMessage(snapLead.id).status, "queued");
+  assert.ok(store.listInbox("lead").some((item) => item.id === snapLead.id));
   assert.equal(paneSends(f, 10).at(-2), "/new");
   const devSnap = paneSends(f, 10).at(-1);
   assert.match(devSnap, new RegExp(snapDev.id));
@@ -743,9 +758,9 @@ test("protected seats keep sessions on first delivery to a finished pane", async
   f.paneState(4, "finished");
   f.paneState(10, "finished");
   await reconcile();
-  assert.deepEqual(paneSends(f, 4).filter((text) => text === "/clear"), []);
-  assert.equal(paneSends(f, 4).length, 1);
-  assert.match(paneSends(f, 4)[0], new RegExp(leadMsg.id));
+  assert.deepEqual(paneSends(f, 4), []);
+  assert.equal(store.getMessage(leadMsg.id).status, "queued");
+  assert.ok(store.listInbox("lead").some((item) => item.id === leadMsg.id));
   assert.equal(paneSends(f, 10)[0], "/new");
   assert.match(paneSends(f, 10)[1], new RegExp(devMsg.id));
 });
@@ -765,7 +780,7 @@ test("a protected seat recovers from an in-flight reset state without another re
   await reconcile();
   assert.deepEqual(paneSends(f, 10), ["/new"]);
   assert.equal(store.getMessage(msg.id).status, "queued");
-  store.upsertMember({ id: "dev", is_coordinator: true });
+  store.upsertMember({ id: "dev", role: "Product Manager" });
   await reconcile();
   assert.equal(paneSends(f, 10).length, 2);
   assert.equal(paneSends(f, 10)[0], "/new");

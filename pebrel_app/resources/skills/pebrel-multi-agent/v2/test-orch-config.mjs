@@ -7,7 +7,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildMemberArgs, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, prepareWorkerAgent, validateCatalog } from "../scripts/cli-catalog.mjs";
-import { resolveTeamRole } from "../scripts/team.mjs";
+import { resolveTeamRole } from "./team.mjs";
 import { effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
 import { startDaemon } from "./orch-daemon.mjs";
 import { isEnhancedSafeReadonlyChain } from "./approver.mjs";

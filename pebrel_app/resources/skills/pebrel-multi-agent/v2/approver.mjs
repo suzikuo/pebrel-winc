@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { evaluatePreauth, isPathInsideRoot } from "../scripts/preauth.mjs";
+import { evaluatePreauth, isPathInsideRoot } from "./approval-preauth.mjs";
 import { parseCommand } from "./shell-parser.mjs";
 import { evaluateRedlines } from "./redlines.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";

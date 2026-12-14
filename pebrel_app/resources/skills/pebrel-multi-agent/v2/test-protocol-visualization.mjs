@@ -83,8 +83,9 @@ function protocolOf(snapshot, threadId) {
 
 test("protocol describe exposes graph definition, owners, visits and only open obligations", async (t) => {
   const f = await fixture(t);
-  f.bind("dev", 10, "impl", true);
+  f.bind("dev", 10, "impl");
   f.bind("qa", 11, "review");
+  f.bind("chair", 12, "CEO", true);
   const created = await f.http("/threads", {
     id: "viz",
     protocol: "review-pair",

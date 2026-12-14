@@ -7,9 +7,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { isMain } from "./is-main.mjs";
-import { ensureGitExclude } from "./git-exclude.mjs";
-import { parseAttentionScreen } from "./coord-wait.mjs";
+import { isMain } from "../scripts/is-main.mjs";
+import { ensureGitExclude } from "../scripts/git-exclude.mjs";
+import { parseAttentionScreen } from "./attention-screen.mjs";
 import {
   buildMemberArgs,
   getCli,
@@ -20,10 +20,10 @@ import {
   listCliModelsFromCatalog,
   refreshCliModels,
   defaultApproverModel,
-} from "./cli-catalog.mjs";
-import { writeMcpConfigFile } from "../v2/orch.mjs";
-import { OrchStore } from "../v2/db.mjs";
-import { loadOrchConfig, loadRoleTemplates as loadTemplates, temporaryRosterErrors } from "../v2/orch-config.mjs";
+} from "../scripts/cli-catalog.mjs";
+import { writeMcpConfigFile } from "./orch.mjs";
+import { OrchStore } from "./db.mjs";
+import { loadOrchConfig, loadRoleTemplates as loadTemplates, temporaryRosterErrors } from "./orch-config.mjs";
 import {
   isWsl,
   wslDistro,
@@ -31,33 +31,33 @@ import {
   wrapWslTabCommand,
   checkWslInterop,
   localWslNodeError,
-} from "../v2/wsl-env.mjs";
+} from "./wsl-env.mjs";
 import {
   resolveTargetRepo,
   ensureMemberWorktree,
   configureRustCache,
   configureNodeDeps,
-} from "../v2/worktree.mjs";
+} from "./worktree.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const HELP = `Pebrel Multi-Agent Team Roster Helper
 
 Usage:
-  node team.mjs templates
-  node team.mjs init --root <project_dir> [--template full-dev|lean|review-pair] [--name "<team>"] [--force]
-  node team.mjs add --root <project_dir> --id <id> --role "<role>" --cli <cli>
+  node v2/team.mjs templates
+  node v2/team.mjs init --root <project_dir> [--template full-dev|lean|review-pair] [--name "<team>"] [--force]
+  node v2/team.mjs add --root <project_dir> --id <id> --role "<role>" --cli <cli>
                     [--model <model>] [--mode <mode>] [--effort <level>]
                     [--persona "<text>"] [--isolation none|worktree] [--approve off|mailbox|worktree]
                     [--coordinator] [--approver] [--fallback "<cli>:<model>[:<mode>]"]
-  node team.mjs remove --root <project_dir> --id <id>
-  node team.mjs show --root <project_dir>
-  node team.mjs resolve --root <project_dir> --role <id-or-role> [--fallback-index <n>] [--add-dir <dir>] [--prompt "<text>"]
-  node team.mjs spawn --root <project_dir> --role <id-or-role> [--slug <slug>] [--cwd <dir>]
+  node v2/team.mjs remove --root <project_dir> --id <id>
+  node v2/team.mjs show --root <project_dir>
+  node v2/team.mjs resolve --root <project_dir> --role <id-or-role> [--fallback-index <n>] [--add-dir <dir>] [--prompt "<text>"]
+  node v2/team.mjs spawn --root <project_dir> --role <id-or-role> [--slug <slug>] [--cwd <dir>]
                       [--add-dir <dir>] [--prompt "<text>"] [--window <id>] [--fallback-index <n>]
                       [--ready-timeout <sec>] [--no-focus-back] [--no-auto-trust]
-  node team.mjs cleanup --root <project_dir> --task <task-id> [--delete-branches] [--keep-worktrees]
-  node team.mjs models --cli <pi|qodercli|agy> [--search <keyword>] [--refresh]`;
+  node v2/team.mjs cleanup --root <project_dir> --task <task-id> [--delete-branches] [--keep-worktrees]
+  node v2/team.mjs models --cli <pi|qodercli|agy> [--search <keyword>] [--refresh]`;
 
 function parseCliArgs(argv) {
   const out = { _: [], fallback: [], "add-dir": [] };
@@ -602,7 +602,7 @@ async function spawnTeamWorker(root, args) {
 
   let v2Registered = false;
   if (v2Active && !args["no-register"] && fs.existsSync(v2DaemonFile)) {
-    const orchCli = path.resolve(SCRIPT_DIR, "..", "v2", "orch.mjs");
+    const orchCli = path.join(SCRIPT_DIR, "orch.mjs");
     const regArgs = [
       "--disable-warning=ExperimentalWarning",
       orchCli,

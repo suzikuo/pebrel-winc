@@ -52,7 +52,7 @@ fn embedded_manifest_installs_both_official_skills() {
         .expect("orch-daemon");
     assert!(daemon.starts_with(b"#!/usr/bin/env node\n"));
     assert!(!daemon.contains(&b'\r'));
-    let team = fs::read(root.join("pebrel-multi-agent").join("scripts").join("team.mjs"))
+    let team = fs::read(root.join("pebrel-multi-agent").join("v2").join("team.mjs"))
         .expect("team.mjs");
     assert!(team.starts_with(b"#!/usr/bin/env node\n"));
     assert!(root.join("pebrel-multi-agent").join("v2/web/index.html").is_file());
@@ -82,7 +82,13 @@ fn embedded_runtime_is_lf_and_matches_manifest() {
         *skill == "pebrel-multi-agent" && *path == "v2/orch-daemon.mjs"
     }));
     assert!(EMBEDDED.iter().any(|(skill, path, _)| {
-        *skill == "pebrel-multi-agent" && *path == "scripts/team.mjs"
+        *skill == "pebrel-multi-agent" && *path == "v2/team.mjs"
+    }));
+    assert!(EMBEDDED.iter().any(|(skill, path, _)| {
+        *skill == "pebrel-multi-agent" && *path == "v2/approval-preauth.mjs"
+    }));
+    assert!(!EMBEDDED.iter().any(|(skill, path, _)| {
+        *skill == "pebrel-multi-agent" && matches!(*path, "scripts/team.mjs" | "scripts/preauth.mjs")
     }));
 }
 

@@ -3,13 +3,13 @@
 //   off (L0)      - always deny
 //   mailbox (L1)  - allow file writes inside worker mailbox dir + safe read-only commands
 //   worktree (L2) - L1 + file writes inside isolated worker worktree + safe local test/build commands
-// Appends every allow to <task-dir>/audit.log. Exportable for zero-spawn use by coord-wait.mjs.
+// Approval fast-path helpers shared by the v2 approval engine; audit logging remains available to focused callers.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isMain } from "./is-main.mjs";
-import { DEFAULT_POLICY } from "../v2/orch-config.mjs";
+import { isMain } from "../scripts/is-main.mjs";
+import { DEFAULT_POLICY } from "./orch-config.mjs";
 
 const VALID_POLICIES = new Set(["off", "mailbox", "worktree"]);
 
@@ -30,7 +30,7 @@ const GRAY_CAUTION_COMMAND_CHECKS = [
 ];
 
 const L1_READONLY_CMD_RE =
-  /^\s*(?:git\s+(?:status|diff|log|show|rev-parse)\b(?!(?:[^\n]*--output)|(?:[^\n]*\s-o(?:\s|=|$)))|ls\b|dir\b|pwd\b|cat\b|type\b|head\b|tail\b|wc\b|rg\b|grep\b|findstr\b|Select-String\b|Get-Content\b|Get-ChildItem\b|pebrel\s+(?:env|pane\s+list|agent\s+list|ctl\s+snapshot)\b|node\s+["']?[^\s"']*mailbox\.mjs["']?\s+(?:status|check|job-list)\b)/i;
+  /^\s*(?:git\s+(?:status|diff|log|show|rev-parse)\b(?!(?:[^\n]*--output)|(?:[^\n]*\s-o(?:\s|=|$)))|ls\b|dir\b|pwd\b|cat\b|type\b|head\b|tail\b|wc\b|rg\b|grep\b|findstr\b|Select-String\b|Get-Content\b|Get-ChildItem\b|pebrel\s+(?:env|pane\s+list|agent\s+list|ctl\s+snapshot)\b)/i;
 
 const L2_DEV_CMD_RE =
   /^\s*(?:node\s+["']?[^\s"']*build-lock\.mjs["']?(?:\s+--[^\s]+(?:\s+["']?[^\s"']+["']?)?)*\s+--\s+)?(?:cargo\s+(?:test|check|clippy|fmt|build)\b|npm\s+(?:test|run)\b|pnpm\s+(?:test|run)\b|yarn\s+test\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|node\s+(?:--test\b|--check\b|(?!"?-e\b)(?!"?--eval\b)(?!"?-p\b)(?!"?--print\b)["']?[^\s"']+\.(?:m?js|cjs)["']?(?:\s|$))|rustfmt\s+--check\b)/i;
@@ -482,7 +482,7 @@ if (isMain(import.meta.url)) {
   const taskDir = args["task-dir"] ? path.resolve(String(args["task-dir"])) : null;
   if (!taskDir) {
     console.error(
-      'Usage: node preauth.mjs --task-dir <dir> [--policy off|mailbox|worktree | --enable] [--kind file-write|command|generic] [--target <path>] [--prompt "<text>"] [--scope <dir>] [--worktree <dir>] [--read-root <dir>]',
+      'Usage: node v2/approval-preauth.mjs --task-dir <dir> [--policy off|mailbox|worktree | --enable] [--kind file-write|command|generic] [--target <path>] [--prompt "<text>"] [--scope <dir>] [--worktree <dir>] [--read-root <dir>]',
     );
     process.exit(2);
   }

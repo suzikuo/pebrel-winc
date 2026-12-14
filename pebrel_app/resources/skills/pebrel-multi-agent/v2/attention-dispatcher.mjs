@@ -5,7 +5,7 @@
 
 import readline from "node:readline";
 import crypto from "node:crypto";
-import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
+import { parseAttentionScreen } from "./attention-screen.mjs";
 
 export const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 5000, 10000];
 export const FALLBACK_POLL_CONNECTED_MS = 15_000;
