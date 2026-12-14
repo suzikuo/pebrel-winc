@@ -7,11 +7,7 @@
 
 use std::sync::OnceLock;
 
-use winit::event::KeyEvent;
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-
-use crate::input_types::BindingModifiers as ModifiersState;
+use crate::input_types::{BindingKeyValue, BindingModifiers as ModifiersState, BindingPhysicalKey};
 
 use crate::config::default_key_bindings;
 use crate::config::{Action, BindingKey, BindingMode, KeyBinding, KeyLocation};
@@ -317,7 +313,7 @@ impl ShortcutPolicy {
                     !gui_action
                         || !matches!(
                             &binding.trigger,
-                            BindingKey::Keycode { key: Key::Character(_), .. }
+                            BindingKey::Keycode { key: BindingKeyValue::Character(_), .. }
                         )
                         || gui_character_shortcut_enabled(binding.mods)
                 });
@@ -440,61 +436,60 @@ impl ShortcutPolicy {
 
 // ---- combo 文本 ↔ 结构 ----
 
-/// 命名键与存储别名的映射（存储侧统一小写）。
-const NAMED_ALIASES: &[(&str, NamedKey)] = &[
-    ("enter", NamedKey::Enter),
-    ("tab", NamedKey::Tab),
-    ("escape", NamedKey::Escape),
-    ("space", NamedKey::Space),
-    ("backspace", NamedKey::Backspace),
-    ("delete", NamedKey::Delete),
-    ("insert", NamedKey::Insert),
-    ("home", NamedKey::Home),
-    ("end", NamedKey::End),
-    ("pageup", NamedKey::PageUp),
-    ("pagedown", NamedKey::PageDown),
-    ("up", NamedKey::ArrowUp),
-    ("down", NamedKey::ArrowDown),
-    ("left", NamedKey::ArrowLeft),
-    ("right", NamedKey::ArrowRight),
-    ("f1", NamedKey::F1),
-    ("f2", NamedKey::F2),
-    ("f3", NamedKey::F3),
-    ("f4", NamedKey::F4),
-    ("f5", NamedKey::F5),
-    ("f6", NamedKey::F6),
-    ("f7", NamedKey::F7),
-    ("f8", NamedKey::F8),
-    ("f9", NamedKey::F9),
-    ("f10", NamedKey::F10),
-    ("f11", NamedKey::F11),
-    ("f12", NamedKey::F12),
-    ("f13", NamedKey::F13),
-    ("f14", NamedKey::F14),
-    ("f15", NamedKey::F15),
-    ("f16", NamedKey::F16),
-    ("f17", NamedKey::F17),
-    ("f18", NamedKey::F18),
-    ("f19", NamedKey::F19),
-    ("f20", NamedKey::F20),
-    ("f21", NamedKey::F21),
-    ("f22", NamedKey::F22),
-    ("f23", NamedKey::F23),
-    ("f24", NamedKey::F24),
+const NAMED_ALIASES: &[(&str, &str)] = &[
+    ("enter", "Enter"),
+    ("tab", "Tab"),
+    ("escape", "Escape"),
+    ("space", "Space"),
+    ("backspace", "Backspace"),
+    ("delete", "Delete"),
+    ("insert", "Insert"),
+    ("home", "Home"),
+    ("end", "End"),
+    ("pageup", "PageUp"),
+    ("pagedown", "PageDown"),
+    ("up", "ArrowUp"),
+    ("down", "ArrowDown"),
+    ("left", "ArrowLeft"),
+    ("right", "ArrowRight"),
+    ("f1", "F1"),
+    ("f2", "F2"),
+    ("f3", "F3"),
+    ("f4", "F4"),
+    ("f5", "F5"),
+    ("f6", "F6"),
+    ("f7", "F7"),
+    ("f8", "F8"),
+    ("f9", "F9"),
+    ("f10", "F10"),
+    ("f11", "F11"),
+    ("f12", "F12"),
+    ("f13", "F13"),
+    ("f14", "F14"),
+    ("f15", "F15"),
+    ("f16", "F16"),
+    ("f17", "F17"),
+    ("f18", "F18"),
+    ("f19", "F19"),
+    ("f20", "F20"),
+    ("f21", "F21"),
+    ("f22", "F22"),
+    ("f23", "F23"),
+    ("f24", "F24"),
 ];
 
-/// 物理数字键（Shift 组合下 logical key 随布局漂移，只能按 scancode 绑）。
-const DIGIT_CODES: [(&str, KeyCode); 10] = [
-    ("digit1", KeyCode::Digit1),
-    ("digit2", KeyCode::Digit2),
-    ("digit3", KeyCode::Digit3),
-    ("digit4", KeyCode::Digit4),
-    ("digit5", KeyCode::Digit5),
-    ("digit6", KeyCode::Digit6),
-    ("digit7", KeyCode::Digit7),
-    ("digit8", KeyCode::Digit8),
-    ("digit9", KeyCode::Digit9),
-    ("digit0", KeyCode::Digit0),
+/// Physical digit keys (Shift can change their logical value by layout).
+const DIGIT_CODES: &[(&str, &str)] = &[
+    ("digit1", "Digit1"),
+    ("digit2", "Digit2"),
+    ("digit3", "Digit3"),
+    ("digit4", "Digit4"),
+    ("digit5", "Digit5"),
+    ("digit6", "Digit6"),
+    ("digit7", "Digit7"),
+    ("digit8", "Digit8"),
+    ("digit9", "Digit9"),
+    ("digit0", "Digit0"),
 ];
 
 impl ShortcutPolicy {
@@ -508,18 +503,18 @@ impl ShortcutPolicy {
         if self.gpui {
             let pair = match (left, right) {
                 (
-                    BindingKey::Scancode(PhysicalKey::Code(code)),
-                    BindingKey::Keycode { key: Key::Character(text), .. },
+                    BindingKey::Scancode(BindingPhysicalKey::Code(code)),
+                    BindingKey::Keycode { key: BindingKeyValue::Character(text), .. },
                 )
                 | (
-                    BindingKey::Keycode { key: Key::Character(text), .. },
-                    BindingKey::Scancode(PhysicalKey::Code(code)),
+                    BindingKey::Keycode { key: BindingKeyValue::Character(text), .. },
+                    BindingKey::Scancode(BindingPhysicalKey::Code(code)),
                 ) => Some((code, text.as_str())),
                 _ => None,
             };
             if let Some((code, text)) = pair {
                 return DIGIT_CODES.iter().any(|(name, candidate)| {
-                    code == candidate && name.strip_prefix("digit") == Some(text)
+                    code.as_str() == *candidate && name.strip_prefix("digit") == Some(text)
                 });
             }
         }
@@ -564,16 +559,19 @@ pub(crate) fn parse_combo(combo: &str) -> Option<(ModifiersState, BindingKey)> {
 
 fn parse_key_name(lower: &str) -> Option<BindingKey> {
     if let Some((_, code)) = DIGIT_CODES.iter().find(|(name, _)| *name == lower) {
-        return Some(BindingKey::Scancode(PhysicalKey::Code(*code)));
+        return Some(BindingKey::Scancode(BindingPhysicalKey::code(*code)));
     }
     if let Some((_, named)) = NAMED_ALIASES.iter().find(|(name, _)| *name == lower) {
-        return Some(BindingKey::Keycode { key: Key::Named(*named), location: KeyLocation::Any });
+        return Some(BindingKey::Keycode {
+            key: BindingKeyValue::named(*named),
+            location: KeyLocation::Any,
+        });
     }
     let key = match lower {
-        "esc" => Key::Named(NamedKey::Escape),
-        "plus" => Key::Character("+".into()),
-        "minus" => Key::Character("-".into()),
-        _ if lower.chars().count() == 1 => Key::Character(lower.into()),
+        "esc" => BindingKeyValue::named("Escape"),
+        "plus" => BindingKeyValue::character("+"),
+        "minus" => BindingKeyValue::character("-"),
+        _ if lower.chars().count() == 1 => BindingKeyValue::character(lower),
         _ => return None,
     };
     Some(BindingKey::Keycode { key, location: KeyLocation::Any })
@@ -601,15 +599,16 @@ pub(crate) fn canonical_combo(mods: ModifiersState, key: &BindingKey) -> Option<
 
 fn key_storage_name(key: &BindingKey) -> Option<String> {
     match key {
-        BindingKey::Scancode(physical) => DIGIT_CODES
+        BindingKey::Scancode(BindingPhysicalKey::Code(physical)) => DIGIT_CODES
             .iter()
-            .find(|(_, code)| PhysicalKey::Code(*code) == *physical)
+            .find(|(_, code)| physical.as_str() == *code)
             .map(|(name, _)| (*name).to_owned()),
-        BindingKey::Keycode { key: Key::Named(named), .. } => NAMED_ALIASES
+        BindingKey::Scancode(BindingPhysicalKey::Unidentified(_)) => None,
+        BindingKey::Keycode { key: BindingKeyValue::Named(named), .. } => NAMED_ALIASES
             .iter()
-            .find(|(_, candidate)| candidate == named)
+            .find(|(_, candidate)| named.as_str() == *candidate)
             .map(|(name, _)| (*name).to_owned()),
-        BindingKey::Keycode { key: Key::Character(c), .. } => {
+        BindingKey::Keycode { key: BindingKeyValue::Character(c), .. } => {
             let c = c.as_str();
             match c {
                 "+" => Some("plus".to_owned()),
@@ -648,14 +647,15 @@ pub(crate) fn mods_prefix(mods: ModifiersState) -> String {
 pub(crate) fn display_combo(mods: ModifiersState, key: &BindingKey) -> Option<String> {
     let mut out = mods_prefix(mods);
     let name = match key {
-        BindingKey::Scancode(physical) => DIGIT_CODES
+        BindingKey::Scancode(BindingPhysicalKey::Code(physical)) => DIGIT_CODES
             .iter()
-            .find(|(_, code)| PhysicalKey::Code(*code) == *physical)
+            .find(|(_, code)| physical.as_str() == *code)
             .map(|(name, _)| name.trim_start_matches("digit").to_owned())?,
-        BindingKey::Keycode { key: Key::Named(named), .. } => {
+        BindingKey::Scancode(BindingPhysicalKey::Unidentified(_)) => return None,
+        BindingKey::Keycode { key: BindingKeyValue::Named(named), .. } => {
             let alias = NAMED_ALIASES
                 .iter()
-                .find(|(_, candidate)| candidate == named)
+                .find(|(_, candidate)| named.as_str() == *candidate)
                 .map(|(name, _)| *name)?;
             match alias {
                 "up" => "Up".to_owned(),
@@ -673,7 +673,7 @@ pub(crate) fn display_combo(mods: ModifiersState, key: &BindingKey) -> Option<St
                 },
             }
         },
-        BindingKey::Keycode { key: Key::Character(c), .. } => c.to_uppercase(),
+        BindingKey::Keycode { key: BindingKeyValue::Character(c), .. } => c.to_uppercase(),
         BindingKey::Keycode { .. } => return None,
     };
     out.push_str(&name);
@@ -765,11 +765,14 @@ impl ShortcutPolicy {
             .rev()
             .filter(|b| b.action == *action)
             .filter(|b| {
-                !matches!(
-                    &b.trigger,
-                    BindingKey::Keycode { key: Key::Named(NamedKey::Copy | NamedKey::Paste), .. }
-                        | BindingKey::Keycode { location: KeyLocation::Numpad, .. }
-                )
+                !matches!(&b.trigger, BindingKey::Keycode { location: KeyLocation::Numpad, .. })
+                    && !matches!(
+                        &b.trigger,
+                        BindingKey::Keycode {
+                            key: BindingKeyValue::Named(name),
+                            ..
+                        } if matches!(name.as_str(), "Copy" | "Paste")
+                    )
             })
             .find(|b| !shadowed(b))
             .and_then(|b| display_combo(b.mods, &b.trigger).map(|text| (text, false)))
@@ -790,60 +793,165 @@ pub(crate) enum CaptureOutcome {
     Bind(String),
 }
 
-/// 把捕获态里按下的键翻译成存储 combo。
-pub(crate) fn capture_combo(key: &KeyEvent, mods: ModifiersState) -> CaptureOutcome {
-    match &key.logical_key {
-        Key::Named(NamedKey::Escape) if mods.is_empty() => return CaptureOutcome::Cancel,
-        Key::Named(NamedKey::Backspace) if mods.is_empty() => return CaptureOutcome::ClearCustom,
-        Key::Named(
-            NamedKey::Shift
-            | NamedKey::Control
-            | NamedKey::Alt
-            | NamedKey::AltGraph
-            | NamedKey::Super
-            | NamedKey::Hyper
-            | NamedKey::Meta
-            | NamedKey::CapsLock
-            | NamedKey::NumLock
-            | NamedKey::ScrollLock
-            | NamedKey::Fn
-            | NamedKey::FnLock,
-        ) => return CaptureOutcome::Pending,
+/// Interpret app-owned key values while recording a shortcut.
+pub(crate) fn capture_combo_values(
+    logical_key: &BindingKeyValue,
+    key_without_modifiers: &BindingKeyValue,
+    physical_key: Option<&BindingPhysicalKey>,
+    mods: ModifiersState,
+) -> CaptureOutcome {
+    match logical_key {
+        BindingKeyValue::Named(name) if name == "Escape" && mods.is_empty() => {
+            return CaptureOutcome::Cancel;
+        },
+        BindingKeyValue::Named(name) if name == "Backspace" && mods.is_empty() => {
+            return CaptureOutcome::ClearCustom;
+        },
+        BindingKeyValue::Named(name)
+            if matches!(
+                name.as_str(),
+                "Shift"
+                    | "Control"
+                    | "Alt"
+                    | "AltGraph"
+                    | "Super"
+                    | "Hyper"
+                    | "Meta"
+                    | "CapsLock"
+                    | "NumLock"
+                    | "ScrollLock"
+                    | "Fn"
+                    | "FnLock"
+            ) =>
+        {
+            return CaptureOutcome::Pending;
+        },
         _ => {},
     }
 
-    let binding_key = match key.key_without_modifiers() {
-        Key::Named(named) => {
-            BindingKey::Keycode { key: Key::Named(named), location: KeyLocation::Any }
+    let binding_key = match key_without_modifiers {
+        BindingKeyValue::Named(name) => BindingKey::Keycode {
+            key: BindingKeyValue::named(name.clone()),
+            location: KeyLocation::Any,
         },
-        Key::Character(c) => {
-            let lower = c.to_lowercase();
+        BindingKeyValue::Character(value) => {
+            let lower = value.to_lowercase();
             let single_letter = lower.chars().count() == 1
                 && lower.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic());
             if mods.contains(ModifiersState::SHIFT) && !single_letter {
-                // Shift+数字/符号的 logical key 随布局漂移，只有物理数字键
-                // 能稳定表达（LaunchProfile 系的既有裁定）。
-                match key.physical_key {
-                    PhysicalKey::Code(code)
-                        if DIGIT_CODES.iter().any(|(_, digit)| *digit == code) =>
-                    {
-                        BindingKey::Scancode(key.physical_key)
-                    },
-                    _ => return CaptureOutcome::Pending,
+                // Shifted symbols vary by layout; preserve the legacy physical-digit rule.
+                match physical_key.filter(|key| is_digit_scancode_key(key)) {
+                    Some(key) => BindingKey::Scancode(key.clone()),
+                    None => return CaptureOutcome::Pending,
                 }
             } else {
                 BindingKey::Keycode {
-                    key: Key::Character(lower.into()),
+                    key: BindingKeyValue::character(lower),
                     location: KeyLocation::Any,
                 }
             }
         },
-        _ => return CaptureOutcome::Pending,
+        BindingKeyValue::Unidentified(_) | BindingKeyValue::Dead(_) => {
+            return CaptureOutcome::Pending;
+        },
     };
 
     match canonical_combo(mods, &binding_key) {
         Some(combo) => CaptureOutcome::Bind(combo),
         None => CaptureOutcome::Pending,
+    }
+}
+
+/// Whether an app-owned physical key is one of the configurable digit aliases.
+pub(crate) fn is_digit_scancode_key(key: &BindingPhysicalKey) -> bool {
+    matches!(key, BindingPhysicalKey::Code(code) if DIGIT_CODES.iter().any(|(_, candidate)| code.as_str() == *candidate))
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    fn capture(
+        logical: BindingKeyValue,
+        unmodified: BindingKeyValue,
+        physical: Option<BindingPhysicalKey>,
+        mods: ModifiersState,
+    ) -> CaptureOutcome {
+        capture_combo_values(&logical, &unmodified, physical.as_ref(), mods)
+    }
+
+    #[test]
+    fn bare_escape_and_backspace_keep_the_capture_controls() {
+        assert!(matches!(
+            capture(
+                BindingKeyValue::named("Escape"),
+                BindingKeyValue::named("Escape"),
+                None,
+                ModifiersState::empty(),
+            ),
+            CaptureOutcome::Cancel
+        ));
+        assert!(matches!(
+            capture(
+                BindingKeyValue::named("Backspace"),
+                BindingKeyValue::named("Backspace"),
+                None,
+                ModifiersState::empty(),
+            ),
+            CaptureOutcome::ClearCustom
+        ));
+    }
+
+    #[test]
+    fn held_modifier_keys_remain_pending() {
+        assert!(matches!(
+            capture(
+                BindingKeyValue::named("Shift"),
+                BindingKeyValue::named("Shift"),
+                None,
+                ModifiersState::SHIFT,
+            ),
+            CaptureOutcome::Pending
+        ));
+    }
+
+    #[test]
+    fn shifted_digit_capture_keeps_the_physical_digit_alias() {
+        assert!(matches!(
+            capture(
+                BindingKeyValue::character("!"),
+                BindingKeyValue::character("1"),
+                Some(BindingPhysicalKey::code("Digit1")),
+                ModifiersState::SHIFT,
+            ),
+            CaptureOutcome::Bind(combo) if combo == "shift+digit1"
+        ));
+    }
+
+    #[test]
+    fn shifted_symbol_without_a_digit_scancode_stays_pending() {
+        assert!(matches!(
+            capture(
+                BindingKeyValue::character("+"),
+                BindingKeyValue::character("="),
+                Some(BindingPhysicalKey::code("Equal")),
+                ModifiersState::SHIFT,
+            ),
+            CaptureOutcome::Pending
+        ));
+    }
+
+    #[test]
+    fn character_capture_uses_the_unmodified_key_and_modifier_prefix() {
+        assert!(matches!(
+            capture(
+                BindingKeyValue::character("A"),
+                BindingKeyValue::character("A"),
+                Some(BindingPhysicalKey::code("KeyA")),
+                ModifiersState::CONTROL,
+            ),
+            CaptureOutcome::Bind(combo) if combo == "ctrl+a"
+        ));
     }
 }
 

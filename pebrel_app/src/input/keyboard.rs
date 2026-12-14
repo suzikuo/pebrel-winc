@@ -13,7 +13,26 @@ use crate::config::{Action, BindingKey, BindingMode, KeyBinding};
 use crate::display::window::ImeInhibitor;
 use crate::event::TYPING_SEARCH_DELAY;
 use crate::input::{ActionContext, Execute, Processor, terminal_input};
+use crate::input_types::winit_compat::{
+    binding_key_location_from_winit, binding_key_value_from_winit, binding_physical_key_from_winit,
+};
 use crate::scheduler::{TimerId, Topic};
+
+/// Translate a legacy-shell event into the app-owned keymap capture inputs.
+pub(crate) fn capture_combo(
+    key: &KeyEvent,
+    mods: crate::input_types::BindingModifiers,
+) -> crate::display::keymap::CaptureOutcome {
+    let logical_key = binding_key_value_from_winit(&key.logical_key);
+    let key_without_modifiers = binding_key_value_from_winit(&key.key_without_modifiers());
+    let physical_key = binding_physical_key_from_winit(key.physical_key);
+    crate::display::keymap::capture_combo_values(
+        &logical_key,
+        &key_without_modifiers,
+        Some(&physical_key),
+        mods,
+    )
+}
 
 /// Modifiers physically held right now, tracked from the key events this
 /// module actually saw. `ctx.modifiers()` cannot serve focus-loss key-up
@@ -82,9 +101,9 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         // 键位捕获（spec 002）：设置页「按键映射」等待新组合时独占键盘，
         // 优先于一切快捷键路径——捕获的组合不能同时触发它旧的动作。
         if let Some(row) = self.ctx.display().nebula_keymap_capture {
-            use crate::display::keymap::{self, CaptureOutcome};
+            use crate::display::keymap::CaptureOutcome;
             let binding_mods = super::binding_modifiers_from_winit(mods);
-            match keymap::capture_combo(&key, binding_mods) {
+            match capture_combo(&key, binding_mods) {
                 // 纯修饰键：实时回显按住的前缀（"Ctrl+…"），松开由
                 // ModifiersChanged 路径清掉。
                 CaptureOutcome::Pending => self.ctx.display().keymap_capture_preview(binding_mods),
@@ -1381,10 +1400,13 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
 
         // Get the action of a key binding.
         let mut binding_action = |binding: &KeyBinding| {
-            let key = match (&binding.trigger, &logical_key) {
-                (BindingKey::Scancode(_), _) => BindingKey::Scancode(key.physical_key),
-                (_, code) => {
-                    BindingKey::Keycode { key: code.clone(), location: key.location.into() }
+            let key = match &binding.trigger {
+                BindingKey::Scancode(_) => {
+                    BindingKey::Scancode(binding_physical_key_from_winit(key.physical_key))
+                },
+                BindingKey::Keycode { .. } => BindingKey::Keycode {
+                    key: binding_key_value_from_winit(&logical_key),
+                    location: binding_key_location_from_winit(key.location),
                 },
             };
 

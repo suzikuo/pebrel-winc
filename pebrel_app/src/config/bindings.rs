@@ -7,13 +7,17 @@ use serde::de::{self, Error as SerdeError, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 use toml::Value as SerdeValue;
-use winit::keyboard::{Key, KeyCode, KeyLocation as WinitKeyLocation, NamedKey, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
 
 use pebrel_config_derive::{ConfigDeserialize, SerdeReplace};
 
-pub use crate::input_types::{BindingModifiers, BindingMouseButton};
+pub use crate::input_types::{
+    BindingKey, BindingKeyValue, BindingModifiers, BindingMouseButton, BindingPhysicalKey,
+    KeyLocation,
+};
 
+use crate::input_types::winit_compat::{
+    binding_key_from_scancode, binding_key_value_from_winit_name,
+};
 use crate::input_types::{BindingModifiers as ModifiersState, BindingMouseButton as MouseButton};
 use pebrel_terminal::term::TermMode;
 use pebrel_terminal::vi_mode::ViMotion;
@@ -449,46 +453,6 @@ pub enum MouseEvent {
 mod defaults;
 pub use defaults::{default_key_bindings, default_mouse_bindings};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BindingKey {
-    Scancode(PhysicalKey),
-    Keycode { key: Key, location: KeyLocation },
-}
-
-/// Key location for matching bindings.
-#[derive(Debug, Clone, Copy, Eq)]
-pub enum KeyLocation {
-    /// The key is in its standard position.
-    Standard,
-    /// The key is on the numeric pad.
-    Numpad,
-    /// The key could be anywhere on the keyboard.
-    Any,
-}
-
-impl From<WinitKeyLocation> for KeyLocation {
-    fn from(value: WinitKeyLocation) -> Self {
-        match value {
-            WinitKeyLocation::Standard => KeyLocation::Standard,
-            WinitKeyLocation::Left => KeyLocation::Any,
-            WinitKeyLocation::Right => KeyLocation::Any,
-            WinitKeyLocation::Numpad => KeyLocation::Numpad,
-        }
-    }
-}
-
-impl PartialEq for KeyLocation {
-    fn eq(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (_, KeyLocation::Any)
-                | (KeyLocation::Any, _)
-                | (KeyLocation::Standard, KeyLocation::Standard)
-                | (KeyLocation::Numpad, KeyLocation::Numpad)
-        )
-    }
-}
-
 impl<'a> Deserialize<'a> for BindingKey {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -496,71 +460,69 @@ impl<'a> Deserialize<'a> for BindingKey {
     {
         let value = SerdeValue::deserialize(deserializer)?;
         match u32::deserialize(value.clone()) {
-            Ok(scancode) => Ok(BindingKey::Scancode(PhysicalKey::from_scancode(scancode))),
+            Ok(scancode) => Ok(binding_key_from_scancode(scancode)),
             Err(_) => {
                 let keycode = String::deserialize(value.clone()).map_err(D::Error::custom)?;
                 let (key, location) = if keycode.chars().count() == 1 {
-                    (Key::Character(keycode.to_lowercase().into()), KeyLocation::Any)
+                    (BindingKeyValue::character(keycode.to_lowercase()), KeyLocation::Any)
                 } else {
                     // Translate legacy winit codes into their modern counterparts.
                     match keycode.as_str() {
-                        "Back" => (Key::Named(NamedKey::Backspace), KeyLocation::Any),
-                        "Up" => (Key::Named(NamedKey::ArrowUp), KeyLocation::Any),
-                        "Down" => (Key::Named(NamedKey::ArrowDown), KeyLocation::Any),
-                        "Left" => (Key::Named(NamedKey::ArrowLeft), KeyLocation::Any),
-                        "Right" => (Key::Named(NamedKey::ArrowRight), KeyLocation::Any),
-                        "At" => (Key::Character("@".into()), KeyLocation::Any),
-                        "Colon" => (Key::Character(":".into()), KeyLocation::Any),
-                        "Period" => (Key::Character(".".into()), KeyLocation::Any),
-                        "LBracket" => (Key::Character("[".into()), KeyLocation::Any),
-                        "RBracket" => (Key::Character("]".into()), KeyLocation::Any),
-                        "Semicolon" => (Key::Character(";".into()), KeyLocation::Any),
-                        "Backslash" => (Key::Character("\\".into()), KeyLocation::Any),
+                        "Back" => (BindingKeyValue::named("Backspace"), KeyLocation::Any),
+                        "Up" => (BindingKeyValue::named("ArrowUp"), KeyLocation::Any),
+                        "Down" => (BindingKeyValue::named("ArrowDown"), KeyLocation::Any),
+                        "Left" => (BindingKeyValue::named("ArrowLeft"), KeyLocation::Any),
+                        "Right" => (BindingKeyValue::named("ArrowRight"), KeyLocation::Any),
+                        "At" => (BindingKeyValue::character("@"), KeyLocation::Any),
+                        "Colon" => (BindingKeyValue::character(":"), KeyLocation::Any),
+                        "Period" => (BindingKeyValue::character("."), KeyLocation::Any),
+                        "LBracket" => (BindingKeyValue::character("["), KeyLocation::Any),
+                        "RBracket" => (BindingKeyValue::character("]"), KeyLocation::Any),
+                        "Semicolon" => (BindingKeyValue::character(";"), KeyLocation::Any),
+                        "Backslash" => (BindingKeyValue::character("\\"), KeyLocation::Any),
 
                         // The keys which has alternative on numeric pad.
-                        "Enter" => (Key::Named(NamedKey::Enter), KeyLocation::Standard),
-                        "Return" => (Key::Named(NamedKey::Enter), KeyLocation::Standard),
-                        "Plus" => (Key::Character("+".into()), KeyLocation::Standard),
-                        "Comma" => (Key::Character(",".into()), KeyLocation::Standard),
-                        "Slash" => (Key::Character("/".into()), KeyLocation::Standard),
-                        "Equals" => (Key::Character("=".into()), KeyLocation::Standard),
-                        "Minus" => (Key::Character("-".into()), KeyLocation::Standard),
-                        "Asterisk" => (Key::Character("*".into()), KeyLocation::Standard),
-                        "Key1" => (Key::Character("1".into()), KeyLocation::Standard),
-                        "Key2" => (Key::Character("2".into()), KeyLocation::Standard),
-                        "Key3" => (Key::Character("3".into()), KeyLocation::Standard),
-                        "Key4" => (Key::Character("4".into()), KeyLocation::Standard),
-                        "Key5" => (Key::Character("5".into()), KeyLocation::Standard),
-                        "Key6" => (Key::Character("6".into()), KeyLocation::Standard),
-                        "Key7" => (Key::Character("7".into()), KeyLocation::Standard),
-                        "Key8" => (Key::Character("8".into()), KeyLocation::Standard),
-                        "Key9" => (Key::Character("9".into()), KeyLocation::Standard),
-                        "Key0" => (Key::Character("0".into()), KeyLocation::Standard),
+                        "Enter" => (BindingKeyValue::named("Enter"), KeyLocation::Standard),
+                        "Return" => (BindingKeyValue::named("Enter"), KeyLocation::Standard),
+                        "Plus" => (BindingKeyValue::character("+"), KeyLocation::Standard),
+                        "Comma" => (BindingKeyValue::character(","), KeyLocation::Standard),
+                        "Slash" => (BindingKeyValue::character("/"), KeyLocation::Standard),
+                        "Equals" => (BindingKeyValue::character("="), KeyLocation::Standard),
+                        "Minus" => (BindingKeyValue::character("-"), KeyLocation::Standard),
+                        "Asterisk" => (BindingKeyValue::character("*"), KeyLocation::Standard),
+                        "Key1" => (BindingKeyValue::character("1"), KeyLocation::Standard),
+                        "Key2" => (BindingKeyValue::character("2"), KeyLocation::Standard),
+                        "Key3" => (BindingKeyValue::character("3"), KeyLocation::Standard),
+                        "Key4" => (BindingKeyValue::character("4"), KeyLocation::Standard),
+                        "Key5" => (BindingKeyValue::character("5"), KeyLocation::Standard),
+                        "Key6" => (BindingKeyValue::character("6"), KeyLocation::Standard),
+                        "Key7" => (BindingKeyValue::character("7"), KeyLocation::Standard),
+                        "Key8" => (BindingKeyValue::character("8"), KeyLocation::Standard),
+                        "Key9" => (BindingKeyValue::character("9"), KeyLocation::Standard),
+                        "Key0" => (BindingKeyValue::character("0"), KeyLocation::Standard),
 
                         // Special case numpad.
-                        "NumpadEnter" => (Key::Named(NamedKey::Enter), KeyLocation::Numpad),
-                        "NumpadAdd" => (Key::Character("+".into()), KeyLocation::Numpad),
-                        "NumpadComma" => (Key::Character(",".into()), KeyLocation::Numpad),
-                        "NumpadDecimal" => (Key::Character(".".into()), KeyLocation::Numpad),
-                        "NumpadDivide" => (Key::Character("/".into()), KeyLocation::Numpad),
-                        "NumpadEquals" => (Key::Character("=".into()), KeyLocation::Numpad),
-                        "NumpadSubtract" => (Key::Character("-".into()), KeyLocation::Numpad),
-                        "NumpadMultiply" => (Key::Character("*".into()), KeyLocation::Numpad),
-                        "Numpad1" => (Key::Character("1".into()), KeyLocation::Numpad),
-                        "Numpad2" => (Key::Character("2".into()), KeyLocation::Numpad),
-                        "Numpad3" => (Key::Character("3".into()), KeyLocation::Numpad),
-                        "Numpad4" => (Key::Character("4".into()), KeyLocation::Numpad),
-                        "Numpad5" => (Key::Character("5".into()), KeyLocation::Numpad),
-                        "Numpad6" => (Key::Character("6".into()), KeyLocation::Numpad),
-                        "Numpad7" => (Key::Character("7".into()), KeyLocation::Numpad),
-                        "Numpad8" => (Key::Character("8".into()), KeyLocation::Numpad),
-                        "Numpad9" => (Key::Character("9".into()), KeyLocation::Numpad),
-                        "Numpad0" => (Key::Character("0".into()), KeyLocation::Numpad),
-                        _ if keycode.starts_with("Dead") => {
-                            (Key::deserialize(value).map_err(D::Error::custom)?, KeyLocation::Any)
-                        },
+                        "NumpadEnter" => (BindingKeyValue::named("Enter"), KeyLocation::Numpad),
+                        "NumpadAdd" => (BindingKeyValue::character("+"), KeyLocation::Numpad),
+                        "NumpadComma" => (BindingKeyValue::character(","), KeyLocation::Numpad),
+                        "NumpadDecimal" => (BindingKeyValue::character("."), KeyLocation::Numpad),
+                        "NumpadDivide" => (BindingKeyValue::character("/"), KeyLocation::Numpad),
+                        "NumpadEquals" => (BindingKeyValue::character("="), KeyLocation::Numpad),
+                        "NumpadSubtract" => (BindingKeyValue::character("-"), KeyLocation::Numpad),
+                        "NumpadMultiply" => (BindingKeyValue::character("*"), KeyLocation::Numpad),
+                        "Numpad1" => (BindingKeyValue::character("1"), KeyLocation::Numpad),
+                        "Numpad2" => (BindingKeyValue::character("2"), KeyLocation::Numpad),
+                        "Numpad3" => (BindingKeyValue::character("3"), KeyLocation::Numpad),
+                        "Numpad4" => (BindingKeyValue::character("4"), KeyLocation::Numpad),
+                        "Numpad5" => (BindingKeyValue::character("5"), KeyLocation::Numpad),
+                        "Numpad6" => (BindingKeyValue::character("6"), KeyLocation::Numpad),
+                        "Numpad7" => (BindingKeyValue::character("7"), KeyLocation::Numpad),
+                        "Numpad8" => (BindingKeyValue::character("8"), KeyLocation::Numpad),
+                        "Numpad9" => (BindingKeyValue::character("9"), KeyLocation::Numpad),
+                        "Numpad0" => (BindingKeyValue::character("0"), KeyLocation::Numpad),
                         _ => (
-                            Key::Named(NamedKey::deserialize(value).map_err(D::Error::custom)?),
+                            binding_key_value_from_winit_name(&keycode)
+                                .map_err(D::Error::custom)?,
                             KeyLocation::Any,
                         ),
                     }
@@ -850,9 +812,7 @@ impl<'a> Deserialize<'a> for RawBinding {
                             match value.as_integer() {
                                 Some(scancode) => match u32::try_from(scancode) {
                                     Ok(scancode) => {
-                                        key = Some(BindingKey::Scancode(KeyCode::from_scancode(
-                                            scancode,
-                                        )))
+                                        key = Some(binding_key_from_scancode(scancode));
                                     },
                                     Err(_) => {
                                         return Err(<V::Error as Error>::custom(format!(
@@ -1084,6 +1044,49 @@ mod tests {
                 trigger: Default::default(),
             }
         }
+    }
+
+    #[test]
+    fn numeric_binding_paths_share_the_same_scancode_adapter() {
+        for scancode in [0x1e_u32, u32::MAX] {
+            let direct: BindingKey = toml::Value::Integer(i64::from(scancode)).try_into().unwrap();
+            let configured: KeyBinding =
+                toml::from_str(&format!("key = {scancode}\naction = \"Copy\"")).unwrap();
+            assert_eq!(configured.trigger, direct, "scancode {scancode:#x}");
+        }
+    }
+
+    #[test]
+    fn key_name_adapter_preserves_full_named_keys_and_locations() {
+        let multimedia: BindingKey =
+            toml::Value::String("AudioVolumeUp".into()).try_into().unwrap();
+        assert_eq!(
+            multimedia,
+            BindingKey::Keycode {
+                key: BindingKeyValue::named("AudioVolumeUp"),
+                location: KeyLocation::Any,
+            }
+        );
+
+        let standard: BindingKey = toml::Value::String("Enter".into()).try_into().unwrap();
+        let numpad: BindingKey = toml::Value::String("NumpadEnter".into()).try_into().unwrap();
+        assert_eq!(
+            standard,
+            BindingKey::Keycode {
+                key: BindingKeyValue::named("Enter"),
+                location: KeyLocation::Standard,
+            }
+        );
+        assert_eq!(
+            numpad,
+            BindingKey::Keycode {
+                key: BindingKeyValue::named("Enter"),
+                location: KeyLocation::Numpad,
+            }
+        );
+        let invalid: Result<BindingKey, _> =
+            toml::Value::String("NoSuchWinitKey".into()).try_into();
+        assert!(invalid.is_err());
     }
 
     #[test]

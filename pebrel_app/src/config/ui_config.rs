@@ -9,9 +9,8 @@ use log::{error, warn};
 use serde::de::{Error as SerdeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unicode_width::UnicodeWidthChar;
-use winit::keyboard::Key;
 
-use crate::input_types::BindingModifiers as ModifiersState;
+use crate::input_types::{BindingKeyValue, BindingModifiers as ModifiersState};
 
 use pebrel_config::SerdeReplace;
 use pebrel_config_derive::{ConfigDeserialize, SerdeReplace};
@@ -299,7 +298,7 @@ impl Default for Hints {
                 mouse: Some(HintMouse { enabled: true, mods: Default::default() }),
                 binding: Some(HintBinding {
                     key: BindingKey::Keycode {
-                        key: Key::Character("o".into()),
+                        key: BindingKeyValue::character("o"),
                         location: KeyLocation::Standard,
                     },
                     mods: ModsWrapper(ModifiersState::SHIFT | ModifiersState::CONTROL),

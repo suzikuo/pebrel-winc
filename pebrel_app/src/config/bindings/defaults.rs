@@ -4,9 +4,10 @@
 //! the binding *types* and (de)serialization. The `bindings!` / `trigger!`
 //! macros are only used to build these default tables, so they live here too.
 
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
-
-use crate::input_types::{BindingModifiers as ModifiersState, BindingMouseButton as MouseButton};
+use crate::input_types::{
+    BindingKeyValue, BindingModifiers as ModifiersState, BindingMouseButton as MouseButton,
+    BindingPhysicalKey,
+};
 
 use pebrel_terminal::vi_mode::ViMotion;
 
@@ -52,10 +53,15 @@ macro_rules! bindings {
 }
 
 macro_rules! trigger {
-    (KeyBinding, $key:literal, $location:expr) => {{ BindingKey::Keycode { key: Key::Character($key.into()), location: $location } }};
-    (KeyBinding, $key:literal,) => {{ BindingKey::Keycode { key: Key::Character($key.into()), location: KeyLocation::Any } }};
-    (KeyBinding, $key:ident, $location:expr) => {{ BindingKey::Keycode { key: Key::Named(NamedKey::$key), location: $location } }};
-    (KeyBinding, $key:ident,) => {{ BindingKey::Keycode { key: Key::Named(NamedKey::$key), location: KeyLocation::Any } }};
+    (KeyBinding, $key:literal, $location:expr) => {{ BindingKey::Keycode { key: BindingKeyValue::character($key), location: $location } }};
+    (KeyBinding, $key:literal,) => {{ BindingKey::Keycode { key: BindingKeyValue::character($key), location: KeyLocation::Any } }};
+    (KeyBinding, $key:ident, $location:expr) => {{ BindingKey::Keycode { key: BindingKeyValue::named(stringify!($key)), location: $location } }};
+    (KeyBinding, $key:ident,) => {{
+        BindingKey::Keycode {
+            key: BindingKeyValue::named(stringify!($key)),
+            location: KeyLocation::Any,
+        }
+    }};
     (MouseBinding, MouseButton::$button:ident,) => {{ MouseEvent::Button(MouseButton::$button) }};
     (MouseBinding, MouseEvent::$event:ident,) => {{ MouseEvent::$event }};
 }
@@ -243,7 +249,7 @@ pub fn nebula_key_bindings() -> Vec<KeyBinding> {
         for mods in [ctrl, alt] {
             bindings.push(KeyBinding {
                 trigger: BindingKey::Keycode {
-                    key: Key::Character(digit.clone().into()),
+                    key: BindingKeyValue::character(digit.clone()),
                     location: KeyLocation::Any,
                 },
                 mods,
@@ -257,19 +263,19 @@ pub fn nebula_key_bindings() -> Vec<KeyBinding> {
     // Quick-launch profiles need PHYSICAL digit keys: with Shift held the
     // logical key becomes "!" "@" … and drifts with the keyboard layout.
     let launch = [
-        (KeyCode::Digit1, Action::LaunchProfile1),
-        (KeyCode::Digit2, Action::LaunchProfile2),
-        (KeyCode::Digit3, Action::LaunchProfile3),
-        (KeyCode::Digit4, Action::LaunchProfile4),
-        (KeyCode::Digit5, Action::LaunchProfile5),
-        (KeyCode::Digit6, Action::LaunchProfile6),
-        (KeyCode::Digit7, Action::LaunchProfile7),
-        (KeyCode::Digit8, Action::LaunchProfile8),
-        (KeyCode::Digit9, Action::LaunchProfile9),
+        ("Digit1", Action::LaunchProfile1),
+        ("Digit2", Action::LaunchProfile2),
+        ("Digit3", Action::LaunchProfile3),
+        ("Digit4", Action::LaunchProfile4),
+        ("Digit5", Action::LaunchProfile5),
+        ("Digit6", Action::LaunchProfile6),
+        ("Digit7", Action::LaunchProfile7),
+        ("Digit8", Action::LaunchProfile8),
+        ("Digit9", Action::LaunchProfile9),
     ];
     for (code, action) in launch {
         bindings.push(KeyBinding {
-            trigger: BindingKey::Scancode(PhysicalKey::Code(code)),
+            trigger: BindingKey::Scancode(BindingPhysicalKey::code(code)),
             mods: ctrl_shift,
             mode: BindingMode::empty(),
             notmode: BindingMode::empty(),
@@ -289,7 +295,7 @@ mod tests {
         let bindings = default_key_bindings();
 
         for location in [KeyLocation::Standard, KeyLocation::Numpad] {
-            let enter = BindingKey::Keycode { key: Key::Named(NamedKey::Enter), location };
+            let enter = BindingKey::Keycode { key: BindingKeyValue::named("Enter"), location };
             let remapped = bindings.iter().any(|binding| {
                 binding.is_triggered_by(BindingMode::empty(), ModifiersState::empty(), &enter)
             });
