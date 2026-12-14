@@ -26,6 +26,8 @@ pub(super) enum FeedbackSource {
     Bind,
     Stop,
     Approval,
+    Chat,
+    Member,
     Notice,
     Snapshot,
 }
@@ -132,6 +134,14 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
         ),
         FeedbackSource::Approval => language.format(
             Message::WorkspaceTeamsApprovalControlFailed,
+            &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::Chat => language.format(
+            Message::WorkspaceTeamsChatFailed,
+            &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::Member => language.format(
+            Message::WorkspaceTeamsMemberActionFailed,
             &[("error", &feedback.detail)],
         ),
         FeedbackSource::Notice | FeedbackSource::Snapshot => feedback.detail.clone(),

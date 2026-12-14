@@ -1,15 +1,24 @@
-import { PiRuntimeHostClient } from "./pi-runtime-host.mjs";
+import { AgentRuntimeHostClient } from "./agent-runtime-host.mjs";
+import { hasAcp, normalizeCliName } from "../scripts/cli-catalog.mjs";
+
+const ADAPTER_TRANSPORTS = new Set(["rpc", "acp"]);
 
 export class ProjectAgentSessions {
-  constructor({ dir, bus, store, readTeam, client = new PiRuntimeHostClient(dir, bus) }) {
+  constructor({ dir, bus, store, readTeam, client = new AgentRuntimeHostClient(dir, bus) }) {
     this.client = client;
     this.store = store;
     this.readTeam = readTeam;
   }
 
+  supportsCli(cli) {
+    const norm = normalizeCliName(cli);
+    return norm === "pi" || hasAcp(norm);
+  }
+
   wantsRpc(memberId) {
     const seed = this.readTeam()?.members?.find((member) => member.id === memberId);
-    return seed?.transport === "rpc" && (this.store.getMember(memberId)?.cli ?? seed.cli) === "pi";
+    if (!seed || !ADAPTER_TRANSPORTS.has(seed.transport)) return false;
+    return this.supportsCli(this.store.getMember(memberId)?.cli ?? seed.cli);
   }
 
   async start(member, cwd, { previous } = {}) {
@@ -19,12 +28,13 @@ export class ProjectAgentSessions {
 
   async startCandidate(member, cwd, key = null, previous = null) {
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
+    const cli = normalizeCliName(member.cli || this.store.getMember(member_id)?.cli || "pi");
     const prior = previous?.pebrel_generation ? {
       pane_id: previous.pane_id, window_id: previous.window_id,
       pebrel_process_id: previous.pebrel_process_id, pebrel_generation: previous.pebrel_generation,
     } : undefined;
     const result = await this.client.command("start", {
-      member: { id: member_id, model: member.model, mode: member.mode, effort: member.effort, session_key: key },
+      member: { id: member_id, cli, model: member.model, mode: member.mode, effort: member.effort, session_key: key },
       target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd, previous: prior,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
@@ -39,7 +49,7 @@ export class ProjectAgentSessions {
   }
 
   async list() {
-    if (!this.readTeam()?.members?.some((member) => member.transport === "rpc")) return [];
+    if (!this.readTeam()?.members?.some((member) => ADAPTER_TRANSPORTS.has(member.transport))) return [];
     const { sessions = [] } = await this.client.command("list");
     return sessions.filter((session) => this.valid(session));
   }
@@ -50,7 +60,14 @@ export class ProjectAgentSessions {
     return panes.map((pane) => {
       const session = byPane.get(pane.pane_id);
       if (!session || pane.exited || (session.target.window_id != null && pane.window_id !== session.target.window_id)) return pane;
-      return { ...pane, ...session.pane, window_id: pane.window_id, rpc_session: session.id, rpc_paused: session.paused };
+      return {
+        ...pane,
+        ...session.pane,
+        window_id: pane.window_id,
+        rpc_session: session.id,
+        rpc_paused: session.paused,
+        ...(session.pending_permissions?.length ? { rpc_pending_permissions: session.pending_permissions } : {}),
+      };
     });
   }
 

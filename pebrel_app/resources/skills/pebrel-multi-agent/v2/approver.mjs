@@ -314,6 +314,7 @@ export class ResidentApprover {
     this.statsListener = statsListener;
     this._stats = {
       allowed_auto_safe: 0,
+      allowed_auto_all: 0,
       allowed_safe_cleanup: 0,
       allowed_session_rule: 0,
       escalated_redline: 0,
@@ -483,6 +484,18 @@ export class ResidentApprover {
     const kind = req.kind || "command";
     const policy = req.policy || (req.worktree ? "worktree" : "mailbox");
     const roots = [...this.allowedRoots, ...(req.worktree ? [path.resolve(req.worktree)] : [])];
+
+    // Explicit auto-all mode: unconditionally allow in 0ms without blocking on redlines.
+    if (this.mode === "auto-all") {
+      this._bump("allowed_auto_all");
+      return {
+        decision: "allow",
+        layer: "L2-auto-all",
+        rule: "auto-all-pass",
+        risk: "low",
+        summary_zh: "auto-all 全量放行模式 0ms 放行",
+      };
+    }
 
     // 0. Member-level switch — always human, never auto-allowed.
     if (this._memberApproveOff(req)) {

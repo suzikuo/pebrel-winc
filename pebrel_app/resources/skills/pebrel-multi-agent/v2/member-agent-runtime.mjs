@@ -47,14 +47,17 @@ export async function launchMemberAgent({ member, target, key, current, root, bu
   const configuration = target ?? member;
   const cli = normalizeCliName(configuration.cli);
   const entry = getCli(cli);
-  if (!entry?.mcp?.config_flag && !entry?.mcp?.extension_flag) throw memberOperationError("switch_cli_unavailable", 400);
+  if (!entry?.acp && !entry?.mcp?.config_flag && !entry?.mcp?.extension_flag) throw memberOperationError("switch_cli_unavailable", 400);
   const cwd = path.resolve(member.worktree || root);
   if (!fs.existsSync(cwd)) throw memberOperationError("member_worktree_unavailable");
-  const rpc = cli === "pi" && useRpc && rpcSessions;
+  const supportsAdapter = rpcSessions?.supportsCli ? rpcSessions.supportsCli(cli) : (cli === "pi" || Boolean(entry?.acp));
+  const rpc = useRpc && rpcSessions && supportsAdapter ? rpcSessions : null;
   let argv = [];
   let tabCwd = cwd;
   if (!rpc) {
-    const mcpConfig = writeMcpConfigFile(bus, member.id, { transport: "stdio", registration: entry.mcp.registration, sessionKey: key });
+    const mcpConfig = (entry?.mcp?.config_flag || entry?.mcp?.extension_flag)
+      ? writeMcpConfigFile(bus, member.id, { transport: "stdio", registration: entry.mcp.registration, sessionKey: key })
+      : null;
     prepareWorkerAgent(cli, member.id);
     argv = buildMemberArgs({ ...configuration, cli, id: member.id }, { addDirs: [bus], mcpConfig });
     if (isWsl()) {

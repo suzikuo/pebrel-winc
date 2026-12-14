@@ -430,6 +430,8 @@ impl TeamsPanel {
             FeedbackSource::Bind => "teams-bind-error",
             FeedbackSource::Stop => "teams-stop-member-error",
             FeedbackSource::Approval => "teams-approval-control-error",
+            FeedbackSource::Chat => "teams-chat-error",
+            FeedbackSource::Member => "teams-member-action-error",
             FeedbackSource::Notice => "teams-control-notice",
             FeedbackSource::Snapshot => "teams-error",
         };
@@ -709,7 +711,9 @@ impl TeamsPanel {
                     .debug_selector(move || id.to_owned())
                     .label(language.text(label))
                     .tooltip(language.text(full))
-                    .on_click(cx.listener(move |panel, _, _, cx| panel.set_segment(segment, cx))),
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.set_segment(segment, window, cx)
+                    })),
             );
         }
         div()

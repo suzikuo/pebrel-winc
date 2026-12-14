@@ -286,6 +286,160 @@ impl HubClient {
         serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
     }
 
+    /// Update approval mode/escalation settings (`PUT /approval/config`). The
+    /// hub validates the payload and returns the effective config.
+    pub fn set_approval_config(
+        &self,
+        project_id: &str,
+        update: &ApprovalConfigUpdate,
+    ) -> Result<ApprovalConfig, HubError> {
+        let mut payload = serde_json::Map::new();
+        if let Some(mode) = update.mode.as_deref() {
+            payload.insert("mode".to_owned(), serde_json::json!(mode));
+        }
+        let mut policy = serde_json::Map::new();
+        if let Some(timeout_sec) = update.timeout_sec {
+            policy.insert("escalation_timeout_sec".to_owned(), serde_json::json!(timeout_sec));
+        }
+        if let Some(unattended_mode) = update.unattended_mode {
+            policy.insert("unattended_mode".to_owned(), serde_json::json!(unattended_mode));
+        }
+        if !policy.is_empty() {
+            payload.insert("policy".to_owned(), serde_json::Value::Object(policy));
+        }
+        if payload.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "approval update is empty".to_owned(),
+            });
+        }
+        let body = serde_json::to_vec(&serde_json::Value::Object(payload))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/approval/config",
+            encode_path_segment(project_id)
+        ));
+        let response = self.execute("PUT", &url, Some(&body))?;
+        serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
+    }
+
+    /// Send one direct chat/interjection into the team's general thread
+    /// (`POST /api/projects/:id/messages`).
+    pub fn send_chat_message(
+        &self,
+        project_id: &str,
+        to_id: &str,
+        body: &str,
+    ) -> Result<(), HubError> {
+        let to_id = to_id.trim();
+        let body = body.trim();
+        if to_id.is_empty() || body.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "recipient and message body are required".to_owned(),
+            });
+        }
+        let payload = serde_json::json!({
+            "thread_id": "general",
+            "from_id": "human",
+            "to_id": to_id,
+            "kind": "chat",
+            "body": body,
+        });
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/messages",
+            encode_path_segment(project_id)
+        ));
+        self.execute("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Append a member to the project roster and optionally bind it to a pane.
+    /// The roster rewrite goes through `GET/PUT /team` so existing fields are
+    /// preserved and the hub stays the single source of truth.
+    pub fn add_team_member(
+        &self,
+        project_id: &str,
+        member: &NewTeamMember,
+    ) -> Result<(), HubError> {
+        let id = member.id.trim();
+        if !valid_member_id(id) {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "invalid member id".to_owned(),
+            });
+        }
+        let role = member.role.trim();
+        let cli = member.cli.trim();
+        let model = member.model.trim();
+        let model = if model.is_empty() { "default" } else { model };
+        if role.is_empty() || cli.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "role and cli are required".to_owned(),
+            });
+        }
+        if member.pane_id.is_some_and(|pane_id| pane_id <= 0) {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "invalid pane id".to_owned(),
+            });
+        }
+        #[derive(serde::Deserialize)]
+        struct TeamResponse {
+            #[serde(default)]
+            team: Option<serde_json::Value>,
+        }
+        let team_path = format!("/api/projects/{}/team", encode_path_segment(project_id));
+        let response: TeamResponse = self.get_json(&team_path)?;
+        let mut team = response.team.filter(serde_json::Value::is_object).ok_or_else(|| {
+            HubError::Rejected { status: 404, message: "team not found".to_owned() }
+        })?;
+        let members = team
+            .get_mut("members")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| HubError::Rejected {
+                status: 400,
+                message: "team roster is not editable".to_owned(),
+            })?;
+        if members
+            .iter()
+            .any(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        {
+            return Err(HubError::Rejected {
+                status: 409,
+                message: "member id already exists".to_owned(),
+            });
+        }
+        members.push(serde_json::json!({
+            "id": id,
+            "role": role,
+            "cli": cli,
+            "model": model,
+            "mode": "default",
+            "effort": "medium",
+            "pane_id": null,
+            "window_id": null,
+            "worktree": null,
+            "branch": null,
+            "persona": "",
+            "is_coordinator": false,
+            "is_approver": false,
+            "isolation": "none",
+            "approve": "mailbox",
+        }));
+        let body = serde_json::to_vec(&serde_json::json!({ "team": team }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&team_path);
+        self.execute("PUT", &url, Some(&body))?;
+        if let Some(pane_id) = member.pane_id {
+            self.bind_member(project_id, id, pane_id, member.window_id)?;
+        }
+        Ok(())
+    }
+
     /// Bind one member to the pane the user is looking at. The hub resolves the
     /// focused pane server-side; the Runtime verifies it before the binding lands.
     pub fn bind_member_current(
@@ -1220,6 +1374,34 @@ pub struct ScriptItem {
     pub last_error: String,
 }
 
+/// Partial update for `PUT /approval/config`; `None` fields stay untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalConfigUpdate {
+    pub mode: Option<String>,
+    pub timeout_sec: Option<u64>,
+    pub unattended_mode: Option<bool>,
+}
+
+/// One roster addition; a positive `pane_id` also adopts that pane after the
+/// roster write succeeds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewTeamMember {
+    pub id: String,
+    pub role: String,
+    pub cli: String,
+    pub model: String,
+    pub pane_id: Option<i64>,
+    pub window_id: Option<i64>,
+}
+
+/// Hub member id rule: 1–32 ASCII letters, digits, `_` or `-`.
+pub fn valid_member_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Member {
     #[serde(default)]
@@ -1242,6 +1424,10 @@ pub struct Member {
     pub on_leave: bool,
     #[serde(default)]
     pub rpc: bool,
+    #[serde(default)]
+    pub cli: String,
+    #[serde(default)]
+    pub model: String,
     #[serde(default)]
     pub resume_at: Option<String>,
     #[serde(default)]
@@ -1266,9 +1452,24 @@ pub struct ApprovalConfig {
     #[serde(default)]
     pub approval_engine: ApprovalEngine,
     #[serde(default)]
+    pub escalation: ApprovalEscalation,
+    #[serde(default)]
     pub conpty: ApprovalConpty,
     #[serde(default)]
     pub daemon_offline: bool,
+}
+
+/// Effective escalation settings of the approval engine.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ApprovalEscalation {
+    #[serde(default)]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub unattended_mode: bool,
+    #[serde(default)]
+    pub effective_sec: u64,
+    #[serde(default)]
+    pub timeout_action: String,
 }
 
 /// State of the daemon's built-in approval engine.

@@ -46,6 +46,7 @@ import {
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
 import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { acpToolCallToEvalRequest } from "./acp-agent-session.mjs";
 import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
@@ -1432,6 +1433,110 @@ export async function startDaemon({
     return { approval_id: pending.id, denied: false, pending, redline_id: redlineId, suggestion_zh: suggestion };
   }
 
+  const acpPermissionInFlight = new Set();
+  const acpApprovalBindings = new Map();
+  async function resolveAcpApproval(approvalId, status) {
+    const binding = acpApprovalBindings.get(approvalId);
+    if (!binding) return;
+    acpApprovalBindings.delete(approvalId);
+    acpPermissionInFlight.delete(binding.key);
+    const decision = status === "allowed" ? "allow" : "deny";
+    await rpcSessions?.command(binding.memberId, "permission", {
+      id: binding.sessionId,
+      permission_id: binding.permissionId,
+      decision,
+    }).catch(() => {});
+  }
+  async function evaluateAcpPermission(pane, perm) {
+    const key = `${pane.rpc_session}:${perm.id}`;
+    if (acpPermissionInFlight.has(key)) return;
+    const member = store.getMemberByPane(pane.pane_id) || (pane.member_id ? store.getMember(pane.member_id) : null);
+    if (!member) return;
+    acpPermissionInFlight.add(key);
+    try {
+      const seed = memberSeed(member.id);
+      const evalReq = acpToolCallToEvalRequest(
+        perm.tool_call,
+        { ...member, approve: seed?.approve },
+        member.id === reviewRoute(),
+      );
+      const evalRes = await evaluateRequest(evalReq);
+      if (evalRes.decision === "allow") {
+        resetDenyStreak(evalReq.member_id);
+        auditApprovalDecision({
+          actor: `acp:${evalRes.layer}`,
+          action: "acp_permission",
+          target: evalReq.member_id,
+          member_id: evalReq.member_id,
+          pane_id: evalReq.pane_id,
+          kind: evalReq.kind,
+          command: evalReq.command,
+          target_path: evalReq.target_path,
+          decision: "allowed",
+          rule: evalRes.rule,
+          layer: evalRes.layer,
+          risk: evalRes.risk,
+          source: "acp",
+          detail: evalReq.command || evalReq.target_path || evalReq.tool_name,
+          meta: cleanupAuditMeta(evalRes.cleanup_targets),
+        });
+        await rpcSessions?.command(member.id, "permission", {
+          id: pane.rpc_session,
+          permission_id: perm.id,
+          decision: "allow",
+        });
+        acpPermissionInFlight.delete(key);
+        return;
+      }
+      const escalation = escalateVerdict({
+        req: evalReq,
+        evalRes,
+        fingerprint: computeFingerprint(evalReq),
+        source: "acp",
+      });
+      if (escalation.denied) {
+        await rpcSessions?.command(member.id, "permission", {
+          id: pane.rpc_session,
+          permission_id: perm.id,
+          decision: "deny",
+        });
+        acpPermissionInFlight.delete(key);
+        return;
+      }
+      if (escalation.approval_id) {
+        acpApprovalBindings.set(escalation.approval_id, {
+          memberId: member.id,
+          sessionId: pane.rpc_session,
+          permissionId: perm.id,
+          key,
+        });
+      } else {
+        acpPermissionInFlight.delete(key);
+      }
+    } catch {
+      acpPermissionInFlight.delete(key);
+    }
+  }
+  function reconcileAcpPermissions(panesMap) {
+    if (!rpcSessions || !panesMap) return;
+    const activeSessions = new Set();
+    for (const pane of panesMap.values()) {
+      if (pane?.rpc_session) activeSessions.add(pane.rpc_session);
+      if (pane?.rpc_session && Array.isArray(pane.rpc_pending_permissions)) {
+        for (const perm of pane.rpc_pending_permissions) void evaluateAcpPermission(pane, perm);
+      }
+    }
+    for (const [approvalId, binding] of acpApprovalBindings.entries()) {
+      if (!activeSessions.has(binding.sessionId)) {
+        acpApprovalBindings.delete(approvalId);
+        acpPermissionInFlight.delete(binding.key);
+        try {
+          store.decideApprovalIfPending(approvalId, { status: "dismissed", decided_by: "daemon:auto-clear", reason: "acp_session_ended" });
+        } catch {}
+      }
+    }
+  }
+
   async function sweepApprovals() {
     const timeout = effectiveTimeoutSec();
     if (!(timeout > 0)) return { ok: true, checked: 0, denied: 0, timeout_sec: 0 };
@@ -1450,6 +1555,7 @@ export async function startDaemon({
         });
         if (!res?.ok) continue;
         denied += 1;
+        await resolveAcpApproval(row.id, "denied");
         const reason = res.row?.summary_zh || `超时 ${timeout}s 无人审批`;
         await reboundDeniedApproval(res.row, { trigger: "timeout", redlineId: res.row?.redline_id || "", reason });
         auditApprovalDecision({
@@ -1522,6 +1628,7 @@ export async function startDaemon({
         });
         if (res?.ok) {
           ids.push(apr.id);
+          void resolveAcpApproval(apr.id, "allowed");
           auditApprovalDecision({
             actor: "approver:cascade",
             action: "approval_cascade_allow",
@@ -1788,6 +1895,7 @@ export async function startDaemon({
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
       if (revision !== observation || bindings !== memberManagement.revision) return;
       rememberPaneSnapshot(panes, instance);
+      reconcileAcpPermissions(latestPaneById);
       await observeQuotaPanes(latestPaneById, instance);
       if (revision !== observation) return;
       collaboration.syncJobs();
@@ -1898,7 +2006,7 @@ export async function startDaemon({
     },
     launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
       mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
-      rpcSessions, useRpc: memberSeed(member.id)?.transport === "rpc", close: discardMemberAgent,
+      rpcSessions, useRpc: ["rpc", "acp"].includes(memberSeed(member.id)?.transport), close: discardMemberAgent,
       openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
         ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
     }),
@@ -3181,6 +3289,7 @@ export async function startDaemon({
           paneScanOk = true;
           paneById = uniquePaneIds(pr.result.panes);
           rememberPaneSnapshot(paneById, pr.result);
+          reconcileAcpPermissions(paneById);
           await observeQuotaPanes(paneById, pr.result);
           try {
             engine?.tick(paneById);
@@ -3599,9 +3708,12 @@ export async function startDaemon({
         const memberId = decodeURIComponent(agentRoute[1]);
         const input = req.method === "POST" ? await readJsonBody(req) : { since: Number(url.searchParams.get("since") ?? 0) };
         const action = req.method === "GET" ? "snapshot" : input.action;
-        if (!["snapshot", "pause", "resume", "inject", "permission"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
-        const result = await rpcSessions.command(memberId, action, { since: input.since, id: input.id,
-          text: input.text, method: input.method, confirmed: input.confirmed });
+        if (!["snapshot", "pause", "resume", "inject", "permission", "cancel"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
+        const sessionId = input.session_id ?? (action === "permission" && input.permission_id == null ? undefined : input.id);
+        const permissionId = input.permission_id ?? (action === "permission" && input.session_id ? input.id : undefined);
+        const result = await rpcSessions.command(memberId, action, { since: input.since, id: sessionId,
+          permission_id: permissionId, text: input.text, method: input.method, confirmed: input.confirmed,
+          decision: input.decision, optionId: input.optionId });
         return sendJson(res, result.ok ? 200 : 409, result);
       }
 
@@ -4457,6 +4569,9 @@ export async function startDaemon({
           }
         }
         if (row?.status === "allowed") resetDenyStreak(row.member_id);
+        if (row && (row.status === "allowed" || row.status === "denied" || row.status === "dismissed")) {
+          await resolveAcpApproval(row.id, row.status);
+        }
         if (insertedRule) {
           try {
             const savedRule = store.insertAllowlistRule({
@@ -5008,6 +5123,7 @@ export async function startDaemon({
     reconcile,
     stop,
     memberQuota,
+    rpcSessions,
     recovery: engine,
     scripts: scriptSupervisor,
     recoveryTick,

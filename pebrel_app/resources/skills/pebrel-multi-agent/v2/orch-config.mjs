@@ -159,7 +159,7 @@ export function loadOrchConfig(busDir) {
     if (APPROVAL_MODES.has(normalized)) {
       approvalMode = normalized;
       modeSource = source;
-    } else errors.push({ path: `${source}.approval_mode`, message: "must be auto-safe, smart, or manual" });
+    } else errors.push({ path: `${source}.approval_mode`, message: "must be auto-safe, auto-all, smart, or manual" });
   }
   let recovery = validateRecoveryPolicy().policy;
   for (const [field, patch] of [["policy.json.recovery", policy.recovery], ["team.json.recovery_policy", team.recovery_policy]]) {

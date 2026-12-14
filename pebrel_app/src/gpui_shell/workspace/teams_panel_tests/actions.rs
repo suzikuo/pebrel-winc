@@ -1,0 +1,553 @@
+//! Direct chat, common approval settings, roster additions/adoptions and the
+//! one-click approval decision guard.
+
+use super::*;
+use crate::teams::{ApprovalConfig, ApprovalConfigUpdate, ApprovalEscalation, NewTeamMember};
+use super::super::actions::{parse_member_pane, parse_timeout_sec, suggest_member_id};
+
+type UpdateCall = (String, ApprovalConfigUpdate);
+type MemberCall = (String, NewTeamMember);
+
+fn config_snapshot(mode: &str, timeout_sec: u64, unattended: bool) -> TeamsSnapshot {
+    let mut data = snapshot();
+    data.approval_config = ApprovalConfig {
+        mode: mode.to_owned(),
+        approval_mode: mode.to_owned(),
+        escalation: ApprovalEscalation {
+            timeout_sec,
+            unattended_mode: unattended,
+            effective_sec: timeout_sec,
+            timeout_action: "deny".to_owned(),
+        },
+        ..ApprovalConfig::default()
+    };
+    data
+}
+
+fn approval_seam(
+    base: ApprovalConfig,
+    calls: Arc<std::sync::Mutex<Vec<UpdateCall>>>,
+) -> crate::gpui_shell::workspace::teams_panel::TeamsUpdateApproval {
+    Arc::new(move |project_id, update| {
+        calls.lock().unwrap().push((project_id.to_owned(), update.clone()));
+        let mut config = base.clone();
+        if let Some(mode) = &update.mode {
+            config.mode = mode.clone();
+            config.approval_mode = mode.clone();
+        }
+        if let Some(seconds) = update.timeout_sec {
+            config.escalation.timeout_sec = seconds;
+            config.escalation.effective_sec = seconds;
+        }
+        if let Some(unattended) = update.unattended_mode {
+            config.escalation.unattended_mode = unattended;
+        }
+        Ok(config)
+    })
+}
+
+fn member_seam(
+    calls: Arc<std::sync::Mutex<Vec<MemberCall>>>,
+) -> crate::gpui_shell::workspace::teams_panel::TeamsAddMember {
+    Arc::new(move |project_id, member| {
+        calls.lock().unwrap().push((project_id.to_owned(), member));
+        Ok(())
+    })
+}
+
+#[test]
+fn action_input_parsers_and_member_id_suggestions_cover_boundaries() {
+    assert_eq!(parse_timeout_sec("0"), Some(0));
+    assert_eq!(parse_timeout_sec(" 86400 "), Some(86_400));
+    assert_eq!(parse_timeout_sec("86401"), None);
+    assert_eq!(parse_timeout_sec("-1"), None);
+    assert_eq!(parse_timeout_sec("12.5"), None);
+    assert_eq!(parse_timeout_sec("abc"), None);
+    assert_eq!(parse_timeout_sec(""), None);
+
+    assert_eq!(parse_member_pane(""), Ok(None));
+    assert_eq!(parse_member_pane("   "), Ok(None));
+    assert_eq!(parse_member_pane("9"), Ok(Some(9)));
+    assert_eq!(parse_member_pane("0"), Err(()));
+    assert_eq!(parse_member_pane("-1"), Err(()));
+    assert_eq!(parse_member_pane("pane"), Err(()));
+
+    let members = vec![Member { id: "m1".to_owned(), ..Member::default() }];
+    assert_eq!(suggest_member_id(&members, Some(9)), "seat-9");
+    let taken = vec![
+        Member { id: "seat-9".to_owned(), ..Member::default() },
+        Member { id: "seat-9-2".to_owned(), ..Member::default() },
+    ];
+    assert_eq!(suggest_member_id(&taken, Some(9)), "seat-9-3");
+    assert_eq!(suggest_member_id(&members, None), "member");
+    assert_eq!(suggest_member_id(&members, Some(0)), "member");
+}
+
+#[gpui::test]
+fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot(), calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.send_message_fn = Arc::new(move |project_id, to_id, body| {
+            sink.lock().unwrap().push((
+                project_id.to_owned(),
+                to_id.to_owned(),
+                body.to_owned(),
+            ));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let messages = window.debug_bounds("teams-segment-messages").expect("messages segment");
+    window.simulate_click(messages.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+    assert!(window.debug_bounds("teams-chat-input").is_some());
+    let send = window.debug_bounds("teams-chat-send").expect("send button");
+    window.simulate_click(send.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "an empty draft must not send");
+
+    let input = window.debug_bounds("teams-chat-input").expect("chat input");
+    window.simulate_click(input.center(), Modifiers::default());
+    window.simulate_input("请继续推进");
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.chat_sending = true;
+        cx.notify();
+    });
+    draw(window);
+    let send = window.debug_bounds("teams-chat-send").expect("send button");
+    window.simulate_click(send.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "the in-flight guard blocks double send");
+    panel.update(window, |panel, cx| {
+        panel.chat_sending = false;
+        cx.notify();
+    });
+    draw(window);
+
+    let send = window.debug_bounds("teams-chat-send").expect("send button");
+    window.simulate_click(send.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("proj".to_owned(), "m1".to_owned(), "请继续推进".to_owned())]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a sent chat refetches the snapshot");
+    let draft = panel.read_with(window, |panel, cx| {
+        panel.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
+    });
+    assert_eq!(draft.as_deref(), Some(""));
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.feedback.as_ref().map(|feedback| feedback.kind)),
+        Some(FeedbackKind::Success)
+    );
+}
+
+#[gpui::test]
+fn chat_failure_keeps_draft_and_shows_chat_banner(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| {
+        panel.fetch = snapshot_fetch(snapshot());
+        panel.send_message_fn = Arc::new(|_, _, _| Err("hub rejected chat".to_owned()));
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let messages = window.debug_bounds("teams-segment-messages").expect("messages segment");
+    window.simulate_click(messages.center(), Modifiers::default());
+    draw(window);
+    let input = window.debug_bounds("teams-chat-input").expect("chat input");
+    window.simulate_click(input.center(), Modifiers::default());
+    window.simulate_input("稍等");
+    draw(window);
+    let send = window.debug_bounds("teams-chat-send").expect("send button");
+    window.simulate_click(send.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-error").is_some());
+    let draft = panel.read_with(window, |panel, cx| {
+        panel.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
+    });
+    assert_eq!(draft.as_deref(), Some("稍等"), "a failed send keeps the draft");
+    assert_eq!(
+        panel.read_with(window, |panel, _| {
+            panel.feedback.as_ref().map(|feedback| feedback.source)
+        }),
+        Some(FeedbackSource::Chat)
+    );
+}
+
+#[gpui::test]
+fn approval_mode_auto_all_requires_confirmation_and_modes_save_immediately(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let snapshot_data = config_snapshot("manual", 120, false);
+    let base_config = snapshot_data.approval_config.clone();
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot_data, calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, _| {
+        panel.update_approval_fn = approval_seam(base_config, recorded.clone());
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let smart = window.debug_bounds("teams-approval-mode-smart").expect("smart mode button");
+    window.simulate_click(smart.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "proj");
+        assert_eq!(recorded[0].1.mode.as_deref(), Some("smart"));
+    }
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let auto_all =
+        window.debug_bounds("teams-approval-mode-auto-all").expect("auto-all mode button");
+    window.simulate_click(auto_all.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-auto-all-dialog").is_some());
+    assert_eq!(recorded.lock().unwrap().len(), 1, "auto-all must ask before saving");
+    let cancel = window.debug_bounds("teams-auto-all-cancel").expect("cancel button");
+    window.simulate_click(cancel.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-auto-all-dialog").is_none());
+    assert_eq!(recorded.lock().unwrap().len(), 1, "cancel must not submit auto-all");
+
+    let auto_all =
+        window.debug_bounds("teams-approval-mode-auto-all").expect("auto-all mode button");
+    window.simulate_click(auto_all.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-auto-all-dialog").is_some());
+    let confirm = window.debug_bounds("teams-auto-all-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].1.mode.as_deref(), Some("auto-all"));
+    }
+    assert!(window.debug_bounds("teams-auto-all-dialog").is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    panel.update(window, |panel, cx| {
+        panel.approval_saving = true;
+        cx.notify();
+    });
+    draw(window);
+    let smart = window.debug_bounds("teams-approval-mode-smart").expect("smart mode button");
+    window.simulate_click(smart.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(recorded.lock().unwrap().len(), 2, "an in-flight save blocks re-entry");
+}
+
+#[gpui::test]
+fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let snapshot_data = config_snapshot("manual", 120, false);
+    let base_config = snapshot_data.approval_config.clone();
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot_data, calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, _| {
+        panel.update_approval_fn = approval_seam(base_config, recorded.clone());
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let edit = window.debug_bounds("teams-params-timeout-edit").expect("timeout edit");
+    window.simulate_click(edit.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-params-timeout-dialog").is_some());
+    assert!(window.debug_bounds("teams-timeout-input").is_some());
+    let timeout_input = window.debug_bounds("teams-timeout-input").expect("timeout input");
+    window.simulate_click(timeout_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("86401");
+    draw(window);
+    assert!(window.debug_bounds("teams-timeout-invalid").is_some());
+    let confirm = window.debug_bounds("teams-timeout-confirm").expect("timeout confirm");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "out-of-range timeout must not save");
+    assert!(window.debug_bounds("teams-params-timeout-dialog").is_some());
+
+    let timeout_input = window.debug_bounds("teams-timeout-input").expect("timeout input");
+    window.simulate_click(timeout_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("300");
+    draw(window);
+    assert!(window.debug_bounds("teams-timeout-invalid").is_none());
+    let confirm = window.debug_bounds("teams-timeout-confirm").expect("timeout confirm");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1.timeout_sec, Some(300));
+        assert_eq!(recorded[0].1.mode, None);
+    }
+    assert!(window.debug_bounds("teams-params-timeout-dialog").is_none());
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let toggle =
+        window.debug_bounds("teams-params-unattended-toggle").expect("unattended toggle");
+    window.simulate_click(toggle.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].1.unattended_mode, Some(true));
+        assert_eq!(recorded[1].1.mode, None);
+        assert_eq!(recorded[1].1.timeout_sec, None);
+    }
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[gpui::test]
+fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot(), calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, _| {
+        panel.add_member_fn = member_seam(recorded.clone());
+    });
+    panel.update(window, |panel, cx| {
+        panel.set_context(Some(9), None);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-add-member").is_some());
+    let adopt = window.debug_bounds("teams-adopt-pane").expect("adopt pane button");
+    window.simulate_click(adopt.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-member-dialog").is_some());
+    for selector in [
+        "teams-member-id-input",
+        "teams-member-role-input",
+        "teams-member-cli-input",
+        "teams-member-model-input",
+        "teams-member-pane-input",
+    ] {
+        assert!(window.debug_bounds(selector).is_some(), "{selector} must render");
+    }
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "proj");
+        let member = &recorded[0].1;
+        assert_eq!(member.id, "seat-9");
+        assert!(!member.role.trim().is_empty());
+        assert_eq!(member.cli, "qodercli");
+        assert_eq!(member.model, "default");
+        assert_eq!(member.pane_id, Some(9));
+        assert_eq!(member.window_id, None);
+    }
+    assert!(window.debug_bounds("teams-member-dialog").is_none());
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.feedback.as_ref().map(|feedback| feedback.kind)),
+        Some(FeedbackKind::Success)
+    );
+}
+
+#[gpui::test]
+fn add_member_dialog_adds_roster_only_and_guards_reentry(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot(), calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, _| {
+        panel.add_member_fn = member_seam(recorded.clone());
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let add = window.debug_bounds("teams-add-member").expect("add member button");
+    window.simulate_click(add.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-member-dialog").is_some());
+    let id_input = window.debug_bounds("teams-member-id-input").expect("member id input");
+    window.simulate_click(id_input.center(), Modifiers::default());
+    window.simulate_input("dev2");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_none());
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    {
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let member = &recorded[0].1;
+        assert_eq!(member.id, "dev2");
+        assert_eq!(member.pane_id, None, "blank pane adds to the roster only");
+        assert_eq!(member.window_id, None);
+        assert_eq!(member.model, "default");
+        assert_eq!(member.cli, "qodercli");
+        assert!(!member.role.trim().is_empty());
+    }
+    assert!(window.debug_bounds("teams-member-dialog").is_none());
+    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    panel.update(window, |panel, cx| {
+        let member = NewTeamMember {
+            id: "dev3".to_owned(),
+            role: "builder".to_owned(),
+            cli: "qodercli".to_owned(),
+            model: "default".to_owned(),
+            pane_id: None,
+            window_id: None,
+        };
+        panel.add_team_member(member.clone(), cx);
+        panel.add_team_member(member, cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(recorded.lock().unwrap().len(), 2, "the second call is blocked while in flight");
+}
+
+#[gpui::test]
+fn member_dialog_blocks_invalid_duplicate_or_bad_pane_input(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, _| {
+        panel.add_member_fn = member_seam(recorded.clone());
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    let add = window.debug_bounds("teams-add-member").expect("add member button");
+    window.simulate_click(add.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+
+    let id_input = window.debug_bounds("teams-member-id-input").expect("member id input");
+    window.simulate_click(id_input.center(), Modifiers::default());
+    window.simulate_input("bad id");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_some());
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "invalid id must not submit");
+    assert!(window.debug_bounds("teams-member-dialog").is_some());
+
+    let id_input = window.debug_bounds("teams-member-id-input").expect("member id input");
+    window.simulate_click(id_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("m1");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_some());
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "duplicate id must not submit");
+
+    let id_input = window.debug_bounds("teams-member-id-input").expect("member id input");
+    window.simulate_click(id_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("dev2");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_none());
+    let pane_input = window.debug_bounds("teams-member-pane-input").expect("pane input");
+    window.simulate_click(pane_input.center(), Modifiers::default());
+    window.simulate_input("0");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_some());
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "zero pane id must not submit");
+
+    let pane_input = window.debug_bounds("teams-member-pane-input").expect("pane input");
+    window.simulate_click(pane_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("abc");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-form-error").is_some());
+    let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(recorded.lock().unwrap().is_empty(), "non-numeric pane id must not submit");
+    assert!(window.debug_bounds("teams-member-dialog").is_some());
+}
+
+#[gpui::test]
+fn approval_decision_reentry_guard_sends_one_wire_decision(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.decide_fn = Arc::new(move |_, project, approval, decision| {
+            sink.lock().unwrap().push((project.to_owned(), approval.to_owned(), decision));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    window.run_until_parked();
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.decide("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow, cx);
+        panel.decide("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow, cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow)]
+    );
+    assert!(panel.read_with(window, |panel, _| panel.deciding.is_empty()));
+}

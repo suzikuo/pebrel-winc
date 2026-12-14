@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::teams::{
-    discover_hub, ApprovalConfig, HubClient, RecoverySummary, ScriptsSummary, TeamSnapshot,
+    ApprovalConfig, ApprovalConfigUpdate, HubClient, NewTeamMember, RecoverySummary,
+    ScriptsSummary, TeamSnapshot, discover_hub,
 };
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
@@ -95,6 +96,15 @@ pub(in crate::gpui_shell::workspace) type TeamsBindCurrentMember =
 /// Open/close the approver ConPTY fallback pane and return the refreshed config.
 pub(in crate::gpui_shell::workspace) type TeamsToggleConpty =
     Arc<dyn Fn(&str, bool) -> Result<ApprovalConfig, String> + Send + Sync>;
+/// Send one direct chat/interjection message to a team member.
+pub(in crate::gpui_shell::workspace) type TeamsSendMessage =
+    Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+/// Update approval mode/escalation settings and adopt the returned config.
+pub(in crate::gpui_shell::workspace) type TeamsUpdateApproval =
+    Arc<dyn Fn(&str, ApprovalConfigUpdate) -> Result<ApprovalConfig, String> + Send + Sync>;
+/// Add one roster member (and optionally bind its pane) through the hub.
+pub(in crate::gpui_shell::workspace) type TeamsAddMember =
+    Arc<dyn Fn(&str, NewTeamMember) -> Result<(), String> + Send + Sync>;
 /// Reports live under `GET /api/projects/:id/reports`; the endpoint is
 /// discovered by the default implementation, so the seam takes the project id.
 pub(in crate::gpui_shell::workspace) type TeamsReports =
@@ -603,6 +613,34 @@ pub(super) fn default_toggle_conpty(
 ) -> Result<ApprovalConfig, String> {
     default_hub_client()
         .set_approval_conpty(project_id, enabled)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_send_message(
+    project_id: &str,
+    to_id: &str,
+    body: &str,
+) -> Result<(), String> {
+    default_hub_client()
+        .send_chat_message(project_id, to_id, body)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_update_approval(
+    project_id: &str,
+    update: ApprovalConfigUpdate,
+) -> Result<ApprovalConfig, String> {
+    default_hub_client()
+        .set_approval_config(project_id, &update)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_add_member(
+    project_id: &str,
+    member: NewTeamMember,
+) -> Result<(), String> {
+    default_hub_client()
+        .add_team_member(project_id, &member)
         .map_err(|error| error.to_string())
 }
 

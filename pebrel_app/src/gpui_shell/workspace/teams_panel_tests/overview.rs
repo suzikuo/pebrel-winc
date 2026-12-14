@@ -1,7 +1,8 @@
 //! Delivery progress and the independent backlog count in the Teams overview.
 
 use super::*;
-use crate::teams::Run;
+use crate::i18n::UiLanguage;
+use crate::teams::{ApprovalConfig, ApprovalEscalation, Member, Message as TeamMessage, Run};
 
 #[test]
 fn counts_delivery_and_backlog_independently() {
@@ -62,4 +63,361 @@ fn shows_backlog_without_delivery_progress(cx: &mut TestAppContext) {
 
     assert!(window.debug_bounds("teams-backlog-count").is_some());
     assert!(window.debug_bounds("teams-run-progress-bar").is_none());
+}
+
+#[test]
+fn progress_summary_is_one_plain_chinese_sentence_for_each_state() {
+    let zh = UiLanguage::ZhCn;
+    let config = ApprovalConfig::default();
+    let working = vec![Member {
+        id: "be".into(),
+        role: "研发".into(),
+        state: "running".into(),
+        ..Member::default()
+    }];
+    let jobs = vec![
+        job("job0", "准备", "done"),
+        job("job1", "原生团队面板", "running"),
+    ];
+    assert_eq!(
+        format::progress_summary(zh, &jobs, &[], &working, &config, 0, false),
+        "正在推进「原生团队面板」 · 已完成 1/2"
+    );
+    assert_eq!(
+        format::progress_summary(zh, &jobs, &[], &working, &config, 2, false),
+        "有 2 项操作等待确认"
+    );
+    assert_eq!(
+        format::progress_summary(zh, &jobs, &[], &working, &config, 0, true),
+        "团队进程离线 · 当前显示本地快照"
+    );
+    assert_eq!(
+        format::progress_summary(
+            zh,
+            &[job("f", "构建", "failed")],
+            &[],
+            &working,
+            &config,
+            0,
+            false
+        ),
+        "有 1 项任务失败，待处理"
+    );
+    assert_eq!(
+        format::progress_summary(
+            zh,
+            &[job("a", "签收", "assigned")],
+            &[],
+            &working,
+            &config,
+            0,
+            false
+        ),
+        "有 1 项任务待签收"
+    );
+    assert_eq!(
+        format::progress_summary(
+            zh,
+            &[job("q", "排队", "queued")],
+            &[],
+            &working,
+            &config,
+            0,
+            false
+        ),
+        "有 1 项任务排队等待"
+    );
+    assert_eq!(
+        format::progress_summary(
+            zh,
+            &[job("r", "评审", "review")],
+            &[],
+            &working,
+            &config,
+            0,
+            false
+        ),
+        "有 1 项成果等待评审"
+    );
+    assert_eq!(
+        format::progress_summary(
+            zh,
+            &[job("d", "完成", "done")],
+            &[],
+            &working,
+            &config,
+            0,
+            false
+        ),
+        "本轮任务已全部完成"
+    );
+    assert_eq!(
+        format::progress_summary(zh, &[], &[], &working, &config, 0, false),
+        "团队工作中"
+    );
+    let idle = vec![Member {
+        id: "fe".into(),
+        role: "前端".into(),
+        state: "idle".into(),
+        ..Member::default()
+    }];
+    assert_eq!(
+        format::progress_summary(zh, &[], &[], &idle, &config, 0, false),
+        "团队空闲"
+    );
+}
+
+#[test]
+fn station_labels_channels_and_message_sanitizing_are_plain() {
+    let zh = UiLanguage::ZhCn;
+    let mut engine = ApprovalConfig::default();
+    engine.approval_engine.state = "online".into();
+    let approver = Member {
+        id: "approver".into(),
+        role: "审批员".into(),
+        state: "idle".into(),
+        is_approver: true,
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state(&approver, &engine),
+        format::StationState::Working
+    );
+    assert_eq!(
+        format::station_state_label(zh, format::StationState::Working),
+        "工作中"
+    );
+    let pending = Member {
+        state: "assigned".into(),
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state(&pending, &ApprovalConfig::default()),
+        format::StationState::Pending
+    );
+    assert_eq!(
+        format::station_state_label(zh, format::StationState::Pending),
+        "待处理"
+    );
+    let idle = Member {
+        state: "idle".into(),
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state_label(
+            zh,
+            format::station_state(&idle, &ApprovalConfig::default())
+        ),
+        "空闲"
+    );
+
+    assert_eq!(
+        format::member_channel_label(zh, &Member::default()),
+        "终端"
+    );
+    let rpc = Member {
+        rpc: true,
+        cli: "pi".into(),
+        ..Member::default()
+    };
+    assert_eq!(format::member_channel_label(zh, &rpc), "RPC");
+    let acp = Member {
+        rpc: true,
+        cli: "claude".into(),
+        ..Member::default()
+    };
+    assert_eq!(format::member_channel_label(zh, &acp), "ACP");
+
+    assert_eq!(format::approval_mode_label(zh, "auto-all"), "完全放行");
+    assert_eq!(format::approval_mode_label(zh, "auto-safe"), "自动安全");
+    assert_eq!(format::approval_mode_label(zh, "smart"), "智能审批");
+    assert_eq!(format::approval_mode_label(zh, "manual"), "手动确认");
+
+    let members = vec![
+        Member {
+            id: "pm".into(),
+            role: "产品经理".into(),
+            is_coordinator: true,
+            cli: "claude".into(),
+            model: "claude-sonnet-4".into(),
+            ..Member::default()
+        },
+        Member {
+            id: "be".into(),
+            role: "研发".into(),
+            cli: "codex".into(),
+            model: "default".into(),
+            ..Member::default()
+        },
+    ];
+    assert_eq!(
+        format::primary_model_label(zh, &members).as_deref(),
+        Some("claude · claude-sonnet-4")
+    );
+    assert_eq!(
+        format::primary_model_label(zh, &members[1..]).as_deref(),
+        Some("codex · 默认模型")
+    );
+    assert_eq!(format::primary_model_label(zh, &[]), None);
+
+    assert_eq!(format::message_kind_label(zh, "dispatch"), "派发");
+    assert_eq!(format::message_kind_label(zh, "merge_failed"), "合并");
+    assert_eq!(format::message_kind_label(zh, "custom_raw_kind"), "动态");
+    assert_eq!(format::participant_label(zh, &members, "be"), "研发");
+    assert_eq!(format::participant_label(zh, &members, "system"), "系统");
+    assert_eq!(format::participant_label(zh, &members, "merge-worker"), "合并助手");
+
+    let body = "已完成 (rework_count=2, turn_epoch: 7) obligation=job1 \
+                lease_expires_at=2026-12-14 schemaVersion=2 下一步提交简报";
+    let cleaned = format::sanitize_message_body(body, zh);
+    for hidden in ["rework_count", "turn_epoch", "obligation", "lease", "schemaVersion"] {
+        assert!(!cleaned.contains(hidden), "leaked {hidden}: {cleaned}");
+    }
+    assert!(cleaned.contains("已完成"), "kept the useful text: {cleaned}");
+    assert!(cleaned.contains("下一步提交简报"), "kept the useful text: {cleaned}");
+    assert_eq!(
+        format::sanitize_message_body("rework_count=2 turn_epoch=7", zh),
+        "（内部协议消息已隐藏）"
+    );
+}
+
+#[gpui::test]
+fn overview_shows_readonly_summary_station_and_params(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = snapshot();
+    data.approvals.clear();
+    data.members = vec![
+        Member {
+            id: "pm".into(),
+            role: "主控".into(),
+            state: "running".into(),
+            pane_id: Some(1),
+            window_id: Some(1),
+            is_coordinator: true,
+            cli: "claude".into(),
+            model: "claude-sonnet-4".into(),
+            ..Member::default()
+        },
+        Member {
+            id: "be".into(),
+            role: "研发".into(),
+            state: "idle".into(),
+            pane_id: Some(2),
+            window_id: Some(1),
+            rpc: true,
+            cli: "codex".into(),
+            model: "gpt-5".into(),
+            ..Member::default()
+        },
+        Member {
+            id: "fe".into(),
+            role: "前端".into(),
+            state: "assigned".into(),
+            pane_id: Some(3),
+            window_id: Some(1),
+            rpc: true,
+            cli: "pi".into(),
+            model: "default".into(),
+            ..Member::default()
+        },
+    ];
+    data.jobs = vec![job("j1", "原生团队面板", "running")];
+    data.approval_config = ApprovalConfig {
+        mode: "auto-all".into(),
+        approval_mode: "auto-all".into(),
+        escalation: ApprovalEscalation {
+            timeout_sec: 120,
+            unattended_mode: false,
+            effective_sec: 120,
+            timeout_action: "deny".into(),
+        },
+        ..ApprovalConfig::default()
+    };
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    assert!(window.debug_bounds("teams-progress-summary").is_some());
+    assert!(window.debug_bounds("teams-station-overview").is_some());
+    assert!(window.debug_bounds("teams-station-counts").is_some());
+    assert!(window.debug_bounds("teams-member-channel-pm").is_some());
+    assert!(window.debug_bounds("teams-member-channel-be").is_some());
+    assert!(window.debug_bounds("teams-member-channel-fe").is_some());
+    assert!(window.debug_bounds("teams-member-state-pm").is_some());
+    assert!(window.debug_bounds("teams-member-state-be").is_some());
+    assert!(window.debug_bounds("teams-member-state-fe").is_some());
+    assert!(window.debug_bounds("teams-common-params").is_some());
+    assert!(window.debug_bounds("teams-params-approval-mode").is_some());
+    assert!(window.debug_bounds("teams-params-primary-model").is_some());
+    assert!(window.debug_bounds("teams-params-approval-timeout").is_some());
+    assert!(window.debug_bounds("teams-params-unattended").is_some());
+    assert!(window.debug_bounds("teams-approval-mode").is_some());
+}
+
+#[gpui::test]
+fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = snapshot();
+    data.approvals.clear();
+    data.members = vec![
+        Member {
+            id: "pm".into(),
+            role: "产品经理".into(),
+            state: "running".into(),
+            ..Member::default()
+        },
+        Member {
+            id: "be".into(),
+            role: "研发".into(),
+            state: "idle".into(),
+            ..Member::default()
+        },
+    ];
+    data.recent_messages = vec![
+        TeamMessage {
+            id: "msg-plain".into(),
+            thread_id: "run:run1".into(),
+            from_id: "pm".into(),
+            to_id: "be".into(),
+            kind: "dispatch".into(),
+            body: "已分派 (rework_count=2) 任务：搭建面板".into(),
+            status: "delivered".into(),
+            created_at: Some("2026-12-07T14:34:12.248Z".into()),
+        },
+        TeamMessage {
+            id: "msg-internal".into(),
+            thread_id: "run:run1".into(),
+            from_id: "system".into(),
+            to_id: "pm".into(),
+            kind: "system".into(),
+            body: "obligation=job1 lease_expires_at=2026-12-14".into(),
+            status: "delivered".into(),
+            created_at: Some("2026-12-07T14:35:12.248Z".into()),
+        },
+        TeamMessage {
+            id: "msg-merge".into(),
+            thread_id: "run:run1".into(),
+            from_id: "merge-worker".into(),
+            to_id: "pm".into(),
+            kind: "merge_failed".into(),
+            body: "合并失败，需要返工".into(),
+            status: "delivered".into(),
+            created_at: Some("2026-12-07T14:36:12.248Z".into()),
+        },
+    ];
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let messages = window.debug_bounds("teams-segment-messages").unwrap();
+    window.simulate_click(messages.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-message-msg-plain").is_some());
+    assert!(window.debug_bounds("teams-message-msg-internal").is_some());
+    assert!(window.debug_bounds("teams-message-msg-merge").is_some());
+    assert!(window.debug_bounds("teams-message-kind-msg-internal").is_some());
+    let card = window.debug_bounds("teams-message-msg-plain").unwrap();
+    window.simulate_click(card.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-message-full-msg-plain").is_some());
 }
