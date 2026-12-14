@@ -71,6 +71,7 @@ import {
 import { resolveTargetRepo, syncWorktreeToBase, reclaimWorktree } from "./worktree.mjs";
 import { MergeWorker, recoverStaleMergeItems } from "./merge-worker.mjs";
 import { RecoveryEngine, planResidentRestart, validateRecoveryPolicy } from "./recovery-engine.mjs";
+import { createKeepaliveTick } from "./keepalive.mjs";
 import { ScriptSupervisor } from "./script-runner.mjs";
 import { TEMPLATES as SCRIPT_TEMPLATES } from "./script-templates.mjs";
 
@@ -3346,7 +3347,11 @@ export async function startDaemon({
       for (const toId of targetIds) {
         if (stopping) break;
         const target = store.getMember(toId);
-        if (!target || target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
+        if (!target) continue;
+        // Coordinator mailboxes are intentionally manual. Keep messages durable
+        // and unread for inbox surfaces, but never reset or submit their pane.
+        if (target.id === "lead" || (target.is_coordinator && !isPmSeat(target))) continue;
+        if (target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
         const paneId = Number(target.pane_id);
         const pane = paneById.get(paneId);
         if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
@@ -4907,60 +4912,17 @@ export async function startDaemon({
   sweepTimer = setInterval(sweepTick, sweepIntervalMs);
   sweepTimer.unref();
 
-  // One keepalive sweep. Guard rails: active run required, only idle PM-type members, hard cap.
-  async function keepaliveTick() {
-    if (!keepalive.enabled) return { ok: true, sent: 0, skipped: true, running_jobs: 0 };
-    const running = store.listJobs().filter((j) => j.state === "running");
-    if (running.length === 0) {
-      keepalive.counts.clear();
-      return { ok: true, sent: 0, skipped: false, running_jobs: 0 };
-    }
-    const jobIds = running.map((j) => j.id);
-    const members = store.listMembers();
-    const targets = new Set();
-    let sent = 0;
-    for (const m of members) {
-      if (memberQuota.frozen(m.id)) continue;
-      if (!isKeepaliveTarget(m)) {
-        keepalive.counts.delete(m.id);
-        continue;
-      }
-      targets.add(m.id);
-      const prev = keepalive.counts.get(m.id) || 0;
-      if (prev >= keepalive.maxCount) continue;
-      const n = prev + 1;
-      const text =
-        `[状态同步/缓存保活 ${n}/${keepalive.maxCount}] 当前仍有 ${running.length} 个任务执行中 ` +
-        `(${jobIds.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""})，无需操作，回复 OK 即可。`;
-      let res;
-      try {
-        res = await sendToPane(m.pane_id, m.window_id ?? null, text);
-      } catch {
-        res = { ok: false };
-      }
-      if (!res || res.ok === false) continue; // pane send failure: don't count, don't crash
-      keepalive.counts.set(m.id, n);
-      sent += 1;
-      const ts = new Date(nowFn()).toISOString();
-      try {
-        store.db.prepare("UPDATE members SET last_active_at=?, updated_at=? WHERE id=?").run(ts, ts, m.id);
-      } catch {}
-      try {
-        store.recordAudit({
-          actor: "scheduler:keepalive",
-          action: "cache_keepalive",
-          target: m.id,
-          decision: "sent",
-          rule: `count=${n}/${keepalive.maxCount}`,
-          detail: `jobs=${jobIds.join(",")}`,
-        });
-      } catch {}
-    }
-    for (const id of [...keepalive.counts.keys()]) {
-      if (!targets.has(id)) keepalive.counts.delete(id);
-    }
-    return { ok: true, sent, skipped: false, running_jobs: running.length };
-  }
+  const keepaliveTick = createKeepaliveTick({
+    keepalive,
+    store,
+    memberQuota,
+    isKeepaliveTarget,
+    listPanes,
+    sessionCacheState,
+    sendToPane,
+    nowFn,
+  });
+
 
   let keepaliveTimer = null;
   if (keepalive.enabled) {

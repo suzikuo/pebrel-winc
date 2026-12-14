@@ -15,8 +15,11 @@ process.env.ORCH_HUB_DISCOVERY = "0";
 
 const success = { ok: true };
 
-async function fixture(t, options = {}) {
+async function fixture(t, { policy = null, ...options } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-cache-"));
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(bus, { recursive: true });
+  if (policy) fs.writeFileSync(path.join(bus, "policy.json"), JSON.stringify(policy));
   const panes = new Map();
   const sends = [];
   const rpcCalls = [];
@@ -50,9 +53,9 @@ async function fixture(t, options = {}) {
       pane.task_state = state;
       pane.state_change_seq += 1;
     },
-    newSession(paneId) {
+    newSession(paneId, sessionId = null) {
       const pane = panes.get(paneId);
-      pane.agent.session_id += "-new";
+      pane.agent.session_id = sessionId == null ? `${pane.agent.session_id}-new` : String(sessionId);
       pane.state_change_seq += 1;
     },
     writeMemory(lines) {
@@ -361,7 +364,8 @@ test("a hot PM and lead keep their sessions across Threads; two PM seats are bot
   assert.equal(f.sends.filter((send) => send.text === "/new").length, 0, JSON.stringify(f.sends));
   assert.equal(store.getMessage(pm.id).status, "delivered");
   assert.equal(store.getMessage(acting.id).status, "delivered");
-  assert.equal(store.getMessage(lead.id).status, "delivered");
+  assert.equal(store.getMessage(lead.id).status, "queued");
+  assert.ok(store.listInbox("lead").some((item) => item.id === lead.id));
 });
 
 test("an expiring PM cache resets before the wake is delivered", async (t) => {
@@ -669,6 +673,77 @@ test("a unique idle seat still takes a cross-Run job", async (t) => {
 
   await f.daemon.reconcile();
   assert.equal(store.getJob("task").assigned_to, "dev-c");
+});
+
+// ---------------- keepalive delivery ----------------
+
+test("keepalive requires activity in the current PM session and skips expired caches", async (t) => {
+  const ttl = 300_000;
+  const f = await fixture(t, { keepaliveEnabled: true, keepaliveMaxCount: 8, cacheTtlMs: ttl });
+  f.bind("pm", 4, "产研主管");
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  const auditCount = () => store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count;
+  const beforeActive = store.getMember("pm").last_active_at;
+  const beforeSends = f.sends.length;
+
+  f.panes.get(4).agent = {};
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "missing session identity is ineligible");
+  f.panes.get(4).agent = { session_id: "cold-session" };
+  store.db.prepare("UPDATE members SET last_active_at = ? WHERE id = ?").run(new Date(f.now()).toISOString(), "pm");
+  store.markInboxMemoryInjected("pm", "cold-session", { source: "memory/MEMORY.md", lineCount: 1 });
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "member activity and memory injection do not prove business activity");
+
+  f.panes.get(4).agent = { session_id: "old-session" };
+  f.turn("pm", "old-session", "run:old-session", f.now() - 10_000);
+  f.newSession(4, "new-session");
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "old session activity does not warm the /new session");
+  assert.equal(auditCount(), 0);
+  assert.equal(f.sends.length, beforeSends);
+
+  store.markInboxMemoryInjected("pm", "new-session", { source: "memory/MEMORY.md", lineCount: 1 });
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "memory injection in a new session is not business activity");
+  f.turn("pm", "new-session", "run:new-session", f.now() - 10_000);
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1, "recorded activity warms the current session");
+  assert.match(f.sends.at(-1).text, /1\/8\]/, "skipped ticks do not consume the success limit");
+  assert.equal(auditCount(), 1);
+  assert.notEqual(store.getMember("pm").last_active_at, beforeActive);
+
+  f.newSession(4, "after-keepalive");
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "a prior keepalive cannot warm the next session");
+  assert.equal(auditCount(), 1);
+  assert.equal(f.sends.length, beforeSends + 1);
+
+  f.newSession(4, "near-expiry");
+  f.turn("pm", "near-expiry", "run:near-expiry", f.now() - ttl + 1);
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1, "a session still inside its TTL remains eligible, including the existing expiry lead window");
+  assert.equal(auditCount(), 2);
+
+  f.newSession(4, "expired-session");
+  f.turn("pm", "expired-session", "run:expired", f.now() - ttl);
+  const beforeExpired = store.getMember("pm").last_active_at;
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "the exact TTL boundary is expired");
+  assert.equal(f.sends.length, beforeSends + 2);
+  assert.equal(auditCount(), 2, "skipping an expired cache adds no success audit");
+  assert.equal(store.getMember("pm").last_active_at, beforeExpired, "skipping does not rewarm member activity");
+});
+
+test("keepalive skips expired sessions even when automatic expiry reset is disabled", async (t) => {
+  const f = await fixture(t, {
+    keepaliveEnabled: true,
+    cacheTtlMs: 1_000,
+    policy: { session_reset: { on_expiry: false, cache_ttl_ms: 1_000 } },
+  });
+  f.bind("pm", 4, "pm");
+  f.bind("dev", 9, "dev");
+  const { store } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  f.turn("pm", "session-4", "run:expired", f.now() - 1_000);
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'cache_keepalive'").get().count, 0);
 });
 
 // ---------------- summary-only delivery ----------------
