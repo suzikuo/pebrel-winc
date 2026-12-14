@@ -2914,7 +2914,7 @@ impl WindowContext {
                 &self.config,
                 &self.mouse,
                 hint_point,
-                self.modifiers.state(),
+                crate::input::binding_modifiers_from_winit(self.modifiers.state()),
             );
             self.mouse.hint_highlight_dirty = false;
         }

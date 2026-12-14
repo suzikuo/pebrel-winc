@@ -92,6 +92,7 @@ mod input;
 #[cfg(all(feature = "gpui-shell", not(feature = "legacy-shell")))]
 #[path = "product_input.rs"]
 mod input;
+mod input_types;
 #[path = "i18n/outcomes.rs"]
 mod localized_status;
 mod logging;

@@ -5,7 +5,7 @@ use winit::event::{
 };
 #[cfg(target_os = "macos")]
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::{Key, ModifiersState as WinitModifiersState};
 use winit::window::WindowId;
 
 use pebrel_terminal::event::{Event as TerminalEvent, EventListener};
@@ -19,6 +19,7 @@ use crate::config::{Action, Binding, BindingMode, UiConfig};
 use crate::display::window::Window;
 use crate::display::{Display, SizeInfo};
 use crate::event::{ClickState, InlineSearchState, Mouse, TouchPurpose};
+use crate::input_types::BindingModifiers as ModifiersState;
 use crate::message_bar::{Message, MessageBuffer};
 use crate::scheduler::Scheduler;
 
@@ -26,6 +27,38 @@ use super::chrome::multi_click_time;
 use super::{ActionContext as InputActionContext, Processor};
 
 const KEY: Key<&'static str> = Key::Character("0");
+
+#[test]
+fn winit_binding_modifier_conversion_preserves_each_flag() {
+    use super::binding_modifiers_from_winit;
+    use crate::input_types::BindingModifiers;
+
+    for (native, binding) in [
+        (WinitModifiersState::SHIFT, BindingModifiers::SHIFT),
+        (WinitModifiersState::CONTROL, BindingModifiers::CONTROL),
+        (WinitModifiersState::ALT, BindingModifiers::ALT),
+        (WinitModifiersState::SUPER, BindingModifiers::SUPER),
+    ] {
+        assert_eq!(binding_modifiers_from_winit(native), binding);
+    }
+    assert_eq!(binding_modifiers_from_winit(WinitModifiersState::all()), BindingModifiers::all());
+}
+
+#[test]
+fn winit_mouse_button_conversion_preserves_buttons_and_other_ids() {
+    use crate::input_types::BindingMouseButton as BindingButton;
+
+    for (native, binding) in [
+        (MouseButton::Left, BindingButton::Left),
+        (MouseButton::Right, BindingButton::Right),
+        (MouseButton::Middle, BindingButton::Middle),
+        (MouseButton::Back, BindingButton::Back),
+        (MouseButton::Forward, BindingButton::Forward),
+        (MouseButton::Other(17), BindingButton::Other(17)),
+    ] {
+        assert_eq!(super::mouse::binding_mouse_button(native), binding);
+    }
+}
 
 struct MockEventProxy;
 impl EventListener for MockEventProxy {}

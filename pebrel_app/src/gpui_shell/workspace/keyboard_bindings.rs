@@ -187,7 +187,7 @@ pub(super) fn default_workspace_bindings() -> Vec<KeyBinding> {
                 let stroke = stroke.inner();
                 stroke.key.chars().count() != 1
                     || crate::display::keymap::gui_character_shortcut_enabled(
-                        crate::display::keymap::gpui_modifiers(&stroke.modifiers),
+                        crate::display::keymap::binding_modifiers(&stroke.modifiers),
                     )
             })
         })

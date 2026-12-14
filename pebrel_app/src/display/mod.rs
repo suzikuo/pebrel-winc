@@ -19,7 +19,6 @@ use glutin::surface::{Surface, SwapInterval, WindowSurface};
 use log::{debug, info, warn};
 use parking_lot::MutexGuard;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::RawWindowHandle;
 use winit::window::{CursorIcon, Theme as WinitTheme};
 
@@ -6742,7 +6741,7 @@ impl Display {
 
     /// 捕获态的实时修饰键回显（ModifiersChanged 与纯修饰键按下都会走到
     /// 这里）：按住 Ctrl 立即显示 "Ctrl+…"，全部松开回到占位提示。
-    pub fn keymap_capture_preview(&mut self, mods: winit::keyboard::ModifiersState) {
+    pub fn keymap_capture_preview(&mut self, mods: crate::input_types::BindingModifiers) {
         if self.nebula_keymap_capture.is_none() {
             return;
         }
@@ -9206,11 +9205,11 @@ impl Display {
         config: &UiConfig,
         mouse: &Mouse,
         point: Point,
-        modifiers: ModifiersState,
+        modifiers: crate::input_types::BindingModifiers,
     ) -> bool {
         // Update vi mode cursor hint.
         let vi_highlighted_hint = if term.mode().contains(TermMode::VI) {
-            let mods = ModifiersState::all();
+            let mods = crate::input_types::BindingModifiers::all();
             let point = term.vi_mode_cursor.point;
             hint::highlighted_at(term, config, point, mods)
         } else {

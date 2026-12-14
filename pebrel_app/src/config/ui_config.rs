@@ -9,7 +9,9 @@ use log::{error, warn};
 use serde::de::{Error as SerdeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unicode_width::UnicodeWidthChar;
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::Key;
+
+use crate::input_types::BindingModifiers as ModifiersState;
 
 use pebrel_config::SerdeReplace;
 use pebrel_config_derive::{ConfigDeserialize, SerdeReplace};

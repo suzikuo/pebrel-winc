@@ -8,8 +8,10 @@
 use std::sync::OnceLock;
 
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+use crate::input_types::BindingModifiers as ModifiersState;
 
 use crate::config::default_key_bindings;
 use crate::config::{Action, BindingKey, BindingMode, KeyBinding, KeyLocation};
@@ -580,16 +582,16 @@ fn parse_key_name(lower: &str) -> Option<BindingKey> {
 /// (mods, key) → 存储格式 `ctrl+shift+t`。捕获结果与 parse 往返一致。
 pub(crate) fn canonical_combo(mods: ModifiersState, key: &BindingKey) -> Option<String> {
     let mut out = String::new();
-    if mods.control_key() {
+    if mods.contains(ModifiersState::CONTROL) {
         out.push_str("ctrl+");
     }
-    if mods.shift_key() {
+    if mods.contains(ModifiersState::SHIFT) {
         out.push_str("shift+");
     }
-    if mods.alt_key() {
+    if mods.contains(ModifiersState::ALT) {
         out.push_str("alt+");
     }
-    if mods.super_key() {
+    if mods.contains(ModifiersState::SUPER) {
         out.push_str("win+");
     }
     let name = key_storage_name(key)?;
@@ -622,16 +624,16 @@ fn key_storage_name(key: &BindingKey) -> Option<String> {
 /// 设置页和快捷键提示的修饰键名称，按运行平台显示。
 pub(crate) fn mods_prefix(mods: ModifiersState) -> String {
     let mut out = String::new();
-    if mods.control_key() {
+    if mods.contains(ModifiersState::CONTROL) {
         out.push_str("Ctrl+");
     }
-    if mods.shift_key() {
+    if mods.contains(ModifiersState::SHIFT) {
         out.push_str("Shift+");
     }
-    if mods.alt_key() {
+    if mods.contains(ModifiersState::ALT) {
         out.push_str(if cfg!(target_os = "macos") { "Option+" } else { "Alt+" });
     }
-    if mods.super_key() {
+    if mods.contains(ModifiersState::SUPER) {
         out.push_str(if cfg!(target_os = "macos") {
             "Command+"
         } else if cfg!(windows) {
@@ -818,7 +820,7 @@ pub(crate) fn capture_combo(key: &KeyEvent, mods: ModifiersState) -> CaptureOutc
             let lower = c.to_lowercase();
             let single_letter = lower.chars().count() == 1
                 && lower.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic());
-            if mods.shift_key() && !single_letter {
+            if mods.contains(ModifiersState::SHIFT) && !single_letter {
                 // Shift+数字/符号的 logical key 随布局漂移，只有物理数字键
                 // 能稳定表达（LaunchProfile 系的既有裁定）。
                 match key.physical_key {
@@ -857,7 +859,7 @@ pub(crate) fn capture_combo(key: &KeyEvent, mods: ModifiersState) -> CaptureOutc
 ///   相比是多存了一条死绑定，可接受。
 #[cfg(feature = "gpui-shell")]
 pub(crate) fn capture_gpui(keystroke: &::gpui::Keystroke) -> CaptureOutcome {
-    let mods = gpui_modifiers(&keystroke.modifiers);
+    let mods = binding_modifiers(&keystroke.modifiers);
     let key = keystroke.key.trim().to_lowercase();
     match key.as_str() {
         "escape" if mods.is_empty() => return CaptureOutcome::Cancel,
@@ -892,9 +894,9 @@ pub(crate) fn capture_gpui(keystroke: &::gpui::Keystroke) -> CaptureOutcome {
     }
 }
 
-/// gpui `Modifiers` → winit `ModifiersState`（位语义一致，直接搬运）。
+/// Convert GPUI's modifier flags into the app-owned binding model.
 #[cfg(feature = "gpui-shell")]
-pub(crate) fn gpui_modifiers(modifiers: &::gpui::Modifiers) -> ModifiersState {
+pub(crate) fn binding_modifiers(modifiers: &::gpui::Modifiers) -> ModifiersState {
     let mut mods = ModifiersState::empty();
     if modifiers.control {
         mods |= ModifiersState::CONTROL;
@@ -914,11 +916,26 @@ pub(crate) fn gpui_modifiers(modifiers: &::gpui::Modifiers) -> ModifiersState {
 /// gpui `Modifiers` 的修饰键前缀回显（捕获态实时显示 "Ctrl+…"）。
 #[cfg(feature = "gpui-shell")]
 pub(crate) fn gpui_mods_prefix(modifiers: &::gpui::Modifiers) -> String {
-    mods_prefix(gpui_modifiers(modifiers))
+    mods_prefix(binding_modifiers(modifiers))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(feature = "gpui-shell")]
+    fn gpui_modifier_flags_map_to_the_matching_binding_flags() {
+        use super::*;
+
+        for (native, binding) in [
+            (::gpui::Modifiers { shift: true, ..Default::default() }, ModifiersState::SHIFT),
+            (::gpui::Modifiers { control: true, ..Default::default() }, ModifiersState::CONTROL),
+            (::gpui::Modifiers { alt: true, ..Default::default() }, ModifiersState::ALT),
+            (::gpui::Modifiers { platform: true, ..Default::default() }, ModifiersState::SUPER),
+        ] {
+            assert_eq!(binding_modifiers(&native), binding);
+        }
+    }
+
     #[test]
     #[cfg(all(target_os = "macos", feature = "gpui-shell"))]
     fn command_digit_aliases_preserve_ownership_clear_and_reset() {
@@ -1328,7 +1345,7 @@ mod tests {
     fn macos_command_aliases_round_trip_through_storage() {
         for (combo, _) in MACOS_COMMAND_ALIASES {
             let (mods, key) = parse_combo(combo).unwrap_or_else(|| panic!("{combo} 解析失败"));
-            assert!(mods.super_key(), "{combo} 必须是 ⌘ 组合");
+            assert!(mods.contains(ModifiersState::SUPER), "{combo} 必须是 ⌘ 组合");
             let canonical =
                 canonical_combo(mods, &key).unwrap_or_else(|| panic!("{combo} 无法写成存储格式"));
             assert_eq!(parse_combo(&canonical), Some((mods, key)), "{combo} 存储往返不一致");

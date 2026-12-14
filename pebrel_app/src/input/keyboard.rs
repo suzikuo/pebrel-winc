@@ -83,10 +83,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         // 优先于一切快捷键路径——捕获的组合不能同时触发它旧的动作。
         if let Some(row) = self.ctx.display().nebula_keymap_capture {
             use crate::display::keymap::{self, CaptureOutcome};
-            match keymap::capture_combo(&key, mods) {
+            let binding_mods = super::binding_modifiers_from_winit(mods);
+            match keymap::capture_combo(&key, binding_mods) {
                 // 纯修饰键：实时回显按住的前缀（"Ctrl+…"），松开由
                 // ModifiersChanged 路径清掉。
-                CaptureOutcome::Pending => self.ctx.display().keymap_capture_preview(mods),
+                CaptureOutcome::Pending => self.ctx.display().keymap_capture_preview(binding_mods),
                 CaptureOutcome::Cancel => self.ctx.display().keymap_cancel_capture(),
                 CaptureOutcome::ClearCustom => {
                     self.ctx.display().keymap_clear_custom(row);
@@ -1351,6 +1352,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     fn process_key_bindings(&mut self, key: &KeyEvent) -> bool {
         let mode = BindingMode::new(self.ctx.terminal().mode(), self.ctx.search_active());
         let mods = self.ctx.modifiers().state();
+        let binding_mods = super::binding_modifiers_from_winit(mods);
 
         // Don't suppress char if no bindings were triggered.
         let mut suppress_chars = None;
@@ -1386,7 +1388,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
                 },
             };
 
-            if binding.is_triggered_by(mode, mods, &key) {
+            if binding.is_triggered_by(mode, binding_mods, &key) {
                 // Pass through the key if any of the bindings has the `ReceiveChar` action.
                 *suppress_chars.get_or_insert(true) &= binding.action != Action::ReceiveChar;
 

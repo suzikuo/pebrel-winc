@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, TouchPhase};
-use winit::keyboard::ModifiersState;
 use winit::window::CursorIcon;
 
 use pebrel_terminal::event::EventListener;
@@ -17,6 +16,7 @@ use pebrel_terminal::term::{ClipboardType, TermMode};
 use crate::config::{BindingMode, MouseEvent};
 use crate::display::hint::HintMatch;
 use crate::event::{ClickState, Event, EventType};
+use crate::input_types::{BindingModifiers, BindingMouseButton};
 use crate::message_bar;
 use crate::scheduler::{TimerId, Topic};
 
@@ -30,6 +30,17 @@ const MIN_SELECTION_SCROLLING_HEIGHT: f64 = 5.;
 
 /// Number of pixels for increasing the selection scrolling speed factor by one.
 const SELECTION_SCROLLING_STEP: f64 = 20.;
+
+pub(super) fn binding_mouse_button(button: MouseButton) -> BindingMouseButton {
+    match button {
+        MouseButton::Left => BindingMouseButton::Left,
+        MouseButton::Right => BindingMouseButton::Right,
+        MouseButton::Middle => BindingMouseButton::Middle,
+        MouseButton::Back => BindingMouseButton::Back,
+        MouseButton::Forward => BindingMouseButton::Forward,
+        MouseButton::Other(button) => BindingMouseButton::Other(button),
+    }
+}
 
 impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     #[inline]
@@ -882,7 +893,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
                     self.ctx.size_info().contains_point(self.ctx.mouse().x, self.ctx.mouse().y);
                 let mut hint_hit = false;
                 if inside_text_area {
-                    let mods = self.ctx.modifiers().state();
+                    let mods = super::binding_modifiers_from_winit(self.ctx.modifiers().state());
                     // Query the hint with the SAME viewport the hover path uses
                     // (`pane_view`), not `ctx.size_info()`: the two disagree by
                     // the chrome offset, so the press used to look up a hint on
@@ -1387,7 +1398,9 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         *self.ctx.modifiers() = modifiers;
 
         // 键位捕获的实时回显：按下/松开修饰键立即反映到设置页的 keycap。
-        self.ctx.display().keymap_capture_preview(modifiers.state());
+        self.ctx
+            .display()
+            .keymap_capture_preview(super::binding_modifiers_from_winit(modifiers.state()));
 
         // Prompt hint highlight update.
         self.ctx.mouse_mut().hint_highlight_dirty = true;
@@ -1480,7 +1493,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
                 ElementState::Pressed => {
                     // Process mouse press before bindings to update the `click_state`.
                     self.on_mouse_press(button);
-                    self.process_mouse_bindings(MouseEvent::Button(button));
+                    self.process_mouse_bindings(MouseEvent::Button(binding_mouse_button(button)));
                 },
                 ElementState::Released => self.on_mouse_release(button),
             }
@@ -1494,11 +1507,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
     fn process_mouse_bindings(&mut self, event: MouseEvent) -> bool {
         let mode = BindingMode::new(self.ctx.terminal().mode(), self.ctx.search_active());
         let mouse_mode = self.ctx.mouse_mode();
-        let mods = self.ctx.modifiers().state();
+        let mods = super::binding_modifiers_from_winit(self.ctx.modifiers().state());
         let mouse_bindings = self.ctx.config().mouse_bindings().to_owned();
 
         // If mouse mode is active, also look for bindings without shift.
-        let fallback_allowed = mouse_mode && mods.contains(ModifiersState::SHIFT);
+        let fallback_allowed = mouse_mode && mods.contains(BindingModifiers::SHIFT);
         let mut match_found: bool = false;
 
         for binding in &mouse_bindings {
@@ -1510,7 +1523,7 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         }
 
         if fallback_allowed && !match_found {
-            let fallback_mods = mods & !ModifiersState::SHIFT;
+            let fallback_mods = mods & !BindingModifiers::SHIFT;
             for binding in &mouse_bindings {
                 if binding.is_triggered_by(mode, fallback_mods, &event) {
                     binding.action.execute(&mut self.ctx);

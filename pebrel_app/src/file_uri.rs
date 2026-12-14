@@ -960,9 +960,9 @@ mod tests {
 
     #[test]
     fn terminal_line_count_annotations_open_the_unannotated_file() {
+        use crate::input_types::BindingModifiers as ModifiersState;
         use pebrel_terminal::index::{Column, Line, Point};
         use pebrel_terminal::term::test::mock_term;
-        use winit::keyboard::ModifiersState;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("清单_录入工具用.md");

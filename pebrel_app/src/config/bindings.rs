@@ -7,14 +7,14 @@ use serde::de::{self, Error as SerdeError, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 use toml::Value as SerdeValue;
-use winit::event::MouseButton;
-use winit::keyboard::{
-    Key, KeyCode, KeyLocation as WinitKeyLocation, ModifiersState, NamedKey, PhysicalKey,
-};
+use winit::keyboard::{Key, KeyCode, KeyLocation as WinitKeyLocation, NamedKey, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
 use pebrel_config_derive::{ConfigDeserialize, SerdeReplace};
 
+pub use crate::input_types::{BindingModifiers, BindingMouseButton};
+
+use crate::input_types::{BindingModifiers as ModifiersState, BindingMouseButton as MouseButton};
 use pebrel_terminal::term::TermMode;
 use pebrel_terminal::vi_mode::ViMotion;
 
@@ -1016,10 +1016,9 @@ impl<'de> Deserialize<'de> for SerdeViMotion {
     }
 }
 
-/// Newtype for implementing deserialize on winit Mods.
+/// Newtype for deserializing app-owned binding modifiers.
 ///
-/// Our deserialize impl wouldn't be covered by a derive(Deserialize); see the
-/// impl below.
+/// Its custom deserializer preserves the accepted TOML aliases used by legacy configs.
 #[derive(SerdeReplace, Debug, Copy, Clone, Hash, Default, Eq, PartialEq)]
 pub struct ModsWrapper(pub ModifiersState);
 
@@ -1071,7 +1070,7 @@ impl<'a> de::Deserialize<'a> for ModsWrapper {
 mod tests {
     use super::*;
 
-    use winit::keyboard::ModifiersState;
+    use crate::input_types::BindingModifiers as ModifiersState;
 
     type MockBinding = Binding<usize>;
 
@@ -1085,6 +1084,55 @@ mod tests {
                 trigger: Default::default(),
             }
         }
+    }
+
+    #[test]
+    fn mouse_event_names_and_numeric_other_buttons_remain_compatible() {
+        let parse = |value: toml::Value| -> MouseEvent { value.try_into().unwrap() };
+
+        assert_eq!(
+            parse(toml::Value::String("Left".into())),
+            MouseEvent::Button(MouseButton::Left)
+        );
+        assert_eq!(
+            parse(toml::Value::String("Right".into())),
+            MouseEvent::Button(MouseButton::Right)
+        );
+        assert_eq!(
+            parse(toml::Value::String("Middle".into())),
+            MouseEvent::Button(MouseButton::Middle)
+        );
+        assert_eq!(
+            parse(toml::Value::String("Back".into())),
+            MouseEvent::Button(MouseButton::Back)
+        );
+        assert_eq!(
+            parse(toml::Value::String("Forward".into())),
+            MouseEvent::Button(MouseButton::Forward)
+        );
+        assert_eq!(parse(toml::Value::String("WheelUp".into())), MouseEvent::WheelUp);
+        assert_eq!(parse(toml::Value::String("WheelDown".into())), MouseEvent::WheelDown);
+        assert_eq!(parse(toml::Value::Integer(0)), MouseEvent::Button(MouseButton::Other(0)));
+        assert_eq!(
+            parse(toml::Value::Integer(65535)),
+            MouseEvent::Button(MouseButton::Other(u16::MAX))
+        );
+        assert_eq!(parse(toml::Value::Integer(65536)), MouseEvent::Button(MouseButton::Other(0)));
+    }
+
+    #[test]
+    fn modifier_aliases_deserialize_into_the_app_owned_flags() {
+        let expected = ModsWrapper(
+            ModifiersState::SUPER
+                | ModifiersState::SHIFT
+                | ModifiersState::ALT
+                | ModifiersState::CONTROL,
+        );
+        let parsed: ModsWrapper =
+            toml::Value::String("Command | Shift | Option | Control".into()).try_into().unwrap();
+        assert_eq!(parsed, expected);
+        let parsed: ModsWrapper = toml::Value::String("None".into()).try_into().unwrap();
+        assert_eq!(parsed, ModsWrapper(ModifiersState::empty()));
     }
 
     #[test]

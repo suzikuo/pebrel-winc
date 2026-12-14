@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 use winit::event::Modifiers;
 #[cfg(target_os = "macos")]
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::ModifiersState;
 
 use pebrel_terminal::event::EventListener;
 use pebrel_terminal::grid::Scroll;
@@ -37,6 +38,20 @@ mod mouse;
 #[path = "../shared_ui/terminal_input.rs"]
 pub(crate) mod terminal_input;
 mod touch;
+
+/// Convert a legacy Winit modifier snapshot into the app-owned binding model.
+pub(super) fn binding_modifiers_from_winit(
+    modifiers: ModifiersState,
+) -> crate::input_types::BindingModifiers {
+    use crate::input_types::BindingModifiers;
+
+    let mut state = BindingModifiers::empty();
+    state.set(BindingModifiers::SHIFT, modifiers.shift_key());
+    state.set(BindingModifiers::CONTROL, modifiers.control_key());
+    state.set(BindingModifiers::ALT, modifiers.alt_key());
+    state.set(BindingModifiers::SUPER, modifiers.super_key());
+    state
+}
 
 #[cfg(test)]
 mod tests;

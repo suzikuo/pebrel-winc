@@ -549,7 +549,7 @@ fn explicit_link_gesture_respects_disabled_hints_and_required_modifiers(cx: &mut
             let hint = Arc::make_mut(&mut config.hints.enabled[0]);
             let mouse = hint.mouse.as_mut().unwrap();
             mouse.enabled = enabled;
-            mouse.mods.0 = winit::keyboard::ModifiersState::SHIFT;
+            mouse.mods.0 = crate::input_types::BindingModifiers::SHIFT;
         });
         window.simulate_mouse_down(position, MouseButton::Left, link_modifiers());
         window.simulate_mouse_up(position, MouseButton::Left, link_modifiers());

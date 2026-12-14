@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::iter;
 use std::sync::Arc;
 
+use crate::input_types::BindingModifiers as ModifiersState;
 use ahash::RandomState;
-use winit::keyboard::ModifiersState;
 
 use pebrel_terminal::grid::{BidirectionalIterator, Dimensions};
 use pebrel_terminal::index::{Boundary, Column, Direction, Line, Point};
@@ -988,6 +988,21 @@ mod tests {
     use pebrel_terminal::vte::ansi::Handler;
 
     use super::*;
+
+    #[test]
+    fn hint_modifiers_allow_extra_pressed_flags_but_require_configured_flags() {
+        let mut config = UiConfig::default();
+        Arc::make_mut(&mut config.hints.enabled[0]).mouse.as_mut().unwrap().mods.0 =
+            ModifiersState::CONTROL;
+        let term = mock_term("https://example.com");
+        let point = Point::new(Line(0), Column(5));
+
+        assert!(
+            highlighted_at(&term, &config, point, ModifiersState::CONTROL | ModifiersState::SHIFT,)
+                .is_some()
+        );
+        assert!(highlighted_at(&term, &config, point, ModifiersState::SHIFT).is_none());
+    }
 
     #[test]
     fn complete_link_targets_survive_softwrap_and_explicit_osc8_labels() {

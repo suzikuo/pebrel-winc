@@ -4,8 +4,9 @@
 //! the binding *types* and (de)serialization. The `bindings!` / `trigger!`
 //! macros are only used to build these default tables, so they live here too.
 
-use winit::event::MouseButton;
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+use crate::input_types::{BindingModifiers as ModifiersState, BindingMouseButton as MouseButton};
 
 use pebrel_terminal::vi_mode::ViMotion;
 
