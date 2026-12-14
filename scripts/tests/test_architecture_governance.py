@@ -144,7 +144,7 @@ class GovernanceTests(unittest.TestCase):
             "tools/i18n-contract/Cargo.toml", "tools/i18n-contract/Cargo.lock",
             "pebrel_app/tests/i18n_contract.rs", "pebrel_app/tests/fixtures/page.html",
             "pebrel_app/i18n/fr-FR.json", "pebrel_app/windows/nebula.rc",
-            "pebrel_app/windows/nebula.manifest", "docs/screenshots/SHOTLIST.md",
+            "pebrel_app/tools/vendor-skills.mjs", "docs/screenshots/SHOTLIST.md",
             "docs/screenshots/hero.png", "docs/release-notes/v1.5.0.md",
             "docs/skills/pebrel-runtime/SKILL.md",
             "architecture/notes/pebrel_terminal/input/2026-09-19-example.md",
