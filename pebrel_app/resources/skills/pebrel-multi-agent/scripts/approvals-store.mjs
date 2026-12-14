@@ -4,7 +4,6 @@
  *
  * Used by:
  *   - approver-daemon.mjs (writes/syncs escalated prompts per taskDir)
- *   - agent-board.mjs     (reads multi-pane pending queue & executes y/n/o/d actions)
  *
  * Zero external dependencies. Supports concurrent multi-pane approvals cleanly.
  */

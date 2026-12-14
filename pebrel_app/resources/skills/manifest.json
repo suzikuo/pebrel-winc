@@ -39,13 +39,9 @@
           "sha256": "53b6ce5d4905939b2c273a04654b49327f245f7d54494c257630729897d0ae83",
           "len": 4467
         },
-        "scripts/agent-board.mjs": {
-          "sha256": "4612970af2ec143774ba33983338997b09d5dc9d138d6be37eadc9f03e5598b1",
-          "len": 162653
-        },
         "scripts/approvals-store.mjs": {
-          "sha256": "afb76ff8d89964da3f55cf7d1e8daf847c3ca81ab22a88cf525ce0d2ada290e8",
-          "len": 13358
+          "sha256": "31208d334c210b09155fd5997175d2bcb0a126a9c0281014eb2e23557497df38",
+          "len": 13271
         },
         "scripts/approver-daemon.mjs": {
           "sha256": "46ac6dad393f7956d6e1cc2669e2aeeaedf812f45cd6ff6cc99bdbe0830a5403",
