@@ -241,9 +241,6 @@ pub fn run_shell(
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
-    if runtime_server.is_some() && !instance::explicitly_requested() {
-        crate::mobile_connection::resume_saved();
-    }
     let _runtime_server = runtime_server;
     let _acrylic = crate::platform::acrylic::RunGuard::default();
     let _ai_config_guard = crate::ai_hook::spawn_config_guard();

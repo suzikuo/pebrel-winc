@@ -594,7 +594,6 @@ impl SettingsPane {
             launch_at_login: crate::platform::startup::launch_at_login(),
             active_section: 1,
             agents: agents::AgentSettingsState::new(cx),
-            mobile: mobile::MobileState::new(window, cx),
             plugins: plugins::PluginsState::new(),
             skills: skills::SkillsState::new(),
             appearance_picker: None,

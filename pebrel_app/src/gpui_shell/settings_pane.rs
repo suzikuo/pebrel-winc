@@ -62,7 +62,6 @@ mod initialization;
 mod keymap;
 mod launcher_actions;
 mod localization;
-mod mobile;
 mod navigation;
 mod notifications;
 mod plugins;
@@ -119,7 +118,6 @@ pub struct SettingsPane {
     /// 当前分区（`SECTIONS` 下标）；默认落在应用主页。
     active_section: usize,
     agents: agents::AgentSettingsState,
-    mobile: mobile::MobileState,
     plugins: plugins::PluginsState,
     skills: skills::SkillsState,
     appearance_picker: Option<appearance_picker::AppearancePicker>,
@@ -1283,7 +1281,6 @@ impl SettingsPane {
             7 => self.section_keymap(cx),
             8 => self.section_advanced(cx),
             10 => self.section_agents(window, cx),
-            MOBILE_SECTION => self.section_mobile(window, cx),
             PLUGINS_SECTION => self.section_plugins(cx),
             SKILLS_SECTION => self.section_skills(window, cx),
             _ => self.section_backup(window, cx),
@@ -1314,11 +1311,8 @@ impl Render for SettingsPane {
         let ssh_editor_modal = self.ssh_editor_modal(window, cx);
         let appearance_picker_modal = self.appearance_picker_modal(window, cx);
         let backup_drawer = self.backup_drawer(window, cx);
-        let mobile_relay_modal = self.mobile_relay_modal(cx);
-        let mobile_proxy_modal = self.mobile_proxy_modal(cx);
         let provider_drawer = self.provider_drawer(window, cx);
         let application_page = self.active_section == 0;
-        let mobile_page = self.active_section == MOBILE_SECTION;
         let plugins_page = self.active_section == PLUGINS_SECTION;
         let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
 
@@ -1395,7 +1389,7 @@ impl Render for SettingsPane {
                                 content.pt(px(28.0)).pb(px(30.0))
                             })
                             .when(plugins_page, |content| content.pt_4())
-                            .when(mobile_page || self.active_section == 3, |content| content.p_0())
+                            .when(self.active_section == 3, |content| content.p_0())
                             .overflow_y_scrollbar()
                             // Scrollable wraps the content in a block; the full-width flex
                             // column keeps cards aligned when the window is resized.
@@ -1415,7 +1409,7 @@ impl Render for SettingsPane {
                                                     .pt(px(design::CONTENT_PAD_TOP))
                                                     .pb(px(design::CONTENT_PAD_BOTTOM))
                                             })
-                                            .when(matches!(self.active_section, 4 | 9 | 10 | MOBILE_SECTION | PLUGINS_SECTION), |content| {
+                                            .when(matches!(self.active_section, 4 | 9 | 10 | PLUGINS_SECTION), |content| {
                                                 content.items_center()
                                             })
                                             .when(application_page, |content| content.max_w(px(960.0)))
@@ -1428,8 +1422,6 @@ impl Render for SettingsPane {
             .when_some(provider_drawer, |root, drawer| root.child(drawer))
             .when_some(ssh_editor_modal, |root, modal| root.child(modal))
             .when_some(appearance_picker_modal, |root, modal| root.child(modal))
-            .when_some(mobile_relay_modal, |root, modal| root.child(modal))
-            .when_some(mobile_proxy_modal, |root, modal| root.child(modal))
             .when(font_picker_open, |root| {
                 root
                     // 搜索框是当前焦点时 Escape 仍沿元素树冒泡到设置根；

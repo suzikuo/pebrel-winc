@@ -512,7 +512,7 @@ fn settings_nav_hides_providers_without_changing_stable_routes() {
     assert_eq!(
         visibility,
         vec![
-            true, true, true, false, true, true, true, true, true, true, true, true, true, true
+            true, true, true, false, true, true, true, true, true, true, true, false, true, true
         ]
     );
     assert!(!is_nav_section_visible(SECTION_IDS.len()));
@@ -531,7 +531,7 @@ fn settings_nav_hides_providers_without_changing_stable_routes() {
             "advanced",
             "backup",
             "agents",
-            "mobile",
+            "",
             "plugins",
             "skills",
         ]
@@ -582,7 +582,7 @@ fn settings_nav_starts_with_application_then_frequent_options() {
     let visible: Vec<_> = visible_nav_sections().collect();
     assert_eq!(
         visible,
-        vec![0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7, 4, 5, 11, 8, 9]
+        vec![0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7, 4, 5, 8, 9]
     );
     let zh_labels: Vec<_> = visible
         .iter()
@@ -601,7 +601,6 @@ fn settings_nav_starts_with_application_then_frequent_options() {
             "按键映射",
             "SSH",
             "网络",
-            "手机远程",
             "高级",
             "备份"
         ]
@@ -623,7 +622,6 @@ fn settings_nav_starts_with_application_then_frequent_options() {
             "Key Bindings",
             "SSH",
             "Network",
-            "Phone Remote",
             "Advanced",
             "Backup",
         ]

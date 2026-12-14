@@ -271,8 +271,8 @@ mod tests {
         assert_eq!(matching_sections("clod backup", en), vec![9]);
         assert_eq!(matching_sections("webdav", en), vec![9]);
         assert_eq!(matching_sections("123", zh), vec![9]);
-        assert_eq!(matching_sections("手机", zh), vec![MOBILE_SECTION]);
-        assert_eq!(matching_sections("pairing", en), vec![MOBILE_SECTION]);
+        assert!(matching_sections("手机", zh).is_empty());
+        assert!(matching_sections("pairing", en).is_empty());
         assert_eq!(matching_sections("插件", zh), vec![PLUGINS_SECTION]);
         assert_eq!(matching_sections("透度", zh).first(), Some(&1));
         assert!(matching_sections("no such setting", en).is_empty());

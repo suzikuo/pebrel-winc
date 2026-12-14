@@ -59,7 +59,6 @@ mod logging;
 mod macos;
 mod markdown;
 mod migrate;
-mod mobile_connection;
 mod motion;
 mod native_result_model;
 mod native_view_cli;
