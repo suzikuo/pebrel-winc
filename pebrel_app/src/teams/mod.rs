@@ -1243,6 +1243,10 @@ pub struct Member {
     #[serde(default)]
     pub rpc: bool,
     #[serde(default)]
+    pub cli: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
     pub resume_at: Option<String>,
     #[serde(default)]
     pub agent_action_error: Option<String>,
@@ -1266,9 +1270,24 @@ pub struct ApprovalConfig {
     #[serde(default)]
     pub approval_engine: ApprovalEngine,
     #[serde(default)]
+    pub escalation: ApprovalEscalation,
+    #[serde(default)]
     pub conpty: ApprovalConpty,
     #[serde(default)]
     pub daemon_offline: bool,
+}
+
+/// Effective escalation settings of the approval engine.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ApprovalEscalation {
+    #[serde(default)]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub unattended_mode: bool,
+    #[serde(default)]
+    pub effective_sec: u64,
+    #[serde(default)]
+    pub timeout_action: String,
 }
 
 /// State of the daemon's built-in approval engine.

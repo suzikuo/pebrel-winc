@@ -1,9 +1,9 @@
 //! Small presentation helpers shared by the chrome and the four body views:
-//! state → color, job-state buckets and timestamp shortening.
+//! state → color, job-state buckets, plain-language labels and timestamps.
 
 use super::ScriptAction;
-use crate::i18n::Message;
-use crate::teams::{DisbandResult, Job, Run, ScriptItem};
+use crate::i18n::{Message, UiLanguage};
+use crate::teams::{ApprovalConfig, DisbandResult, Job, Member, Run, ScriptItem};
 
 pub(super) fn state_color(theme: &gpui_component::Theme, state: &str) -> gpui::Hsla {
     match state {
@@ -187,7 +187,7 @@ pub(super) fn disband_success_detail(
 }
 
 pub(super) fn disband_partial_detail(
-    language: crate::display::UiLanguage,
+    language: UiLanguage,
     report: &DisbandResult,
 ) -> String {
     let errors = if report.close_errors.is_empty() {
@@ -204,4 +204,319 @@ pub(super) fn disband_partial_detail(
         Message::WorkspaceTeamsDisbandPartial,
         &[("count", &errors.len().to_string()), ("detail", &detail)],
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StationState {
+    Working,
+    Pending,
+    Idle,
+}
+
+impl StationState {
+    pub(super) fn message(self) -> Message {
+        match self {
+            Self::Working => Message::WorkspaceTeamsStationWorking,
+            Self::Pending => Message::WorkspaceTeamsStationPending,
+            Self::Idle => Message::WorkspaceTeamsStationIdle,
+        }
+    }
+}
+
+pub(super) fn station_state(member: &Member, config: &ApprovalConfig) -> StationState {
+    if (member.is_approver || member.id == "approver")
+        && config.approval_engine.state == "online"
+    {
+        return StationState::Working;
+    }
+    match member.state.to_ascii_lowercase().as_str() {
+        "running" | "working" | "busy" | "in_progress" => StationState::Working,
+        "assigned" | "offline" | "quota_paused" | "switching_agent" | "error" | "failed"
+        | "blocked" | "attention" => StationState::Pending,
+        _ if member.on_leave => StationState::Pending,
+        _ => StationState::Idle,
+    }
+}
+
+pub(super) fn station_state_label(language: UiLanguage, state: StationState) -> &'static str {
+    language.text(state.message())
+}
+
+/// Which transport the seat uses: pi speaks RPC, ACP-capable CLIs speak ACP,
+/// everything else is a plain terminal seat.
+pub(super) fn member_channel(member: &Member) -> &'static str {
+    if !member.rpc {
+        return "terminal";
+    }
+    if member.cli.trim().is_empty() || member.cli.trim().eq_ignore_ascii_case("pi") {
+        "rpc"
+    } else {
+        "acp"
+    }
+}
+
+pub(super) fn member_channel_label(language: UiLanguage, member: &Member) -> &'static str {
+    match member_channel(member) {
+        "acp" => language.text(Message::WorkspaceTeamsChannelAcp),
+        "rpc" => language.text(Message::WorkspaceTeamsChannelRpc),
+        _ => language.text(Message::WorkspaceTeamsChannelTerminal),
+    }
+}
+
+pub(super) fn approval_mode_label(language: UiLanguage, mode: &str) -> String {
+    match mode.trim() {
+        "auto-all" | "auto_all" => language.text(Message::WorkspaceTeamsApprovalModeAutoAll).to_owned(),
+        "auto-safe" | "auto_safe" => language.text(Message::WorkspaceTeamsApprovalModeAutoSafe).to_owned(),
+        "smart" => language.text(Message::WorkspaceTeamsApprovalModeSmart).to_owned(),
+        "manual" => language.text(Message::WorkspaceTeamsApprovalModeManual).to_owned(),
+        "" => language.text(Message::WorkspaceTeamsApprovalEngine).to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Team primary model: coordinator's CLI/model first, then the first member
+/// that reports one. `default` is shown as a plain "default model" label.
+pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> Option<String> {
+    let has_model =
+        |member: &Member| !member.model.trim().is_empty() || !member.cli.trim().is_empty();
+    let member = members
+        .iter()
+        .find(|member| member.is_coordinator && has_model(member))
+        .or_else(|| members.iter().find(|member| has_model(member)))?;
+    let cli = member.cli.trim();
+    let model = member.model.trim();
+    let model_label = if model.is_empty() || model.eq_ignore_ascii_case("default") {
+        language.text(Message::WorkspaceTeamsParamsDefaultModel).to_owned()
+    } else {
+        model.to_owned()
+    };
+    Some(if cli.is_empty() { model_label } else { format!("{cli} · {model_label}") })
+}
+
+fn active_job_title(jobs: &[Job], runs: &[Run]) -> Option<String> {
+    let mut best: Option<&Job> = None;
+    for job in delivery_jobs(jobs, runs).filter(|job| job.state == "running") {
+        let current = (job.priority, job.updated_at.as_deref());
+        let better = best.map_or(true, |best| {
+            current > (best.priority, best.updated_at.as_deref())
+        });
+        if better {
+            best = Some(job);
+        }
+    }
+    best.map(|job| {
+        if job.title.trim().is_empty() {
+            job.id.clone()
+        } else {
+            job.title.trim().to_owned()
+        }
+    })
+    .filter(|title| !title.is_empty())
+}
+
+/// One plain-language sentence describing what the team is doing right now.
+pub(super) fn progress_summary(
+    language: UiLanguage,
+    jobs: &[Job],
+    runs: &[Run],
+    members: &[Member],
+    config: &ApprovalConfig,
+    approvals: usize,
+    daemon_offline: bool,
+) -> String {
+    if daemon_offline {
+        return language.text(Message::WorkspaceTeamsProgressSummaryOffline).to_owned();
+    }
+    let progress = run_progress(jobs, runs);
+    let count = |value: usize| value.to_string();
+    if approvals > 0 {
+        return language.format(
+            Message::WorkspaceTeamsProgressSummaryApprovals,
+            &[("count", &count(approvals))],
+        );
+    }
+    if progress.failed > 0 {
+        return language.format(
+            Message::WorkspaceTeamsProgressSummaryFailed,
+            &[("count", &count(progress.failed))],
+        );
+    }
+    if progress.running > 0 {
+        let done = count(progress.done);
+        let total = count(progress.total);
+        if let Some(title) = active_job_title(jobs, runs) {
+            return language.format(
+                Message::WorkspaceTeamsProgressSummaryRunning,
+                &[("title", &title), ("done", &done), ("total", &total)],
+            );
+        }
+        return language.format(
+            Message::WorkspaceTeamsProgressSummaryRunningGeneric,
+            &[("done", &done), ("total", &total)],
+        );
+    }
+    for (value, message) in [
+        (progress.assigned, Message::WorkspaceTeamsProgressSummaryAssigned),
+        (progress.queued, Message::WorkspaceTeamsProgressSummaryQueued),
+        (progress.review, Message::WorkspaceTeamsProgressSummaryReview),
+    ] {
+        if value > 0 {
+            return language.format(message, &[("count", &count(value))]);
+        }
+    }
+    if progress.total > 0 && progress.done == progress.total {
+        return language.text(Message::WorkspaceTeamsProgressSummaryDone).to_owned();
+    }
+    let working = members
+        .iter()
+        .filter(|member| station_state(member, config) == StationState::Working)
+        .count();
+    if working > 0 {
+        return language.text(Message::WorkspaceTeamsProgressSummaryWorking).to_owned();
+    }
+    language.text(Message::WorkspaceTeamsProgressSummaryIdle).to_owned()
+}
+
+pub(super) fn message_kind_label(language: UiLanguage, kind: &str) -> String {
+    let message = match kind.trim().to_ascii_lowercase().as_str() {
+        "dispatch" | "assign" | "assigned" | "task" => Message::WorkspaceTeamsMessageKindDispatch,
+        "wake" | "nudge" => Message::WorkspaceTeamsMessageKindWake,
+        "alert" | "warning" => Message::WorkspaceTeamsMessageKindAlert,
+        "system" => Message::WorkspaceTeamsMessageKindSystem,
+        "chat" | "message" => Message::WorkspaceTeamsMessageKindChat,
+        "ask" | "question" => Message::WorkspaceTeamsMessageKindAsk,
+        "reply" | "answer" => Message::WorkspaceTeamsMessageKindReply,
+        "report" => Message::WorkspaceTeamsMessageKindReport,
+        "review" => Message::WorkspaceTeamsMessageKindReview,
+        "done" | "complete" | "completed" => Message::WorkspaceTeamsMessageKindDone,
+        "failed" | "error" | "blocked" => Message::WorkspaceTeamsMessageKindFailed,
+        "handoff" => Message::WorkspaceTeamsMessageKindHandoff,
+        "command" => Message::WorkspaceTeamsMessageKindCommand,
+        other if other.starts_with("merge") => Message::WorkspaceTeamsMessageKindMerge,
+        _ => Message::WorkspaceTeamsMessageKindOther,
+    };
+    language.text(message).to_owned()
+}
+
+pub(super) fn participant_label(
+    language: UiLanguage,
+    members: &[Member],
+    id: &str,
+) -> String {
+    let id = id.trim();
+    if id.is_empty() {
+        return String::new();
+    }
+    if matches!(id, "system" | "daemon" | "scheduler") || id.starts_with("daemon:") {
+        return language.text(Message::WorkspaceTeamsParticipantSystem).to_owned();
+    }
+    if id == "merge-worker" {
+        return language.text(Message::WorkspaceTeamsParticipantMergeWorker).to_owned();
+    }
+    if let Some(name) = id.strip_prefix("script:") {
+        return language.format(Message::WorkspaceTeamsParticipantScript, &[("name", name)]);
+    }
+    if let Some(member) = members.iter().find(|member| member.id == id) {
+        let role = member.role.trim();
+        if !role.is_empty() {
+            return role.to_owned();
+        }
+    }
+    id.to_owned()
+}
+
+const INTERNAL_TERMS: &[&str] = &[
+    "obligation",
+    "obligations",
+    "turn_epoch",
+    "rework_count",
+    "lease",
+    "lease_expires_at",
+    "revision",
+    "quorum",
+    "schemaversion",
+    "schema_version",
+    "dedupe_key",
+    "pebrel_generation",
+];
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn find_internal_term(lower: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    for term in INTERNAL_TERMS {
+        let mut offset = 0;
+        while let Some(relative) = lower[offset..].find(term) {
+            let start = offset + relative;
+            let end = start + term.len();
+            let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+            let after_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+            if before_ok && after_ok {
+                if best.map_or(true, |(best_start, _)| start < best_start) {
+                    best = Some((start, term.len()));
+                }
+                break;
+            }
+            offset = end;
+        }
+    }
+    best
+}
+
+fn strip_internal_terms(line: &str) -> String {
+    let mut current = line.to_owned();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let Some((start, len)) = find_internal_term(&lower) else {
+            break;
+        };
+        let mut end = start + len;
+        let bytes = current.as_bytes();
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        let mut cursor = end;
+        let rest = &current[cursor..];
+        let trimmed = rest.trim_start();
+        let spaces = rest.len() - trimmed.len();
+        let separator = trimmed.chars().next();
+        if matches!(separator, Some('=') | Some(':') | Some('：')) {
+            cursor += spaces + separator.map(char::len_utf8).unwrap_or(0);
+            let after_separator = &current[cursor..];
+            cursor += after_separator.len() - after_separator.trim_start().len();
+            while cursor < current.len() {
+                let ch = current[cursor..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ',' | ';' | '，' | '；' | '。' | ')' | '）' | ']' | '】'
+                    )
+                {
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+        }
+        current.replace_range(start..cursor, "");
+    }
+    let mut cleaned = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    for pair in ["()", "（）", "[]", "【】"] {
+        cleaned = cleaned.replace(pair, "");
+    }
+    cleaned.trim().to_owned()
+}
+
+/// Hide internal protocol field names from message bodies without touching the
+/// snapshot data itself.
+pub(super) fn sanitize_message_body(body: &str, language: UiLanguage) -> String {
+    let lines: Vec<String> = body.lines().map(strip_internal_terms).filter(|line| !line.is_empty()).collect();
+    let cleaned = lines.join("\n");
+    if cleaned.trim().is_empty() && !body.trim().is_empty() {
+        language.text(Message::WorkspaceTeamsMessageHidden).to_owned()
+    } else {
+        cleaned
+    }
 }

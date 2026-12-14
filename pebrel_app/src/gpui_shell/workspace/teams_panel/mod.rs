@@ -53,8 +53,11 @@ use fetch::{
     default_toggle_recovery, default_toggle_script, is_wsl_unc,
 };
 use format::{
-    disband_partial_detail, disband_success_detail, is_active_state, is_terminal_state, risk_state, script_state_key, script_toggle_action,
-    select_active_run, short_time, state_color, watchers_expanded,
+    approval_mode_label, disband_partial_detail, disband_success_detail, is_active_state,
+    is_terminal_state, member_channel_label, message_kind_label, participant_label,
+    primary_model_label, progress_summary, risk_state, sanitize_message_body, script_state_key,
+    script_toggle_action, select_active_run, short_time, state_color, station_state,
+    station_state_label, watchers_expanded, StationState,
 };
 
 /// Disband one project; `Err` is a transport/HTTP failure, while a `502 partial`

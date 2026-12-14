@@ -280,6 +280,27 @@ fn snapshot_decodes_runs_recent_messages_and_rich_jobs() {
 }
 
 #[test]
+fn snapshot_decodes_member_transport_fields_and_approval_escalation() {
+    let (client, _) = client_with(ok_json(
+        r#"{"members":[{"id":"be","role":"研发","state":"running","rpc":true,
+            "cli":"claude","model":"claude-sonnet-4"}],"jobs":[]}"#,
+    ));
+    let snapshot = client.snapshot("p").expect("snapshot");
+    assert_eq!(snapshot.members[0].cli, "claude");
+    assert_eq!(snapshot.members[0].model, "claude-sonnet-4");
+    let (client, _) = client_with(ok_json(
+        r#"{"ok":true,"mode":"auto-all","approval_mode":"auto-all",
+            "escalation":{"timeout_sec":120,"unattended_mode":true,
+            "effective_sec":120,"timeout_action":"deny"}}"#,
+    ));
+    let config = client.approval_config("p").expect("config");
+    assert_eq!(config.mode, "auto-all");
+    assert_eq!(config.escalation.timeout_sec, 120);
+    assert!(config.escalation.unattended_mode);
+    assert_eq!(config.escalation.timeout_action, "deny");
+}
+
+#[test]
 fn snapshot_defaults_when_parity_fields_are_absent() {
     let (client, _) = client_with(ok_json(
         r#"{"members":[],"jobs":[{"id":"j1","title":"Old","state":"done"}]}"#,

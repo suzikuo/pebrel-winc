@@ -43,7 +43,25 @@ impl TeamsPanel {
     /// the run the team is working through.
     fn render_overview(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let secondary = theme.secondary;
+        let approvals = self
+            .data
+            .project
+            .as_ref()
+            .map(|project| self.pending_approvals(project).len())
+            .unwrap_or(self.data.approvals.len());
+        let summary = progress_summary(
+            language,
+            &self.data.jobs,
+            &self.data.runs,
+            &self.data.members,
+            &self.data.approval_config,
+            approvals,
+            self.data.daemon_offline,
+        );
         let mut column = v_flex()
             .gap_1()
             .pt_1()
@@ -57,15 +75,65 @@ impl TeamsPanel {
         if let Some(engine) = self.render_approval_strip(cx) {
             column = column.child(engine);
         }
+        column = column.child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(secondary)
+                .text_xs()
+                .debug_selector(|| "teams-progress-summary".to_owned())
+                .child(summary),
+        );
         if let Some(progress) = self.render_run_progress(cx) {
             column = column.child(progress);
         }
+        if let Some(params) = self.render_common_params(cx) {
+            column = column.child(params);
+        }
+        let mut working = 0usize;
+        let mut pending = 0usize;
+        let mut idle = 0usize;
+        for member in &self.data.members {
+            match station_state(member, &self.data.approval_config) {
+                StationState::Working => working += 1,
+                StationState::Pending => pending += 1,
+                StationState::Idle => idle += 1,
+            }
+        }
         column = column.child(
-            div()
+            h_flex()
+                .items_center()
+                .gap_2()
                 .pt_1()
-                .text_xs()
-                .text_color(muted)
-                .child(language.text(Message::WorkspaceTeamsMembers)),
+                .min_w_0()
+                .debug_selector(|| "teams-station-overview".to_owned())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(language.text(Message::WorkspaceTeamsStationOverview)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .debug_selector(|| "teams-station-counts".to_owned())
+                        .child(language.format(
+                            Message::WorkspaceTeamsStationCounts,
+                            &[
+                                ("working", &working.to_string()),
+                                ("pending", &pending.to_string()),
+                                ("idle", &idle.to_string()),
+                            ],
+                        )),
+                ),
         );
         if self.data.members.is_empty() {
             column = column.child(
@@ -85,6 +153,104 @@ impl TeamsPanel {
         }
         column = column.child(self.render_watchers_section(cx));
         column.into_any_element()
+    }
+
+    /// Read-only snapshot of the settings people otherwise open the web console
+    /// for: approval mode, team primary model and escalation parameters.
+    fn render_common_params(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let config = &self.data.approval_config;
+        let mode = [config.mode.as_str(), config.approval_mode.as_str(), config.approval_engine.mode.as_str()]
+            .into_iter()
+            .find(|value| !value.trim().is_empty());
+        let model = primary_model_label(language, &self.data.members);
+        let escalation = &config.escalation;
+        let timeout = if escalation.timeout_sec > 0 {
+            escalation.timeout_sec
+        } else {
+            escalation.effective_sec
+        };
+        let timeout_action = escalation.timeout_action.trim();
+        let has_escalation = timeout > 0 || !timeout_action.is_empty() || escalation.unattended_mode;
+        let mut rows = v_flex().gap_1();
+        let mut has_rows = false;
+        if let Some(mode) = mode {
+            has_rows = true;
+            rows = rows.child(parameter_row(
+                "teams-params-approval-mode",
+                language.text(Message::WorkspaceTeamsParamsApprovalMode),
+                approval_mode_label(language, mode),
+                muted,
+            ));
+        }
+        if let Some(model) = model {
+            has_rows = true;
+            rows = rows.child(parameter_row(
+                "teams-params-primary-model",
+                language.text(Message::WorkspaceTeamsParamsPrimaryModel),
+                model,
+                muted,
+            ));
+        }
+        if has_escalation {
+            has_rows = true;
+            let timeout_label = if timeout > 0 {
+                let seconds = timeout.to_string();
+                if timeout_action.is_empty() || timeout_action.eq_ignore_ascii_case("deny") {
+                    language.format(
+                        Message::WorkspaceTeamsParamsTimeoutAutoDeny,
+                        &[("sec", &seconds)],
+                    )
+                } else {
+                    language.format(
+                        Message::WorkspaceTeamsParamsTimeoutAuto,
+                        &[("sec", &seconds)],
+                    )
+                }
+            } else {
+                language.text(Message::WorkspaceTeamsParamsTimeoutWait).to_owned()
+            };
+            rows = rows.child(parameter_row(
+                "teams-params-approval-timeout",
+                language.text(Message::WorkspaceTeamsParamsApprovalTimeout),
+                timeout_label,
+                muted,
+            ));
+            rows = rows.child(parameter_row(
+                "teams-params-unattended",
+                language.text(Message::WorkspaceTeamsParamsUnattended),
+                language
+                    .text(if escalation.unattended_mode {
+                        Message::WorkspaceTeamsWatchersOn
+                    } else {
+                        Message::WorkspaceTeamsWatchersOff
+                    })
+                    .to_owned(),
+                muted,
+            ));
+        }
+        if !has_rows {
+            return None;
+        }
+        Some(
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .debug_selector(|| "teams-common-params".to_owned())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(language.text(Message::WorkspaceTeamsCommonParams)),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
     }
 
     fn has_watcher_alert(&self) -> bool {
@@ -958,6 +1124,14 @@ impl TeamsPanel {
             language,
             if engine.mode.is_empty() { engine.approval_engine.mode.as_str() } else { engine.mode.as_str() },
         );
+        let station = station_state(member, engine);
+        let station_label = station_state_label(language, station);
+        let station_color = match station {
+            StationState::Working => theme.success,
+            StationState::Pending => theme.warning,
+            StationState::Idle => theme.muted_foreground,
+        };
+        let channel_label = member_channel_label(language, member);
         let job = self.job_title(member).map(str::to_owned);
         let pane_id = member.pane_id;
         let window_id = member.window_id;
@@ -991,10 +1165,8 @@ impl TeamsPanel {
             Some(parts.join(" · "))
         } else if let Some(job) = &job {
             Some(format!("{}: {}", language.text(Message::WorkspaceTeamsCurrentJob), job))
-        } else if offline {
-            None
         } else {
-            (quota_status.is_none() && !member.state.is_empty()).then(|| member.state.clone())
+            None
         };
         // The row is named by its role (中文角色名), falling back to the id; the
         // raw id always stays visible on the secondary line.
@@ -1034,7 +1206,7 @@ impl TeamsPanel {
                             theme.warning
                         }
                     } else {
-                        state_color(theme, &member.state)
+                        station_color
                     }),
             )
             .child(
@@ -1074,6 +1246,21 @@ impl TeamsPanel {
                                         .child(language.text(Message::WorkspaceTeamsCoordinator)),
                                 )
                             })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_color(theme.muted_foreground)
+                                    .debug_selector({
+                                        let id = member.id.clone();
+                                        move || format!("teams-member-channel-{id}")
+                                    })
+                                    .child(channel_label),
+                            )
                             .when_some(pane_label, |row, label| {
                                 row.child(
                                     div()
@@ -1095,6 +1282,16 @@ impl TeamsPanel {
                             .min_w_0()
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(station_color)
+                                    .debug_selector({
+                                        let id = member.id.clone();
+                                        move || format!("teams-member-state-{id}")
+                                    })
+                                    .child(station_label),
+                            )
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1588,6 +1785,16 @@ impl TeamsPanel {
         for message in self.data.recent_messages.iter().rev().take(RECENT_MESSAGE_LIMIT) {
             let expanded = self.expanded_messages.contains(&message.id);
             let color = message_kind_color(theme, &message.kind);
+            let kind_label = message_kind_label(language, &message.kind);
+            let from = participant_label(language, &self.data.members, &message.from_id);
+            let to = participant_label(language, &self.data.members, &message.to_id);
+            let route = match (from.is_empty(), to.is_empty()) {
+                (false, false) => format!("{from}→{to}"),
+                (false, true) => from,
+                (true, false) => to,
+                (true, true) => String::new(),
+            };
+            let body = sanitize_message_body(&message.body, language);
             let time =
                 message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
             let mut card = v_flex()
@@ -1620,7 +1827,7 @@ impl TeamsPanel {
                                         let id = message.id.clone();
                                         move || format!("teams-message-kind-{}", id)
                                     })
-                                    .child(message.kind.clone()),
+                                    .child(kind_label),
                             )
                         })
                         .child(
@@ -1630,7 +1837,7 @@ impl TeamsPanel {
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("{}→{}", message.from_id, message.to_id)),
+                                .child(route),
                         )
                         .child(
                             div()
@@ -1649,14 +1856,14 @@ impl TeamsPanel {
                             let id = message.id.clone();
                             move || format!("teams-message-full-{}", id)
                         })
-                        .child(message.body.clone()),
+                        .child(body),
                 );
             } else {
                 let mut summary = v_flex().min_w_0().debug_selector({
                     let id = message.id.clone();
                     move || format!("teams-message-summary-{}", id)
                 });
-                for line in message.body.lines().take(2) {
+                for line in body.lines().take(2) {
                     summary = summary.child(
                         div()
                             .text_xs()
@@ -1723,16 +1930,6 @@ fn member_rank(member: &Member) -> u8 {    if member.is_coordinator {
     }
 }
 
-fn approval_mode_label(language: crate::display::UiLanguage, mode: &str) -> String {
-    match mode {
-        "auto-safe" | "auto_safe" => language.text(Message::WorkspaceTeamsApprovalModeAutoSafe).to_owned(),
-        "smart" => language.text(Message::WorkspaceTeamsApprovalModeSmart).to_owned(),
-        "manual" => language.text(Message::WorkspaceTeamsApprovalModeManual).to_owned(),
-        "" => language.text(Message::WorkspaceTeamsApprovalEngine).to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 fn approval_engine_state_label(
     language: crate::display::UiLanguage,
     state: &str,
@@ -1761,10 +1958,19 @@ fn degradation_label(language: crate::display::UiLanguage, code: &str) -> String
 }
 
 fn message_kind_color(theme: &gpui_component::Theme, kind: &str) -> gpui::Hsla {
-    match kind.to_ascii_lowercase().as_str() {
-        "assign" | "assigned" | "handoff" | "dispatch" => theme.primary,
+    let kind = kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "assign" | "assigned" | "handoff" | "dispatch" | "wake" => theme.primary,
         "report" | "done" | "completed" => theme.success,
         "alert" | "error" | "blocked" | "failed" => theme.danger,
+        "review" => theme.warning,
+        other if other.starts_with("merge") => {
+            if other.contains("failed") || other.contains("rework") {
+                theme.danger
+            } else {
+                theme.primary
+            }
+        }
         _ => theme.muted_foreground,
     }
 }
@@ -1773,6 +1979,21 @@ fn detail_row(label: &'static str, value: String, muted: gpui::Hsla) -> gpui::An
     h_flex()
         .gap_2()
         .text_xs()
+        .child(div().w(px(64.0)).flex_shrink_0().text_color(muted).child(label))
+        .child(div().flex_1().min_w_0().truncate().child(value))
+        .into_any_element()
+}
+
+fn parameter_row(
+    selector: &'static str,
+    label: &'static str,
+    value: String,
+    muted: gpui::Hsla,
+) -> gpui::AnyElement {
+    h_flex()
+        .gap_2()
+        .text_xs()
+        .debug_selector(move || selector.to_owned())
         .child(div().w(px(64.0)).flex_shrink_0().text_color(muted).child(label))
         .child(div().flex_1().min_w_0().truncate().child(value))
         .into_any_element()
