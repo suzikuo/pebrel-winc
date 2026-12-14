@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient, HubEndpoint, HubError,
-    HttpResponse, READ_TIMEOUT, ProjectSummary, StartOptions, Transport, WRITE_TIMEOUT,
-    board_tab_command_for, discover_hub, hub_tab_command_for, timeouts_for,
+    ApprovalConfigUpdate, ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient,
+    HubEndpoint, HubError, HttpResponse, NewTeamMember, READ_TIMEOUT, ProjectSummary, StartOptions,
+    Transport, WRITE_TIMEOUT, board_tab_command_for, discover_hub, hub_tab_command_for,
+    timeouts_for, valid_member_id,
 };
 
 #[derive(Clone, Default)]
@@ -50,6 +51,41 @@ fn ok_json(body: &str) -> Result<HttpResponse, String> {
 fn client_with(response: Result<HttpResponse, String>) -> (HubClient, Recorded) {
     let recorded = Recorded::default();
     let transport = Arc::new(MockTransport { response, recorded: recorded.clone() });
+    let endpoint = HubEndpoint { url: "http://127.0.0.1:4318/".to_owned() };
+    (HubClient::with_transport(endpoint, transport), recorded)
+}
+
+struct ScriptedTransport {
+    responses: Mutex<std::collections::VecDeque<Result<HttpResponse, String>>>,
+    recorded: Recorded,
+}
+
+impl Transport for ScriptedTransport {
+    fn execute(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
+        self.recorded.0.lock().expect("recorded requests").push((
+            method.to_owned(),
+            url.to_owned(),
+            body.map(<[u8]>::to_vec),
+        ));
+        self.responses
+            .lock()
+            .expect("scripted responses")
+            .pop_front()
+            .unwrap_or_else(|| Err("unexpected request".to_owned()))
+    }
+}
+
+fn scripted_client(responses: Vec<Result<HttpResponse, String>>) -> (HubClient, Recorded) {
+    let recorded = Recorded::default();
+    let transport = Arc::new(ScriptedTransport {
+        responses: Mutex::new(responses.into_iter().collect()),
+        recorded: recorded.clone(),
+    });
     let endpoint = HubEndpoint { url: "http://127.0.0.1:4318/".to_owned() };
     (HubClient::with_transport(endpoint, transport), recorded)
 }
@@ -831,6 +867,204 @@ fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
     );
     assert_eq!(super::wsl_unc_to_guest(r"F:\work\.agent-bus"), None);
     assert_eq!(super::wsl_unc_to_guest(r"\\server\share\.agent-bus"), None);
+}
+
+#[test]
+fn chat_message_posts_human_interjection_to_general_thread() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"message":{"id":"m1"}}"#));
+    client.send_chat_message("proj 1", "be", "  hello team  ").expect("send");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    let (method, url, body) = &requests[0];
+    assert_eq!(method, "POST");
+    assert!(url.ends_with("/api/projects/proj%201/messages"), "{url}");
+    let payload: serde_json::Value =
+        serde_json::from_slice(body.as_ref().expect("body")).expect("json");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "thread_id": "general",
+            "from_id": "human",
+            "to_id": "be",
+            "kind": "chat",
+            "body": "hello team",
+        })
+    );
+    assert!(matches!(
+        client.send_chat_message("p", "be", "   "),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(matches!(
+        client.send_chat_message("p", " ", "hi"),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert_eq!(recorded.requests().len(), 1, "empty messages never reach the hub");
+}
+
+#[test]
+fn approval_config_update_puts_mode_and_policy() {
+    let config = r#"{"ok":true,"mode":"auto-all","approval_mode":"auto-all",
+        "escalation":{"timeout_sec":90,"unattended_mode":true,"effective_sec":90,
+        "timeout_action":"deny"}}"#;
+    let (client, recorded) = client_with(ok_json(config));
+    let updated = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate {
+                mode: Some("auto-all".to_owned()),
+                timeout_sec: Some(90),
+                unattended_mode: Some(true),
+            },
+        )
+        .expect("update");
+    assert_eq!(updated.mode, "auto-all");
+    assert_eq!(updated.escalation.timeout_sec, 90);
+    assert!(updated.escalation.unattended_mode);
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "PUT");
+    assert!(requests[0].1.ends_with("/api/projects/proj/approval/config"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "mode": "auto-all",
+            "policy": {"escalation_timeout_sec": 90, "unattended_mode": true},
+        })
+    );
+
+    let (client, recorded) = client_with(ok_json(config));
+    client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("manual".to_owned()), ..Default::default() },
+        )
+        .expect("mode only");
+    let requests = recorded.requests();
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"mode": "manual"}));
+
+    let (client, recorded) = client_with(ok_json(config));
+    client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { timeout_sec: Some(0), ..Default::default() },
+        )
+        .expect("timeout only");
+    let payload: serde_json::Value = serde_json::from_slice(
+        recorded.requests()[0].2.as_ref().expect("body"),
+    )
+    .expect("json");
+    assert_eq!(payload, serde_json::json!({"policy": {"escalation_timeout_sec": 0}}));
+
+    let (client, recorded) = client_with(ok_json(config));
+    assert!(matches!(
+        client.set_approval_config("proj", &ApprovalConfigUpdate::default()),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(recorded.requests().is_empty());
+}
+
+#[test]
+fn add_team_member_preserves_roster_and_binds_requested_pane() {
+    let roster = r#"{"ok":true,"team":{"team_name":"Alpha","custom_flag":true,
+        "members":[{"id":"lead","role":"CEO","cli":"claude","mode":"auto","effort":"high"}]}}"#;
+    let (client, recorded) = scripted_client(vec![
+        ok_json(roster),
+        ok_json(r#"{"ok":true,"team":{"members":[]}}"#),
+        ok_json(r#"{"ok":true,"member":{"id":"be"}}"#),
+    ]);
+    client
+        .add_team_member(
+            "proj",
+            &NewTeamMember {
+                id: " be ".to_owned(),
+                role: "研发".to_owned(),
+                cli: "qodercli".to_owned(),
+                model: " default ".to_owned(),
+                pane_id: Some(12),
+                window_id: None,
+            },
+        )
+        .expect("add member");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "GET");
+    assert!(requests[0].1.ends_with("/api/projects/proj/team"));
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.ends_with("/api/projects/proj/team"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[1].2.as_ref().expect("team body")).expect("json");
+    let team = &payload["team"];
+    assert_eq!(team["team_name"], "Alpha");
+    assert_eq!(team["custom_flag"], true);
+    let members = team["members"].as_array().expect("members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["id"], "lead");
+    let added = &members[1];
+    assert_eq!(added["id"], "be");
+    assert_eq!(added["role"], "研发");
+    assert_eq!(added["cli"], "qodercli");
+    assert_eq!(added["model"], "default");
+    assert_eq!(added["mode"], "default");
+    assert_eq!(added["effort"], "medium");
+    assert_eq!(added["is_coordinator"], false);
+    assert_eq!(added["is_approver"], false);
+    assert_eq!(added["pane_id"], serde_json::Value::Null);
+    assert_eq!(requests[2].0, "POST");
+    assert!(requests[2].1.ends_with("/api/projects/proj/members/be/bind"));
+    let bind_payload: serde_json::Value =
+        serde_json::from_slice(requests[2].2.as_ref().expect("bind body")).expect("json");
+    assert_eq!(bind_payload, serde_json::json!({"pane_id": 12}));
+}
+
+#[test]
+fn add_team_member_roster_only_skips_bind_and_rejects_bad_input() {
+    let roster = r#"{"ok":true,"team":{"team_name":"Alpha",
+        "members":[{"id":"lead","role":"CEO","cli":"claude"}]}}"#;
+    let member = NewTeamMember {
+        id: "fe".to_owned(),
+        role: "前端".to_owned(),
+        cli: "qodercli".to_owned(),
+        model: "default".to_owned(),
+        pane_id: None,
+        window_id: None,
+    };
+    let (client, recorded) = scripted_client(vec![ok_json(roster), ok_json(r#"{"ok":true}"#)]);
+    client.add_team_member("proj", &member).expect("roster add");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.ends_with("/api/projects/proj/team"));
+
+    let (client, recorded) = scripted_client(vec![ok_json(roster)]);
+    let duplicate = NewTeamMember { id: "lead".to_owned(), ..member.clone() };
+    assert!(matches!(
+        client.add_team_member("proj", &duplicate),
+        Err(HubError::Rejected { status: 409, .. })
+    ));
+    assert_eq!(recorded.requests().len(), 1, "duplicate ids never rewrite the roster");
+
+    assert!(valid_member_id("dev-1_x"));
+    assert!(!valid_member_id(""));
+    assert!(!valid_member_id("bad id"));
+    assert!(!valid_member_id("成员"));
+    assert!(!valid_member_id(&"a".repeat(33)));
+
+    let (client, recorded) = scripted_client(vec![]);
+    let invalid = NewTeamMember { id: "bad id".to_owned(), ..member.clone() };
+    assert!(matches!(
+        client.add_team_member("proj", &invalid),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    let zero_pane = NewTeamMember { id: "new".to_owned(), pane_id: Some(0), ..member };
+    assert!(matches!(
+        client.add_team_member("proj", &zero_pane),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(recorded.requests().is_empty());
 }
 
 #[test]
