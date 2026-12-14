@@ -82,7 +82,7 @@ test("custom agent profile omits question tools, is reusable and skips lead", (t
   if (process.platform === "linux" && process.env.WSL_DISTRO_NAME) {
     assert.deepEqual(tools, loadCatalog().clis.agy.worker_guardrails.wsl_allowed_tools);
   } else {
-    assert.ok(tools.includes("run_command") && tools.includes("call_mcp_tool"));
+    assert.deepEqual(tools, loadCatalog().clis.agy.worker_guardrails.allowed_tools);
   }
   assert.ok(!tools.includes("ask_question"));
   assert.match(text, /team_ask.*workflow owner/);

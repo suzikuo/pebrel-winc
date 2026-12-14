@@ -86,7 +86,7 @@ export function switchTarget(seed, member, input) {
   }
   const cli = normalizeCliName(selected.cli);
   const entry = getCli(cli);
-  if (!entry?.mcp?.config_flag && !entry?.mcp?.extension_flag) throw targetError("switch_cli_unavailable");
+  if (!entry?.acp && !entry?.mcp?.config_flag && !entry?.mcp?.extension_flag) throw targetError("switch_cli_unavailable");
   const model = selected.model || "default";
   if (typeof model !== "string" || !/^[a-z0-9][\w./:+-]{0,255}$/i.test(model)) throw targetError("invalid_switch_model");
   const configured = [seed, ...(seed.fallbacks ?? [])].some((item) => normalizeCliName(item.cli) === cli && (item.model || "default") === model);

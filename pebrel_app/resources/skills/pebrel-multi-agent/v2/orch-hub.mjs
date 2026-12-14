@@ -39,7 +39,7 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { getDefaultCliValue, getTuiCommand, isMemberEffort, isMemberMode } from "../scripts/cli-catalog.mjs";
+import { getDefaultCliValue, getTuiCommand, hasAcp, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig } from "./approval-config-http.mjs";
 
@@ -2440,7 +2440,9 @@ export async function startHub({
   }
 
   async function spawnMemberTab(project, m, group) {
-    if (m.cli === "pi" && m.transport === "rpc" && project.control_plane === "mounted") {
+    const normCli = normalizeCliName(m.cli);
+    const usesAdapterHost = ["rpc", "acp"].includes(m.transport) && (normCli === "pi" || hasAcp(normCli));
+    if (usesAdapterHost && project.control_plane === "mounted") {
       const cwd = projectWorkRoot(project) || project.root;
       const launched = await runPaneCli(["tab", "new", "--cwd", cwd, "--group", group], 12_000);
       const action = launched?.result?.action;

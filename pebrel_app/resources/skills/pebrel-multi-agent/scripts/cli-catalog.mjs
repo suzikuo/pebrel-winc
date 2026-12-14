@@ -59,6 +59,15 @@ export function hasNativeHooks(rawCli) {
   return getCli(rawCli)?.hooks?.native === true;
 }
 
+export function getAcpConfig(rawCli) {
+  const acp = getCli(rawCli)?.acp;
+  return acp && typeof acp === "object" && !Array.isArray(acp) ? acp : null;
+}
+
+export function hasAcp(rawCli) {
+  return Boolean(getAcpConfig(rawCli));
+}
+
 export function isTuiReady(rawCli, text) {
   const tui = { ...loadCatalog().tui_defaults, ...getCli(rawCli)?.tui };
   const screen = String(text || "");
@@ -458,6 +467,16 @@ export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
     }
     if (entry.mcp?.registration !== undefined && (entry.mcp.registration !== "extension" || !entry.mcp.extension_flag)) {
       errors.push(`${key}: mcp.registration requires an extension flag`);
+    }
+    if (entry.acp !== undefined) {
+      const acp = entry.acp;
+      if (!acp || typeof acp !== "object" || Array.isArray(acp) || !Array.isArray(acp.args)
+          || acp.args.some((arg) => typeof arg !== "string")
+          || (acp.command !== undefined && (typeof acp.command !== "string" || !acp.command.trim()))
+          || (acp.transport !== undefined && acp.transport !== "stdio")
+          || (acp.protocol_version !== undefined && (!Number.isSafeInteger(acp.protocol_version) || acp.protocol_version < 1))) {
+        errors.push(`${key}: acp entry is invalid`);
+      }
     }
     const guard = entry.worker_guardrails;
     if (guard?.tools !== undefined && !toolList(guard.tools)) errors.push(`${key}: worker_guardrails.tools must be a tool list`);

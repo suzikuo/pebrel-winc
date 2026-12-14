@@ -24,8 +24,8 @@
           "len": 1250
         },
         "references/cli-catalog.json": {
-          "sha256": "e33bc67dc85ea40e60edfbc8603bfef7eec10b99da74b85e91f45c4172fe2f41",
-          "len": 36687
+          "sha256": "4f92628828ffaaf53b6e574401355949abffec4c62f4495afdf9ebb69799717b",
+          "len": 37711
         },
         "references/configuration.md": {
           "sha256": "a8b15dfcfa42f7321d51151350a749598806cbdaa41b3f2a31c2640c9a63bc0b",
@@ -56,8 +56,8 @@
           "len": 5586
         },
         "scripts/cli-catalog.mjs": {
-          "sha256": "0a96b845d46de4c45ab7072509d578ff73511aa838fe7bcbb9f695d9706cf112",
-          "len": 22606
+          "sha256": "ed5c81647f20f09ca9fa8e172c60ce0250220bb327da3c52e19dc60453f7ebe7",
+          "len": 23423
         },
         "scripts/coord-wait.mjs": {
           "sha256": "07b16e59d9c7ba2b6044fc69ed733631728c9cc63c4c151802cb89040751aacf",
@@ -90,6 +90,18 @@
         "team-templates.json": {
           "sha256": "5bd4a3923559fc9141a2f8795c9e520a8e0b66bb5434c3e8cb18cd9721c2ec0e",
           "len": 6424
+        },
+        "v2/acp-agent-session.mjs": {
+          "sha256": "9674636546d6389c7314bdeaa14d92f4cee3218177c1e58f856bc21dc1c98f83",
+          "len": 14108
+        },
+        "v2/acp-client.mjs": {
+          "sha256": "371c0da5fa005bc7fc45932608eee2251d782d7ed4ffe83b1ba8469e207cc406",
+          "len": 13878
+        },
+        "v2/agent-runtime-host.mjs": {
+          "sha256": "e8669c8c735e91715f2a756d1d54314e7233720739e2a8d92d26b7168dc4fd9a",
+          "len": 12564
         },
         "v2/allowlist.mjs": {
           "sha256": "044fdf211c894d5eba6688d16f383edc325ff25ec3babf46694db6f7a8450225",
@@ -144,16 +156,16 @@
           "len": 6241
         },
         "v2/member-agent-runtime.mjs": {
-          "sha256": "7d867debe9253bbc6e16fa483aab33d79ac6a9d182cd7874e66b6a779085e54b",
-          "len": 6864
+          "sha256": "abe3e871bb6cb94fb0352c8812c378a900e98a1b43e474b2196427c3b7fd3286",
+          "len": 7103
         },
         "v2/member-management.mjs": {
           "sha256": "48e209320cf5364138f2f672a0b659b30ac3d8de3279a6f79e5ee6ec7e7eced7",
           "len": 7366
         },
         "v2/member-quota-signals.mjs": {
-          "sha256": "765bcc2add45a5ce10d9d8fb0a7eacef49ad3910ca4869c310a15cb6669de5f1",
-          "len": 5963
+          "sha256": "b20951ac402ae26d1c484c54c9689b65b7a47d6731b55bfe299955de553fb138",
+          "len": 5978
         },
         "v2/member-quota.mjs": {
           "sha256": "ab47967991d2d685b0a64d3521f7280e3c2390afe676fce01cbd827ea412db3b",
@@ -176,16 +188,16 @@
           "len": 14364
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "c2cc8774c593af3294bf4bca6f47c685cb010f7e763e14656132d00a521639be",
-          "len": 244009
+          "sha256": "1bbc5511e053fe80cf97694c992821b073e4b744a4f163bc6986f44660529c69",
+          "len": 248571
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "e90d03d219d0c0f5c814a89781b3a80dea228697e934c68fe39d417a2dcc7a6b",
-          "len": 212868
+          "sha256": "ccda1a1fd2d3d741db8357075a90bd60328618104f7ca360027b27fd1675c073",
+          "len": 213022
         },
         "v2/orch-mcp.mjs": {
           "sha256": "7dee827441ff4da4d65079028d3081c3187a1d876988df60f798b42ce1498252",
@@ -208,20 +220,20 @@
           "len": 6164
         },
         "v2/pi-agent-session.mjs": {
-          "sha256": "1025a55e66b45111826ae5a705032541f57b03c49ffc8095d9d8848fec63184f",
-          "len": 7288
+          "sha256": "aa24de5e2ea6658376d3011602962570ce79b4cc81c4f8b0acba6390035c8c2e",
+          "len": 4222
         },
         "v2/pi-rpc-client.mjs": {
           "sha256": "1f4015c4bc85781f33a821272c86f2f6181758cf6a29bbc66e83e5fa975893dd",
           "len": 11080
         },
         "v2/pi-runtime-host.mjs": {
-          "sha256": "9d6fc16dd4a08bec8b134c8cbd4a124b7c1731d5343fd1be19ecc1226a987dc3",
-          "len": 9562
+          "sha256": "d1100244fc5362af7fc45a48355ea9e197460f975afbe1dc66f534f36eb42420",
+          "len": 140
         },
         "v2/project-agent-sessions.mjs": {
-          "sha256": "fc26ee489408dde8efd527d62429b27fadafab76c55755ead37d47afeabf6d90",
-          "len": 4043
+          "sha256": "d0e2072aed904107696f790dfab0b89c5f4e2f574a33d489c428af1ab1c8eb71",
+          "len": 4608
         },
         "v2/project-init.mjs": {
           "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",
@@ -254,6 +266,10 @@
         "v2/protocols/review-pair.json": {
           "sha256": "ee29fcb9a4e9fa3382322bf5205bc29e813014c3ba44846bfcb73d760f639bfd",
           "len": 530
+        },
+        "v2/provider-adapter.mjs": {
+          "sha256": "ba676c226d2eda796b9823490d3fefeaf88ceda00b79da9d903a0ad7f306746a",
+          "len": 9667
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
