@@ -180,8 +180,8 @@ discover candidates from the current environment without matching prior commands
 - Claude Code, Codex, and other recognized CLIs have their own icons and activity
   states. Supported hook events provide more precise progress and attention signals.
 - Notifications follow their source pane; clicking one returns you to that terminal.
-- Captured Claude Code and Codex answers open in a reader with Markdown, formulas,
-  source text, and local image previews. Reader controls and notices follow the
+- Captured Claude Code and Codex answers open in a reader with Markdown source
+  text and local image previews. Reader controls and notices follow the
   selected language; Copy source preserves the complete original answer. See
   [reader language behavior](docs/answer-reader-language.md).
 - Clipboard images are saved as PNG files and their paths inserted into local,
@@ -205,11 +205,7 @@ discover candidates from the current environment without matching prior commands
   and selection. See [internationalization](docs/internationalization.md).
 - Searchable settings, a command palette, and Lua configuration with validation and
   live reload. Existing TOML configuration remains supported.
-- Markdown document tabs and native mathematical typesetting without a WebView.
-
-<p align="center">
-  <img src="docs/screenshots/native-math-rendering.png" alt="Native formula rendering" width="1040" />
-</p>
+- Markdown document tabs with rich preview and source editing without a WebView.
 
 <p align="center">
   <img src="docs/screenshots/themes.png" alt="Application themes" width="1040" />

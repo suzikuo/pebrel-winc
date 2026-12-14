@@ -84,7 +84,6 @@ version = "2.5.0"
 [dependencies]
 anyhow = { version = "=1.0.104", optional = true }
 ahash = { version = "0.8.6", features = ["no-rng"] }
-ab_glyph_rasterizer = "=0.1.10"
 base64 = "0.22.0"
 # 复用 GPUI 已锁定的 SVG 渲染器；AI 标志嵌入 SVGZ，按实际 DPI 栅格化。
 resvg = { version = "=0.46.0", default-features = false }
@@ -97,9 +96,6 @@ argon2 = "0.6.0-rc.8"
 aes-gcm = "0.11"
 bitflags = "2.2.1"
 chrono = "0.4.45"
-# Shared SMILES parsing and 2D SVG depiction; see ADR-0004.
-chematic-smiles = "=1.0.9"
-chematic-depict = { version = "=1.0.9", default-features = false }
 clap = { version = "4.2.7", features = ["derive", "env"] }
 # 远程备份的 S3 SigV4 签名（backup_remote）。0.13 配 sha2 0.11 的 digest
 # 世代；lock 里已有该版本，零新增下载。
@@ -118,7 +114,6 @@ polling = "3.11.0"
 # event parser; `display::markdown_view` renders the folded block AST.
 pulldown-cmark = { version = "0.13", default-features = false }
 markdown = "=1.0.0"
-pulldown-latex = "=0.7.1"
 # rsa 不能省：云厂商控制台下载的 .pem（PKCS#1）与 OpenSSH 容器里的 RSA
 # 私钥都靠它解析；缺失时 load_secret_key 直接 UnsupportedKeyType。
 russh = { version = "0.62.2", default-features = false, features = ["ring", "rsa"] }

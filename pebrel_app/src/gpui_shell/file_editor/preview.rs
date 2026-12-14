@@ -109,7 +109,7 @@ fn centered_html(source: &str) -> Option<CenteredHtml> {
 }
 
 pub(super) fn extensions(base: Option<PathBuf>) -> MarkdownExtensions {
-    super::super::molecule_view::markdown_extensions()
+    MarkdownExtensions::default()
         .block_parser(|node, _| {
             let markdown::mdast::Node::Html(html) = node else { return None };
             let centered = centered_html(&html.value)?;

@@ -33,7 +33,6 @@ function global:prompt { 'QA> ' }
         move |cx| {
             crate::gpui_shell::register_bundled_fonts(cx);
             gpui_component::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             let mut settings = Settings::load(pebrel_settings::ThemeName::Nord);
             settings.cursor_motion = pebrel_settings::CursorMotion::Smooth;
             cx.set_global(settings);

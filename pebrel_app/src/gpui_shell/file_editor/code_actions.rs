@@ -338,10 +338,6 @@ pub(super) fn extensions(
 ) -> MarkdownExtensions {
     base.block_parser(|node, parse| {
         let markdown::mdast::Node::Code(code) = node else { return None };
-        // Keep scientific fenced-block ownership with the existing renderer.
-        if matches!(code.lang.as_deref(), Some("math" | "latex" | "tex")) {
-            return None;
-        }
         let position = node.position()?;
         let spec = CodeSpec {
             source: code.value.clone().into(),

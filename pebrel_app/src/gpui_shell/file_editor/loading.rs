@@ -46,9 +46,7 @@ impl TextFileView {
             send
         });
         let markdown = self.markdown;
-        let resources = super::super::scientific_render::assets(cx);
         let task = cx.background_executor().spawn(async move {
-            let _permit = resources.document_permit().await;
             source.load(operation, progress).await.map(|doc| {
                 let outline = markdown.then(|| Outline::prepare(&doc.text, path.parent()));
                 (doc, outline)

@@ -170,7 +170,7 @@ SSH のエイリアス、WSL のディストリビューション、そして `c
 - Claude Code、Codex、その他の認識された CLI には、それぞれ専用のアイコンとアクティビティの
   状態があります。対応しているフックのイベントによって、より正確な進捗と注意を促すシグナルが得られます。
 - 通知は発生元のペインに紐付いており、クリックするとそのターミナルに戻ります。
-- 取得した Claude Code と Codex の回答は、Markdown、数式、ソーステキスト、ローカル画像の
+- 取得した Claude Code と Codex の回答は、Markdown のソーステキストとローカル画像の
   プレビューに対応したリーダーで開きます。リーダーの操作や通知は選択した言語に従い、
   Copy source では元の回答全体がそのまま保たれます。詳しくは
   [リーダーの言語の動作](docs/answer-reader-language.md)をご覧ください。
@@ -192,11 +192,7 @@ SSH のエイリアス、WSL のディストリビューション、そして `c
   詳しくは[国際化](docs/internationalization.md)をご覧ください。
 - 検索可能な設定、コマンドパレット、検証とライブリロードに対応した Lua の設定。
   既存の TOML の設定も引き続きサポートされます。
-- Markdown のドキュメントタブと、WebView を使わないネイティブの数式組版。
-
-<p align="center">
-  <img src="docs/screenshots/native-math-rendering.png" alt="ネイティブの数式レンダリング" width="1040" />
-</p>
+- Markdown のドキュメントタブで、WebView を使わずにリッチプレビューとソース編集ができます。
 
 <p align="center">
   <img src="docs/screenshots/themes.png" alt="アプリケーションのテーマ" width="1040" />

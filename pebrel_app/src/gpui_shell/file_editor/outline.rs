@@ -130,9 +130,7 @@ impl Outline {
     pub(super) fn parse(source: &str) -> Self {
         let limited = source.len() > MAX_PREVIEW_BYTES;
         let source = &source[..source.floor_char_boundary(MAX_PREVIEW_BYTES.min(source.len()))];
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
+        let options = markdown::ParseOptions::gfm();
         let Ok(Node::Root(root)) = markdown::to_mdast(source, &options) else {
             return Self {
                 headings: vec![],
@@ -340,7 +338,6 @@ fn label(node: &Node, text: &mut String) {
     match node {
         Node::Text(node) => text.push_str(&node.value),
         Node::InlineCode(node) => text.push_str(&node.value),
-        Node::InlineMath(node) => text.push_str(&node.value),
         Node::Image(node) => text.push_str(&node.alt),
         Node::ImageReference(node) => text.push_str(&node.alt),
         Node::Break(_) => text.push(' '),
@@ -473,12 +470,12 @@ mod resource_tests {
 mod preview_budget_tests {
     use super::*;
     #[test]
-    fn large_document_is_bounded_before_ast_construction_and_partial_math_is_literal() {
+    fn large_document_is_bounded_before_ast_construction_and_oversized_paragraph_is_literal() {
         let source = "paragraph\n\n".repeat(MAX_PREVIEW_BYTES / 11 + 100);
         let outline = Outline::parse(&source);
         assert!(outline.limited);
         assert!(outline.blocks.iter().map(String::len).sum::<usize>() <= MAX_PREVIEW_BYTES + 128);
-        let source = format!("$$\n{}\n$$", "x+".repeat(MAX_BLOCK_BYTES));
+        let source = "x+".repeat(MAX_BLOCK_BYTES);
         let outline = Outline::parse(&source);
         assert!(outline.limited);
         assert!(outline.blocks[0].starts_with("```text"));

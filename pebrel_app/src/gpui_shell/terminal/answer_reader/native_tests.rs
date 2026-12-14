@@ -19,7 +19,6 @@ fn native_reader_localization() {
                 pebrel_settings::ThemeName::Nord,
             ));
             crate::gpui_shell::theme::apply_chrome_theme(cx);
-            crate::gpui_shell::math_view::register(cx);
             let options = gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
                     gpui::point(px(40.0), px(40.0)),

@@ -7,7 +7,6 @@ fn open(
 ) -> (Entity<NebulaWorkspace>, VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
         crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         cx.set_reduce_motion(true);

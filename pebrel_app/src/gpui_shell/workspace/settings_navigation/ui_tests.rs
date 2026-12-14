@@ -10,7 +10,6 @@ fn open_workspace(
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
-        crate::gpui_shell::math_view::register(cx);
         crate::gpui_shell::file_editor::init(cx);
         init(cx);
         windowing::initialize(cx, hub.clone());

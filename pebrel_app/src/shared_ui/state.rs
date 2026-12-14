@@ -3,10 +3,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pebrel_terminal::index::{Line, Point, Side};
-
-use super::terminal_math::TerminalMathState;
-
 /// Which key accepts an inline suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AcceptKey {
@@ -245,8 +241,6 @@ pub struct NebulaPaneState {
     pub ai_fix: Option<crate::ai_assistant::AiFixState>,
     /// 上次触发修复请求的时刻，实施 [`crate::ai_assistant::COOLDOWN`] 频控。
     pub ai_fix_cooldown: Option<std::time::Instant>,
-    /// 可重建的公式布局缓存跟随 Pane，避免分屏之间复用错误的位置或字体尺寸。
-    pub(super) terminal_math: TerminalMathState,
 }
 
 /// 一个 AI CLI 对话的身份：哪家 CLI + 它自己上报的会话 id。来源必须和
@@ -339,15 +333,6 @@ impl NebulaPaneState {
         self.completion_result_ready = false;
         self.completion_items.clear();
         self.completion_selected = None;
-    }
-
-    pub(crate) fn terminal_math_source_point(
-        &self,
-        point: Point,
-        side: Side,
-        viewport_origin: Line,
-    ) -> (Point, Side) {
-        self.terminal_math.source_point(point, side, viewport_origin)
     }
 }
 

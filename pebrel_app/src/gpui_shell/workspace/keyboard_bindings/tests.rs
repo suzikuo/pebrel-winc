@@ -306,7 +306,6 @@ mod dispatch {
         let hub = crate::runtime_api::RuntimeHub::new();
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::math_view::register(cx);
             crate::gpui_shell::file_editor::init(cx);
             init(cx);
             windowing::initialize(cx, hub.clone());
@@ -397,7 +396,6 @@ mod dispatch {
         let (directory, workspace, mut cx) = open_workspace(1, cx);
         cx.update(|_, cx| {
             crate::gpui_shell::terminal::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
         });
         cx.update(|window, cx| {
             window.replace_root(cx, |window, cx| {
@@ -467,7 +465,6 @@ mod dispatch {
         let (directory, workspace, mut cx) = open_workspace(0, cx);
         let receiver = cx.update(|window, cx| {
             crate::gpui_shell::terminal::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             workspace.update(cx, |workspace, cx| {
                 workspace.add_terminal_with(
                     crate::session::LaunchSession::Shell {
@@ -545,7 +542,6 @@ mod dispatch {
         let (directory, workspace, mut cx) = open_workspace(0, cx);
         let (terminal, receiver) = cx.update(|window, cx| {
             crate::gpui_shell::terminal::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             workspace.update(cx, |workspace, cx| {
                 workspace.add_terminal_with(
                     crate::session::LaunchSession::Shell {
@@ -653,7 +649,6 @@ mod dispatch {
         let (directory, workspace, mut cx) = open_workspace(0, cx);
         let (source, target_receiver) = cx.update(|window, cx| {
             crate::gpui_shell::terminal::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             workspace.update(cx, |workspace, cx| {
                 let panes = (0..2)
                     .map(|_| {
@@ -1073,7 +1068,6 @@ mod dispatch {
         cx.simulate_resize(size(px(1000.0), px(600.0)));
         let (terminal, receiver) = cx.update(|window, cx| {
             crate::gpui_shell::terminal::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             let mut settings =
                 crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
             settings.ghost = true;

@@ -546,7 +546,6 @@ impl TextFileView {
         }
         let revision = self.revision;
         let executor = cx.background_executor().clone();
-        let resources = super::scientific_render::assets(cx);
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(250)).await;
             let Ok((source, path)) =
@@ -554,12 +553,8 @@ impl TextFileView {
             else {
                 return;
             };
-            let outline = executor
-                .spawn(async move {
-                    let _permit = resources.document_permit().await;
-                    Outline::prepare(&source, path.parent())
-                })
-                .await;
+            let outline =
+                executor.spawn(async move { Outline::prepare(&source, path.parent()) }).await;
             let _ = this.update(cx, |view, cx| {
                 if view.render_active
                     && view.revision == revision

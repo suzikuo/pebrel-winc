@@ -23,7 +23,6 @@ fn native_command_bulk_preview() {
             gpui_component::init(cx);
             cx.set_global(crate::gpui_shell::config::Settings::load(theme));
             crate::gpui_shell::theme::apply_chrome_theme(cx);
-            crate::gpui_shell::math_view::register(cx);
             crate::gpui_shell::file_editor::init(cx);
             super::super::init(cx);
             windowing::initialize(cx, hub.clone());

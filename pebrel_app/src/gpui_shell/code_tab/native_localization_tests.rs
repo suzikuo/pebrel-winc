@@ -22,7 +22,6 @@ fn native_merge_localization() {
                 pebrel_settings::ThemeName::Nord,
             ));
             crate::gpui_shell::theme::apply_chrome_theme(cx);
-            crate::gpui_shell::math_view::register(cx);
             crate::gpui_shell::file_editor::init(cx);
             let handle = cx
                 .open_window(

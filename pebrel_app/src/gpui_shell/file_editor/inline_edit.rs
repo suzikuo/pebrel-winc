@@ -170,9 +170,7 @@ impl Projection {
             rich: false,
             literal: false,
         };
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_text = true;
-        options.constructs.math_flow = true;
+        let options = markdown::ParseOptions::gfm();
         if let Ok(Node::Root(root)) = markdown::to_mdast(source, &options) {
             if root.children.len() == 1 {
                 match &root.children[0] {
@@ -1001,18 +999,17 @@ mod tests {
     }
 
     #[test]
-    fn image_and_math_fallbacks_have_local_reveal_ranges() {
-        for source in ["before ![alt](image.png) after", "before $x^2$ after"] {
-            let projection = Projection::new(source);
-            let marker = if source.contains("![") { "![alt](image.png)" } else { "$x^2$" };
-            let start = source.find(marker).unwrap();
-            let range = start..start + marker.len();
-            let visible = projection.text.find(marker).unwrap();
-            assert_eq!(projection.reveal_at(visible), Some(range.clone()));
-            let revealed = Projection::with_reveal(source, Some(range.clone()));
-            assert_eq!(revealed.text, projection.text);
-            assert_eq!(revealed.revealed(), Some(range));
-        }
+    fn image_fallbacks_have_local_reveal_ranges() {
+        let source = "before ![alt](image.png) after";
+        let projection = Projection::new(source);
+        let marker = "![alt](image.png)";
+        let start = source.find(marker).unwrap();
+        let range = start..start + marker.len();
+        let visible = projection.text.find(marker).unwrap();
+        assert_eq!(projection.reveal_at(visible), Some(range.clone()));
+        let revealed = Projection::with_reveal(source, Some(range.clone()));
+        assert_eq!(revealed.text, projection.text);
+        assert_eq!(revealed.revealed(), Some(range));
     }
 
     #[test]

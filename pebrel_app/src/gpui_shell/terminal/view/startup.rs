@@ -356,7 +356,6 @@ impl TerminalView {
             pane_id,
             session,
             focus_handle,
-            math: super::super::math_overlay::MathOverlay::default(),
 
             effect: None,
             answers: crate::assistant_answer::AnswerInbox::default(),

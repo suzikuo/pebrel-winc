@@ -199,7 +199,6 @@ impl Render for Pair {
 fn application_drag_stays_with_the_original_pane(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::scientific_render::init(cx);
         cx.set_global(Settings::load(pebrel_settings::ThemeName::Nord));
     });
     let mut panes = Vec::new();

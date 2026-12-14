@@ -65,7 +65,7 @@ fn link_hover_callbacks_release_evicted_text_views(cx: &mut TestAppContext) {
     for source in [
         "[link](https://example.com)",
         "- [link](https://example.com)",
-        "[link](https://example.com) $x$",
+        "[link](https://example.com) trailing text",
     ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("hover-lifetime.md");
@@ -299,7 +299,6 @@ fn open_with_mode(
 ) -> (Entity<TextFileView>, VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        super::super::math_view::register(cx);
         init(cx);
     });
     let mut file = None;
@@ -401,7 +400,7 @@ fn returning_to_reader_keeps_source_edits_and_blocks_undo_until_source_is_open(
 fn source_mode_releases_preview_views_without_changing_the_document(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("preview.md");
-    let source = "# Title\n\n$x^2$\n";
+    let source = "# Title\n\nplain text\n";
     std::fs::write(&path, source).unwrap();
     let (file, mut cx) = open(path, cx);
     cx.update(|window, cx| {
@@ -716,37 +715,4 @@ fn reader_scrolls_over_both_margins_and_top_whitespace(cx: &mut TestAppContext) 
         let offset = file.read_with(&cx, |view, _| view.scroll.logical_scroll_top());
         assert!(offset.item_ix > 0 || offset.offset_in_item > px(0.0), "margin {position:?}");
     }
-}
-
-#[gpui::test]
-fn long_display_formula_scrolls_horizontally_without_widening_the_page(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("long-formula.md");
-    std::fs::write(&path, format!("$$\n{}x\n$$", "x + ".repeat(160))).unwrap();
-    let (file, mut cx) = open(path, cx);
-    file.update(&mut cx, |view, cx| {
-        view.show_details = false;
-        cx.notify();
-    });
-    cx.simulate_resize(gpui::size(px(600.0), px(600.0)));
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-    });
-    let viewport = cx.debug_bounds("markdown-preview-viewport").unwrap();
-    let scroll = cx.debug_bounds("markdown-math-scroll").unwrap();
-    let formula = cx.debug_bounds("markdown-math-formula").unwrap();
-    assert!(scroll.left() >= viewport.left() && scroll.right() <= viewport.right());
-    assert!(formula.size.width > scroll.size.width, "long formula keeps its natural size");
-    assert!((formula.left() - scroll.left()).abs() < px(1.0), "the start remains reachable");
-    cx.simulate_event(gpui::ScrollWheelEvent {
-        position: scroll.center(),
-        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-120.0), px(0.0))),
-        modifiers: Default::default(),
-        touch_phase: gpui::TouchPhase::Moved,
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
-    });
-    assert!(cx.debug_bounds("markdown-math-formula").unwrap().left() < formula.left());
 }

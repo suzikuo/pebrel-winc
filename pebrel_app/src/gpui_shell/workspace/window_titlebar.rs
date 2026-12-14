@@ -262,7 +262,6 @@ mod tests {
         use crate::gpui_shell::workspace::windowing;
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             super::super::init(cx);
             windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         });

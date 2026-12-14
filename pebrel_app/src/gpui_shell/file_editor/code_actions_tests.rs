@@ -11,7 +11,6 @@ use crate::gpui_shell::copy_feedback::{COPY_FEEDBACK_TTL, CopyFeedback};
 fn open(path: PathBuf, cx: &mut TestAppContext) -> (Entity<TextFileView>, VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        super::super::math_view::register(cx);
         init(cx);
     });
     let mut file = None;

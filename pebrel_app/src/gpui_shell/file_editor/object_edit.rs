@@ -84,18 +84,11 @@ impl TextFileView {
         let Some(value) = ObjectValue::parse(&spec.kind, &original, &self.outline, block) else {
             return;
         };
-        let preview = if matches!(value.syntax, ObjectSource::Math { display: true, .. }) {
-            format!("$$\n{original}\n$$")
-        } else {
-            self.outline.part_preview(block, spec, &original)
-        };
+        let preview = self.outline.part_preview(block, spec, &original);
         self.cancel_object_edit(cx);
         self.finish_live_edit(cx);
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            if matches!(value.syntax, ObjectSource::Math { .. }) {
-                input = input.auto_grow(3, 10).soft_wrap(true);
-            }
             input.set_value(value.text.clone(), window, cx);
             input
         });

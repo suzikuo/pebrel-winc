@@ -9,7 +9,6 @@ use std::ops::Range;
 pub(super) enum PartKind {
     Rich,
     Code(String),
-    Math,
     Source,
 }
 
@@ -43,7 +42,6 @@ pub(super) enum StructureNode {
     Inline(Vec<InlineRun>),
     Literal(usize),
     Code { part: usize, span: Range<usize>, language: String },
-    Math { part: usize, span: Range<usize> },
     List(Vec<ListItem>),
     Quote(Vec<StructureNode>),
     Table { rows: Vec<Vec<usize>>, align: Vec<AlignKind>, span: Range<usize> },
@@ -57,11 +55,9 @@ pub(super) struct BlockStructure {
 
 impl BlockStructure {
     pub fn from_node(node: &Node, source: &str, offset: usize) -> Option<Self> {
-        if !matches!(
-            node,
-            Node::List(_) | Node::Table(_) | Node::Code(_) | Node::Math(_) | Node::Blockquote(_)
-        ) && !(matches!(node, Node::Paragraph(_) | Node::Heading(_))
-            && super::block_inline::contains_object(node))
+        if !matches!(node, Node::List(_) | Node::Table(_) | Node::Code(_) | Node::Blockquote(_))
+            && !(matches!(node, Node::Paragraph(_) | Node::Heading(_))
+                && super::block_inline::contains_object(node))
         {
             return None;
         }
@@ -106,7 +102,7 @@ impl StructureNode {
     fn shift(&mut self, old: &Range<usize>, delta: isize) {
         match self {
             Self::Text(_) | Self::Literal(_) | Self::Inline(_) => {},
-            Self::Code { span, .. } | Self::Math { span, .. } | Self::Table { span, .. } => {
+            Self::Code { span, .. } | Self::Table { span, .. } => {
                 shift_container(span, old, delta);
             },
             Self::List(items) => {
@@ -287,17 +283,8 @@ fn build(
         Node::Code(code) => {
             let body = fenced_body(source, range.clone()).unwrap_or(range.clone());
             let language = code.lang.clone().unwrap_or_default();
-            if matches!(language.as_str(), "math" | "latex" | "tex") {
-                let part = add(parts, body, PartKind::Math, None);
-                return Some(StructureNode::Math { part, span: range });
-            }
             let part = add(parts, body, PartKind::Code(language.clone()), None);
             StructureNode::Code { part, span: range, language }
-        },
-        Node::Math(_) => {
-            let body = fenced_body(source, range.clone()).unwrap_or(range.clone());
-            let part = add(parts, body, PartKind::Math, None);
-            StructureNode::Math { part, span: range }
         },
         Node::Paragraph(_) | Node::Heading(_) if super::block_inline::contains_object(node) => {
             return super::block_inline::build(node, source, offset, parts);
@@ -317,7 +304,7 @@ fn fenced_body(source: &str, range: Range<usize>) -> Option<Range<usize>> {
     let first_end = text.find('\n')?;
     let first = text[..first_end].trim_start();
     let marker = first.chars().next()?;
-    if !matches!(marker, '`' | '~' | '$') {
+    if !matches!(marker, '`' | '~') {
         return None;
     }
     let count = first.chars().take_while(|ch| *ch == marker).count();
@@ -337,8 +324,7 @@ mod tests {
     use super::*;
 
     fn parse(source: &str) -> BlockStructure {
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_flow = true;
+        let options = markdown::ParseOptions::gfm();
         let Node::Root(root) = markdown::to_mdast(source, &options).unwrap() else { panic!() };
         BlockStructure::from_node(&root.children[0], source, 0).unwrap()
     }
@@ -365,12 +351,9 @@ mod tests {
     }
 
     #[test]
-    fn code_and_math_edit_bodies_without_touching_authored_fences() {
-        for (source, body) in [
-            ("~~~~rust title\nlet n = 1;\n~~~~", "let n = 1;"),
-            ("$$\na^2\n$$", "a^2"),
-            ("```\n```", ""),
-        ] {
+    fn code_edit_bodies_without_touching_authored_fences() {
+        for (source, body) in [("~~~~rust title\nlet n = 1;\n~~~~", "let n = 1;"), ("```\n```", "")]
+        {
             let structure = parse(source);
             assert_eq!(&source[structure.parts[0].range.clone()], body);
         }

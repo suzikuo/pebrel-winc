@@ -203,7 +203,6 @@ fn source_editor_keeps_find_and_copy_usable_when_the_theme_changes(cx: &mut Test
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::gpui_shell::file_editor::init(cx);
-        crate::gpui_shell::math_view::register(cx);
         apply_reader_theme(ThemeName::MintLight, cx);
     });
     let mut file = None;

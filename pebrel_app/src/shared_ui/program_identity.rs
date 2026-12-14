@@ -220,13 +220,6 @@ pub(crate) fn ai_logo_for_program(program: &str) -> Option<AiLogo> {
     }
 }
 
-pub(crate) fn ai_logo(program: &str) -> Option<AiLogo> {
-    if cfg!(any(not(feature = "png"), target_os = "macos")) {
-        return None;
-    }
-    ai_logo_for_program(program)
-}
-
 pub(crate) fn program_icon(program: &str) -> &'static str {
     match program {
         "claude" => "\u{f0ce5}",

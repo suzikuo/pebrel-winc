@@ -42,7 +42,6 @@ fn native_application_mouse_editor() {
         crate::gpui_shell::register_bundled_fonts(cx);
         gpui_component::init(cx);
         crate::gpui_shell::terminal::init(cx);
-        crate::gpui_shell::scientific_render::init(cx);
         cx.set_global(Settings::load(pebrel_settings::ThemeName::Nord));
         crate::gpui_shell::theme::apply_chrome_theme(cx);
         let mut terminal = None;

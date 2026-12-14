@@ -39,7 +39,6 @@ fn native_cursor_frames_interpolate_and_settle_in_one_and_four_panes() {
         move |cx| {
             crate::gpui_shell::register_bundled_fonts(cx);
             gpui_component::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             let mut settings = Settings::load(pebrel_settings::ThemeName::Nord);
             settings.cursor_motion = pebrel_settings::CursorMotion::Smooth;
             cx.set_global(settings);

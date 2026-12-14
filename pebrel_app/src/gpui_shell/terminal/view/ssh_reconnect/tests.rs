@@ -11,7 +11,6 @@ fn open(cx: &mut TestAppContext) -> (Entity<TerminalView>, VisualTestContext, Re
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::gpui_shell::terminal::init(cx);
-        crate::gpui_shell::math_view::register(cx);
         cx.set_global(Settings::load(pebrel_settings::ThemeName::Nord));
     });
     let mut result = None;

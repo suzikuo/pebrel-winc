@@ -685,11 +685,6 @@
     "exit_focus_reading": "集中モードを終了",
     "search_code_language": "言語を検索…",
     "copy_code": "コードをコピー",
-    "copy_math_latex": "LaTeX ソースをコピー",
-    "copy_math_image": "数式画像をコピー",
-    "math_image_unavailable": "数式画像は、レンダリングが完了するまで、またはフォールバックテキストが必要になるまで利用できません",
-    "math_latex_copied": "LaTeX ソースをコピーしました",
-    "math_image_copied": "数式画像をコピーしました",
     "markdown_document": "Markdown ドキュメント",
     "outline": "アウトライン",
     "no_headings": "このドキュメントにはまだ見出しがありません",
@@ -845,10 +840,6 @@
     "count": "{tabs} 個のタブ · {panes} 個のペイン",
     "save_window": "現在のウィンドウのレイアウトを保存…",
     "open_library": "レイアウトレシピを開く…"
-  },
-  "chemistry": {
-    "loading": "分子構造を描画中…",
-    "invalid": "この SMILES は描画できません。ソースは保持されます。"
   },
   "markdown": {
     "plain_text": "プレーンテキスト",

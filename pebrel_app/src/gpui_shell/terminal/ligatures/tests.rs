@@ -41,8 +41,8 @@ fn shaping_stops_at_cell_styles_gaps_and_non_ascii_text() {
         change(&mut cells[2]);
         assert_eq!(span_len(&cells, |_, _| true), 2);
     }
-    // The presentation adapter supplies the first cursor, selection or formula
-    // boundary. Text after that boundary cannot join the preceding ligature.
+    // The presentation adapter supplies the first cursor or selection boundary.
+    // Text after that boundary cannot join the preceding ligature.
     assert_eq!(span_len(&cells("a->b"), |_, offset| offset < 2), 2);
 }
 

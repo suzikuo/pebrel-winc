@@ -26,7 +26,6 @@ mod atomic_file;
 mod backup_remote;
 mod bearer_token;
 mod brand;
-mod chemistry;
 mod cli;
 mod clipboard;
 mod codex_config;
@@ -60,7 +59,6 @@ mod luau;
 #[cfg(target_os = "macos")]
 mod macos;
 mod markdown;
-mod math;
 mod migrate;
 mod mobile_connection;
 mod motion;
@@ -89,8 +87,6 @@ mod resource_monitor;
 mod runtime_api;
 mod runtime_exec;
 mod saved_commands;
-#[cfg(test)]
-mod scientific_corpus;
 mod scrollbar;
 mod serial_session;
 mod session;

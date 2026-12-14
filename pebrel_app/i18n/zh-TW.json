@@ -480,11 +480,6 @@
     "exit_focus_reading": "離開專注閱讀模式",
     "search_code_language": "搜尋語言…",
     "copy_code": "複製程式碼",
-    "copy_math_latex": "複製 LaTeX 原始碼",
-    "copy_math_image": "複製公式圖片",
-    "math_image_unavailable": "公式圖片仍在產生中，或包含只能以文字呈現的字元",
-    "math_latex_copied": "LaTeX 原始碼已複製",
-    "math_image_copied": "公式圖片已複製",
     "markdown_document": "Markdown 檔案",
     "outline": "目錄",
     "no_headings": "這份檔案沒有標題",
@@ -640,10 +635,6 @@
     "count": "{tabs} 個分頁 · {panes} 個分割窗格",
     "save_window": "儲存目前視窗的版面配置…",
     "open_library": "開啟版面配置範本…"
-  },
-  "chemistry": {
-    "loading": "正在繪製分子結構…",
-    "invalid": "目前無法繪製此 SMILES，將保留原始碼。"
   },
   "markdown": {
     "plain_text": "純文字",

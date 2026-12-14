@@ -169,57 +169,6 @@ fn task_checkbox_stays_square_and_click_updates_only_its_marker(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn formula_itself_opens_latex_and_finishing_restores_rendering(cx: &mut TestAppContext) {
-    let (_, file, mut cx) = open("$$\na^2 + b^2\n$$", cx);
-    click("markdown-math-formula", &mut cx);
-    assert_eq!(
-        file.read_with(&cx, |view, cx| view.live_edit.as_ref().unwrap().input.read(cx).value()),
-        "a^2 + b^2"
-    );
-    select_all(&file, &mut cx);
-    cx.simulate_input("x^2");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-enter");
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(file.read_with(&cx, |view, _| view.live_edit.is_none()));
-    assert!(cx.debug_bounds("markdown-math-formula").is_some());
-    assert_eq!(file.read_with(&cx, |view, cx| view.draft(cx)), "$$\nx^2\n$$");
-}
-
-#[gpui::test]
-fn display_formula_and_reading_column_are_centered_in_a_wide_view(cx: &mut TestAppContext) {
-    let (_, file, mut cx) = open("$$\nE = mc^2\n$$", cx);
-    file.update(&mut cx, |view, cx| {
-        view.show_details = false;
-        cx.notify();
-    });
-    cx.simulate_resize(gpui::size(px(1400.0), px(900.0)));
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    let viewport = cx.debug_bounds("markdown-preview-viewport").unwrap();
-    let block = cx.debug_bounds("markdown-preview-block-0").unwrap();
-    let formula = cx.debug_bounds("markdown-math-formula").unwrap();
-    assert!(f32::from(block.center().x - viewport.center().x).abs() < 1.0);
-    assert!(f32::from(formula.center().x - block.center().x).abs() < 1.0);
-}
-
-#[gpui::test]
-fn inline_formula_itself_can_be_clicked_to_reveal_source(cx: &mut TestAppContext) {
-    let source = "Formula: $x^2 + y^2$.";
-    let (_, file, mut cx) = open(source, cx);
-    click("markdown-math-formula", &mut cx);
-    assert_eq!(
-        file.read_with(&cx, |view, cx| view.live_edit.as_ref().unwrap().input.read(cx).value()),
-        "$x^2 + y^2$"
-    );
-    assert!(!file.read_with(&cx, |view, _| view.dirty));
-}
-
-#[gpui::test]
 fn virtual_scroll_keeps_active_input_identity_and_does_not_materialize_the_document(
     cx: &mut TestAppContext,
 ) {

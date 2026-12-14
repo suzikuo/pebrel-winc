@@ -33,12 +33,9 @@ mod file_editor;
 mod file_preview;
 mod font_loading;
 pub mod http;
-pub mod math_view;
-mod molecule_view;
 mod motion;
 pub mod network_settings;
 pub mod prelude;
-mod scientific_render;
 pub mod session_restore;
 #[cfg(all(test, feature = "gpui-test-support"))]
 pub(crate) mod settings_fixture;
@@ -310,9 +307,6 @@ fn init(cx: &mut App, startup_window: config::StartupWindow) {
     // 组件库必须只初始化一次，否则全局 action、菜单和主题状态会重复注册。
     gpui_component::init(cx);
     file_editor::init(cx);
-    // TextView 的公式渲染钩子：旧壳数学管线（compile → 栅格化）接入组件库
-    // 的 markdown 渲染；不注册时公式回退为源码文本。
-    math_view::register(cx);
     // 网络图片加载：gpui 默认 NullHttpClient，markdown 文档里的 http(s)
     // 图源全部失败；换成 ureq 实现（跑在后台 executor）。
     http::register(cx);

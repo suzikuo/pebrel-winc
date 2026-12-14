@@ -1,6 +1,5 @@
 //! 对象输入悬浮在正文之上；锚点不占布局空间，输入状态仍由文档拥有。
 
-use super::object_source::ObjectSource;
 use super::*;
 use gpui::ImageCache;
 
@@ -28,10 +27,7 @@ impl TextFileView {
                 && edit.error.is_none()
                 && (edit.alt.is_none()
                     || image_result.as_ref().is_some_and(|result| result.is_ok())));
-        let title = match edit.syntax {
-            ObjectSource::Math { .. } => Message::EditorObjectLatexSource,
-            ObjectSource::Image { .. } => Message::EditorObjectImage,
-        };
+        let title = Message::EditorObjectImage;
         // 列表绘制子项时持有自身可变借用；浮层以窗口为边界，不能在这里重入读取列表。
         let available = window.viewport_size().width - px(16.0);
         let width = px(456.0).min(available.max(px(1.0)));
@@ -61,23 +57,6 @@ impl TextFileView {
                     .min_w_0()
                     .gap(px(10.0))
                     .child(div().text_size(px(13.0)).font_semibold().child(language.text(title)))
-                    .when(matches!(edit.syntax, ObjectSource::Math { .. }), |row| {
-                        row.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(language.text(
-                                    if matches!(
-                                        edit.syntax,
-                                        ObjectSource::Math { display: true, .. }
-                                    ) {
-                                        Message::EditorObjectDisplayMath
-                                    } else {
-                                        Message::EditorObjectInlineMath
-                                    },
-                                )),
-                        )
-                    })
                     .child(div().flex_1())
                     .child(
                         Button::new("object-close")
@@ -134,7 +113,6 @@ impl TextFileView {
                         "markdown-object-address",
                         Message::EditorObjectImageAddress,
                         &edit.input,
-                        false,
                         window,
                         cx,
                     ))
@@ -142,7 +120,6 @@ impl TextFileView {
                         "markdown-object-alt",
                         Message::EditorObjectImageAlt,
                         alt,
-                        false,
                         window,
                         cx,
                     ))
@@ -158,16 +135,6 @@ impl TextFileView {
                                 view.choose_object_image(window, cx)
                             })),
                     )
-            })
-            .when(edit.alt.is_none(), |column| {
-                column.child(self.object_field(
-                    "markdown-object-latex",
-                    Message::EditorObjectLatexSource,
-                    &edit.input,
-                    true,
-                    window,
-                    cx,
-                ))
             })
             .when_some(error, |column, error| {
                 column.child(
@@ -234,7 +201,6 @@ impl TextFileView {
         selector: &'static str,
         label: Message,
         input: &Entity<InputState>,
-        math: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -249,14 +215,12 @@ impl TextFileView {
             .w_full()
             .min_w_0()
             .gap(px(6.0))
-            .when(!math, |column| {
-                column.child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(language.text(label)),
-                )
-            })
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(language.text(label)),
+            )
             .child(
                 div()
                     .id(selector)
@@ -276,12 +240,7 @@ impl TextFileView {
                             .w_full()
                             .px(px(10.0))
                             .py(px(8.0))
-                            .text_size(px(13.0))
-                            .when(math, |input| {
-                                input
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .line_height(gpui::relative(1.75))
-                            }),
+                            .text_size(px(13.0)),
                     )
                     .child(underline),
             )

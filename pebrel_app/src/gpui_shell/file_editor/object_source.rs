@@ -7,9 +7,8 @@ use markdown::mdast::Node;
 use std::path::Path;
 
 #[derive(Clone)]
-pub(super) enum ObjectSource {
-    Math { fence: String, display: bool },
-    Image { title: Option<String> },
+pub(super) struct ObjectSource {
+    pub title: Option<String>,
 }
 
 pub(super) struct ObjectValue {
@@ -31,15 +30,10 @@ impl ObjectValue {
         outline: &Outline,
         block: usize,
     ) -> Option<Self> {
-        if matches!(kind, PartKind::Math) {
-            return Some(Self {
-                syntax: ObjectSource::Math { fence: String::new(), display: true },
-                text: source.to_owned(),
-                alt: None,
-            });
+        if !matches!(kind, PartKind::Source) {
+            return None;
         }
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_text = true;
+        let options = markdown::ParseOptions::gfm();
         let Node::Root(root) =
             markdown::to_mdast(&outline.part_source(block, source), &options).ok()?
         else {
@@ -50,23 +44,15 @@ impl ObjectValue {
             return None;
         }
         Some(match &paragraph.children[0] {
-            Node::InlineMath(math) => {
-                let count = source.bytes().take_while(|byte| *byte == b'$').count();
-                Self {
-                    syntax: ObjectSource::Math { fence: "$".repeat(count), display: false },
-                    text: math.value.clone(),
-                    alt: None,
-                }
-            },
             Node::Image(image) => Self {
-                syntax: ObjectSource::Image { title: image.title.clone() },
+                syntax: ObjectSource { title: image.title.clone() },
                 text: image.url.clone(),
                 alt: Some(image.alt.clone()),
             },
             Node::ImageReference(image) => {
                 let (url, title) = outline.image_definition(&image.identifier)?;
                 Self {
-                    syntax: ObjectSource::Image { title: title.clone() },
+                    syntax: ObjectSource { title: title.clone() },
                     text: url.clone(),
                     alt: Some(image.alt.clone()),
                 }
@@ -83,70 +69,40 @@ impl ObjectSource {
         alt: &str,
         base: Option<&Path>,
     ) -> Result<ObjectDraft, Message> {
-        match self {
-            Self::Math { fence, display } => {
-                if text.trim().is_empty() || text.len() > 4096 {
-                    return Err(Message::EditorObjectInvalidMath);
-                }
-                crate::math::parser::parse_formula_source(
-                    text,
-                    *display,
-                    crate::math::DEFAULT_LIMITS,
-                )
-                .map_err(|_| Message::EditorObjectInvalidMath)?;
-                let replacement =
-                    if *display { text.to_owned() } else { format!("{fence}{text}{fence}") };
-                let preview =
-                    if *display { format!("$$\n{text}\n$$") } else { replacement.clone() };
-                // 定界符仍属于文档语法；有效 TeX 也不能关闭当前对象并注入相邻段落。
-                let mut options = markdown::ParseOptions::gfm();
-                options.constructs.math_flow = true;
-                options.constructs.math_text = true;
-                let parsed = markdown::to_mdast(&preview, &options).ok();
-                let valid = matches!(parsed, Some(Node::Root(ref root)) if root.children.len() == 1
-                    && if *display { matches!(root.children[0], Node::Math(_)) }
-                    else { matches!(&root.children[0], Node::Paragraph(p) if p.children.len() == 1 && matches!(p.children[0], Node::InlineMath(_))) });
-                if !valid {
-                    return Err(Message::EditorObjectInvalidMath);
-                }
-                Ok(ObjectDraft { replacement, preview, image: None })
-            },
-            Self::Image { title } => {
-                if text.trim().is_empty()
-                    || text.len() > 8192
-                    || alt.len() > 2000
-                    || text.contains(['\n', '\r', '\0'])
-                    || alt.contains(['\n', '\r', '\0'])
-                {
-                    return Err(Message::EditorObjectInvalidImage);
-                }
-                let input = text.trim();
-                let file_path = if input.to_ascii_lowercase().starts_with("file:") {
-                    Some(
-                        gpui::http_client::Url::parse(input)
-                            .ok()
-                            .and_then(|url| url.to_file_path().ok())
-                            .ok_or(Message::EditorObjectInvalidImage)?
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    )
-                } else {
-                    None
-                };
-                let address = file_path.as_deref().unwrap_or(input);
-                let rendered = super::images::flatten_local_image_url(address, base);
-                let resource = image_resource(&rendered, base)?;
-                let preview_address = match &resource {
-                    gpui::Resource::Uri(uri) => uri.as_ref(),
-                    _ => rendered.as_str(),
-                };
-                Ok(ObjectDraft {
-                    replacement: image_markdown(address, alt, title.as_deref()),
-                    preview: image_markdown(preview_address, alt, title.as_deref()),
-                    image: Some(resource),
-                })
-            },
+        let title = &self.title;
+        if text.trim().is_empty()
+            || text.len() > 8192
+            || alt.len() > 2000
+            || text.contains(['\n', '\r', '\0'])
+            || alt.contains(['\n', '\r', '\0'])
+        {
+            return Err(Message::EditorObjectInvalidImage);
         }
+        let input = text.trim();
+        let file_path = if input.to_ascii_lowercase().starts_with("file:") {
+            Some(
+                gpui::http_client::Url::parse(input)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+                    .ok_or(Message::EditorObjectInvalidImage)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            )
+        } else {
+            None
+        };
+        let address = file_path.as_deref().unwrap_or(input);
+        let rendered = super::images::flatten_local_image_url(address, base);
+        let resource = image_resource(&rendered, base)?;
+        let preview_address = match &resource {
+            gpui::Resource::Uri(uri) => uri.as_ref(),
+            _ => rendered.as_str(),
+        };
+        Ok(ObjectDraft {
+            replacement: image_markdown(address, alt, title.as_deref()),
+            preview: image_markdown(preview_address, alt, title.as_deref()),
+            image: Some(resource),
+        })
     }
 }
 

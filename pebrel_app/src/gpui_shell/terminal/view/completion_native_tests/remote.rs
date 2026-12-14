@@ -60,7 +60,6 @@ fn remote_editor_completion_native_shell_end_to_end() {
     gpui_platform::application().with_assets(crate::gpui_shell::assets::NebulaAssets).run(move |cx| {
         crate::gpui_shell::register_bundled_fonts(cx);
         gpui_component::init(cx);
-        crate::gpui_shell::scientific_render::init(cx);
         let mut settings = Settings::load(pebrel_settings::ThemeName::Nord);
         settings.ghost = true;
         cx.set_global(settings);

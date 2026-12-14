@@ -1038,11 +1038,6 @@
     "exit_focus_reading": "Exit focus reading",
     "search_code_language": "Search languages…",
     "copy_code": "Copy code",
-    "copy_math_latex": "Copy LaTeX source",
-    "copy_math_image": "Copy formula image",
-    "math_image_unavailable": "Formula image is unavailable until rendering finishes or fallback text is needed",
-    "math_latex_copied": "LaTeX source copied",
-    "math_image_copied": "Formula image copied",
     "markdown_document": "Markdown document",
     "outline": "Outline",
     "no_headings": "This document has no headings yet",
@@ -1078,14 +1073,10 @@
     "save_busy": "Another editor is saving this file. Your draft is still open; try again.",
     "cursor_position": "Ln {line}, Col {column}",
     "mode_shortcut": "Switch to {mode} (Ctrl+/ or ⌘/)",
-    "object_latex_source": "LaTeX source",
-    "object_inline_math": "Inline formula",
-    "object_display_math": "Display formula",
     "object_image": "Image",
     "object_image_address": "Image address",
     "object_image_alt": "Alternative text",
     "object_choose_image": "Choose local image",
-    "object_invalid_math": "Check the formula syntax and keep it within 4096 bytes.",
     "object_invalid_image": "Enter a valid image address and single-line alternative text.",
     "object_image_failed": "Could not load the image. Check the address or choose another file.",
     "object_image_loading": "Loading image…",
@@ -1241,10 +1232,6 @@
     "count": "{tabs} tabs · {panes} panes",
     "save_window": "Save current window layout…",
     "open_library": "Open layout recipes…"
-  },
-  "chemistry": {
-    "loading": "Drawing molecule…",
-    "invalid": "This SMILES cannot be drawn; source is preserved."
   },
   "markdown": {
     "plain_text": "Plain text",

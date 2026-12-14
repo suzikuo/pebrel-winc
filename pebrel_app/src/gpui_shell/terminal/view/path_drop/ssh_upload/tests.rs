@@ -82,7 +82,6 @@ fn visible_cancel_stops_path_insertion_and_fits_narrow_terminals(cx: &mut TestAp
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::gpui_shell::terminal::init(cx);
-        crate::gpui_shell::math_view::register(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
     });
     let (send, receive) = tokio::sync::oneshot::channel();

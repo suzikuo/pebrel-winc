@@ -1038,11 +1038,6 @@
     "exit_focus_reading": "退出专注阅读",
     "search_code_language": "搜索语言…",
     "copy_code": "复制代码",
-    "copy_math_latex": "复制 LaTeX 源码",
-    "copy_math_image": "复制公式图片",
-    "math_image_unavailable": "公式图片尚未完成渲染，或包含需要文本回补的字符",
-    "math_latex_copied": "LaTeX 源码已复制",
-    "math_image_copied": "公式图片已复制",
     "markdown_document": "Markdown 文档",
     "outline": "目录",
     "no_headings": "此文档还没有标题",
@@ -1078,14 +1073,10 @@
     "save_busy": "另一个编辑器正在保存此文件。你的草稿仍保留，请稍后重试。",
     "cursor_position": "第 {line} 行，第 {column} 列",
     "mode_shortcut": "切换为{mode}（Ctrl+/ 或 ⌘/）",
-    "object_latex_source": "LaTeX 源码",
-    "object_inline_math": "行内公式",
-    "object_display_math": "独立公式",
     "object_image": "图片",
     "object_image_address": "图片地址",
     "object_image_alt": "替代文字",
     "object_choose_image": "选择本地图片",
-    "object_invalid_math": "请检查公式语法，并将长度控制在 4096 字节以内。",
     "object_invalid_image": "请输入有效的图片地址，替代文字请保持为单行。",
     "object_image_failed": "无法加载图片，请检查地址或选择其他文件。",
     "object_image_loading": "正在加载图片…",
@@ -1241,10 +1232,6 @@
     "count": "{tabs} 个标签 · {panes} 个分屏",
     "save_window": "保存当前窗口布局…",
     "open_library": "打开布局配方…"
-  },
-  "chemistry": {
-    "loading": "正在绘制分子结构…",
-    "invalid": "此 SMILES 暂无法绘制，保留源码。"
   },
   "markdown": {
     "plain_text": "纯文本",

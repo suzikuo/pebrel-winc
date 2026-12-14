@@ -47,8 +47,6 @@ pub(crate) mod state;
 pub(crate) mod suggest_engine;
 #[path = "../shared_ui/terminal_color.rs"]
 pub(crate) mod terminal_color;
-#[path = "../shared_ui/terminal_math.rs"]
-pub(crate) mod terminal_math;
 #[path = "../shared_ui/text_input.rs"]
 mod text_input;
 #[path = "../shared_ui/text_path_model.rs"]

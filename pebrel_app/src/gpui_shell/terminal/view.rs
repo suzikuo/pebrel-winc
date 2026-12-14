@@ -317,8 +317,6 @@ pub struct TerminalView {
     pub pane_id: u64,
     pub session: Option<TerminalSession>,
     pub focus_handle: FocusHandle,
-    /// 公式覆盖层（探测/持久化状态复用旧壳 `terminal_math`，每 pane 一份）。
-    pub math: super::math_overlay::MathOverlay,
 
     pub(super) effect: Option<gpui::Entity<super::effects::TerminalEffect>>,
     pub font: Font,

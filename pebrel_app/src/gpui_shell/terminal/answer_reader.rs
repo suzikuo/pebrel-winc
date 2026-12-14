@@ -588,7 +588,6 @@ mod tests {
         let source = "# 原文 {error}\n\n$$\nx^2 + y^2\n$$\n";
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::math_view::register(cx);
             cx.set_reduce_motion(true);
         });
         let mut reader = None;

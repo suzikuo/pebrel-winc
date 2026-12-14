@@ -284,10 +284,10 @@ impl TextFileView {
         let range = edit.range.start + removed.start..edit.range.start + removed.end;
         let close_on_same_line = edit.source.is_empty()
             && !next.is_empty()
-            && matches!(edit.kind, PartKind::Code(_) | PartKind::Math)
+            && matches!(edit.kind, PartKind::Code(_))
             && source.try_slice(edit.range.end..).is_ok_and(|tail| {
                 let prefix: String = tail.chars().take(3).collect();
-                ["```", "~~~", "$$"].iter().any(|fence| prefix.starts_with(fence))
+                ["```", "~~~"].iter().any(|fence| prefix.starts_with(fence))
             });
         let mut replacement = next[inserted].to_owned();
         if close_on_same_line {
@@ -385,7 +385,7 @@ impl TextFileView {
         let edit = self.live_edit.as_ref().expect("active input");
         let language = super::super::config::ui_language(cx);
         let code = matches!(edit.kind, PartKind::Code(_));
-        let math = matches!(edit.kind, PartKind::Math | PartKind::Source);
+        let source_kind = matches!(edit.kind, PartKind::Source);
         div()
             .id("markdown-live-block")
             .debug_selector(|| "markdown-live-block".to_owned())
@@ -409,7 +409,7 @@ impl TextFileView {
                     .when(edit.heading.is_some(), |input| {
                         input.font_weight(reader_presentation::heading_weight(edit.heading))
                     })
-                    .when(code || math, |input| {
+                    .when(code || source_kind, |input| {
                         input
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(px(13.0))

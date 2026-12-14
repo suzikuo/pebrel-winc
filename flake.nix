@@ -106,7 +106,6 @@
             install -Dm644 THIRD-PARTY-NOTICES $out/share/doc/pebrel/licenses/THIRD-PARTY-NOTICES
             install -Dm644 licenses/LICENSE-LUA $out/share/doc/pebrel/licenses/LICENSE-LUA
             install -Dm644 licenses/LICENSE-MLUA $out/share/doc/pebrel/licenses/LICENSE-MLUA
-            install -Dm644 licenses/LICENSE-LATIN-MODERN-MATH $out/share/doc/pebrel/licenses/LICENSE-LATIN-MODERN-MATH
           '';
 
           postFixup = ''

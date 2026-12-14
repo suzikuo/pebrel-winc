@@ -19,7 +19,7 @@ pub(super) fn contains_object(node: &Node) -> bool {
 }
 
 fn is_object(node: &Node) -> bool {
-    matches!(node, Node::InlineMath(_) | Node::Image(_) | Node::ImageReference(_))
+    matches!(node, Node::Image(_) | Node::ImageReference(_))
 }
 
 pub(super) fn build(
@@ -113,29 +113,25 @@ mod tests {
     use crate::gpui_shell::file_editor::block_structure::BlockStructure;
 
     fn parse(source: &str) -> BlockStructure {
-        let mut options = markdown::ParseOptions::gfm();
-        options.constructs.math_text = true;
+        let options = markdown::ParseOptions::gfm();
         let Node::Root(root) = markdown::to_mdast(source, &options).unwrap() else { panic!() };
         BlockStructure::from_node(&root.children[0], source, 0).unwrap()
     }
 
     #[test]
     fn identical_objects_have_distinct_source_spans_and_keep_nested_marks() {
-        let source = "前 **bold $x$ after** ![pic](a.png) $x$ 后";
+        let source = "前 **bold ![a](x.png) after** ![b](y.png) 后";
         let structure = parse(source);
         let StructureNode::Inline(runs) = &structure.root else { panic!() };
-        let formulas: Vec<_> = runs
+        let images: Vec<_> = runs
             .iter()
-            .filter(|run| &source[structure.parts[run.part].range.clone()] == "$x$")
+            .filter(|run| source[structure.parts[run.part].range.clone()].starts_with("!["))
             .collect();
-        assert_eq!(formulas.len(), 2);
-        assert!(formulas[0].marks.bold);
-        assert!(!formulas[1].marks.bold);
-        assert_ne!(
-            structure.parts[formulas[0].part].range,
-            structure.parts[formulas[1].part].range
-        );
-        assert!(structure.parts.iter().any(|part| &source[part.range.clone()] == "![pic](a.png)"));
+        assert_eq!(images.len(), 2);
+        assert!(images[0].marks.bold);
+        assert!(!images[1].marks.bold);
+        assert_ne!(structure.parts[images[0].part].range, structure.parts[images[1].part].range);
+        assert!(structure.parts.iter().any(|part| &source[part.range.clone()] == "![a](x.png)"));
     }
 
     #[test]
@@ -167,7 +163,7 @@ mod tests {
 
     #[test]
     fn excessive_objects_have_one_literal_part_and_no_partial_allocation() {
-        let source = "$x$ ".repeat(MAX_INLINE_RUNS + 1);
+        let source = "![a](x.png) ".repeat(MAX_INLINE_RUNS + 1);
         let structure = parse(&source);
         assert!(matches!(structure.root, StructureNode::Literal(0)));
         assert_eq!(structure.parts.len(), 1);

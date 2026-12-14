@@ -14,6 +14,9 @@ fn open(
     cx: &mut TestAppContext,
 ) -> (tempfile::TempDir, Entity<TextFileView>, VisualTestContext) {
     let directory = tempfile::tempdir().unwrap();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([80, 120, 180, 255]))
+        .save(directory.path().join("pic.png"))
+        .unwrap();
     let path = directory.path().join("inline-selection.md");
     std::fs::write(&path, source).unwrap();
     let (file, window) = tests::open(path, cx);
@@ -51,7 +54,7 @@ fn part_containing(
 fn dragging_across_inline_fragments_selects_reading_text_without_entering_live_edit(
     cx: &mut TestAppContext,
 ) {
-    let source = "Before **bold** $x$ _italic_ after";
+    let source = "Before **bold** ![x](pic.png) _italic_ after";
     let (_directory, file, mut cx) = open(source, cx);
     let first = part_containing(&file, "Before", 0, &cx);
     let last = part_containing(&file, "after", 0, &cx);
@@ -83,7 +86,10 @@ fn dragging_across_inline_fragments_selects_reading_text_without_entering_live_e
     assert!(file.read_with(&cx, |view, _| view.live_edit.is_none()));
     cx.simulate_keystrokes("ctrl-c");
     cx.run_until_parked();
-    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "Before bold $x$ italic after");
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        "Before bold ![x](pic.png) italic after"
+    );
 }
 
 #[gpui::test]
