@@ -18,7 +18,6 @@ use std::sync::Arc;
 use pebrel_terminal::grid::Dimensions;
 use pebrel_terminal::index::{Column, Line, Point, Side};
 use pebrel_terminal::inline_image::ImageRun;
-use pebrel_terminal::term::cell::Flags;
 use pebrel_terminal::term::{self, Term};
 
 use crate::display::SizeInfo;
@@ -27,10 +26,6 @@ use crate::display::content::RenderableCell;
 use crate::math::cache::{FormulaCacheKey, MathLayoutCache};
 use crate::math::layout::{MathLayout, MathMetrics};
 use crate::math::{DEFAULT_LIMITS, MIN_READABLE_MATH_PX, compile_formula};
-#[cfg(feature = "legacy-shell")]
-use crate::renderer::math::MathClip;
-#[cfg(feature = "legacy-shell")]
-use crate::renderer::{GlyphCache, Renderer};
 
 const MAX_VISIBLE_FORMULAS: usize = 64;
 const MAX_PERSISTED_FORMULAS: usize = 2_048;
@@ -1397,85 +1392,6 @@ pub(crate) fn plan_overlay_draw(
         clip_bottom,
         foreground: overlay.foreground,
     })
-}
-
-/// Draw prepared overlays after terminal rectangles. The grid pass has already
-/// replaced source glyphs with spaces while retaining their resolved terminal
-/// backgrounds, so no opaque cover quad is needed here.
-#[allow(clippy::too_many_arguments)]
-#[cfg(feature = "legacy-shell")]
-pub(crate) fn draw_overlays(
-    renderer: &mut Renderer,
-    glyph_cache: &mut GlyphCache,
-    state: &mut TerminalMathState,
-    overlays: &[FormulaOverlay],
-    prepared: &[Option<PreparedFormula>],
-    size: &SizeInfo,
-    pixels_per_point: f32,
-) {
-    for (overlay, prepared) in overlays.iter().zip(prepared) {
-        let Some(prepared) = prepared else {
-            continue;
-        };
-        let Some(plan) = plan_overlay_draw(state, overlay, prepared, size, pixels_per_point) else {
-            // Repaint the skipped source cells rather than leave a hole.
-            renderer.draw_cells(size, glyph_cache, overlay.fallback.iter().cloned());
-            continue;
-        };
-        let layout = match state.layout(
-            overlay.formula_id,
-            &overlay.source,
-            plan.fitted_pixel_size,
-            pixels_per_point,
-            plan.display_style,
-        ) {
-            Ok(layout) => layout,
-            Err(_) => {
-                renderer.draw_cells(size, glyph_cache, overlay.fallback.iter().cloned());
-                continue;
-            },
-        };
-        let clip = MathClip {
-            left: plan.clip_left,
-            top: plan.clip_top,
-            right: plan.clip_right,
-            bottom: plan.clip_bottom,
-        };
-        if renderer
-            .draw_math(size, &layout, plan.origin_x, plan.baseline_y, plan.foreground, clip)
-            .is_err()
-        {
-            renderer.draw_cells(size, glyph_cache, overlay.fallback.iter().cloned());
-            continue;
-        }
-
-        let base_ascent = (size.cell_height() + glyph_cache.font_metrics().descent).max(1.0);
-        for operation in &layout.text {
-            let scale = operation.pixel_size / plan.fitted_pixel_size;
-            let x = plan.origin_x + operation.x;
-            let y = plan.baseline_y + operation.baseline_y - base_ascent * scale;
-            let width = size.cell_width() * scale;
-            let height = size.cell_height() * scale;
-            if x < plan.clip_left
-                || x + width > plan.clip_right
-                || y < plan.clip_top
-                || y + height > plan.clip_bottom
-            {
-                continue;
-            }
-            let mut text = [0u8; 4];
-            renderer.draw_doc_text(
-                size,
-                x,
-                y,
-                scale,
-                plan.foreground,
-                Flags::empty(),
-                operation.character.encode_utf8(&mut text),
-                glyph_cache,
-            );
-        }
-    }
 }
 
 #[cfg(test)]

@@ -971,16 +971,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "legacy-shell")]
-    fn git_action_strip_has_four_equal_buttons() {
-        let rects = git_button_rects(10.0, 430.0, 10.0);
-        assert_eq!(rects.len(), 4);
-        assert!(rects.windows(2).all(|pair| (pair[0].1 - pair[1].1).abs() < f32::EPSILON));
-        let last = rects.last().expect("at least one git action");
-        assert!((last.0 + last.1 - 440.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn git_pull_is_fast_forward_only() {
         assert_eq!(git_pull_args(), vec!["pull", "--ff-only"]);
     }

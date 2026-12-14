@@ -4,25 +4,11 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-#[cfg(feature = "legacy-shell")]
-use raw_window_handle::RawWindowHandle;
 
-#[cfg(feature = "legacy-shell")]
-use super::Window;
 use super::{FileFilter, windows_folder};
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_file(owner: &Window, title: &str, filters: &[FileFilter]) -> Option<PathBuf> {
-    pick_files_inner_hwnd(owner_hwnd(owner), title, filters, false).into_iter().next()
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_files(owner: &Window, title: &str, filters: &[FileFilter]) -> Vec<PathBuf> {
-    pick_files_inner_hwnd(owner_hwnd(owner), title, filters, true)
-}
 
 /// GPUI 壳没有 winit `Window`，但仍要把对话框挂到当前 HWND 上，
 /// 否则会落到 Nebula 后面。`hwnd` 为空时退化为无主窗口。
@@ -42,52 +28,8 @@ pub(super) fn pick_files_with_hwnd(
     pick_files_inner_hwnd(hwnd, title, filters, true)
 }
 
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_folder(owner: &Window, title: &str) -> Option<PathBuf> {
-    windows_folder::pick(owner.raw_window_handle(), title)
-}
-
 pub(super) fn pick_folder_with_hwnd(hwnd: HWND, title: &str) -> Option<PathBuf> {
     windows_folder::pick_with_hwnd(hwnd, title)
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn save_file(
-    owner: &Window,
-    title: &str,
-    filters: &[FileFilter],
-    default_name: &str,
-) -> Option<PathBuf> {
-    let hwnd = owner_hwnd(owner);
-    let filter = build_filter_buffer(filters);
-    let title = title.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
-    let mut file_buffer = vec![0u16; 32768];
-    // Pre-fill the file-name box with the suggested name (NUL-terminated).
-    for (slot, unit) in file_buffer.iter_mut().zip(default_name.encode_utf16()) {
-        *slot = unit;
-    }
-    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    dialog.hwndOwner = hwnd;
-    dialog.lpstrFilter = filter.as_ptr();
-    dialog.lpstrFile = file_buffer.as_mut_ptr();
-    dialog.nMaxFile = file_buffer.len() as u32;
-    dialog.lpstrTitle = title.as_ptr();
-    dialog.Flags =
-        OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT;
-
-    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
-        return None;
-    }
-    parse_open_file_buffer(&file_buffer).into_iter().next()
-}
-
-#[cfg(feature = "legacy-shell")]
-fn owner_hwnd(owner: &Window) -> HWND {
-    match owner.raw_window_handle() {
-        RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
-        _ => std::ptr::null_mut(),
-    }
 }
 
 fn pick_files_inner_hwnd(

@@ -1,8 +1,5 @@
 use std::path::PathBuf;
 
-#[cfg(feature = "legacy-shell")]
-use super::window::Window;
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "file_dialog/desktop.rs"]
 mod platform;
@@ -24,22 +21,6 @@ struct FileFilter {
 
 const ALL_FILES_FILTER: FileFilter =
     FileFilter { name: "All files", extensions: &["*"], patterns: &["*.*"] };
-const IMAGE_FILTERS: &[FileFilter] = &[
-    FileFilter {
-        name: "Images",
-        extensions: &["png", "jpg", "jpeg", "webp", "bmp"],
-        patterns: &["*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"],
-    },
-    ALL_FILES_FILTER,
-];
-const FONT_FILTERS: &[FileFilter] = &[
-    FileFilter {
-        name: "Fonts",
-        extensions: &["ttf", "otf", "ttc", "otc"],
-        patterns: &["*.ttf", "*.otf", "*.ttc", "*.otc"],
-    },
-    ALL_FILES_FILTER,
-];
 const PRIVATE_KEY_FILTERS: &[FileFilter] = &[
     FileFilter {
         name: "SSH private keys",
@@ -48,24 +29,6 @@ const PRIVATE_KEY_FILTERS: &[FileFilter] = &[
     },
     ALL_FILES_FILTER,
 ];
-const WORKSPACE_FILTERS: &[FileFilter] = &[
-    FileFilter {
-        name: "Pebrel workspaces",
-        extensions: &["json"],
-        patterns: &["*.pebrel-workspace.json", "*.nebula-workspace.json", "*.json"],
-    },
-    ALL_FILES_FILTER,
-];
-const BACKUP_FILTERS: &[FileFilter] = &[
-    FileFilter {
-        name: "Pebrel encrypted backups",
-        // 改名前导出的 `.nebula-backup` 仍可恢复。
-        extensions: &["pebrel-backup", "nebula-backup"],
-        patterns: &["*.pebrel-backup", "*.nebula-backup"],
-    },
-    ALL_FILES_FILTER,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrivateKeyFileKind {
     PrivateKey,
@@ -103,32 +66,15 @@ pub(super) fn classify_private_key_contents(contents: &[u8]) -> PrivateKeyFileKi
     }
 }
 
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_image_file(owner: &Window) -> Option<String> {
-    platform::pick_file(owner, "Choose background image", IMAGE_FILTERS)
-        .map(|path| path.to_string_lossy().into_owned())
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_font_file(owner: &Window) -> Option<PathBuf> {
-    platform::pick_file(owner, "导入终端字体", FONT_FILTERS)
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_private_key_file(owner: &Window) -> Option<Result<PathBuf, String>> {
-    let path = platform::pick_file(owner, "Choose SSH private key", PRIVATE_KEY_FILTERS)?;
-    Some(validate_private_key_path(&path))
-}
-
-/// GPUI 添加主机面板用：同一套 `pem` / `key` / `ppk` / `id_*` 过滤器，
-/// 不依赖 winit `Window`。Windows 上应优先走 [`pick_private_key_file_with_hwnd`]。
+/// GPUI 添加主机面板用：同一套 `pem` / `key` / `ppk` / `id_*` 过滤器。
+/// Windows 上应优先走 [`pick_private_key_file_with_hwnd`]。
 #[cfg(not(windows))]
 pub(crate) fn pick_private_key_file_unowned() -> Option<Result<PathBuf, String>> {
     let path = platform::pick_file_unowned("选择 SSH 私钥", PRIVATE_KEY_FILTERS)?;
     Some(validate_private_key_path(&path))
 }
 
-/// 把系统文件对话框挂到 GPUI 窗口上，过滤规则与旧壳 `pick_private_key_file` 相同。
+/// 把系统文件对话框挂到 GPUI 窗口上，过滤规则与共享私钥选择器相同。
 #[cfg(windows)]
 pub(crate) fn pick_private_key_file_with_hwnd(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -137,8 +83,8 @@ pub(crate) fn pick_private_key_file_with_hwnd(
     Some(validate_private_key_path(&path))
 }
 
-/// GPUI 目录操作复用旧壳的 Windows IFileOpenDialog。该实现会把已注册的
-/// WSL 发行版钉入侧栏，并完整返回 `\\wsl.localhost\...` 路径。
+/// Windows 目录操作使用 IFileOpenDialog。该实现会把已注册的 WSL 发行版
+/// 钉入侧栏，并完整返回 `\\wsl.localhost\...` 路径。
 #[cfg(windows)]
 pub(crate) fn pick_folder_with_hwnd(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -156,9 +102,9 @@ pub(crate) fn pick_upload_files_with_hwnd(
     platform::pick_files_with_hwnd(hwnd, "选择要上传的文件", &[ALL_FILES_FILTER])
 }
 
-/// Validate a path selected by a non-winit UI shell. The legacy picker and GPUI
-/// both use this exact classifier so a `.pub` file can never silently enter a
-/// profile just because the shell used a different native file-dialog API.
+/// Validate a path selected by the SSH private-key pickers. Every shell
+/// uses this exact classifier so a `.pub` file can never silently enter a
+/// profile.
 pub(crate) fn validate_private_key_path(path: &std::path::Path) -> Result<PathBuf, String> {
     let contents =
         std::fs::read(path).map_err(|err| format!("无法读取私钥 {}: {err}", path.display()))?;
@@ -169,56 +115,6 @@ pub(crate) fn validate_private_key_path(path: &std::path::Path) -> Result<PathBu
             Err("文件不是受支持的 OpenSSH、PEM 或 PPK 私钥".to_owned())
         },
     }
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_upload_files(owner: &Window) -> Vec<PathBuf> {
-    platform::pick_files(owner, "选择要上传的文件", &[ALL_FILES_FILTER])
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_upload_directory(owner: &Window) -> Option<PathBuf> {
-    platform::pick_folder(owner, "选择要上传的文件夹")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_download_directory(owner: &Window) -> Option<PathBuf> {
-    platform::pick_folder(owner, "选择下载位置")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_side_panel_directory(owner: &Window) -> Option<PathBuf> {
-    platform::pick_folder(owner, "选择目录树根目录")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_startup_directory(owner: &Window) -> Option<PathBuf> {
-    platform::pick_folder(owner, "选择终端启动目录")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_terminal_directory(owner: &Window) -> Option<PathBuf> {
-    platform::pick_folder(owner, "导入终端目录")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn save_workspace_file(owner: &Window, default_name: &str) -> Option<PathBuf> {
-    platform::save_file(owner, "导出工作区", WORKSPACE_FILTERS, default_name)
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_workspace_file(owner: &Window) -> Option<PathBuf> {
-    platform::pick_file(owner, "打开工作区", WORKSPACE_FILTERS)
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn save_backup_file(owner: &Window) -> Option<PathBuf> {
-    platform::save_file(owner, "导出 Pebrel 备份", BACKUP_FILTERS, "pebrel-backup.pebrel-backup")
-}
-
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick_backup_file(owner: &Window) -> Option<PathBuf> {
-    platform::pick_file(owner, "恢复 Pebrel 备份", BACKUP_FILTERS)
 }
 
 #[cfg(test)]

@@ -22,12 +22,6 @@
 //! 成"落在末尾"，而不是 panic。
 
 use super::caret;
-#[cfg(feature = "legacy-shell")]
-use super::theme::Skin;
-#[cfg(feature = "legacy-shell")]
-use super::tokens::{radius, space};
-#[cfg(feature = "legacy-shell")]
-use crate::renderer::ui::{Rgba, UiQuad};
 use unicode_width::UnicodeWidthChar;
 
 /// 输入框里的光标与选区。
@@ -99,7 +93,7 @@ impl TextCursor {
     }
 
     /// 展示窗口截掉前 `hidden` 个字符时的等效光标：配合截断后的展示串传给
-    /// [`push_cursor`]。只做只读换算，不触发 caret 活跃节律。
+    /// 只做只读换算，不触发 caret 活跃节律。
     pub fn shifted(&self, hidden: usize) -> TextCursor {
         TextCursor {
             caret: self.caret.saturating_sub(hidden),
@@ -236,58 +230,6 @@ pub fn index_at(text: &str, offset_x: f32, cell_w: f32) -> usize {
         x += width;
     }
     char_count(text)
-}
-
-/// 画选区高亮或光标竖线。
-///
-/// `display` 是**实际画在框里的那串字**：密码框传掩码，空框传空串（不要传
-/// 占位文案，否则光标会跑到占位文字的末尾去）。索引与真文本一一对应，因为
-/// 掩码是逐字符替换的。
-///
-/// `text_x` 由调用方给，因为对齐方式是调用方的事（端口居中、其余靠左）——
-/// 组件层只负责让光标落在与文字同一套换算上。
-#[cfg(feature = "legacy-shell")]
-#[allow(clippy::too_many_arguments)]
-pub fn push_cursor(
-    quads: &mut Vec<UiQuad>,
-    field_y: f32,
-    field_h: f32,
-    text_x: f32,
-    display: &str,
-    cursor: &TextCursor,
-    cell_w: f32,
-    scale: f32,
-    sk: &Skin,
-) {
-    let inset = space::XXS * scale;
-    if let Some((start, end)) = cursor.range(display) {
-        let from = text_x + columns_before(display, start) as f32 * cell_w;
-        let width = (columns_before(display, end) - columns_before(display, start)) as f32 * cell_w;
-        quads.push(UiQuad::solid(
-            from,
-            field_y + inset,
-            width,
-            field_h - inset * 2.0,
-            radius::CHIP * scale,
-            sk.accent_soft,
-        ));
-        return;
-    }
-    // 没有选区才画竖线。相位来自共享节律：打字时常亮、停手后才呼吸，
-    // 且聚焦的瞬间必定是亮的。
-    if !caret::is_on() {
-        return;
-    }
-    let x = text_x + columns_before(display, cursor.caret(display)) as f32 * cell_w;
-    let thickness = (1.5 * scale).max(1.0);
-    quads.push(UiQuad::solid(
-        x,
-        field_y + inset,
-        thickness,
-        field_h - inset * 2.0,
-        0.0,
-        Rgba::new(sk.ink_strong.r, sk.ink_strong.g, sk.ink_strong.b, 235),
-    ));
 }
 
 #[cfg(test)]

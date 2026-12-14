@@ -1,7 +1,7 @@
 //! Right-side drawer: directory tree / git status for the focused pane's cwd
-//! This module owns only the *model* — tree flattening, git
-//! parsing, layout maths, and hit-testing. Rendering lives in `display::mod`
-//! (mirroring the command palette split), and input dispatch in `input::mod`.
+//! This module owns only the *model* — tree flattening, git parsing, layout
+//! maths, and hit-testing. Rendering and input dispatch live in `gpui_shell`
+//! (mirroring the command palette split).
 //!
 //! The panel is an overlay drawer: it floats above the terminal's right edge
 //! instead of reflowing the PTY, so toggling it never resizes the shell.
@@ -12,9 +12,9 @@
 //! the index lock, so it can't corrupt or stall a concurrent git operation.
 //!
 //! 2026-08-31 拆分（原单文件 4031 行，远超 2000 行红线）：本模块留面板状态机，
-//! VCS 数据层去 [`vcs`]、目录枚举去 [`enumerate`]、落笔去 [`render`]。子模块
-//! 一律 `use super::*` 取本模块的类型与常量，反向则靠下面的 glob 重导出，
-//! 于是 `display::side_panel::X` 这一层外部路径在拆分前后完全不变。
+//! VCS 数据层去 [`vcs`]、目录枚举去 [`enumerate`]。子模块一律 `use super::*`
+//! 取本模块的类型与常量，反向则靠下面的 glob 重导出，于是
+//! `display::side_panel::X` 这一层外部路径在拆分前后完全不变。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -26,8 +26,6 @@ mod enumerate;
 mod gitignore;
 mod icons;
 mod notice;
-#[cfg(feature = "legacy-shell")]
-mod render;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -39,8 +37,6 @@ pub(crate) use notice::PanelNotice;
 pub(crate) use enumerate::*;
 pub(crate) use gitignore::*;
 pub(crate) use icons::*;
-#[cfg(feature = "legacy-shell")]
-pub(crate) use render::*;
 pub(crate) use search::*;
 pub(crate) use vcs::*;
 

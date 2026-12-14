@@ -2,13 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "legacy-shell")]
-use crate::display::SizeInfo;
-#[cfg(feature = "legacy-shell")]
-use crate::renderer::Renderer;
-#[cfg(feature = "legacy-shell")]
-use crate::renderer::image::{BackgroundImageAlignment, BackgroundImageFit};
-
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 8.0;
 const ZOOM_PER_STEP: f32 = 1.18;
@@ -104,8 +97,7 @@ impl ImageView {
         self.drag_last.take().is_some()
     }
 
-    /// 渲染矩形（zoom/pan/边缘钳制后的最终几何）。GPUI 壳按它摆放图片，
-    /// 与 [`Self::draw`] 的旧壳渲染同一份数学。
+    /// 渲染矩形（zoom/pan/边缘钳制后的最终几何）。GPUI 壳按它摆放图片。
     pub fn render_rect(&self, area: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
         self.target_rect(area)
     }
@@ -115,7 +107,7 @@ impl ImageView {
         self.dimensions
     }
 
-    /// The GPUI decoder supplies metadata on hosts without the legacy loader.
+    /// The GPUI decoder supplies metadata when local probing is unavailable.
     /// Keep zoom/pan owned by this view; metadata arrival is not a new view.
     pub(crate) fn set_decoded_dimensions(&mut self, dimensions: (u32, u32)) {
         self.dimensions = (dimensions.0 != 0 && dimensions.1 != 0).then_some(dimensions);
@@ -124,27 +116,6 @@ impl ImageView {
     #[cfg(all(test, feature = "gpui-test-support"))]
     pub(crate) fn geometry_snapshot_for_test(&self) -> (Option<(u32, u32)>, f32, (f32, f32)) {
         (self.dimensions, self.zoom, self.pan)
-    }
-
-    #[cfg(feature = "legacy-shell")]
-    pub fn draw(
-        &self,
-        renderer: &mut Renderer,
-        size: &SizeInfo,
-        area: (f32, f32, f32, f32),
-        scale: f32,
-    ) {
-        let target = self.target_rect(area);
-        renderer.draw_background_image(
-            size,
-            &self.path,
-            1.0,
-            BackgroundImageFit::Fill,
-            BackgroundImageAlignment::Center,
-            target,
-            area,
-            8.0 * scale,
-        );
     }
 
     /// Initial scale fills the viewport width; zoom and pan are relative to
@@ -195,33 +166,6 @@ fn image_dimensions(_path: &Path) -> Result<(u32, u32), String> {
 
 fn contains(area: (f32, f32, f32, f32), point: (f32, f32)) -> bool {
     point.0 >= area.0 && point.0 < area.0 + area.2 && point.1 >= area.1 && point.1 < area.1 + area.3
-}
-
-/// Draw an image path for standalone image tabs and Markdown image blocks.
-#[cfg(feature = "legacy-shell")]
-pub fn draw_path(
-    renderer: &mut Renderer,
-    size: &SizeInfo,
-    path: &Path,
-    area: (f32, f32, f32, f32),
-    scale: f32,
-) {
-    let image_area = (
-        area.0 + 12.0 * scale,
-        area.1 + 12.0 * scale,
-        (area.2 - 24.0 * scale).max(1.0),
-        (area.3 - 24.0 * scale).max(1.0),
-    );
-    renderer.draw_background_image(
-        size,
-        path,
-        1.0,
-        BackgroundImageFit::Uniform,
-        BackgroundImageAlignment::Center,
-        image_area,
-        image_area,
-        8.0 * scale,
-    );
 }
 
 #[cfg(test)]

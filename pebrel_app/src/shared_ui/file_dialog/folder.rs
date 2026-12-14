@@ -12,8 +12,6 @@ use windows_sys::Win32::UI::Shell::{
     FOS_PICKFOLDERS, FileOpenDialog, SHCreateItemFromParsingName, SIGDN, SIGDN_FILESYSPATH,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
-#[cfg(feature = "legacy-shell")]
-use raw_window_handle::RawWindowHandle;
 
 const FILE_OPEN_DIALOG_IID: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
 const SHELL_ITEM_IID: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
@@ -153,17 +151,7 @@ impl Drop for TaskMemWide {
     }
 }
 
-#[cfg(feature = "legacy-shell")]
-pub(super) fn pick(owner: RawWindowHandle, title: &str) -> Option<PathBuf> {
-    let owner = match owner {
-        RawWindowHandle::Win32(handle) => handle.hwnd.get() as HWND,
-        _ => std::ptr::null_mut(),
-    };
-    pick_with_hwnd(owner, title)
-}
-
-/// GPUI 壳复用旧壳的原生目录选择器。传入 HWND 而不是 winit handle，
-/// 让两个 UI 壳共享 WSL 发行版侧栏入口与 UNC 路径保真逻辑。
+/// 原生目录选择器。传入 HWND，复用 WSL 发行版侧栏入口与 UNC 路径保真逻辑。
 pub(super) fn pick_with_hwnd(owner: HWND, title: &str) -> Option<PathBuf> {
     let _apartment = ComApartment::initialize()?;
 
