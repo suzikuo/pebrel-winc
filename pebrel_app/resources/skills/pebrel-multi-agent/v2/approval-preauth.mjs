@@ -30,7 +30,7 @@ const GRAY_CAUTION_COMMAND_CHECKS = [
 ];
 
 const L1_READONLY_CMD_RE =
-  /^\s*(?:git\s+(?:status|diff|log|show|rev-parse)\b(?!(?:[^\n]*--output)|(?:[^\n]*\s-o(?:\s|=|$)))|ls\b|dir\b|pwd\b|cat\b|type\b|head\b|tail\b|wc\b|rg\b|grep\b|findstr\b|Select-String\b|Get-Content\b|Get-ChildItem\b|pebrel\s+(?:env|pane\s+list|agent\s+list|ctl\s+snapshot)\b|node\s+["']?[^\s"']*mailbox\.mjs["']?\s+(?:status|check|job-list)\b)/i;
+  /^\s*(?:git\s+(?:status|diff|log|show|rev-parse)\b(?!(?:[^\n]*--output)|(?:[^\n]*\s-o(?:\s|=|$)))|ls\b|dir\b|pwd\b|cat\b|type\b|head\b|tail\b|wc\b|rg\b|grep\b|findstr\b|Select-String\b|Get-Content\b|Get-ChildItem\b|pebrel\s+(?:env|pane\s+list|agent\s+list|ctl\s+snapshot)\b)/i;
 
 const L2_DEV_CMD_RE =
   /^\s*(?:node\s+["']?[^\s"']*build-lock\.mjs["']?(?:\s+--[^\s]+(?:\s+["']?[^\s"']+["']?)?)*\s+--\s+)?(?:cargo\s+(?:test|check|clippy|fmt|build)\b|npm\s+(?:test|run)\b|pnpm\s+(?:test|run)\b|yarn\s+test\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|node\s+(?:--test\b|--check\b|(?!"?-e\b)(?!"?--eval\b)(?!"?-p\b)(?!"?--print\b)["']?[^\s"']+\.(?:m?js|cjs)["']?(?:\s|$))|rustfmt\s+--check\b)/i;

@@ -40,12 +40,8 @@
           "len": 4467
         },
         "scripts/approvals-store.mjs": {
-          "sha256": "31208d334c210b09155fd5997175d2bcb0a126a9c0281014eb2e23557497df38",
-          "len": 13271
-        },
-        "scripts/approver-daemon.mjs": {
-          "sha256": "46ac6dad393f7956d6e1cc2669e2aeeaedf812f45cd6ff6cc99bdbe0830a5403",
-          "len": 38334
+          "sha256": "a1641717ed7b6368baefa3dec302f1bc9e0f1a109a068a77a6cda7169a9b0136",
+          "len": 13184
         },
         "scripts/build-lock.mjs": {
           "sha256": "d6a0b1a6991007aade0f63dbb2323a46893da892e056c78ff8bb2c1f2776f4d0",
@@ -56,8 +52,8 @@
           "len": 22606
         },
         "scripts/coord-wait.mjs": {
-          "sha256": "96a83af38663514906a47ceadbb75892a111d5909d478bc4f5d43b06afbe6b86",
-          "len": 19690
+          "sha256": "08f3eed77d6c81e2f845c60d2959ac0d20f86a7a40ac859df254c4035acd27f5",
+          "len": 19623
         },
         "scripts/git-exclude.mjs": {
           "sha256": "f1dc435246291dcaf65ecac4069d62b1682b844390a8b6a8467a9174378390de",
@@ -70,10 +66,6 @@
         "scripts/is-main.mjs": {
           "sha256": "2ac2832dcc16e974987b21cf2817b85a783e37d5a682b9c47ab0102ae10a1e73",
           "len": 480
-        },
-        "scripts/mailbox.mjs": {
-          "sha256": "7da13074b2dcaa12469ce7afb1dd2cefd32222da8a6fab1839f03bc441914ebe",
-          "len": 13189
         },
         "team-templates.json": {
           "sha256": "bd72b05edc14c6dd0baea20e0b954651ac2c153d222d32475b7e3d1ba731b089",
@@ -88,8 +80,8 @@
           "len": 2364
         },
         "v2/approval-preauth.mjs": {
-          "sha256": "9aad6c7a8366c923dca1567aae73124daf770ac058353f8cd5f48ed087c67b38",
-          "len": 21411
+          "sha256": "dce286454b76d559e3c5a5682d1b62fb104545acb0c0b74f6b7231d471dc9ca4",
+          "len": 21343
         },
         "v2/approver-conpty.mjs": {
           "sha256": "83d77948dad483ed67de63f610d9ca22c02092a1ab8e598277e74286410d7e5d",

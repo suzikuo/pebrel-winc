@@ -2,9 +2,6 @@
 /**
  * Shared pending-approvals queue store & human approval action dispatcher.
  *
- * Used by:
- *   - approver-daemon.mjs (writes/syncs escalated prompts per taskDir)
- *
  * Zero external dependencies. Supports concurrent multi-pane approvals cleanly.
  */
 
