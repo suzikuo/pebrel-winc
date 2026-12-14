@@ -5,6 +5,7 @@
 
 use bitflags::bitflags;
 
+pub(crate) mod terminal;
 pub(crate) mod winit_compat;
 
 bitflags! {

@@ -187,8 +187,8 @@ pub(super) fn trace_enter(ks: &Keystroke, mode: &TermMode, bytes: &[u8]) {
 
 fn kitty_sequence(ks: &Keystroke, mode: &TermMode, synthetic: bool) -> Option<Vec<u8>> {
     use crate::input::terminal_input::{KeyInput, build_sequence};
-    use winit::event::ElementState;
-    use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+    use crate::input_types::BindingModifiers as ModifiersState;
+    use crate::input_types::terminal::{ElementState, Key, KeyLocation, NamedKey};
 
     let (logical_key, key_without_modifiers) = if ks.key == "enter" {
         // 只有编码全部按键时，裸 Enter 才改用 CSI u。其余增强键盘模式下
@@ -240,7 +240,7 @@ fn kitty_sequence(ks: &Keystroke, mode: &TermMode, synthetic: bool) -> Option<Ve
         key_without_modifiers,
         text_with_all_modifiers: None,
         #[cfg(windows)]
-        raw: winit::platform::windows::RawKeyEventInfo {
+        raw: crate::input_types::terminal::RawKeyEventInfo {
             virtual_key: 0,
             scan_code: 0,
             repeat_count: 1,

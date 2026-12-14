@@ -168,6 +168,7 @@ sha1 = "0.11.0"
 
 # Native window and display handles are shared across shells, including builds without video.
 raw-window-handle = "=0.6.2"
+smol_str = "0.2.2"
 naga = { version = "=29.0.4", optional = true, features = ["wgsl-in", "glsl-in", "wgsl-out", "hlsl-out"] }
 gif = { version = "=0.14.2", optional = true }
 

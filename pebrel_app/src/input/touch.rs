@@ -37,7 +37,10 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             // already cleared `ctx.modifiers()` by the time focus loss is
             // delivered (ModifiersChanged(empty) precedes Focused(false)).
             let mods = super::keyboard::take_held_modifiers();
-            let key_ups = terminal_input::build_focus_loss_key_ups(mods, mode);
+            let key_ups = terminal_input::build_focus_loss_key_ups(
+                super::binding_modifiers_from_winit(mods),
+                mode,
+            );
             if !key_ups.is_empty() {
                 self.ctx.write_to_pty(key_ups);
             }

@@ -1187,7 +1187,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
         let bytes = if newline {
             b"\n".to_vec()
         } else if build_key_sequence {
-            terminal_input::build_sequence(&terminal_input::KeyInput::from(&key), mods, mode)
+            terminal_input::build_sequence(
+                &terminal_input::KeyInput::from(&key),
+                super::binding_modifiers_from_winit(mods),
+                mode,
+            )
         } else {
             let mut bytes = Vec::with_capacity(text.len() + 1);
             if mods.alt_key() {
@@ -1479,7 +1483,11 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             {
                 return;
             },
-            _ => terminal_input::build_sequence(&terminal_input::KeyInput::from(&key), mods, mode),
+            _ => terminal_input::build_sequence(
+                &terminal_input::KeyInput::from(&key),
+                super::binding_modifiers_from_winit(mods),
+                mode,
+            ),
         };
 
         self.ctx.write_to_pty(bytes);

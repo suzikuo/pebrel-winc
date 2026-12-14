@@ -16,11 +16,12 @@ use std::borrow::Cow;
 #[cfg(target_os = "windows")]
 use std::fmt::Write;
 
-use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, SmolStr};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use smol_str::SmolStr;
+
+use crate::input_types::BindingModifiers as ModifiersState;
 #[cfg(target_os = "windows")]
-use winit::platform::windows::{KeyEventExtWindows, RawKeyEventInfo};
+use crate::input_types::terminal::RawKeyEventInfo;
+use crate::input_types::terminal::{ElementState, Key, KeyLocation, NamedKey};
 
 use pebrel_terminal::term::TermMode;
 
@@ -48,21 +49,6 @@ pub(crate) struct KeyInput {
     /// Native Win32 identity captured by the winit fork in one pass.
     #[cfg(target_os = "windows")]
     pub raw: RawKeyEventInfo,
-}
-
-impl From<&KeyEvent> for KeyInput {
-    fn from(key: &KeyEvent) -> Self {
-        Self {
-            logical_key: key.logical_key.clone(),
-            state: key.state,
-            location: key.location,
-            repeat: key.repeat,
-            key_without_modifiers: key.key_without_modifiers(),
-            text_with_all_modifiers: key.text_with_all_modifiers().map(SmolStr::new),
-            #[cfg(target_os = "windows")]
-            raw: KeyEventExtWindows::raw_key_event(key),
-        }
-    }
 }
 
 /// Build one or more ConPTY Win32 input-mode records for a native key event.
@@ -942,7 +928,7 @@ impl SequenceBuilder {
         // key press, however winit sends them after the key press, so for modifiers
         // itself apply the state based on keysyms and not the _actual_ modifiers
         // state, as required by the negotiated keyboard protocol.
-        let press = input.state.is_pressed();
+        let press = input.state == ElementState::Pressed;
         match named {
             NamedKey::Shift => mods.set(SequenceModifiers::SHIFT, press),
             NamedKey::Control => mods.set(SequenceModifiers::CONTROL, press),
@@ -1012,10 +998,10 @@ impl SequenceModifiers {
 impl From<ModifiersState> for SequenceModifiers {
     fn from(mods: ModifiersState) -> Self {
         let mut modifiers = Self::empty();
-        modifiers.set(Self::SHIFT, mods.shift_key());
-        modifiers.set(Self::ALT, mods.alt_key());
-        modifiers.set(Self::CONTROL, mods.control_key());
-        modifiers.set(Self::SUPER, mods.super_key());
+        modifiers.set(Self::SHIFT, mods.contains(ModifiersState::SHIFT));
+        modifiers.set(Self::ALT, mods.contains(ModifiersState::ALT));
+        modifiers.set(Self::CONTROL, mods.contains(ModifiersState::CONTROL));
+        modifiers.set(Self::SUPER, mods.contains(ModifiersState::SUPER));
         modifiers
     }
 }
@@ -1373,6 +1359,19 @@ mod vt_tests {
             build_sequence(&shift, ModifiersState::empty(), TermMode::REPORT_ALL_KEYS_AS_ESC);
         // The modifier applies to itself on press, per the negotiated keyboard protocol.
         assert_eq!(bytes, b"\x1b[57441;2u");
+    }
+
+    #[test]
+    fn kitty_distinguishes_right_shift_and_keypad_digits() {
+        let mode = TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let mut shift = input(Key::Named(NamedKey::Shift), ElementState::Pressed, None);
+        shift.location = KeyLocation::Right;
+        assert_eq!(build_sequence(&shift, ModifiersState::empty(), mode), b"\x1b[57447;2u");
+
+        let mut digit = input(Key::Character("1".into()), ElementState::Pressed, None);
+        assert_eq!(build_sequence(&digit, ModifiersState::empty(), mode), b"\x1b[49u");
+        digit.location = KeyLocation::Numpad;
+        assert_eq!(build_sequence(&digit, ModifiersState::empty(), mode), b"\x1b[57400u");
     }
 
     #[test]
