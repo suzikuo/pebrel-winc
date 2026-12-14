@@ -13,6 +13,7 @@ use crate::renderer::ui::Rgba;
 use pebrel_settings::ThemeName;
 
 mod custom;
+pub(crate) mod document;
 mod syntax;
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -335,7 +336,7 @@ pub fn card_content_bg(cx: &App) -> Hsla {
         .try_global::<crate::gpui_shell::config::Settings>()
         .map(|s| s.palette.background.into())
         .unwrap_or_else(|| cx.theme().background);
-    bg.a *= crate::gpui_shell::wallpaper::card_surface_opacity(cx);
+    bg.a *= crate::gpui_shell::visual_effects::card_surface_opacity(cx);
     bg
 }
 
@@ -416,7 +417,7 @@ pub fn paint_shell_around_card(
 /// 设置页正文与终端卡共用背景不透明度；背景只由 workspace 卡容器绘制。
 pub(crate) fn settings_content_bg(cx: &App) -> Hsla {
     let mut bg = settings_panel_bg(cx);
-    bg.a *= crate::gpui_shell::wallpaper::card_surface_opacity(cx);
+    bg.a *= crate::gpui_shell::visual_effects::card_surface_opacity(cx);
     bg
 }
 
@@ -433,18 +434,14 @@ fn settings_follows_window_opacity(cx: &App) -> bool {
 /// Settings surfaces use the slider's live alpha when the user opts in.
 fn settings_surface_opacity(cx: &App) -> f32 {
     if settings_follows_window_opacity(cx) {
-        crate::gpui_shell::wallpaper::window_opacity(cx)
+        crate::gpui_shell::visual_effects::window_opacity(cx)
     } else {
         1.0
     }
 }
 
-/// The full Settings view paints this backing before the workspace wallpaper.
+/// The full Settings view paints this backing before the workspace surfaces.
 pub(super) fn settings_window_bg(cx: &App) -> Hsla {
-    if crate::gpui_shell::wallpaper::native_underlay_active(cx) {
-        // AppKit video is already composited below the GPUI scene.
-        return gpui::transparent_black();
-    }
     let mut background = settings_panel_bg(cx);
     background.a *= settings_surface_opacity(cx);
     background
@@ -461,53 +458,19 @@ pub(super) fn settings_readability_bg(cx: &App) -> Hsla {
 
 pub(super) fn settings_surface_colors(cx: &App) -> (Hsla, Hsla) {
     let skin = resolved_skin(cx);
-    let has_wallpaper = crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
-    let (mut sidebar, mut content) =
-        settings_surfaces(solid(skin.panel), skin.is_light, has_wallpaper);
-    if !has_wallpaper {
-        content.a = settings_surface_opacity(cx);
-        sidebar.a = content.a;
-    }
+    let (mut sidebar, mut content) = settings_surfaces(solid(skin.panel), skin.is_light);
+    content.a = settings_surface_opacity(cx);
+    sidebar.a = content.a;
     (sidebar, content)
 }
 
-fn settings_surfaces(mut content: Hsla, is_light: bool, has_wallpaper: bool) -> (Hsla, Hsla) {
+fn settings_surfaces(mut content: Hsla, is_light: bool) -> (Hsla, Hsla) {
     // Match the prototype's roughly 8/255 (dark) and 9/255 (light) difference
     // on Nord while preserving the tint of the active theme, including custom ones.
     content.l = content.l.max(0.04);
     let mut sidebar = content;
     sidebar.l *= if is_light { 0.96 } else { 0.84 };
-    if has_wallpaper {
-        if is_light {
-            // Keep the light sidebar milky and let more of the image show through the body.
-            sidebar.l += (1.0 - sidebar.l) * 0.60;
-            sidebar.a = 0.68;
-            content.a = 0.44;
-        } else {
-            sidebar.l *= 0.68;
-            content.l *= 0.78;
-            sidebar.a = 0.28;
-            content.a = 0.0;
-        }
-    }
     (sidebar, content)
-}
-
-pub(super) fn settings_wallpaper_header_fade(cx: &App) -> gpui::Background {
-    let skin = resolved_skin(cx);
-    let mut tint = solid(skin.panel);
-    if skin.is_light {
-        tint.l += (1.0 - tint.l) * 0.32;
-        tint.a = 0.78;
-    } else {
-        tint.l *= 0.40;
-        tint.a = 0.50;
-    }
-    gpui::linear_gradient(
-        180.0,
-        gpui::linear_color_stop(tint, 0.0),
-        gpui::linear_color_stop(tint.opacity(0.0), 1.0),
-    )
 }
 
 /// Terminal completion colors are derived from the active Nebula skin. The
@@ -674,7 +637,7 @@ pub fn apply_chrome_theme(cx: &mut App) {
     super::font_loading::ensure_selected(cx);
     // 视效（模糊/透明度/壁纸）与主题同一时机刷新：设置热应用、系统外观
     // 变化都会走到这里，窗口级效果与 token 保持同帧一致。
-    crate::gpui_shell::wallpaper::refresh(cx);
+    crate::gpui_shell::visual_effects::refresh(cx);
     // 托盘与 chrome 同一热应用节拍：启动 / 设置变更 / 系统外观。
     crate::gpui_shell::apply_tray_setting();
 
@@ -718,10 +681,10 @@ fn apply_shell_opacity(chrome: &ResolvedTheme, cx: &mut App) {
     // A theme's explicit material opacity is part of the resolved snapshot;
     // otherwise keep the user's live/window opacity setting. This is read once
     // here and never reparsed from the theme document on a frame.
-    // `wallpaper::refresh` has already merged the immutable theme default with
+    // `visual_effects::refresh` has already merged the immutable theme default with
     // the explicit runtime preference. Reading the resolved visual value here
     // keeps chrome, terminal cards and native window effects on one contract.
-    let opacity = crate::gpui_shell::wallpaper::chrome_surface_opacity(cx);
+    let opacity = crate::gpui_shell::visual_effects::chrome_surface_opacity(cx);
     let mut shell = shell_color(chrome.chrome_palette());
     shell.a *= opacity;
     let theme = Theme::global_mut(cx);
@@ -746,7 +709,7 @@ pub(super) fn tab_bar_background(cx: &App) -> Hsla {
     // The prepared shell token already contains the resolved theme color.
     // Replace its alpha, avoiding both a second multiplication and render-time I/O.
     let mut color = cx.theme().background;
-    color.a = crate::gpui_shell::wallpaper::tab_bar_surface_opacity(cx);
+    color.a = crate::gpui_shell::visual_effects::tab_bar_surface_opacity(cx);
     color
 }
 
@@ -843,9 +806,8 @@ pub(super) fn settings_card(element: gpui::Div, cx: &App) -> gpui::Div {
         return element;
     }
     let mut fill = solid(skin.panel);
-    let backdrop = crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
     fill.l += (1.0 - fill.l) * 0.035;
-    fill.a = if backdrop { 0.50 } else { 1.0 };
+    fill.a = 1.0;
     let glass = GlassSurface {
         fill,
         border: gpui::white().opacity(0.10),
@@ -1075,32 +1037,15 @@ mod tests {
     #[test]
     fn settings_surfaces_follow_the_reference_across_builtin_themes() {
         use super::settings_surfaces;
-        use gpui::{Hsla, Rgba, black, white};
+        use gpui::Hsla;
 
         for theme in ThemeName::BUILTIN {
             let palette = theme.fresh_palette().unwrap();
             let [r, g, b] = palette.surface;
             let panel: Hsla = gpui::rgb(u32::from_be_bytes([0, r, g, b])).into();
-            let (sidebar, content) = settings_surfaces(panel, palette.is_light, false);
+            let (sidebar, content) = settings_surfaces(panel, palette.is_light);
             assert!(sidebar.l < content.l, "{theme:?}");
             assert_eq!((sidebar.a, content.a), (1.0, 1.0));
-
-            let (sidebar, content) = settings_surfaces(panel, palette.is_light, true);
-            let (veil, alpha) = if palette.is_light { (black(), 0.42) } else { (white(), 0.56) };
-            let backdrop = panel.blend(veil.opacity(alpha));
-            let luma = |color| {
-                let color: Rgba = backdrop.blend(color).into();
-                0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
-            };
-            if palette.is_light {
-                assert!(luma(sidebar) > luma(content), "{theme:?}");
-            } else {
-                assert!(luma(sidebar) < luma(content), "{theme:?}");
-            }
-            assert_eq!(
-                (sidebar.a, content.a),
-                if palette.is_light { (0.68, 0.44) } else { (0.28, 0.0) }
-            );
         }
     }
 

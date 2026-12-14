@@ -30,8 +30,6 @@ use crate::gpui_shell::widgets::NebulaButton;
 mod advanced;
 mod editor;
 pub(super) mod library;
-#[cfg(all(test, feature = "gpui-test-support"))]
-mod serial_tests;
 use crate::i18n::Message;
 
 /// 删除撤销窗口时长，旧壳 Undo 条同值。
@@ -513,9 +511,9 @@ impl SettingsPane {
         cx: &gpui::App,
     ) -> Result<String, SshValidationError> {
         let address = self.ssh_destination_input.read(cx).value().trim().to_string();
-        // A serial address owns its port and baud settings. In particular, the
-        // editor's default SSH username must not turn it into root@serial:….
-        if address.starts_with(crate::serial_session::SCHEME) {
+        // Legacy serial destinations keep their bytes so an old host entry can
+        // still be opened and report that serial sessions are unsupported.
+        if address.starts_with("serial:") {
             return Ok(address);
         }
         let port = self.ssh_port_input.read(cx).value().trim().to_string();
@@ -597,7 +595,7 @@ impl SettingsPane {
                 return;
             },
         };
-        if destination.starts_with(crate::serial_session::SCHEME) {
+        if destination.starts_with("serial:") {
             self.ssh_status = Some(SshStatus::Error(
                 crate::gpui_shell::config::ui_language(cx)
                     .text(Message::TerminalSerialTestHint)

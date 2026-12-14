@@ -481,9 +481,9 @@ fn default_font_family() -> &'static str {
 /// 显式窗口网格、物理坐标与首个普通窗口的冷启动恢复值。
 ///
 /// 单独驻留而不是并入 [`Settings`]，因为生命周期不同：`Settings` 随设置页写入
-/// 反复重载，启动网格按定义只在开窗时生效一次，而 Lua 配置求值不该出现在每次
-/// 保存设置的路径上。显式 `--config-file` 优先；否则复用主应用发现顺序（`pebrel.luau`
-/// 优先于 `pebrel.toml`，YAML 同路）和 `pebrel config check` 的同一解析器。
+/// 反复重载，启动网格按定义只在开窗时生效一次，而配置读取不该出现在每次
+/// 保存设置的路径上。显式 `--config-file` 优先；否则复用主应用发现顺序（`pebrel.toml`
+/// 优先于 `pebrel.yaml`）和 `pebrel config check` 的同一解析器。
 #[derive(Default)]
 pub(crate) struct StartupWindow {
     pub dimensions: Option<crate::config::window::Dimensions>,
@@ -909,13 +909,10 @@ mod tests {
         use clap::Parser as _;
 
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("selected.lua");
+        let path = temp.path().join("selected.toml");
         std::fs::write(
             &path,
-            "local pebrel = require 'pebrel'\n\
-             local config = pebrel.config_builder()\n\
-             config.window = { dimensions = { columns = 123, lines = 37 }, position = { x = 197, y = 102 } }\n\
-             return config\n",
+            "[window]\ndimensions = { columns = 123, lines = 37 }\nposition = { x = 197, y = 102 }\n",
         )
         .unwrap();
         let options = crate::cli::Options::try_parse_from([
@@ -930,27 +927,17 @@ mod tests {
         assert_eq!(startup.position, Some(crate::config::ui_config::Delta { x: 197, y: 102 }));
     }
 
-    /// 用户写在 `pebrel.lua` 里的 `config.window.dimensions` 必须真的决定启动
-    /// 网格；过去它只被 `pebrel config check` 的同一套解析认下，壳从不读取。
     #[test]
-    fn lua_window_dimensions_reach_the_startup_grid() {
-        use crate::config::lua::runtime::ReloadSignal;
-
+    fn toml_window_dimensions_reach_the_startup_grid() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("pebrel.lua");
-        std::fs::write(
-            &path,
-            "local pebrel = require 'pebrel'\n\
-             local config = pebrel.config_builder()\n\
-             config.window = { dimensions = { columns = 155, lines = 43 } }\n\
-             return config\n",
-        )
-        .unwrap();
-        let loaded = crate::config::lua::load_lua_file(&path, ReloadSignal::default()).unwrap();
+        let path = temp.path().join("pebrel.toml");
+        std::fs::write(&path, "[window]\ndimensions = { columns = 155, lines = 43 }\n").unwrap();
+        let source = crate::config::source::source_for_path(path, true).unwrap();
+        let loaded = crate::config::load_source(&source).unwrap();
 
         assert_eq!(
             StartupWindow::from_config(&loaded.config).dimensions,
-            Some(Dimensions { columns: 155, lines: 43 })
+            Some(Dimensions { columns = 155, lines = 43 })
         );
     }
 

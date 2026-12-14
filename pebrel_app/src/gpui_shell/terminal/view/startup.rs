@@ -276,14 +276,17 @@ impl TerminalView {
             ),
             TerminalLaunch::Serial { destination } => (
                 None,
-                crate::serial_session::display_name(&destination).to_owned(),
+                destination.clone(),
                 None,
                 crate::display::SuggestEnv::Shell {
                     scope: crate::nebula_history::HistoryScope::Ssh(destination.clone()),
                 },
                 None,
                 crate::session::LaunchSession::Serial { destination: destination.clone() },
-                session::spawn_serial(&destination, initial, term_config, automatic_command_views),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "serial sessions are no longer supported",
+                )),
             ),
         };
         let is_ssh = ssh_destination.is_some();
@@ -357,7 +360,6 @@ impl TerminalView {
             session,
             focus_handle,
 
-            effect: None,
             answers: crate::assistant_answer::AnswerInbox::default(),
             answer_reader: None,
             reading: super::super::reading::ReadingState::default(),
@@ -525,8 +527,6 @@ impl TerminalView {
         self.cancel_pointer_gesture();
         self.shell_pointer.invalidate();
         self.path_drop.invalidate();
-        // The effect actor owns render resources and subscriptions of the old window.
-        self.effect.take();
         self.restart_cursor_blink(cx);
     }
 

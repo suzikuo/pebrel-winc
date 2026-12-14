@@ -7,22 +7,17 @@ use pebrel_settings::AppIconName;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AppearanceSelection {
     Theme(ThemeName),
-    /// Index into the picker-owned custom theme snapshot. The index is local
-    /// to one dialog session, so the selection remains Copy without storing
-    /// filesystem strings inside every focus callback.
-    Custom(usize),
     Icon(AppIconName),
 }
 
 impl AppearanceSelection {
     pub(super) fn is_theme(self) -> bool {
-        matches!(self, Self::Theme(_) | Self::Custom(_))
+        matches!(self, Self::Theme(_))
     }
 
     pub(super) fn label(self, language: crate::display::UiLanguage) -> &'static str {
         match self {
             Self::Theme(theme) => chrome_theme(theme).short_label(),
-            Self::Custom(_) => language.text(Message::ThemePickerCustomize),
             Self::Icon(icon) => super::app_icon::icon_name(icon, language),
         }
     }
@@ -32,19 +27,17 @@ impl AppearanceSelection {
             Self::Theme(theme) => {
                 crate::gpui_shell::theme::theme_card_persist_updates(theme).to_vec()
             },
-            Self::Custom(_) => Vec::new(),
             Self::Icon(icon) => vec![("app_icon", icon.settings_value().to_owned())],
         }
     }
 
     pub(super) fn choices(self, filter: usize) -> Vec<Self> {
         match self {
-            Self::Theme(_) | Self::Custom(_) => super::theme_picker::THEME_ORDER
+            Self::Theme(_) => super::theme_picker::THEME_ORDER
                 .into_iter()
                 .filter(|theme| match filter {
                     1 => chrome_theme(*theme).palette().is_light,
                     2 => !chrome_theme(*theme).palette().is_light,
-                    3 | super::theme_community::COMMUNITY_FILTER => false,
                     _ => true,
                 })
                 .map(Self::Theme)
@@ -65,22 +58,14 @@ pub(super) struct AppearancePicker {
     pub(super) dark_preview: bool,
     pub(super) focus: FocusHandle,
     pub(super) options: Vec<(AppearanceSelection, FocusHandle)>,
-    pub(super) custom_themes: Vec<crate::theme_library::ThemeDocument>,
-    pub(super) custom_definitions: Vec<pebrel_settings::ThemeDefinition>,
     pub(super) foreground_focus: Vec<FocusHandle>,
-    pub(super) custom_loading: bool,
-    pub(super) custom_load_error: Option<String>,
     pub(super) apply_busy: bool,
-    custom_load_seq: u64,
-    preference_revision: Result<crate::theme_library::preferences::PreferenceRevision, String>,
     draft_touched: bool,
     pub(super) error: Option<String>,
     /// A picker-only terminal foreground override. `None` means use the
     /// selected theme's declared foreground; it is persisted only on apply.
     pub(super) foreground_override: Option<pebrel_settings::Rgb8>,
     pub(super) initial_foreground_override: Option<pebrel_settings::Rgb8>,
-    /// Created on the first visit to the Community filter, dropped with the picker.
-    pub(super) community: Option<super::theme_community::Community>,
 }
 
 impl AppearancePicker {
@@ -90,38 +75,8 @@ impl AppearancePicker {
         self.error = None;
     }
 
-    /// Add a theme installed while the picker is open, without reloading the
-    /// library snapshot that other cards' indices refer to.
-    pub(super) fn adopt_custom_theme(
-        &mut self,
-        document: crate::theme_library::ThemeDocument,
-        definition: pebrel_settings::ThemeDefinition,
-        focus: FocusHandle,
-    ) -> usize {
-        let index = self.custom_themes.len();
-        self.custom_themes.push(document);
-        self.custom_definitions.push(definition);
-        self.options.push((AppearanceSelection::Custom(index), focus));
-        index
-    }
-
     pub(super) fn choices(&self) -> Vec<AppearanceSelection> {
-        let mut choices = self.draft.choices(self.filter);
-        if self.draft.is_theme() {
-            choices.extend(
-                self.custom_themes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, document)| match self.filter {
-                        1 => document.appearance() == "light",
-                        2 => document.appearance() == "dark",
-                        super::theme_community::COMMUNITY_FILTER => false,
-                        _ => true,
-                    })
-                    .map(|(index, _)| AppearanceSelection::Custom(index)),
-            );
-        }
-        choices
+        self.draft.choices(self.filter)
     }
 
     pub(super) fn choice_label(
@@ -129,24 +84,7 @@ impl AppearancePicker {
         choice: AppearanceSelection,
         language: crate::display::UiLanguage,
     ) -> String {
-        match choice {
-            AppearanceSelection::Custom(index) => self
-                .custom_themes
-                .get(index)
-                .map(|document| document.name().to_owned())
-                .unwrap_or_else(|| language.text(Message::ThemePickerCustomize).to_owned()),
-            _ => choice.label(language).to_owned(),
-        }
-    }
-
-    pub(super) fn custom_document(
-        &self,
-        choice: AppearanceSelection,
-    ) -> Option<&crate::theme_library::ThemeDocument> {
-        match choice {
-            AppearanceSelection::Custom(index) => self.custom_themes.get(index),
-            _ => None,
-        }
+        choice.label(language).to_owned()
     }
 
     pub(super) fn default_foreground(
@@ -155,9 +93,6 @@ impl AppearancePicker {
     ) -> Option<pebrel_settings::Rgb8> {
         match choice {
             AppearanceSelection::Theme(theme) => Some(super::theme_picker::theme_foreground(theme)),
-            AppearanceSelection::Custom(index) => {
-                self.custom_definitions.get(index).map(|definition| definition.terminal.foreground)
-            },
             AppearanceSelection::Icon(_) => None,
         }
     }
@@ -257,95 +192,13 @@ impl SettingsPane {
             dark_preview: false,
             focus,
             options,
-            custom_themes: Vec::new(),
-            custom_definitions: Vec::new(),
             foreground_focus,
-            custom_loading: true,
-            custom_load_error: None,
             apply_busy: false,
-            custom_load_seq: load_seq,
-            preference_revision: Err(crate::gpui_shell::config::ui_language(cx)
-                .text(Message::ThemePickerLoading)
-                .to_owned()),
             draft_touched: false,
             error: None,
             foreground_override,
             initial_foreground_override: foreground_override,
-            community: None,
         });
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let (result, revision) = executor
-                .spawn(async move {
-                    let revision = crate::theme_library::preferences::load()
-                        .map_err(|error| error.to_string());
-                    let result = if theme {
-                        crate::theme_library::ThemeLibraryStore::default()
-                            .list()
-                            .map(|snapshot| snapshot.custom)
-                            .map_err(|error| error.to_string())
-                    } else {
-                        Ok(Vec::new())
-                    };
-                    (result, revision)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_custom_theme_load(load_seq, result, revision, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn finish_custom_theme_load(
-        &mut self,
-        sequence: u64,
-        result: Result<Vec<crate::theme_library::ThemeDocument>, String>,
-        revision: Result<crate::theme_library::preferences::PreferenceRevision, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let active_custom_id = self.runtime.custom_theme.clone();
-        let Some(picker) = self.appearance_picker.as_mut() else { return };
-        if picker.custom_load_seq != sequence {
-            return;
-        }
-        picker.custom_loading = false;
-        picker.preference_revision = revision;
-        match result {
-            Ok(custom_themes) => {
-                picker.custom_definitions = custom_themes
-                    .iter()
-                    .filter_map(|document| document.definition().ok())
-                    .collect();
-                picker.custom_themes = custom_themes;
-                picker.custom_load_error = None;
-                if picker.draft.is_theme() && !picker.draft_touched {
-                    if let Some(active_id) = active_custom_id.as_deref() {
-                        if let Some(index) = picker
-                            .custom_themes
-                            .iter()
-                            .position(|document| document.id() == Some(active_id))
-                        {
-                            picker.draft = AppearanceSelection::Custom(index);
-                            picker.initial_draft = picker.draft;
-                        }
-                    }
-                }
-                picker.options = picker
-                    .choices()
-                    .into_iter()
-                    .map(|choice| (choice, cx.focus_handle()))
-                    .collect();
-            },
-            Err(error) => {
-                picker.custom_load_error = Some(error.clone());
-                picker.error = Some(
-                    crate::gpui_shell::config::ui_language(cx)
-                        .format(Message::ThemeEditorLibraryError, &[("error", &error)]),
-                );
-            },
-        }
         cx.notify();
     }
 
@@ -406,7 +259,7 @@ impl SettingsPane {
         if self
             .appearance_picker
             .as_ref()
-            .is_none_or(|picker| picker.apply_busy || picker.custom_loading)
+            .is_none_or(|picker| picker.apply_busy)
         {
             return;
         }
@@ -418,34 +271,11 @@ impl SettingsPane {
             return;
         };
         let updates = match draft {
-            AppearanceSelection::Custom(index) => {
-                let Some(document) = self
-                    .appearance_picker
-                    .as_ref()
-                    .and_then(|picker| picker.custom_themes.get(index))
-                    .cloned()
-                else {
-                    return;
-                };
-                match crate::theme_library::preferences::custom_theme_updates(
-                    &document,
-                    foreground_override,
-                ) {
-                    Ok(updates) => updates,
-                    Err(error) => {
-                        if let Some(picker) = self.appearance_picker.as_mut() {
-                            picker.error = Some(error.to_string());
-                        }
-                        cx.notify();
-                        return;
-                    },
-                }
-            },
             AppearanceSelection::Theme(theme) => {
                 let mut updates = AppearanceSelection::Theme(theme).updates();
-                // Selecting a built-in theme leaves the custom library
-                // namespace; otherwise the stale custom_theme reference would
-                // win during the next runtime snapshot.
+                // Selecting a built-in theme leaves the inline custom theme
+                // snapshot; otherwise the stale value would win during the
+                // next runtime snapshot.
                 updates.push(("custom_theme", String::new()));
                 updates.push((
                     "theme_foreground",
@@ -455,78 +285,24 @@ impl SettingsPane {
             },
             AppearanceSelection::Icon(icon) => AppearanceSelection::Icon(icon).updates(),
         };
-        let session_seq = self
-            .appearance_picker
-            .as_ref()
-            .map(|picker| picker.custom_load_seq)
-            .unwrap_or_default();
-        if let Some(picker) = self.appearance_picker.as_mut() {
-            picker.apply_busy = true;
-            picker.error = None;
-        }
-        let revision =
-            self.appearance_picker.as_ref().expect("picker is open").preference_revision.clone();
-        let runtime_updates = updates.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let result = executor
-                .spawn(async move {
-                    let revision = revision?;
-                    crate::theme_library::preferences::save(&revision, &updates)
-                        .map_err(|error| error.to_string())
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_appearance_apply(
-                    session_seq,
-                    draft,
-                    runtime_updates,
-                    result,
-                    window,
-                    cx,
-                );
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn finish_appearance_apply(
-        &mut self,
-        session_seq: u64,
-        draft: AppearanceSelection,
-        updates: Vec<(&'static str, String)>,
-        result: Result<crate::theme_library::preferences::PreferenceRevision, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self
-            .appearance_picker
-            .as_ref()
-            .is_some_and(|picker| picker.custom_load_seq == session_seq);
-        if !current {
-            return;
-        }
-        if let Some(picker) = self.appearance_picker.as_mut() {
-            picker.apply_busy = false;
-        }
-        match result {
-            Ok(_) => {
-                self.apply_persisted_runtime(&updates, cx);
+        let language = crate::gpui_shell::config::ui_language(cx);
+        match self.try_persist(&updates, cx) {
+            Ok(()) => {
                 if draft.is_theme() {
-                    self.sync_background_color_picker(window, cx);
+                    self.sync_background_color_picker(_window, cx);
                 }
-                self.close_appearance_picker_now(window, cx);
+                self.close_appearance_picker_now(_window, cx);
             },
             Err(error) => {
-                let language = crate::gpui_shell::config::ui_language(cx);
                 if let Some(picker) = self.appearance_picker.as_mut() {
-                    picker.error =
-                        Some(language.format(Message::ThemePickerSaveError, &[("error", &error)]));
+                    picker.error = Some(language.format(
+                        Message::ThemePickerSaveError,
+                        &[("error", &error.to_string())],
+                    ));
                 }
-                cx.notify();
             },
         }
+        cx.notify();
     }
 
     pub(super) fn intercept_appearance_picker(
@@ -664,8 +440,6 @@ impl SettingsPane {
                 Message::ThemePickerAll,
                 Message::ThemePickerLight,
                 Message::ThemePickerDark,
-                Message::ThemePickerCustom,
-                Message::ThemeCommunityFilter,
             ]
         } else {
             &[
@@ -676,13 +450,7 @@ impl SettingsPane {
                 Message::ThemePickerGreen,
             ]
         };
-        let count = if picker.draft.is_theme()
-            && picker.filter == super::theme_community::COMMUNITY_FILTER
-        {
-            picker.community.as_ref().map_or(0, |community| community.count())
-        } else {
-            picker.choices().len()
-        };
+        let count = picker.choices().len();
         h_flex()
             .mx(px(if compact { 19.0 } else { 27.0 }))
             .pb(px(15.0))
@@ -719,11 +487,6 @@ impl SettingsPane {
                                     return;
                                 }
                                 picker.filter = index;
-                                if picker.draft.is_theme()
-                                    && index == super::theme_community::COMMUNITY_FILTER
-                                {
-                                    this.load_community(false, cx);
-                                }
                                 cx.notify();
                             }))
                     },
@@ -869,35 +632,6 @@ impl SettingsPane {
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(colors.line)
-                    .child(if draft.is_theme() {
-                        Button::new("customize-theme")
-                            .debug_selector(|| "customize-theme".to_owned())
-                            .icon(IconName::Plus)
-                            .label(language.text(Message::ThemePickerCustomize))
-                            .disabled(picker.apply_busy || picker.custom_loading)
-                            .ghost()
-                            .h(px(31.0))
-                            .px(px(if compact { 8.0 } else { 10.0 }))
-                            .text_size(px(if compact { 10.0 } else { 11.0 }))
-                            .rounded_full()
-                            .text_color(colors.primary)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_theme_editor(window, cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        h_flex()
-                            .min_w_0()
-                            .gap(px(7.0))
-                            .text_size(px(if compact { 10.0 } else { 11.0 }))
-                            .child(
-                                div()
-                                    .text_color(colors.secondary)
-                                    .child(language.text(Message::ThemePickerSelected)),
-                            )
-                            .child(div().font_medium().truncate().child(draft.label(language)))
-                            .into_any_element()
-                    })
                     .child(
                         h_flex()
                             .gap(px(8.0))
@@ -928,7 +662,7 @@ impl SettingsPane {
                                     .bg(colors.primary)
                                     .border_color(colors.primary)
                                     .text_color(colors.on_primary)
-                                    .disabled(picker.apply_busy || picker.custom_loading)
+                                    .disabled(picker.apply_busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.apply_appearance_selection(window, cx)
                                     })),

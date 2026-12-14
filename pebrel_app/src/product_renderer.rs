@@ -1,9 +1,6 @@
-//! GPUI 产品需要的图片布局数据合同与 straight-alpha 颜色类型。
+//! GPUI 产品需要的 straight-alpha 颜色类型。
 //!
 //! 旧 OpenGL `Renderer`、GL shader 与 crossfont 栅格器不属于此 facade。
-
-#[path = "shared_ui/image_layout.rs"]
-pub mod image;
 
 pub mod ui {
     /// Straight-alpha color shared by configuration and GPUI adapters.

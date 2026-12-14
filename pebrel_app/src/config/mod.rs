@@ -18,14 +18,11 @@ pub mod debug;
 pub mod desktop;
 pub mod font;
 pub mod general;
-pub mod lua;
 pub mod reload;
 pub mod scrolling;
 pub mod selection;
 pub mod serde_utils;
-pub mod shaders;
 pub mod source;
-pub mod template;
 pub mod terminal;
 pub mod ui_config;
 pub mod window;
@@ -67,9 +64,6 @@ pub enum Error {
 
     /// Invalid yaml.
     Yaml(YamlError),
-
-    /// Lua configuration failed to load or validate.
-    Lua(lua::LuaConfigError),
 }
 
 impl std::error::Error for Error {
@@ -80,7 +74,6 @@ impl std::error::Error for Error {
             Error::Toml(err) => err.source(),
             Error::TomlSe(err) => err.source(),
             Error::Yaml(err) => err.source(),
-            Error::Lua(err) => Some(err),
         }
     }
 }
@@ -95,7 +88,6 @@ impl Display for Error {
             Error::Toml(err) => write!(f, "Config error: {err}"),
             Error::TomlSe(err) => write!(f, "Yaml conversion error: {err}"),
             Error::Yaml(err) => write!(f, "Config error: {err}"),
-            Error::Lua(err) => write!(f, "Luau config error: {err}"),
         }
     }
 }
@@ -130,16 +122,9 @@ impl From<YamlError> for Error {
     }
 }
 
-impl From<lua::LuaConfigError> for Error {
-    fn from(val: lua::LuaConfigError) -> Self {
-        Error::Lua(val)
-    }
-}
-
 pub struct LoadedConfig {
     pub config: UiConfig,
     pub source: Option<source::ConfigSource>,
-    pub lua_generation: Option<lua::LuaGeneration>,
 }
 
 impl Deref for LoadedConfig {
@@ -171,7 +156,7 @@ pub fn load(options: &mut Options) -> LoadedConfig {
                 Some(source) => config.config_paths.push(source.primary_path.clone()),
                 None => info!(target: LOG_TARGET_CONFIG, "No config file found; using default"),
             }
-            LoadedConfig { config, source: config_source.clone(), lua_generation: None }
+            LoadedConfig { config, source: config_source.clone() }
         });
 
     after_loading(&mut loaded.config, options);
@@ -187,7 +172,7 @@ fn after_loading(config: &mut UiConfig, options: &mut Options) {
 }
 
 /// Append profiles imported through Settings after every config load. Imported
-/// profiles live outside Lua/TOML/YAML so the user's source file is untouched.
+/// profiles live outside TOML/YAML so the user's source file is untouched.
 pub fn merge_terminal_profiles(config: &mut UiConfig) {
     if let Ok(imported) = crate::terminal_profiles::TerminalProfiles::load() {
         merge_profile_values(config, imported.as_config_profiles());
@@ -225,25 +210,10 @@ fn profile_command_key(command: &str) -> String {
 /// Load configuration file and log errors.
 pub fn load_source(source: &source::ConfigSource) -> Result<LoadedConfig> {
     let result: Result<LoadedConfig> = match source.format {
-        source::ConfigFormat::Luau => {
-            lua::load_lua_file(&source.primary_path, lua::runtime::ReloadSignal::default())
-                .map(|loaded| {
-                    for diagnostic in &loaded.diagnostics {
-                        warn!(target: LOG_TARGET_CONFIG, "{}", diagnostic.message);
-                    }
-                    LoadedConfig {
-                        config: loaded.config,
-                        source: Some(source.clone()),
-                        lua_generation: Some(loaded.generation),
-                    }
-                })
-                .map_err(Error::Lua)
-        },
         source::ConfigFormat::Toml | source::ConfigFormat::Yaml => {
             read_config(&source.primary_path).map(|config| LoadedConfig {
                 config,
                 source: Some(source.clone()),
-                lua_generation: None,
             })
         },
     };
@@ -490,6 +460,26 @@ mod tests {
     #[test]
     fn empty_config() {
         toml::from_str::<UiConfig>("").unwrap();
+    }
+
+    #[test]
+    fn legacy_background_and_shader_fields_are_tolerated() {
+        let config = toml::from_str::<UiConfig>(
+            r#"
+[ui]
+background_image = "poster.png"
+background_media_kind = "video"
+background_image_opacity = 0.5
+background_image_fit = "fill"
+
+[shaders]
+preset = "neon_vortex"
+"#,
+        )
+        .unwrap();
+        let values = config.ui.values(Path::new("."));
+        assert!(values.contains(&("background_image".to_owned(), "poster.png".to_owned())));
+        assert!(values.contains(&("background_media_kind".to_owned(), "video".to_owned())));
     }
 
     #[test]

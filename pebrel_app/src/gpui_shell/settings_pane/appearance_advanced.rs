@@ -4,61 +4,16 @@ use super::*;
 impl SettingsPane {
     pub(super) fn appearance_advanced_settings(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let language = crate::gpui_shell::config::ui_language(cx);
         let font_picker = self.font_picker_dropdown(window, cx);
         let cjk_font_picker = self.cjk_font_picker_dropdown(window, cx);
         let opacity: SharedString = format!("{:.0}%", self.runtime.opacity * 100.0).into();
-        let wallpaper_opacity: SharedString =
-            format!("{:.0}%", self.runtime.background_image_opacity * 100.0).into();
         let custom_background = self
             .group(language.text(crate::i18n::Message::SettingsAppearanceCustomBackground), cx)
-            .child(self.background_color_row(cx))
-            .child(self.select_row(
-                "background_media_kind",
-                language.text(crate::i18n::Message::WallpaperKind),
-                language.text(crate::i18n::Message::WallpaperKindDescription),
-                cx,
-            ))
-            .child(self.background_image_row(cx))
-            .child(self.select_row(
-                "background_shader_preset",
-                language.text(crate::i18n::Message::WallpaperShader),
-                language.text(crate::i18n::Message::WallpaperShaderDescription),
-                cx,
-            ))
-            .when(self.shader_custom_open || self.runtime.background_effects.wgsl, |group| {
-                group.child(self.shader_source_row(cx))
-            })
-            .child(self.select_row(
-                "background_image_fit",
-                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageFit),
-                help("background_image_fit", language),
-                cx,
-            ))
-            .child(self.select_row(
-                "background_image_alignment",
-                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageAlignment),
-                help("background_image_alignment", language),
-                cx,
-            ))
-            .child(self.slider_row(
-                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageOpacity),
-                help("background_image_opacity", language),
-                &self.wallpaper_opacity_slider,
-                wallpaper_opacity,
-                cx,
-            ))
-            .child(self.switch_row(
-                "background_image_cover_chrome",
-                language.text(crate::i18n::Message::SettingsAppearanceExtendTheBackgroundImageInto),
-                help("background_image_cover_chrome", language),
-                self.runtime.background_image_cover_chrome,
-                cx,
-            ))
-            .child(self.custom_effect_settings(window, cx));
+            .child(self.background_color_row(cx));
         let cursor = self
             .group(language.text(crate::i18n::Message::CommonCursor), cx)
             .child(self.select_row(
@@ -213,40 +168,4 @@ impl SettingsPane {
             )
     }
 
-    pub(super) fn custom_effect_settings(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        use crate::i18n::Message;
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let expanded = self.effect_settings_open;
-        // 展开状态只属于设置页；收起高级入口不能停用或改写用户的效果配置。
-        v_flex()
-            .w_full()
-            .child(
-                Button::new("custom-effects-disclosure")
-                    .debug_selector(|| "custom-effects-disclosure".to_owned())
-                    .ghost()
-                    .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .label(language.text(if self.runtime.terminal_effects.enabled {
-                        Message::TerminalEffectAdvancedActive
-                    } else {
-                        Message::TerminalEffectAdvanced
-                    }))
-                    .toggled(expanded)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.effect_settings_open = !this.effect_settings_open;
-                        cx.notify();
-                    })),
-            )
-            .when(expanded, |group| {
-                group.child(self.terminal_effect_row(window, cx)).child(self.select_row(
-                    "terminal_effect_animation",
-                    language.text(Message::TerminalEffectAnimation),
-                    language.text(Message::TerminalEffectAnimationDescription),
-                    cx,
-                ))
-            })
-    }
 }

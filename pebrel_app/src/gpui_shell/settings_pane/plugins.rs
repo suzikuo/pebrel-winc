@@ -1,11 +1,9 @@
-//! 插件页的任务所有者：安装、启停、卸载与生成主题都在后台执行，
+//! 插件页的任务所有者：安装、启停与卸载都在后台执行，
 //! 规则与持久化归 `crate::plugins`；页面只保存列表快照、代次和反馈。
 
 use super::*;
 use crate::i18n::Message;
 use crate::plugins::install::{Library, Listing, Request};
-use crate::plugins::{Grant, themes};
-use crate::theme_library::ThemeLibraryStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,7 +35,6 @@ pub(super) struct PluginsState {
     pub feedback: Option<(Option<String>, Result<String, String>)>,
     sequence: u64,
     library_root: PathBuf,
-    theme_root: PathBuf,
 }
 
 impl PluginsState {
@@ -53,21 +50,16 @@ impl PluginsState {
             feedback: None,
             sequence: 0,
             library_root: settings.join("plugins"),
-            theme_root: settings.join("themes"),
         }
     }
 
     #[cfg(all(test, feature = "gpui-test-support"))]
-    pub(super) fn with_roots(library_root: PathBuf, theme_root: PathBuf) -> Self {
-        Self { library_root, theme_root, ..Self::new() }
+    pub(super) fn with_roots(library_root: PathBuf) -> Self {
+        Self { library_root, ..Self::new() }
     }
 
     fn library(&self) -> Library {
         Library::new(self.library_root.clone())
-    }
-
-    fn store(&self) -> ThemeLibraryStore {
-        ThemeLibraryStore::new(self.theme_root.clone())
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -164,32 +156,13 @@ impl SettingsPane {
         }
         self.plugins.busy = Some(Busy::Installing);
         let language = crate::gpui_shell::config::ui_language(cx);
-        let (library, store) = (self.plugins.library(), self.plugins.store());
+        let library = self.plugins.library();
         let Pending { path, request, community } = pending;
         self.run_plugin_task(None, cx, move || {
             let _staged_package = community;
-            let result = (|| {
-                let plugin = library.install_reviewed(&path, &request)?;
-                let themes = if plugin.grants.contains(&Grant::ThemeLibrary) {
-                    themes::install_bundled(&library, &plugin.id, &store)?
-                } else {
-                    Vec::new()
-                };
-                let added = themes
-                    .iter()
-                    .filter(|theme| !matches!(theme, themes::BundledTheme::Failed { .. }))
-                    .count();
-                let mut message =
-                    language.format(Message::SettingsPluginsInstalled, &[("name", &plugin.name)]);
-                if !themes.is_empty() {
-                    message.push(' ');
-                    message.push_str(&language.format(
-                        Message::SettingsPluginsThemesAdded,
-                        &[("count", &added.to_string()), ("total", &themes.len().to_string())],
-                    ));
-                }
-                Ok(Some(message))
-            })();
+            let result = library.install_reviewed(&path, &request).map(|plugin| {
+                Some(language.format(Message::SettingsPluginsInstalled, &[("name", &plugin.name)]))
+            });
             (result, library)
         });
     }
@@ -216,29 +189,6 @@ impl SettingsPane {
         self.run_plugin_task(None, cx, move || {
             let result = library.uninstall(&id).map(|()| {
                 Some(language.format(Message::SettingsPluginsUninstalled, &[("id", &id)]))
-            });
-            (result, library)
-        });
-    }
-
-    pub(super) fn generate_plugin_theme(
-        &mut self,
-        id: String,
-        command: String,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.plugins.idle() {
-            return;
-        }
-        self.plugins.busy = Some(Busy::Plugin(id.clone()));
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let (library, store) = (self.plugins.library(), self.plugins.store());
-        self.run_plugin_task(Some(id.clone()), cx, move || {
-            let result = themes::generate(&library, &id, &command, &store).map(|document| {
-                Some(
-                    language
-                        .format(Message::SettingsPluginsGenerated, &[("name", document.name())]),
-                )
             });
             (result, library)
         });

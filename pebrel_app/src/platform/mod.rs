@@ -14,14 +14,10 @@ pub(crate) mod acrylic;
 pub(crate) mod agent_launch;
 pub(crate) mod ai_session_identity;
 pub(crate) mod appimage;
-#[cfg(all(feature = "gpui-shell", feature = "video-background"))]
-pub(crate) mod background_media;
 pub mod capabilities;
 pub mod credentials;
 pub mod dirs;
 pub(crate) mod distribution;
-#[cfg(feature = "gpui-shell")]
-pub(crate) mod effect_activity;
 pub(crate) mod elevation;
 pub(crate) mod environment;
 pub(crate) mod file_drag;
@@ -51,7 +47,6 @@ pub(crate) mod quick_window;
 #[cfg_attr(target_os = "linux", path = "reduced_motion/linux.rs")]
 mod reduced_motion;
 pub(crate) mod regular_file;
-pub(crate) mod serial_port;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod session_end;
 pub(crate) mod session_storage;
@@ -66,8 +61,6 @@ pub mod startup;
 #[cfg(unix)]
 pub(crate) mod tray_native;
 pub(crate) mod update_installation;
-#[cfg(feature = "gpui-shell")]
-pub(crate) mod video_underlay;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod window_capture;
 #[cfg(feature = "gpui-shell")]

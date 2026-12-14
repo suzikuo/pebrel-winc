@@ -1,6 +1,6 @@
 //! Opt-in real GPUI/WinRT lifecycle acceptance; no terminal, settings or user data.
 
-use crate::gpui_shell::wallpaper::{
+use crate::gpui_shell::visual_effects::{
     VisualEffects, test_apply_window_effects as apply_window_effects, test_install_visual_effects,
 };
 use crate::platform::acrylic;

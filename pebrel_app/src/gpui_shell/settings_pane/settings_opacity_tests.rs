@@ -120,7 +120,7 @@ fn settings_opacity_choice_fades_surfaces_and_keeps_text_and_popups_opaque(
             let runtime = RuntimeSettings::from_raw(&RawSettings::default());
             cx.set_global(Settings::load_with_runtime(name, runtime));
             crate::gpui_shell::theme::apply_chrome_theme(cx);
-            crate::gpui_shell::wallpaper::test_install_visual_effects(
+            crate::gpui_shell::visual_effects::test_install_visual_effects(
                 cx,
                 1.0,
                 pebrel_settings::BlurModeName::None,
@@ -131,7 +131,7 @@ fn settings_opacity_choice_fades_surfaces_and_keeps_text_and_popups_opaque(
             for enabled in [false, true] {
                 cx.global_mut::<Settings>().settings_follow_opacity = enabled;
                 for opacity in [1.0, 0.5, 0.0, 1.0] {
-                    crate::gpui_shell::wallpaper::set_opacity_live(opacity, cx);
+                    crate::gpui_shell::visual_effects::set_opacity_live(opacity, cx);
                     let expected = if enabled { opacity } else { 1.0 };
                     assert_eq!(
                         theme::settings_readability_bg(cx).a,

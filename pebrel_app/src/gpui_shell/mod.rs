@@ -40,15 +40,13 @@ pub mod session_restore;
 #[cfg(all(test, feature = "gpui-test-support"))]
 pub(crate) mod settings_fixture;
 pub mod settings_pane;
-#[cfg(feature = "shader-background")]
-mod shader_source;
 pub mod ssh_hosts;
 pub mod ssh_settings;
 pub mod terminal;
 pub mod theme;
 pub mod toast;
 mod typography;
-pub mod wallpaper;
+pub(crate) mod visual_effects;
 pub mod widgets;
 pub mod workspace;
 
@@ -434,7 +432,7 @@ pub(crate) fn reveal_native_window(window: &gpui::Window) -> bool {
 /// ——「窗口已最小化到托盘 + 在设置页关掉托盘」时，托盘图标按设置消失了，窗口
 /// 却没被显示出来，而 `reveal_session` 已经把 `window_hidden` 置回 false，
 /// 守卫 `if self.window_hidden && ..` 从此永假、不再重试：应用变成既无窗口也无
-/// 托盘图标、只能从任务管理器结束的僵尸。与 `wallpaper::apply_window_effects`
+/// 托盘图标、只能从任务管理器结束的僵尸。与 `visual_effects::apply_window_effects`
 /// 同一个根因、同一个修法。
 pub(crate) fn reveal_all_windows(cx: &mut App) {
     cx.defer(|cx| {

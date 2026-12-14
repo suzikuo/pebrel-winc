@@ -182,7 +182,7 @@ pub struct TerminalOptions {
     /// Uses the same id as the `shell` setting: `powershell` (Windows PowerShell),
     /// `pwsh` (PowerShell 7, when detected), `cmd`, `wsl:Ubuntu`, or an imported
     /// profile's `profile:<shell-id>|<profile-id>` from terminal_profiles.json.
-    /// Luau config.profiles names and shell_id fields do not register ids here.
+    /// Legacy config profile names and shell_id fields do not register ids here.
     /// To supply a program and custom arguments directly, use -e instead.
     ///
     /// An id that no longer resolves still starts `wsl.exe` for `wsl:<distro>`
@@ -326,9 +326,6 @@ pub enum Subcommands {
     Config(ConfigOptions),
     /// Check or invoke a local plugin package without starting a GUI or plugin daemon.
     Plugin(crate::plugins::cli::Options),
-    /// Export, verify, or import a portable ZIP theme package.
-    #[cfg(feature = "gpui-shell")]
-    Theme(crate::theme_library::package::cli::Options),
     /// Test system notification (toast) delivery.
     #[cfg(windows)]
     NotifyTest,
@@ -817,10 +814,8 @@ pub struct ConfigOptions {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// Validate a Luau, TOML, or YAML configuration without opening the GUI.
+    /// Validate a TOML or YAML configuration without opening the GUI.
     Check(ConfigCheckOptions),
-    /// Create an annotated Luau configuration template.
-    Init(ConfigInitOptions),
 }
 
 #[derive(Args, Debug)]
@@ -828,41 +823,6 @@ pub struct ConfigCheckOptions {
     /// Configuration file to validate; otherwise use normal discovery.
     #[clap(long, value_hint = ValueHint::FilePath)]
     pub config_file: Option<PathBuf>,
-}
-
-#[derive(Args, Debug)]
-pub struct ConfigInitOptions {
-    /// Luau configuration path; otherwise use the platform user config directory.
-    #[clap(long, value_hint = ValueHint::FilePath)]
-    pub config_file: Option<PathBuf>,
-
-    /// Comment language for the generated template.
-    #[clap(long, value_enum, default_value = "system")]
-    pub language: ConfigLanguage,
-
-    /// Back up and replace an existing configuration.
-    #[clap(long)]
-    pub force: bool,
-}
-
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigLanguage {
-    #[value(name = "system")]
-    System,
-    #[value(name = "zh-CN")]
-    ZhCn,
-    #[value(name = "en-US")]
-    EnUs,
-}
-
-impl ConfigLanguage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::ZhCn => "zh-CN",
-            Self::EnUs => "en-US",
-        }
-    }
 }
 
 /// Options for the `setup-ai` subcommand.
@@ -1460,25 +1420,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_config_check_and_init_subcommands() {
+    fn parses_config_check_subcommand() {
         let check =
-            Options::try_parse_from(["pebrel", "config", "check", "--config-file", "sample.lua"])
+            Options::try_parse_from(["pebrel", "config", "check", "--config-file", "sample.toml"])
                 .unwrap();
         assert!(matches!(
             check.subcommands,
             Some(Subcommands::Config(ConfigOptions { command: ConfigCommand::Check(_) }))
-        ));
-
-        let init =
-            Options::try_parse_from(["pebrel", "config", "init", "--language", "zh-CN"]).unwrap();
-        assert!(matches!(
-            init.subcommands,
-            Some(Subcommands::Config(ConfigOptions {
-                command: ConfigCommand::Init(ConfigInitOptions {
-                    language: ConfigLanguage::ZhCn,
-                    ..
-                })
-            }))
         ));
     }
 

@@ -17,24 +17,6 @@ pub(super) fn localized_select_labels(
             .collect();
     }
     let labels: Vec<&'static str> = match key {
-        "terminal_effect_animation" => vec![
-            language.text(crate::i18n::Message::TerminalEffectAnimationOff),
-            language.text(crate::i18n::Message::TerminalEffectAnimationFocused),
-            language.text(crate::i18n::Message::TerminalEffectAnimationAlways),
-        ],
-        "background_shader_preset" => vec![
-            language.text(crate::i18n::Message::WallpaperShaderOff),
-            language.text(crate::i18n::Message::WallpaperShaderGrain),
-            language.text(crate::i18n::Message::WallpaperShaderNeonVortex),
-            language.text(crate::i18n::Message::WallpaperShaderAuroraRibbons),
-            language.text(crate::i18n::Message::WallpaperShaderLiquidSilk),
-            language.text(crate::i18n::Message::WallpaperShaderWgsl),
-        ],
-        "background_media_kind" => vec![
-            language.text(crate::i18n::Message::WallpaperImage),
-            language.text(crate::i18n::Message::WallpaperVideo),
-            language.text(crate::i18n::Message::WallpaperGif),
-        ],
         "language" => pebrel_settings::LanguagePref::ALL
             .iter()
             .map(|preference| {
@@ -133,23 +115,6 @@ pub(super) fn localized_select_labels(
             .into_iter()
             .map(|style| language.completion_style_label(style))
             .collect(),
-        "background_image_fit" => vec![
-            language.text(crate::i18n::Message::SettingsOptionFill),
-            language.text(crate::i18n::Message::SettingsOptionUniform),
-            language.text(crate::i18n::Message::SettingsOptionUniformToFill),
-            language.text(crate::i18n::Message::SettingsOptionOriginalSize),
-        ],
-        "background_image_alignment" => vec![
-            language.text(crate::i18n::Message::SettingsOptionTopLeft),
-            language.text(crate::i18n::Message::CommonTop),
-            language.text(crate::i18n::Message::SettingsOptionTopRight),
-            language.text(crate::i18n::Message::CommonLeft),
-            language.text(crate::i18n::Message::CommonCenter),
-            language.text(crate::i18n::Message::CommonRight),
-            language.text(crate::i18n::Message::SettingsOptionBottomLeft),
-            language.text(crate::i18n::Message::CommonBottom),
-            language.text(crate::i18n::Message::SettingsOptionBottomRight),
-        ],
         "ssh_proxy_mode" => vec![
             language.tr("settings.network.mode.off"),
             language.tr("settings.network.mode.system"),

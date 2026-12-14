@@ -558,9 +558,9 @@ impl NebulaWorkspace {
             )
             .into_any_element()
         };
-        // L0: with a wallpaper behind the shell, keep the drawer readable with a
+        // L0: with a translucent shell surface, keep the drawer readable with a
         // 0.82 background scrim painted under the content.
-        let wallpaper_scrim = (crate::gpui_shell::wallpaper::card_surface_opacity(cx) < 0.999)
+        let surface_scrim = (crate::gpui_shell::visual_effects::card_surface_opacity(cx) < 0.999)
             .then(|| cx.theme().background.opacity(0.82));
         let slot = div()
             .id("workspace-details-slot")
@@ -574,7 +574,7 @@ impl NebulaWorkspace {
                     .size_full()
                     .overflow_hidden()
                     .bg(cx.theme().background)
-                    .when_some(wallpaper_scrim, |slot, scrim| {
+                    .when_some(surface_scrim, |slot, scrim| {
                         slot.child(div().absolute().top_0().left_0().size_full().bg(scrim))
                     })
                     .child(band),

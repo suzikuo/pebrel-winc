@@ -5,7 +5,6 @@ pub const CONFIG_FILE_ENV: &str = "PEBREL_CONFIG_FILE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
-    Luau,
     Toml,
     Yaml,
 }
@@ -123,9 +122,10 @@ pub fn discover_with(
         return source_for_path(path, true).map(Some);
     }
 
-    // A deliberately created Pebrel config takes priority over every legacy format.
+    // Legacy .lua/.luau files are intentionally ignored during discovery so an
+    // old script cannot shadow or break a TOML/YAML configuration.
     for brand in ["pebrel", "nebula"] {
-        for extension in ["luau", "lua", "toml", "yml", "yaml"] {
+        for extension in ["toml", "yml", "yaml"] {
             for path in roots.branded_candidates(brand, extension) {
                 if path.is_file() {
                     return source_for_path(path, false).map(Some);
@@ -149,41 +149,22 @@ pub fn source_for_path(path: PathBuf, explicit: bool) -> Result<ConfigSource, St
     let extension =
         path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase);
     let format = match extension.as_deref() {
-        Some("luau" | "lua") => ConfigFormat::Luau,
+        Some("luau" | "lua") => {
+            return Err(format!(
+                "Luau configuration is no longer supported for {} (use .toml or .yaml)",
+                path.display()
+            ));
+        },
         Some("toml") => ConfigFormat::Toml,
         Some("yml" | "yaml") => ConfigFormat::Yaml,
         _ => {
             return Err(format!(
-                "unsupported configuration extension for {} (expected .luau, .lua, .toml, .yml, or .yaml)",
+                "unsupported configuration extension for {} (expected .toml, .yml, or .yaml)",
                 path.display()
             ));
         },
     };
     Ok(ConfigSource { primary_path: path, format, explicit })
-}
-
-pub fn default_lua_path() -> Result<PathBuf, String> {
-    Ok(pebrel_settings::settings_dir().join("pebrel.luau"))
-}
-
-/// Resolve the Luau file edited by the settings command.
-///
-/// Only the first loaded config is authoritative. Later entries can be imports;
-/// opening one of those merely because it has a script suffix would edit a
-/// dependency instead of the user's entry point.
-pub fn user_lua_path(active_paths: &[PathBuf]) -> Result<PathBuf, String> {
-    active_user_lua_path(active_paths).map(Ok).unwrap_or_else(default_lua_path)
-}
-
-fn active_user_lua_path(active_paths: &[PathBuf]) -> Option<PathBuf> {
-    active_paths
-        .first()
-        .filter(|path| {
-            path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("luau") || extension.eq_ignore_ascii_case("lua")
-            })
-        })
-        .cloned()
 }
 
 #[cfg(test)]
@@ -208,14 +189,14 @@ mod tests {
     fn explicit_and_environment_paths_have_priority() {
         let temp = tempfile::tempdir().unwrap();
         let roots = roots(temp.path());
-        let explicit = temp.path().join("explicit.lua");
-        let environment = temp.path().join("environment.toml");
+        let explicit = temp.path().join("explicit.toml");
+        let environment = temp.path().join("environment.yaml");
         let source = discover_with(&roots, Some(explicit.clone()), Some(environment)).unwrap();
         assert_eq!(source.unwrap().primary_path, explicit);
     }
 
     #[test]
-    fn lua_precedes_legacy_config_even_when_lua_is_broken() {
+    fn legacy_lua_is_ignored_when_discovering_toml_config() {
         let temp = tempfile::tempdir().unwrap();
         let roots = roots(temp.path());
         fs::create_dir_all(temp.path().join("bin")).unwrap();
@@ -224,18 +205,22 @@ mod tests {
         fs::write(temp.path().join("config/nebula/nebula.lua"), "invalid lua").unwrap();
 
         let source = discover_with(&roots, None, None).unwrap().unwrap();
-        assert_eq!(source.format, ConfigFormat::Luau);
-        assert!(source.primary_path.ends_with("config/nebula/nebula.lua"));
+        assert_eq!(source.format, ConfigFormat::Toml);
+        assert!(source.primary_path.ends_with("bin/nebula.toml"));
     }
 
     #[test]
-    fn rejects_unknown_explicit_extension() {
+    fn rejects_unknown_explicit_extension_and_explains_legacy_lua() {
         let error = source_for_path(PathBuf::from("nebula.json"), true).unwrap_err();
         assert!(error.contains("unsupported configuration extension"));
+        let error = source_for_path(PathBuf::from("nebula.lua"), true).unwrap_err();
+        assert!(error.contains("no longer supported"));
+        let error = source_for_path(PathBuf::from("nebula.luau"), true).unwrap_err();
+        assert!(error.contains("no longer supported"));
     }
 
     #[test]
-    fn pebrel_config_precedes_legacy_lua_and_data_overrides_stay_isolated() {
+    fn pebrel_config_precedes_legacy_and_data_overrides_stay_isolated() {
         let temp = tempfile::tempdir().unwrap();
         let mut roots = roots(temp.path());
         fs::create_dir_all(temp.path().join("config/pebrel")).unwrap();
@@ -251,26 +236,14 @@ mod tests {
         assert_eq!(discover_with(&roots, None, None).unwrap(), None);
         fs::create_dir_all(temp.path().join("portable")).unwrap();
         fs::write(temp.path().join("portable/nebula.lua"), "return {}").unwrap();
+        assert_eq!(discover_with(&roots, None, None).unwrap(), None);
+        fs::write(temp.path().join("portable/nebula.toml"), "[font]\nsize=13").unwrap();
         assert!(
             discover_with(&roots, None, None)
                 .unwrap()
                 .unwrap()
                 .primary_path
-                .ends_with("portable/nebula.lua")
+                .ends_with("portable/nebula.toml")
         );
-    }
-
-    #[test]
-    fn user_lua_path_prefers_the_active_lua_entry_point() {
-        let active = PathBuf::from("D:/config/NEBULA.LUA");
-        let imported = PathBuf::from("D:/config/import.lua");
-        assert_eq!(user_lua_path(&[active.clone(), imported]).unwrap(), active);
-    }
-
-    #[test]
-    fn imported_lua_is_not_treated_as_the_entry_point() {
-        let active = PathBuf::from("D:/config/nebula.toml");
-        let imported = PathBuf::from("D:/config/import.lua");
-        assert_eq!(active_user_lua_path(&[active, imported]), None);
     }
 }

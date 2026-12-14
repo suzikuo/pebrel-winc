@@ -318,7 +318,6 @@ pub struct TerminalView {
     pub session: Option<TerminalSession>,
     pub focus_handle: FocusHandle,
 
-    pub(super) effect: Option<gpui::Entity<super::effects::TerminalEffect>>,
     pub font: Font,
     pub font_bold: Font,
     pub font_italic: Font,
@@ -600,14 +599,6 @@ impl TerminalView {
         typography::startup_cell_metrics_at_scale(scale, cx)
     }
 
-    pub(super) fn effect_output_visible(&self) -> bool {
-        self.output_visible && self.answer_reader.is_none()
-    }
-
-    pub(super) fn effect_pane_focused(&self) -> bool {
-        self.cursor_pane_focused
-    }
-
     pub(in crate::gpui_shell) fn set_output_visible(
         &mut self,
         visible: bool,
@@ -626,8 +617,6 @@ impl TerminalView {
                 // 的首批输出并入隐藏前遗留的合并窗口，白等一个尾帧才上屏。
                 self.last_output_frame = None;
             }
-
-            super::effects::visibility_changed(self, cx);
         }
         if std::mem::replace(&mut self.output_visible, visible) != visible && visible {
             // Hidden output deliberately did not invalidate the cached view.

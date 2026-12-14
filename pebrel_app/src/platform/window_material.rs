@@ -35,7 +35,7 @@ use std::sync::OnceLock;
 ///
 /// `Aero` / `Acrylic` 的材质由 DWM 画在窗口内容**下方**，内容不透就看不见，所以
 /// 要 `Blurred`——这个返回值决定 GPUI 平台层预写哪套 AccentPolicy（启动即生效，
-/// 不必等 [`crate::gpui_shell::wallpaper::refresh`] 补第二次），随后 [`apply_windows_accent_policy`] 覆写成
+/// 不必等 [`crate::gpui_shell::visual_effects::refresh`] 补第二次），随后 [`apply_windows_accent_policy`] 覆写成
 /// state 3 / state 4。
 ///
 /// `Mica` / `Mica Alt` 在 Windows 11 22H2 起直接使用 GPUI 原生枚举；较旧系统

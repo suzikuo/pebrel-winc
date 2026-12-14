@@ -164,7 +164,6 @@ impl Library {
         for theme in &manifest.themes {
             copy(&package, theme, stage.path(), MAX_THEME_PACKAGE_BYTES)?;
         }
-        super::themes::check_bundled(stage.path(), &manifest.themes)?;
         let staged = Package::open(stage.path())?;
         if staged.manifest.id != id
             || staged.manifest.version != manifest.version

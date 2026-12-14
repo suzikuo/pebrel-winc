@@ -122,14 +122,13 @@ mod tests {
         LoadedConfig {
             config: UiConfig::deserialize(value).unwrap(),
             source: None,
-            lua_generation: None,
         }
     }
 
     fn source() -> ConfigSource {
         ConfigSource {
-            primary_path: PathBuf::from("nebula.lua"),
-            format: ConfigFormat::Luau,
+            primary_path: PathBuf::from("nebula.toml"),
+            format: ConfigFormat::Toml,
             explicit: true,
         }
     }

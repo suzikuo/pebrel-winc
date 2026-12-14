@@ -92,22 +92,8 @@ pub(super) fn run(
     params.extend(context);
     let params = serde_json::Value::Object(params);
     super::json::validate(&params)?;
-    let result = super::lua::execute(
-        package,
-        command.handler.as_deref().expect("validated workspace handler"),
-        Some(source),
-        params,
-        std::time::Duration::from_millis(250),
-        &mut |_, _, _| Err(Error::new("runtime_unavailable", "tab menu handlers are data-only")),
-    )?;
-    let action: Option<TabAction> = serde_json::from_value(result.result)
-        .map_err(|error| Error::new("invalid_tab_action", error))?;
-    if let Some(TabAction::Rename { name }) = &action
-        && (name.len() > 256 || name.chars().any(char::is_control))
-    {
-        return Err(Error::new("invalid_tab_action", "tab names must fit within 256 UTF-8 bytes"));
-    }
-    Ok(action)
+    let _ = (package, source);
+    Err(Error::new("luau_unavailable", "Luau plugin execution is no longer available"))
 }
 
 /// A menu handler may ask for one operation on the addressed tab. The UI

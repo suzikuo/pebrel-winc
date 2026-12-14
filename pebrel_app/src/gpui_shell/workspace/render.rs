@@ -70,23 +70,8 @@ impl Render for NebulaWorkspace {
         } else {
             crate::gpui_shell::theme::card_content_bg(cx)
         };
-        let wallpaper_peek = settings_active
-            && self
-                .settings_surface
-                .as_ref()
-                .is_some_and(|(pane, _)| pane.read(cx).wallpaper_peeking());
-        let settings_wallpaper =
-            settings_content && crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
         let top_tabs = self.tabs_position == pebrel_settings::TabsPositionName::Top;
         let reader_focus = self.reader_focus_active(cx);
-        let sidebar_collapsed =
-            self.settings_restore_sidebar_collapsed.unwrap_or(self.sidebar_collapsed);
-        let wallpaper_sidebar =
-            (!top_tabs && !reader_focus && !sidebar_collapsed).then_some(self.sidebar_width);
-        let workspace_strip = self
-            .window_backdrop
-            .wallpaper
-            .update(cx, |strip, cx| strip.configure(wallpaper_sidebar, window, cx));
         // dock 预览：被拖 tab 悬于终端区时高亮目标半区（松手即挂到那侧）。
         let dock_preview = self
             .tab_drag
@@ -105,19 +90,9 @@ impl Render for NebulaWorkspace {
             .flex()
             .flex_col()
             .relative()
-            // 统一底图承担窗口透明度，避免标题栏和正文重复叠底而露出桌面。
-            .bg(if settings_wallpaper && !wallpaper_peek {
-                if cx.theme().is_dark() {
-                    gpui::black()
-                } else {
-                    crate::gpui_shell::theme::settings_panel_bg(cx)
-                }
-            } else if settings_active {
+            // 窗口透明度由各表面自己的 alpha 承担。
+            .bg(if settings_active {
                 crate::gpui_shell::theme::settings_window_bg(cx)
-            } else if crate::gpui_shell::wallpaper::unified_workspace_backdrop(cx) {
-                let mut base = crate::gpui_shell::theme::settings_panel_bg(cx);
-                base.a = crate::gpui_shell::wallpaper::window_opacity(cx);
-                base
             } else {
                 gpui::transparent_black()
             })
@@ -301,22 +276,6 @@ impl Render for NebulaWorkspace {
             .on_action(cx.listener(|this, _: &OpenQuickJump, window, cx| {
                 this.open_quick_jump_palette(window, cx);
             }))
-            .child(if wallpaper_peek {
-                crate::gpui_shell::wallpaper::peek_layer(workspace_strip.clone(), cx).into_any_element()
-            } else {
-                crate::gpui_shell::wallpaper::window_layer(settings_wallpaper, workspace_strip.clone(), cx).into_any_element()
-            })
-            .when(settings_wallpaper && !wallpaper_peek && !cx.theme().is_dark(), |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(54.0))
-                        .bg(crate::gpui_shell::theme::settings_wallpaper_header_fade(cx)),
-                )
-            })
             .child(
                 self.render_window_title_bar(
                     settings_active,
@@ -388,12 +347,6 @@ impl Render for NebulaWorkspace {
                                     card.shadow(vec![crate::gpui_shell::theme::card_shadow(cx)])
                                 })
                                 .overflow_hidden()
-                                .when(!settings_content, |card| card.child(
-                                    // 壁纸层（卡底色之上、内容之下，覆盖整卡含
-                                    // 内边距带）：卡模式按卡定位；拓展模式由
-                                    // 窗口底层统一绘图，此处不覆盖原有衬底。
-                                    crate::gpui_shell::wallpaper::card_layer(workspace_strip, cx),
-                                ))
                                 .children(content),
                         )
                             .child(
@@ -423,7 +376,7 @@ impl Render for NebulaWorkspace {
                         .bottom_0()
                         .left(px(crate::gpui_shell::settings_pane::SETTINGS_NAV_WIDTH - 1.0))
                         .w(px(1.0))
-                        .bg(gpui::white().opacity(if wallpaper_peek { 0.012 } else { 0.075 })),
+                        .bg(gpui::white().opacity(0.075)),
                 )
             })
             .when_some(dock_preview, |root, (x, y, w, h)| {

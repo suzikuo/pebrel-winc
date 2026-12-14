@@ -349,7 +349,6 @@ impl SettingsPane {
             .gap(px(2.0))
             .text_sm()
             .line_height(px(20.0))
-            .opacity(if self.wallpaper_peeking() { 0.16 } else { 1.0 })
             .child(
                 div()
                     .id("settings-back")

@@ -18,23 +18,6 @@ pub(super) fn help(key: &str, language: UiLanguage) -> SettingHelp {
             language.text(crate::i18n::Message::SettingsHelpChangesOnlyTheTerminalBackground),
             None,
         ),
-        "background_image" => (
-            language.text(crate::i18n::Message::SettingsHelpShowsAnImageBehindTerminal),
-            Some(language.text(crate::i18n::Message::SettingsHelpTextColorsStillComeFrom)),
-        ),
-        "background_image_fit" => (
-            language.text(crate::i18n::Message::SettingsHelpChoosesHowTheBackgroundImage),
-            Some(language.text(crate::i18n::Message::SettingsHelpFillStretchesTheImageUniform)),
-        ),
-        "background_image_alignment" => {
-            (language.text(crate::i18n::Message::SettingsHelpPositionsTheImageWithinThe), None)
-        },
-        "background_image_opacity" => {
-            (language.text(crate::i18n::Message::SettingsHelpLowerValuesMakeTheImage), None)
-        },
-        "background_image_cover_chrome" => {
-            (language.text(crate::i18n::Message::SettingsHelpWhenDisabledTheImageAppears), None)
-        },
         "cursor_shape" => ("", None),
         "cursor_blink" => {
             (language.text(crate::i18n::Message::SettingsHelpWhenDisabledTheCursorStays), None)
@@ -159,11 +142,6 @@ mod tests {
     fn descriptions_stay_short_in_both_interface_languages() {
         let keys = [
             "background",
-            "background_image",
-            "background_image_fit",
-            "background_image_alignment",
-            "background_image_opacity",
-            "background_image_cover_chrome",
             "cursor_shape",
             "cursor_blink",
             "tab_close_visible",

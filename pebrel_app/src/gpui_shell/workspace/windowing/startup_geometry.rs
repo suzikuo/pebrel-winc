@@ -184,7 +184,7 @@ pub(super) fn options(
                 app_id: Some(crate::platform::window_chrome::application_id(
                     "pebrel-quick-terminal",
                 )),
-                window_background: crate::gpui_shell::wallpaper::initial_background_appearance(),
+                window_background: crate::gpui_shell::visual_effects::initial_background_appearance(),
                 focus: !cfg!(windows),
                 show: !cfg!(windows),
                 display_id,
@@ -269,7 +269,7 @@ pub(super) fn regular_options(
         window_decorations: (cx.compositor_name() == "Wayland")
             .then_some(gpui::WindowDecorations::Client),
         app_id: Some(crate::platform::window_chrome::application_id("pebrel")),
-        window_background: crate::gpui_shell::wallpaper::initial_background_appearance(),
+        window_background: crate::gpui_shell::visual_effects::initial_background_appearance(),
         focus,
         display_id,
         ..Default::default()

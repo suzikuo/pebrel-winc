@@ -968,7 +968,7 @@ impl NebulaWorkspace {
             reader_focus: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: PaneBoundsStore::default(),
-            window_backdrop: window_titlebar::WindowBackdrop::new(cx),
+            window_backdrop: window_titlebar::WindowBackdrop::new(),
             theme_transition: crate::gpui_shell::theme::ThemeTransition::default(),
             command_palette_open: false,
             command_palette_input,
@@ -1219,7 +1219,7 @@ impl NebulaWorkspace {
                 }
             }
         }
-        let (launch, session) = if destination.starts_with(crate::serial_session::SCHEME) {
+        let (launch, session) = if destination.starts_with("serial:") {
             (
                 crate::gpui_shell::terminal::view::TerminalLaunch::Serial {
                     destination: destination.clone(),

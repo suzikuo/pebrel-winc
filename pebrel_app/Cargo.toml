@@ -82,7 +82,6 @@ path = "../pebrel-completions"
 version = "2.5.0"
 
 [dependencies]
-anyhow = { version = "=1.0.104", optional = true }
 ahash = { version = "0.8.6", features = ["no-rng"] }
 base64 = "0.22.0"
 # 复用 GPUI 已锁定的 SVG 渲染器；AI 标志嵌入 SVGZ，按实际 DPI 栅格化。
@@ -105,7 +104,6 @@ html-escape = "0.2.14"
 home = "0.5.5"
 libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
-mlua.workspace = true
 notify = "8.0.0"
 parking_lot = "0.12.0"
 pebrel-mobile-link = { path = "../mobile/link", features = ["preview"] }
@@ -150,22 +148,16 @@ subtle = "2.6"
 global-hotkey = "0.8.0"
 getrandom = "0.3.3"
 regex = "1.13.1"
-# `image` 被 GPUI 壳的壁纸、文档 tab、行内图片、数学视图无条件使用，必须是
+# `image` 被 GPUI 壳的文档 tab、行内图片、数学视图无条件使用，必须是
 # 无条件依赖；此前按 `cfg(not(target_os = "macos"))` 排除会让 macOS 目标在
 # 编译期找不到 crate（2026-09-02 交叉 check 首个暴露的问题）。
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha1 = "0.11.0"
 
-# Native window and display handles are shared across shells, including builds without video.
+# Native window and display handles are shared across shells.
 raw-window-handle = "=0.6.2"
 smol_str = "0.2.2"
-naga = { version = "=29.0.4", optional = true, features = ["wgsl-in", "glsl-in", "wgsl-out", "hlsl-out"] }
-gif = { version = "=0.14.2", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies.libloading]
-version = "0.8.9"
-optional = true
 
 [build-dependencies]
 pebrel-settings = { path = "../pebrel_settings", version = "2.5.0" }
@@ -210,27 +202,6 @@ objc2-app-kit = { version = "0.3.1", default-features = false, features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
-] }
-# 视频背景：系统 AVPlayer 解码到 GPUI 视图下方的原生图层，仅随 video-background 启用。
-objc2-av-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "AVAnimation",
-    "AVPlayer",
-    "AVPlayerItem",
-    "AVPlayerLayer",
-    "AVPlayerLooper",
-    "objc2-core-foundation",
-    "objc2-quartz-core",
-] }
-objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "CALayer",
-    "CATransaction",
-    "objc2-core-foundation",
-] }
-objc2-core-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "CFCGTypes",
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -291,8 +262,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_IO",
-    # 串口 DCB 与读写超时配置（serial_session）。
-    "Win32_Devices_Communication",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
@@ -308,8 +277,8 @@ embed-resource = "3.0.2"
 
 [features]
 # 正式产品只有 GPUI 壳。
-# 默认产品带媒体与着色器能力；实际播放/执行仍由用户的独立设置显式开启。
-default = ["gpui-shell", "shader-background"]
+default = ["gpui-shell"]
+
 nightly = []
 # GPUI UI 层（产品代码在 src/gpui_shell/），也是默认与正式发布 UI。
 gpui-shell = [
@@ -323,22 +292,6 @@ gpui-shell = [
 ]
 # 真实 GPUI hitbox / 鼠标路由测试显式启用；不能放进 dev-dependencies，
 # 否则不带 gpui-shell 的默认 `cargo test -p pebrel` 也会编译整棵 GPUI。
-video-background = [
-    "dep:libloading",
-    "gpui-shell",
-    "dep:anyhow",
-    "windows/Win32_Media_MediaFoundation",
-    "dep:objc2-av-foundation",
-    "dep:objc2-quartz-core",
-    "dep:objc2-core-foundation",
-    "objc2-app-kit/NSGraphics",
-    "objc2-app-kit/objc2-quartz-core",
-    "objc2-foundation/NSGeometry",
-    "objc2-foundation/NSURL",
-    "objc2-foundation/NSArray",
-]
-gif-background = ["video-background", "dep:gif"]
-shader-background = ["gif-background", "dep:naga", "gpui/wgsl-postprocess", "windows/Win32_Graphics_Direct3D_Fxc"]
 gpui-test-support = ["gpui-shell", "gpui/test-support", "gpui-component/test-support"]
 # Explicit local updater acceptance harness; compile-rejected in release builds.
 update-test-source = ["gpui-shell"]

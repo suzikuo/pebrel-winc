@@ -1,11 +1,11 @@
-//! The legacy host-list format is comma separated. Escape serial addresses only:
-//! ordinary SSH aliases (including literal percent sequences) retain their bytes.
+//! The legacy host-list format is comma separated. Escape legacy serial addresses
+//! only so old saved lists still decode; ordinary SSH aliases keep their bytes.
 
 pub(crate) fn encode(hosts: &[String]) -> String {
     hosts
         .iter()
         .map(|host| {
-            if host.starts_with(crate::serial_session::SCHEME) {
+            if host.starts_with("serial:") {
                 host.replace('%', "%25").replace(',', "%2C")
             } else {
                 host.clone()
@@ -21,7 +21,7 @@ pub(crate) fn decode(value: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|host| !host.is_empty())
         .map(|host| {
-            if host.starts_with(crate::serial_session::SCHEME) {
+            if host.starts_with("serial:") {
                 host.replace("%2C", ",").replace("%25", "%")
             } else {
                 host.to_owned()

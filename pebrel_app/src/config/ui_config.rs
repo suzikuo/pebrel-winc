@@ -53,9 +53,6 @@ pub struct UiConfig {
     /// Native UI defaults, below preferences explicitly saved in Settings.
     pub ui: super::desktop::DesktopUi,
 
-    /// Explicit background and terminal shader defaults for the native shell.
-    pub shaders: super::shaders::Shaders,
-
     /// Miscellaneous configuration options.
     pub general: General,
 

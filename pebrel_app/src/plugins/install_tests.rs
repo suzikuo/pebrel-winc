@@ -1,4 +1,4 @@
-//! 安装库与主题贡献：授权、只复制声明文件、启停、卸载保留主题，以及生成结果的校验。
+//! 安装库与兼容回执：授权、只复制声明文件、启停、卸载，以及旧版主题/工作区清单的兼容。
 
 use std::fs;
 use std::path::Path;
@@ -127,9 +127,7 @@ fn malformed_directory_launchers_fail_manifest_checks() {
 
 #[cfg(feature = "gpui-shell")]
 #[test]
-fn workspace_menu_requires_a_current_receipt_and_reviewed_luau() {
-    use super::workspace::TabAction;
-
+fn workspace_menu_requires_a_current_receipt_and_reviewed_legacy_source() {
     let source = tempfile::tempdir().unwrap();
     let manifest = include_str!("../../examples/plugins/workspace-tabs/plugin.toml");
     let script = include_str!("../../examples/plugins/workspace-tabs/init.luau");
@@ -160,12 +158,8 @@ fn workspace_menu_requires_a_current_receipt_and_reviewed_luau() {
         .clone()
     };
     assert_eq!(
-        library.workspace_tab_action(id, approval, "mark-tab", context()).unwrap(),
-        Some(TabAction::Rename { name: "★ Deploy".into() }),
-    );
-    assert_eq!(
-        library.workspace_tab_action(id, approval, "group-tab", context()).unwrap(),
-        Some(TabAction::AssignGroup { group_id: Some("7".into()) }),
+        library.workspace_tab_action(id, approval, "mark-tab", context()).unwrap_err().code,
+        "luau_unavailable",
     );
     library.set_enabled(id, false).unwrap();
     assert_eq!(
@@ -257,6 +251,20 @@ fn install_copies_only_declared_files_and_records_host_state() {
 }
 
 #[test]
+fn legacy_theme_grant_receipt_still_lists_installed_plugin() {
+    let (source, config, library) = fixture();
+    library.install(source.path(), &[Grant::ThemeLibrary]).unwrap();
+    let receipt = config.path().join("plugins/example.ocean/pebrel-install.json");
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    value["grants"] = json!(["theme_library"]);
+    fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+    let plugin = library.load("example.ocean").unwrap();
+    assert_eq!(plugin.grants, vec![Grant::ThemeLibrary]);
+    assert_eq!(plugin.bundled_themes, 0);
+}
+
+#[test]
 fn unrequested_grants_are_not_recorded() {
     let source = tempfile::tempdir().unwrap();
     fs::write(source.path().join("plugin.toml"), MANIFEST.replace("output = \"theme\"", ""))
@@ -339,179 +347,4 @@ output = "theme"
     let source = tempfile::tempdir().unwrap();
     fs::write(source.path().join("plugin.toml"), manifest).unwrap();
     assert_eq!(Package::open(source.path()).unwrap_err().code, "invalid_command");
-}
-
-#[cfg(feature = "gpui-shell")]
-mod theme_contributions {
-    use super::*;
-    use crate::plugins::themes::{self, BundledTheme};
-    use crate::theme_library::package::{Author, Origin, export_package};
-    use crate::theme_library::{ThemeLibraryStore, builtin_document};
-    use pebrel_settings::ThemeName;
-    use std::time::Duration;
-
-    fn bundled_fixture() -> (tempfile::TempDir, tempfile::TempDir, Library, ThemeLibraryStore) {
-        let (source, config, library) = fixture();
-        let document = builtin_document(ThemeName::default()).unwrap().with_name("Reef").unwrap();
-        fs::create_dir(source.path().join("themes")).unwrap();
-        export_package(
-            &document,
-            Author { name: "Example".into(), github: None },
-            "1.0.0".into(),
-            "MIT".into(),
-            &source.path().join("themes/reef.pebrel-theme.zip"),
-            None,
-        )
-        .unwrap();
-        write_package(
-            source.path(),
-            &MANIFEST.replace(
-                "entry = \"init.luau\"",
-                "entry = \"init.luau\"\nthemes = [\"themes/reef.pebrel-theme.zip\"]",
-            ),
-            SOURCE,
-        );
-        let store = ThemeLibraryStore::new(config.path().join("themes"));
-        (source, config, library, store)
-    }
-
-    #[test]
-    fn bundled_themes_are_added_once_with_a_plugin_receipt() {
-        let (source, _config, library, store) = bundled_fixture();
-        library.install(source.path(), &[Grant::ThemeLibrary]).unwrap();
-        let first = themes::install_bundled(&library, "example.ocean", &store).unwrap();
-        let [BundledTheme::Added { theme_id, name, .. }] = first.as_slice() else {
-            panic!("expected one added theme: {first:?}");
-        };
-        assert_eq!(name, "Reef");
-        let again = themes::install_bundled(&library, "example.ocean", &store).unwrap();
-        assert!(matches!(
-            again.as_slice(),
-            [BundledTheme::Present { theme_id: id, .. }] if id == theme_id
-        ));
-        let custom = store.list().unwrap().custom;
-        assert_eq!(custom.len(), 1);
-        let origin = Origin::of(&custom[0]).unwrap();
-        assert_eq!(origin.catalog, "plugin:example.ocean");
-        assert_eq!(origin.id, "themes/reef.pebrel-theme.zip");
-        // 卸载插件不删除它加入主题库的主题。
-        library.uninstall("example.ocean").unwrap();
-        assert_eq!(store.list().unwrap().custom.len(), 1);
-    }
-
-    #[test]
-    fn invalid_bundled_packages_fail_the_install() {
-        let (source, config, library, _store) = bundled_fixture();
-        fs::write(source.path().join("themes/reef.pebrel-theme.zip"), b"not a zip").unwrap();
-        let error = library.install(source.path(), &[Grant::ThemeLibrary]).unwrap_err();
-        assert_eq!(error.code, "invalid_theme_package");
-        assert!(!config.path().join("plugins/example.ocean").exists());
-    }
-
-    fn run(package: &Package) -> Value {
-        execute(package, "generate", json!({}), Duration::from_secs(5), &mut |_, _, _| {
-            panic!("theme generation must not call Runtime")
-        })
-        .unwrap()
-        .result
-    }
-
-    #[test]
-    fn generated_spec_is_validated_and_added_only_with_the_grant() {
-        let (source, config, _library) = fixture();
-        let store = ThemeLibraryStore::new(config.path().join("themes"));
-        let package = Package::open(source.path()).unwrap();
-        let preview = themes::finish(run(&package), &package, "generate", None, &store).unwrap();
-        assert_eq!(preview["added_to_library"], false);
-        assert_eq!(preview["theme"]["terminal"]["background"], "#001122");
-        assert_eq!(
-            preview["theme"]["metadata"]["based_on"],
-            builtin_document(ThemeName::Nord).unwrap().name()
-        );
-        assert_eq!(preview["theme"]["metadata"]["generator"]["plugin"], "example.ocean");
-        assert!(store.list().unwrap().custom.is_empty());
-
-        let added = themes::finish(
-            run(&package),
-            &package,
-            "generate",
-            Some(&[Grant::ThemeLibrary]),
-            &store,
-        )
-        .unwrap();
-        assert_eq!(added["added_to_library"], true);
-        let stored = store.load(added["theme"]["id"].as_str().unwrap()).unwrap();
-        assert_eq!(stored.name(), "Ocean");
-        assert!(!stored.is_builtin());
-    }
-
-    #[test]
-    fn example_theme_generator_produces_a_valid_document() {
-        let source = tempfile::tempdir().unwrap();
-        write_package(
-            source.path(),
-            include_str!("../../examples/plugins/theme-generator/plugin.toml"),
-            include_str!("../../examples/plugins/theme-generator/init.luau"),
-        );
-        let package = Package::open(source.path()).unwrap();
-        let result =
-            execute(&package, "ocean", json!({}), Duration::from_secs(5), &mut |_, _, _| {
-                panic!("the example does not call Runtime")
-            })
-            .unwrap()
-            .result;
-        let store = ThemeLibraryStore::new(source.path().join("themes"));
-        let preview = themes::finish(result, &package, "ocean", None, &store).unwrap();
-        assert_eq!(preview["theme"]["name"], "Ocean");
-        assert_eq!(preview["added_to_library"], false);
-    }
-
-    #[test]
-    fn invalid_generated_themes_are_rejected_before_the_library() {
-        let config = tempfile::tempdir().unwrap();
-        let store = ThemeLibraryStore::new(config.path().join("themes"));
-        for (result, needle) in [
-            ("'Ocean'", "object"),
-            ("{ base = 'No Such Theme', name = 'Ocean' }", "unknown base"),
-            ("{ name = 'Ocean', terminal = { background = 'blue' } }", "background"),
-            ("{ schema_version = 1, name = 'Ocean' }", "missing"),
-        ] {
-            let source = tempfile::tempdir().unwrap();
-            write_package(
-                source.path(),
-                MANIFEST,
-                &format!("return {{ generate = function() return {result} end }}"),
-            );
-            let package = Package::open(source.path()).unwrap();
-            let error = themes::finish(
-                run(&package),
-                &package,
-                "generate",
-                Some(&[Grant::ThemeLibrary]),
-                &store,
-            )
-            .unwrap_err();
-            assert_eq!(error.code, "invalid_theme_output", "{result}");
-            assert!(error.message.contains(needle), "{result}: {}", error.message);
-        }
-        assert!(store.list().unwrap().custom.is_empty());
-    }
-
-    #[test]
-    fn generate_runs_only_enabled_granted_theme_commands() {
-        let (source, config, library) = fixture();
-        let store = ThemeLibraryStore::new(config.path().join("themes"));
-        library.install(source.path(), &[Grant::ThemeLibrary]).unwrap();
-        let document = themes::generate(&library, "example.ocean", "generate", &store).unwrap();
-        assert_eq!(document.name(), "Ocean");
-        assert_eq!(
-            themes::generate(&library, "example.ocean", "missing", &store).unwrap_err().code,
-            "command_not_found"
-        );
-        library.set_enabled("example.ocean", false).unwrap();
-        assert_eq!(
-            themes::generate(&library, "example.ocean", "generate", &store).unwrap_err().code,
-            "plugin_disabled"
-        );
-    }
 }

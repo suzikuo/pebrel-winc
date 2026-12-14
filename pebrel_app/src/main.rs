@@ -55,7 +55,6 @@ mod input_types;
 #[path = "i18n/outcomes.rs"]
 mod localized_status;
 mod logging;
-mod luau;
 #[cfg(target_os = "macos")]
 mod macos;
 mod markdown;
@@ -88,7 +87,6 @@ mod runtime_api;
 mod runtime_exec;
 mod saved_commands;
 mod scrollbar;
-mod serial_session;
 mod session;
 mod shell_detect;
 mod skills;
@@ -106,8 +104,6 @@ mod teams;
 mod terminal_profiles;
 mod text_document;
 mod text_preview;
-#[cfg(feature = "gpui-shell")]
-pub(crate) mod theme_library;
 mod tray;
 mod update_check;
 #[cfg(feature = "gpui-shell")]
@@ -247,10 +243,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(Subcommands::Migrate(options)) => migrate::migrate(options),
         Some(Subcommands::Config(options)) => std::process::exit(config_cli::run(options)),
         Some(Subcommands::Plugin(options)) => std::process::exit(plugins::cli::run(options)),
-        #[cfg(feature = "gpui-shell")]
-        Some(Subcommands::Theme(options)) => {
-            std::process::exit(theme_library::package::cli::run(options))
-        },
         Some(Subcommands::View(options)) => std::process::exit(native_view_cli::run(options)),
         #[cfg(windows)]
         Some(Subcommands::NotifyTest) => std::process::exit(crate::notify::notify_test()),
