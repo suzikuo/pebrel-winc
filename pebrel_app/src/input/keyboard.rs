@@ -1398,19 +1398,18 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             key.logical_key.clone()
         };
 
-        // Get the action of a key binding.
+        let scancode = BindingKey::Scancode(binding_physical_key_from_winit(key.physical_key));
+        let keycode = BindingKey::Keycode {
+            key: binding_key_value_from_winit(&logical_key),
+            location: binding_key_location_from_winit(key.location),
+        };
         let mut binding_action = |binding: &KeyBinding| {
-            let key = match &binding.trigger {
-                BindingKey::Scancode(_) => {
-                    BindingKey::Scancode(binding_physical_key_from_winit(key.physical_key))
-                },
-                BindingKey::Keycode { .. } => BindingKey::Keycode {
-                    key: binding_key_value_from_winit(&logical_key),
-                    location: binding_key_location_from_winit(key.location),
-                },
+            let trigger = match &binding.trigger {
+                BindingKey::Scancode(_) => &scancode,
+                BindingKey::Keycode { .. } => &keycode,
             };
 
-            if binding.is_triggered_by(mode, binding_mods, &key) {
+            if binding.is_triggered_by(mode, binding_mods, trigger) {
                 // Pass through the key if any of the bindings has the `ReceiveChar` action.
                 *suppress_chars.get_or_insert(true) &= binding.action != Action::ReceiveChar;
 

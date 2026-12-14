@@ -71,12 +71,10 @@ mod tests {
 
     #[test]
     fn winit_locations_keep_standard_and_numpad_distinct_and_sides_wildcarded() {
-        assert_eq!(
-            binding_key_location_from_winit(WinitKeyLocation::Standard),
-            KeyLocation::Standard
-        );
-        assert_eq!(binding_key_location_from_winit(WinitKeyLocation::Left), KeyLocation::Any);
-        assert_eq!(binding_key_location_from_winit(WinitKeyLocation::Right), KeyLocation::Any);
-        assert_eq!(binding_key_location_from_winit(WinitKeyLocation::Numpad), KeyLocation::Numpad);
+        let convert = binding_key_location_from_winit;
+        assert!(matches!(convert(WinitKeyLocation::Standard), KeyLocation::Standard));
+        assert!(matches!(convert(WinitKeyLocation::Left), KeyLocation::Any));
+        assert!(matches!(convert(WinitKeyLocation::Right), KeyLocation::Any));
+        assert!(matches!(convert(WinitKeyLocation::Numpad), KeyLocation::Numpad));
     }
 }

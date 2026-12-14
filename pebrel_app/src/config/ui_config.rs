@@ -824,6 +824,52 @@ mod tests {
     use crate::display::hint::visible_regex_match_iter;
 
     #[test]
+    fn toml_bindings_merge_valid_rows_in_order_and_skip_serialization() {
+        let keyboard: Keyboard = toml::from_str(
+            r#"
+            bindings = [
+                { key = "F1", action = "ReceiveChar" },
+                { key = "NoSuchKey", action = "Copy" },
+                { key = "Return", chars = "main" },
+                { key = "NumpadEnter", chars = "pad" },
+                { key = "1", chars = "either" },
+            ]
+            "#,
+        )
+        .unwrap();
+        let keys = &keyboard.bindings.0;
+        assert_eq!(keys[0].action, Action::ReceiveChar);
+        assert_eq!(keys[1].action, Action::Esc("main".into()));
+        assert_eq!(keys[2].action, Action::Esc("pad".into()));
+        assert_eq!(keys[3].action, Action::Esc("either".into()));
+        assert!(!keys[1].triggers_match(&keys[2]));
+        for name in ["Key1", "Numpad1"] {
+            let key: BindingKey = toml::Value::String(name.into()).try_into().unwrap();
+            assert_eq!(keys[3].trigger, key);
+        }
+        let defaults = Keyboard::default().bindings.0;
+        assert!(defaults.iter().any(|b| b.triggers_match(&keys[0])));
+        assert!(!keys[4..].iter().any(|b| b.triggers_match(&keys[0])));
+        assert!(keys.len() > 4);
+        assert!(toml::Value::try_from(&keyboard).unwrap().get("bindings").is_none());
+
+        let mouse: Mouse = toml::from_str(
+            r#"
+            hide_when_typing = false
+            bindings = [
+                { mouse = "Invalid", action = "Paste" },
+                { mouse = "Right", action = "Copy" },
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(mouse.bindings.0[0].action, Action::Copy);
+        let saved = toml::Value::try_from(&mouse).unwrap();
+        assert!(saved.get("bindings").is_none());
+        assert_eq!(saved["hide_when_typing"].as_bool(), Some(false));
+    }
+
+    #[test]
     fn positive_url_parsing_regex_test() {
         for regular_url in [
             "ipfs:s0mEhAsh",

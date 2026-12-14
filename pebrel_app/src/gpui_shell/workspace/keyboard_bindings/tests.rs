@@ -736,6 +736,62 @@ mod dispatch {
     }
 
     #[gpui::test]
+    fn persisted_overrides_keep_file_priority_and_terminal_string_scope(cx: &mut TestAppContext) {
+        use crate::config::Action;
+        use crate::display::keymap::{action_storage_name, build_bindings};
+        use crate::gpui_shell::terminal::{KEY_CONTEXT, SendString};
+        use pebrel_settings::{apply_keybinds, keybind_pairs_from_text};
+
+        let text = "one:two\nthree\r";
+        let rows = vec![
+            ("ctrl+k".into(), "Minimize".into()),
+            ("shift+enter".into(), action_storage_name(&Action::Esc(text.into()))),
+            ("ctrl+k".into(), "ToggleShellPicker".into()),
+            ("ctrl+k".into(), "UnknownAction".into()),
+        ];
+        let saved = apply_keybinds("# keep\nkeybind=ctrl+k:Copy\n", &rows);
+        assert_eq!(saved.lines().count(), rows.len() + 1);
+        let parsed = keybind_pairs_from_text(&saved);
+        assert_eq!(parsed, rows);
+        let legacy = build_bindings(&parsed);
+        assert_eq!(legacy.len(), 3);
+        assert_eq!(legacy[0].action, Action::ToggleShellPicker);
+
+        let (_directory, workspace, mut cx) = open_workspace(1, cx);
+        workspace.update(&mut cx, |workspace, cx| {
+            for _ in 0..2 {
+                workspace.update_keybinds(parsed.clone(), cx);
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                for context in ["Root", KEY_CONTEXT] {
+                    let contexts = [gpui::KeyContext::parse(context).unwrap()];
+                    let keys = [gpui::Keystroke::parse("ctrl-k").unwrap()];
+                    let (bindings, pending) = keymap.bindings_for_input(&keys, &contexts);
+                    assert!(!pending);
+                    assert!(bindings[0].action().as_any().is::<ToggleShellPicker>());
+                    let keys = [gpui::Keystroke::parse("shift-enter").unwrap()];
+                    let (bindings, _) = keymap.bindings_for_input(&keys, &contexts);
+                    let strings: Vec<_> = bindings
+                        .iter()
+                        .filter_map(|b| b.action().as_any().downcast_ref::<SendString>())
+                        .map(|action| action.text.as_str())
+                        .collect();
+                    if context == KEY_CONTEXT {
+                        assert_eq!(strings, [text]);
+                    } else {
+                        assert!(strings.is_empty());
+                    }
+                }
+            }
+            let cleared = apply_keybinds(&saved, &[]);
+            assert_eq!(cleared, "# keep\n");
+            workspace.update_keybinds(keybind_pairs_from_text(&cleared), cx);
+            let keymap = cx.key_bindings();
+            assert!(!keymap.borrow().bindings().any(|b| b.action().as_any().is::<SendString>()));
+        });
+    }
+
+    #[gpui::test]
     fn file_escape_alias_registers_the_native_minimize_key(cx: &mut TestAppContext) {
         let (_directory, workspace, mut cx) = open_workspace(1, cx);
         workspace.update(&mut cx, |workspace, cx| {

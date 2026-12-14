@@ -1060,6 +1060,7 @@ mod tests {
     fn key_name_adapter_preserves_full_named_keys_and_locations() {
         let multimedia: BindingKey =
             toml::Value::String("AudioVolumeUp".into()).try_into().unwrap();
+        assert!(matches!(multimedia, BindingKey::Keycode { location: KeyLocation::Any, .. }));
         assert_eq!(
             multimedia,
             BindingKey::Keycode {
@@ -1070,6 +1071,8 @@ mod tests {
 
         let standard: BindingKey = toml::Value::String("Enter".into()).try_into().unwrap();
         let numpad: BindingKey = toml::Value::String("NumpadEnter".into()).try_into().unwrap();
+        assert!(matches!(standard, BindingKey::Keycode { location: KeyLocation::Standard, .. }));
+        assert!(matches!(numpad, BindingKey::Keycode { location: KeyLocation::Numpad, .. }));
         assert_eq!(
             standard,
             BindingKey::Keycode {
