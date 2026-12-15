@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { startHub } from "./orch-hub.mjs";
 import { ProjectMounts } from "./project-mounts.mjs";
@@ -20,6 +22,53 @@ async function project(dir, id, team = JSON.stringify({ members: roster })) {
   await writeFile(path.join(bus, "team.json"), team);
   return { id, root, bus, name: id, group: id };
 }
+
+test("mounted WSL proxy follows host health without a daemon beacon", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-mounted-health-"));
+  const previous = process.env.ORCH_WSL_BEACON_POLL_MS;
+  let healthy = true;
+  let hub;
+  const host = createServer((req, res) => {
+    if (req.url === "/project/health" && !healthy) res.statusCode = 503;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: healthy, members: [] }));
+  });
+  t.after(async () => {
+    if (previous === undefined) delete process.env.ORCH_WSL_BEACON_POLL_MS;
+    else process.env.ORCH_WSL_BEACON_POLL_MS = previous;
+    await hub?.stop();
+    host.close();
+    host.closeAllConnections();
+    await rm(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
+  const registryPath = path.join(dir, "registry.json");
+  const p = { ...await project(dir, "guest"), runtime: "wsl", control_plane: "mounted",
+    wsl: { distro: "Mock", linux_root: "/guest" } };
+  const daemon = { project_id: p.id, runtime: "wsl", status: "online", token: "mock",
+    url: `http://127.0.0.1:${host.address().port}/project` };
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p], daemons: [daemon] }));
+  process.env.ORCH_WSL_BEACON_POLL_MS = "80";
+  // Use the existing registration without launching a real distro at startup.
+  hub = await startHub({ port: 0, quiet: true, registryPath, unified: false });
+  const entry = () => hub.registry.daemons[0];
+  async function waitFor(status) {
+    for (let i = 0; i < 100; i++) {
+      if (entry()?.last_seen_at && entry().status === status) return;
+      await delay(25);
+    }
+    assert.fail(`expected ${status}, got ${entry()?.status} (${entry()?.offline_reason})`);
+  }
+  await waitFor("online");
+  const members = `${hub.meta.url}/api/projects/guest/members`;
+  assert.equal((await fetch(members)).status, 200);
+  healthy = false;
+  await waitFor("offline");
+  assert.equal(entry().offline_reason, "health_check_failed");
+  healthy = true;
+  await waitFor("online");
+  assert.equal((await fetch(members)).status, 200);
+});
 
 test("unified HTTP, SSE and project databases isolate data and degraded mounts", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-unified-"));

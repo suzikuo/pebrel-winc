@@ -1521,9 +1521,9 @@ export async function startHub({
       const project = fresh
         ? ensureWslProjectFromBeacon(b)
         : registry.projects.find((p) => isWslProject(p) && beaconMatchesProject(b, p));
-      if (!project || !fresh) continue;
+      if (!project || !fresh || project.control_plane === "mounted") continue;
       const url = await probeBeaconHealth(b);
-      if (!url) continue;
+      if (!url || project.control_plane === "mounted") continue;
       liveProjectIds.add(project.id);
       const prev = findDaemonEntry(project.id);
       const wasOffline = !prev || prev.status !== "online";
@@ -1548,6 +1548,19 @@ export async function startHub({
       if (d.runtime !== "wsl") continue;
       const project = findProject(d.project_id);
       if (!project || liveProjectIds.has(project.id)) continue;
+      // Mounted projects share a WSL host and never publish daemon beacons.
+      if (project.control_plane === "mounted") {
+        const live = await probeBeaconHealth({ url: d.url, token: d.token });
+        if (findDaemonEntry(project.id) !== d) continue; // remounted during probe
+        if (live) {
+          liveProjectIds.add(project.id);
+          if (d.status !== "online") summaryCache.delete(project.id);
+          upsertDaemonEntry({ project_id: project.id, status: "online", last_seen_at: nowIso(), offline_reason: undefined });
+        } else if (d.status === "online") {
+          markDaemonOffline(project, "health_check_failed");
+        }
+        continue;
+      }
       if (d.status === "online") markDaemonOffline(project, "beacon_stale_or_unreachable");
     }
   }

@@ -180,8 +180,8 @@
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "24a0369459e332d38040ab7ad516c42323093ec14a3d12a4998963fc79f47917",
-          "len": 213208
+          "sha256": "56bf440f881e785916cf615fc368a87df12f2d1490bcedd0b9fa7ccdd49164b6",
+          "len": 213972
         },
         "v2/orch-mcp.mjs": {
           "sha256": "099b60372e3e8bc3d3195e9e44ce146f5dfd95b407410b596432029076c1fb3c",
