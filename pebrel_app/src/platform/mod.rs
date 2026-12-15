@@ -14,10 +14,14 @@ pub(crate) mod acrylic;
 pub(crate) mod agent_launch;
 pub(crate) mod ai_session_identity;
 pub(crate) mod appimage;
+#[cfg(all(feature = "gpui-shell", feature = "video-background"))]
+pub(crate) mod background_media;
 pub mod capabilities;
 pub mod credentials;
 pub mod dirs;
 pub(crate) mod distribution;
+#[cfg(feature = "video-background")]
+pub(crate) mod effect_activity;
 pub(crate) mod elevation;
 pub(crate) mod environment;
 pub(crate) mod file_drag;
@@ -61,6 +65,8 @@ pub mod startup;
 #[cfg(unix)]
 pub(crate) mod tray_native;
 pub(crate) mod update_installation;
+#[cfg(all(not(windows), feature = "video-background"))]
+pub(crate) mod video_underlay;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod window_capture;
 #[cfg(feature = "gpui-shell")]

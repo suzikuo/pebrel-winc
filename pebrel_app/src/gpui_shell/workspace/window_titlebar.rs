@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpui_shell::wallpaper::workspace_strip::WorkspaceStrip;
 use crate::{
     gpui_shell::widgets::toolbar_button, i18n::Message, platform::window_chrome::TitleBarLayout,
 };
@@ -21,11 +22,14 @@ pub(super) fn effective_title_bar_height(
 #[derive(Clone)]
 pub(super) struct WindowBackdrop {
     pane: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub(super) wallpaper: Entity<WorkspaceStrip>,
 }
 
 impl WindowBackdrop {
-    pub(super) fn new() -> Self {
-        Self { pane: Rc::default() }
+    pub(super) fn new(cx: &mut Context<NebulaWorkspace>) -> Self {
+        let wallpaper = cx.new(WorkspaceStrip::new);
+        cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
+        Self { pane: Rc::default(), wallpaper }
     }
 
     pub(super) fn record_pane(&self, bounds: Bounds<Pixels>) {
@@ -40,7 +44,7 @@ impl WindowBackdrop {
                 let card = crate::gpui_shell::theme::PaneCardStyle::current(cx);
                 let shell = cx.theme().background;
                 let tabs = crate::gpui_shell::theme::tab_bar_background(cx);
-                if top_tabs && crate::gpui_shell::visual_effects::tab_bar_material_is_custom(cx) {
+                if top_tabs && crate::gpui_shell::wallpaper::tab_bar_material_is_custom(cx) {
                     window.paint_quad(fill(bounds, tabs));
                     return;
                 }
@@ -166,7 +170,18 @@ impl NebulaWorkspace {
                 }
             }))
             .h(px(title_bar_height))
-            .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
+            .when(!settings_active, |bar| {
+                // Explicit tab surfaces are painted once by TitleBarBackground.
+                // Keep the pre-existing native-wallpaper path for inherited mode.
+                let fill = if crate::gpui_shell::wallpaper::native_underlay_active(cx)
+                    && !crate::gpui_shell::wallpaper::tab_bar_material_is_custom(cx)
+                {
+                    cx.theme().title_bar
+                } else {
+                    gpui::transparent_black()
+                };
+                bar.bg(fill).border_b_0()
+            })
             .when(settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
             .when(top_tabs && native_layout.is_none(), |bar| {
                 bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET))

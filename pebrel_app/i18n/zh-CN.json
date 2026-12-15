@@ -1551,6 +1551,10 @@
     "green": "青绿"
   },
   "wallpaper": {
+    "blur": "模糊背景图片",
+    "blur_description": "柔化终端背后的静态图片，窗口材质保持不变。",
+    "choose_image": "选择图片",
+    "preview_loading": "正在加载背景图片…",
     "video_codec": "在 Linux 上播放 H.264 视频需要安装 GStreamer 的 base、good 和 libav 插件。",
     "load_failed": "无法加载背景图。请选择可正常读取的 PNG、JPEG、WebP、GIF 或 BMP 图片。",
     "too_large": "背景图超出内存限制，请选择尺寸更小的图片。",

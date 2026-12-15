@@ -68,6 +68,8 @@ mod plugins_community;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod plugins_tests;
 mod plugins_view;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod settings_opacity_tests;
 mod shell_picker;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod shell_picker_tests;
@@ -92,6 +94,7 @@ pub enum SettingsPaneEvent {
     Close,
     Changed,
     BackupRestored,
+    WallpaperPreview,
     /// 导入 Profile 已落盘；Tab 的 Shell 面板若正打开，需要重建候选快照。
     TerminalProfilesChanged,
     /// 设置页"连接"按钮：宿主开 SSH tab（连接语义在业务层）。
@@ -118,6 +121,8 @@ pub struct SettingsPane {
     skills: skills::SkillsState,
     appearance_picker: Option<appearance_picker::AppearancePicker>,
     appearance_picker_seq: u64,
+    media_picker: Option<Task<()>>,
+    media_picker_generation: u64,
     theme_picker_trigger: FocusHandle,
     icon_picker_trigger: FocusHandle,
     expanded_setting_help: std::collections::HashSet<&'static str>,
@@ -152,6 +157,9 @@ pub struct SettingsPane {
     pub(super) theme_foreground_input_syncing: bool,
     pub(super) theme_foreground_picker: theme_foreground::ThemeForegroundState,
     opacity_slider: Entity<SliderState>,
+    wallpaper_opacity_slider: Entity<SliderState>,
+    wallpaper_peek: bool,
+    wallpaper_peek_changed: bool,
     appearance_expanded: bool,
     appearance_section: Option<AppearanceSection>,
     scroll_speed_slider: Entity<SliderState>,
@@ -339,6 +347,10 @@ impl SettingsPane {
             self.set_follow_system_theme(value, window, cx);
             return;
         }
+        if key == "background_image_cover_chrome" {
+            self.request_cover_chrome(value, window, cx);
+            return;
+        }
         if key == "launch_at_login" || key == "silent_start" {
             let result = if key == "launch_at_login" {
                 crate::platform::startup::set_launch_at_login(value).map(|()| {
@@ -374,6 +386,7 @@ impl SettingsPane {
                 | "refresh_environment"
                 | "automatic_command_views"
                 | "settings_follow_opacity"
+                | "background_image_blur"
                 | pebrel_settings::ScratchTerminal::INHERIT_DIRECTORY
                 | pebrel_settings::ScratchTerminal::ESCAPE_TO_HIDE
         ) {
@@ -397,6 +410,42 @@ impl SettingsPane {
             return;
         }
         self.persist(&[(key, (value as u8).to_string())], cx);
+    }
+
+    /// 旧壳 `request_toggle_background_image_cover_chrome`：关→开要确认
+    /// （壳变半透明、控件对比度下降）；开→关直接生效。
+    fn request_cover_chrome(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !enable {
+            self.persist(&[("background_image_cover_chrome", "0".to_owned())], cx);
+            return;
+        }
+        if self.runtime.background_image_cover_chrome {
+            return;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let pane = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, _cx| {
+            let pane = pane.clone();
+            confirm_dialog(
+                dialog,
+                window,
+                language.text(crate::i18n::Message::SettingsAppearanceBackgroundCoverTitle),
+                SharedString::from(
+                    language
+                        .text(crate::i18n::Message::SettingsAppearanceBackgroundCoverDescription),
+                ),
+                language.pick("开启", "Enable"),
+                language.pick("取消", "Cancel"),
+                ButtonVariant::Primary,
+            )
+            .on_ok(move |_, _, cx| {
+                let _ = pane.update(cx, |this, cx| {
+                    this.persist(&[("background_image_cover_chrome", "1".to_owned())], cx);
+                });
+                true
+            })
+        });
+        cx.notify();
     }
 
     /// 对齐旧壳 `toggle_system_theme_following`：开关会 `apply_nebula_theme`，
@@ -442,7 +491,7 @@ impl SettingsPane {
             return;
         }
         self.runtime.opacity = opacity;
-        crate::gpui_shell::visual_effects::set_opacity_live(opacity, cx);
+        crate::gpui_shell::wallpaper::set_opacity_live(opacity, cx);
         crate::gpui_shell::theme::reapply_shell_opacity(
             self.runtime.theme,
             self.runtime.follow_system_theme,
@@ -461,6 +510,45 @@ impl SettingsPane {
             ],
             cx,
         );
+    }
+
+    /// 拖动时仅更新合成透明度，释放或失焦后再合并写盘。
+    fn set_wallpaper_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = opacity.clamp(0.05, 1.0);
+        if (self.runtime.background_image_opacity - opacity).abs() < 1e-4 {
+            return;
+        }
+        self.runtime.background_image_opacity = opacity;
+        super::wallpaper::set_image_opacity_live(opacity, cx);
+        cx.notify();
+        if self.wallpaper_peek {
+            self.wallpaper_peek_changed = true;
+        } else {
+            self.persist_wallpaper_opacity(cx);
+        }
+    }
+
+    fn persist_wallpaper_opacity(&mut self, cx: &mut Context<Self>) {
+        let opacity = self.runtime.background_image_opacity;
+        self.schedule_slider_persist(
+            vec![("background_image_opacity", format!("{opacity:.2}"))],
+            cx,
+        );
+    }
+
+    pub(super) fn wallpaper_peeking(&self) -> bool {
+        self.wallpaper_peek && self.active_section == 1
+    }
+
+    pub(super) fn set_wallpaper_peek(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.wallpaper_peek != active {
+            self.wallpaper_peek = active;
+            if !active && std::mem::take(&mut self.wallpaper_peek_changed) {
+                self.persist_wallpaper_opacity(cx);
+            }
+            cx.emit(SettingsPaneEvent::WallpaperPreview);
+            cx.notify();
+        }
     }
 
     /// `Change` 同时覆盖鼠标拖动和键盘调整，因此统一用 debounce 延后落盘：
@@ -730,6 +818,9 @@ impl SettingsPane {
             "resume_ai" => flag!(resume_ai),
             "tray" => flag!(tray),
             "panel_resize" => flag!(panel_resize),
+            "background_image_blur" => flag!(background_image_blur),
+            "background_image_cover_chrome" => flag!(background_image_cover_chrome),
+            "background_media_kind" => pick!(background_media_kind),
             "language" => pick!(language),
             "accept" => pick!(accept),
             "completion_style" => pick!(completion_style),
@@ -805,6 +896,10 @@ impl SettingsPane {
                     move |this, window, cx| {
                         if key == "scrollback_lines" {
                             this.commit_scrollback_lines(&factory, window, cx);
+                            return;
+                        }
+                        if key == "background_media_kind" {
+                            this.set_background_kind(&factory, window, cx);
                             return;
                         }
                         this.persist(&[(key, factory.clone())], cx);
@@ -959,12 +1054,227 @@ impl SettingsPane {
                 .w(px(220.0))
                 .items_center()
                 .gap_3()
-                .child(div().flex_1().min_w_0().child(Slider::new(state)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(
+                            state == &self.wallpaper_opacity_slider && cx.theme().is_dark(),
+                            |slider| {
+                                slider.capture_any_mouse_down(cx.listener(
+                                    |this, event: &MouseDownEvent, _, cx| {
+                                        if event.button == MouseButton::Left
+                                            && super::wallpaper::settings_wallpaper_visible(cx)
+                                        {
+                                            this.set_wallpaper_peek(true, cx);
+                                        }
+                                    },
+                                ))
+                            },
+                        )
+                        .child(Slider::new(state)),
+                )
                 .child(div()
                         .w(px(48.0))
                         .flex_shrink_0()
                         // 固定数值列宽，百分比位数变化时轨道不会左右跳动。
                         .child(display)),
+            cx,
+        )
+    }
+
+    fn set_background_kind(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = pebrel_settings::BackgroundMediaKind::parse(value) else { return };
+        if kind == self.runtime.background_media_kind {
+            return;
+        }
+        if !super::wallpaper::media_available(kind) {
+            super::wallpaper::show_media_error(kind, cx);
+            self.sync_select(
+                "background_media_kind",
+                self.runtime.background_media_kind.settings_value(),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.media_picker_generation = self.media_picker_generation.wrapping_add(1);
+        self.media_picker.take();
+        self.persist(
+            &[
+                ("background_media_kind", kind.settings_value().to_owned()),
+                ("background_image", String::new()),
+            ],
+            cx,
+        );
+        self.sync_select(
+            "background_media_kind",
+            self.runtime.background_media_kind.settings_value(),
+            window,
+            cx,
+        );
+    }
+
+    fn choose_background_image(&mut self, cx: &mut Context<Self>) {
+        if self.media_picker.is_some() {
+            return;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let kind = self.runtime.background_media_kind;
+        if !super::wallpaper::media_available(kind) {
+            super::wallpaper::show_media_error(kind, cx);
+            return;
+        }
+        let old_path = self.runtime.background_image.clone();
+        self.media_picker_generation = self.media_picker_generation.wrapping_add(1);
+        let generation = self.media_picker_generation;
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if kind == pebrel_settings::BackgroundMediaKind::Gif {
+                    language.text(crate::i18n::Message::WallpaperGifPrompt)
+                } else if kind == pebrel_settings::BackgroundMediaKind::Video {
+                    language.text(crate::i18n::Message::WallpaperVideoPrompt)
+                } else {
+                    language.text(crate::i18n::Message::WallpaperChooseImage)
+                }
+                .into(),
+            ),
+        });
+        self.media_picker = Some(cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |pane, cx| {
+                if generation != pane.media_picker_generation {
+                    return;
+                }
+                if let Some(task) = pane.media_picker.take() {
+                    task.detach();
+                }
+                if pane.runtime.background_media_kind != kind
+                    || pane.runtime.background_image != old_path
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            if let Some(value) = path.to_str() {
+                                pane.persist(
+                                    &[
+                                        ("background_image", value.to_owned()),
+                                        ("background_media_kind", kind.settings_value().to_owned()),
+                                    ],
+                                    cx,
+                                );
+                                if kind.is_animated()
+                                    && old_path.as_deref() == Some(value)
+                                    && pane.runtime.background_image.as_deref() == Some(value)
+                                {
+                                    super::wallpaper::reload_media(cx);
+                                }
+                            } else {
+                                super::wallpaper::show_media_error(kind, cx);
+                            }
+                        }
+                    },
+                    Ok(Ok(None)) => {},
+                    _ => super::wallpaper::show_media_error(kind, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn background_image_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let video =
+            self.runtime.background_media_kind == pebrel_settings::BackgroundMediaKind::Video;
+        let gif = self.runtime.background_media_kind == pebrel_settings::BackgroundMediaKind::Gif;
+        let current = self.runtime.background_image.clone();
+        let has_image = current.as_ref().is_some_and(|path| !path.trim().is_empty());
+        let path_label: Option<SharedString> =
+            current.as_deref().filter(|path| !path.trim().is_empty()).map(|path| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path)
+                    .to_owned()
+                    .into()
+            });
+        self.row_with_reset(
+            if gif {
+                language.text(crate::i18n::Message::WallpaperGif)
+            } else if video {
+                language.text(crate::i18n::Message::WallpaperVideo)
+            } else {
+                language.pick("背景图片", "Background image")
+            },
+            if gif {
+                language.text(crate::i18n::Message::WallpaperGifDescription).into()
+            } else if video {
+                language.text(crate::i18n::Message::WallpaperVideoDescription).into()
+            } else {
+                help("background_image", language)
+            },
+            has_image,
+            |this, _, cx| {
+                this.media_picker_generation = this.media_picker_generation.wrapping_add(1);
+                this.media_picker.take();
+                this.persist(&[("background_image", String::new())], cx);
+            },
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    NebulaButton::new("background-image-choose")
+                        .label(if self.media_picker.is_some() {
+                            language.text(crate::i18n::Message::WallpaperMediaSelecting)
+                        } else if gif {
+                            language.text(crate::i18n::Message::WallpaperChooseGif)
+                        } else if video {
+                            language.text(crate::i18n::Message::WallpaperChooseVideo)
+                        } else {
+                            language.text(crate::i18n::Message::WallpaperChooseImage)
+                        })
+                        .disabled(
+                            self.media_picker.is_some()
+                                || !super::wallpaper::media_available(
+                                    self.runtime.background_media_kind,
+                                ),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choose_background_image(cx);
+                        })),
+                )
+                .when((video || gif) && has_image, |row| {
+                    row.child(
+                        NebulaButton::new("background-media-reload")
+                            .label(language.text(crate::i18n::Message::WallpaperMediaReload))
+                            .disabled(
+                                self.media_picker.is_some()
+                                    || !super::wallpaper::media_available(
+                                        self.runtime.background_media_kind,
+                                    ),
+                            )
+                            .on_click(
+                                cx.listener(|_, _, _, cx| super::wallpaper::reload_media(cx)),
+                            ),
+                    )
+                })
+                .when_some(path_label, |row, name| {
+                    row.child(
+                        div()
+                            .max_w(px(180.0))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(name),
+                    )
+                }),
             cx,
         )
     }
@@ -1294,11 +1604,22 @@ impl Render for SettingsPane {
         let application_page = self.active_section == 0;
         let plugins_page = self.active_section == PLUGINS_SECTION;
         let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
+        let peeking = self.wallpaper_peeking();
 
         div()
             .size_full()
             .font(crate::gpui_shell::typography::ui_font(cx))
             .track_focus(&self.focus_handle)
+            .when(peeking, |root| {
+                root.capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if event.button == MouseButton::Left {
+                        this.set_wallpaper_peek(false, cx);
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.set_wallpaper_peek(false, cx);
+                }))
+            })
             // 旧壳 `input/chrome.rs` 的合同是页面任何左键先撤销捕获。
             // 行自身会 stop_propagation 并完成「同行取消 / 他行转移」；其它
             // 控件的 mouse_down 仍先取得自己的焦点，这里只清状态，不抢焦点，
@@ -1357,6 +1678,7 @@ impl Render for SettingsPane {
                     .when(plugins_page && !cx.theme().is_dark(), |pane| {
                         pane.bg(crate::gpui_shell::theme::settings_readability_bg(cx))
                     })
+                    .opacity(if peeking { 0.16 } else { 1.0 })
                     .child(
                         v_flex()
                             .flex_1()

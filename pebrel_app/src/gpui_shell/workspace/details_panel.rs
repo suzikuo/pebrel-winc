@@ -454,7 +454,7 @@ impl NebulaWorkspace {
         };
         // L0: with a translucent shell surface, keep the drawer readable with a
         // 0.82 background scrim painted under the content.
-        let surface_scrim = (crate::gpui_shell::visual_effects::card_surface_opacity(cx) < 0.999)
+        let surface_scrim = (crate::gpui_shell::wallpaper::card_surface_opacity(cx) < 0.999)
             .then(|| cx.theme().background.opacity(0.82));
         let slot = div()
             .id("workspace-details-slot")

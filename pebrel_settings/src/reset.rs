@@ -74,6 +74,7 @@ const RESET_KEYS: &[&str] = &[
     "background_image",
     "background_media_kind",
     "background_image_opacity",
+    "background_image_blur",
     "background_image_fit",
     "background_image_alignment",
     "background_image_cover_chrome",
@@ -483,6 +484,22 @@ mod tests {
                 .prompt_suggestions,
             crate::PromptSuggestions::default()
         );
+    }
+
+    #[test]
+    fn wallpaper_blur_round_trips_independently_of_window_material() {
+        let read = |text: &str| RuntimeSettings::from_raw(&RawSettings::from_text(text));
+        assert!(!read("").background_image_blur);
+        assert!(!read("background_image_blur=invalid").background_image_blur);
+        let saved = crate::apply_updates(
+            "blur=acrylic\nbackground_image=photo.png\n",
+            &[("background_image_blur", "1".into())],
+        );
+        let runtime = read(&saved);
+        assert!(runtime.background_image_blur);
+        assert_eq!(runtime.blur, crate::BlurModeName::Acrylic);
+        assert_eq!(runtime.background_image.as_deref(), Some("photo.png"));
+        assert!(!read(&default_settings_text(&saved)).background_image_blur);
     }
 
     #[test]
