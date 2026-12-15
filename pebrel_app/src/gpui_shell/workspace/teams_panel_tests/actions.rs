@@ -119,6 +119,9 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     window.simulate_click(input.center(), Modifiers::default());
     window.simulate_input("请继续推进");
     draw(window);
+    let target_m1 = window.debug_bounds("teams-chat-target-m1").expect("member target pill");
+    window.simulate_click(target_m1.center(), Modifiers::default());
+    draw(window);
     panel.update(window, |panel, cx| {
         panel.chat_sending = true;
         cx.notify();
@@ -207,6 +210,11 @@ fn approval_mode_auto_all_requires_confirmation_and_modes_save_immediately(
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
 
+    let settings = window.debug_bounds("teams-settings-button").expect("settings button");
+    window.simulate_click(settings.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-settings-dialog").is_some());
+
     let smart = window.debug_bounds("teams-approval-mode-smart").expect("smart mode button");
     window.simulate_click(smart.center(), Modifiers::default());
     window.run_until_parked();
@@ -217,6 +225,7 @@ fn approval_mode_auto_all_requires_confirmation_and_modes_save_immediately(
         assert_eq!(recorded[0].0, "proj");
         assert_eq!(recorded[0].1.mode.as_deref(), Some("smart"));
     }
+    assert!(window.debug_bounds("teams-settings-feedback").is_some());
     assert!(window.debug_bounds("teams-control-notice").is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
@@ -265,27 +274,100 @@ fn approval_mode_auto_all_requires_confirmation_and_modes_save_immediately(
 }
 
 #[gpui::test]
+fn approval_mode_works_when_daemon_offline_and_surfaces_404_error(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let mut data = config_snapshot("manual", 120, false);
+    data.daemon_offline = true;
+    data.approval_config.daemon_offline = true;
+    panel.update(window, |panel, _| {
+        panel.fetch = snapshot_fetch(data);
+        panel.update_approval_fn = Arc::new(|_, update| {
+            let mode = update.mode.unwrap_or_else(|| "auto-safe".to_owned());
+            Ok(ApprovalConfig {
+                mode: mode.clone(),
+                approval_mode: mode,
+                daemon_offline: true,
+                applied: Some("next_start".to_owned()),
+                ..ApprovalConfig::default()
+            })
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let settings = window.debug_bounds("teams-settings-button").expect("settings button");
+    window.simulate_click(settings.center(), Modifiers::default());
+    draw(window);
+    let safe = window.debug_bounds("teams-approval-mode-auto-safe").expect("auto-safe button");
+    window.simulate_click(safe.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    let feedback = panel.read_with(window, |panel, _| panel.settings_feedback.clone());
+    assert_eq!(feedback.as_ref().map(|f| f.0), Some(true));
+    assert!(
+        feedback.as_ref().is_some_and(|f| f.1.contains("下次启动生效") || f.1.contains("next start")),
+        "offline save must report next_start: {feedback:?}"
+    );
+
+    panel.update(window, |panel, _| {
+        panel.update_approval_fn =
+            Arc::new(|_, _| Err("hub returned HTTP 404".to_owned()));
+    });
+    let smart = window.debug_bounds("teams-approval-mode-smart").expect("smart button");
+    window.simulate_click(smart.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    let err_feedback = panel.read_with(window, |panel, _| panel.settings_feedback.clone());
+    assert_eq!(err_feedback.as_ref().map(|f| f.0), Some(false));
+    assert!(
+        err_feedback.as_ref().is_some_and(|f| f.1.contains("404")),
+        "404 error must surface clearly inside settings dialog: {err_feedback:?}"
+    );
+}
+
+#[gpui::test]
 fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
     let calls = Arc::new(AtomicUsize::new(0));
-    let snapshot_data = config_snapshot("manual", 120, false);
+    let mut snapshot_data = config_snapshot("manual", 120, false);
+    snapshot_data.members.push(Member {
+        id: "lead".to_owned(),
+        role: "CEO".to_owned(),
+        cli: "claude".to_owned(),
+        model: "default".to_owned(),
+        is_coordinator: true,
+        state: "running".to_owned(),
+        ..Member::default()
+    });
     let base_config = snapshot_data.approval_config.clone();
     panel.update(window, |panel, _| {
         panel.fetch = counting_fetch(snapshot_data, calls.clone());
     });
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model_switches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model_sink = model_switches.clone();
     panel.update(window, |panel, _| {
         panel.update_approval_fn = approval_seam(base_config, recorded.clone());
+        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
+            model_sink.lock().unwrap().push((
+                project.to_owned(),
+                member.to_owned(),
+                cli.to_owned(),
+                model.to_owned(),
+                live,
+            ));
+            Ok(crate::teams::MemberModelUpdateOutcome::HotSwitched)
+        });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
 
-    let edit = window.debug_bounds("teams-params-timeout-edit").expect("timeout edit");
-    window.simulate_click(edit.center(), Modifiers::default());
-    window.run_until_parked();
+    let settings = window.debug_bounds("teams-settings-button").expect("settings button");
+    window.simulate_click(settings.center(), Modifiers::default());
     draw(window);
-    assert!(window.debug_bounds("teams-params-timeout-dialog").is_some());
+    assert!(window.debug_bounds("teams-settings-dialog").is_some());
     assert!(window.debug_bounds("teams-timeout-input").is_some());
     let timeout_input = window.debug_bounds("teams-timeout-input").expect("timeout input");
     window.simulate_click(timeout_input.center(), Modifiers::default());
@@ -293,12 +375,11 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     window.simulate_input("86401");
     draw(window);
     assert!(window.debug_bounds("teams-timeout-invalid").is_some());
-    let confirm = window.debug_bounds("teams-timeout-confirm").expect("timeout confirm");
-    window.simulate_click(confirm.center(), Modifiers::default());
+    let save = window.debug_bounds("teams-timeout-save").expect("timeout save");
+    window.simulate_click(save.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
     assert!(recorded.lock().unwrap().is_empty(), "out-of-range timeout must not save");
-    assert!(window.debug_bounds("teams-params-timeout-dialog").is_some());
 
     let timeout_input = window.debug_bounds("teams-timeout-input").expect("timeout input");
     window.simulate_click(timeout_input.center(), Modifiers::default());
@@ -306,8 +387,8 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     window.simulate_input("300");
     draw(window);
     assert!(window.debug_bounds("teams-timeout-invalid").is_none());
-    let confirm = window.debug_bounds("teams-timeout-confirm").expect("timeout confirm");
-    window.simulate_click(confirm.center(), Modifiers::default());
+    let save = window.debug_bounds("teams-timeout-save").expect("timeout save");
+    window.simulate_click(save.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
     {
@@ -316,7 +397,6 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
         assert_eq!(recorded[0].1.timeout_sec, Some(300));
         assert_eq!(recorded[0].1.mode, None);
     }
-    assert!(window.debug_bounds("teams-params-timeout-dialog").is_none());
     assert!(window.debug_bounds("teams-control-notice").is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
@@ -332,8 +412,23 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
         assert_eq!(recorded[1].1.mode, None);
         assert_eq!(recorded[1].1.timeout_sec, None);
     }
-    assert!(window.debug_bounds("teams-control-notice").is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Coordinator is locked with an explanation; worker can switch model.
+    assert!(window.debug_bounds("teams-settings-model-locked-lead").is_some());
+    let model_input = window.debug_bounds("teams-settings-model-input-m1").expect("m1 model input");
+    window.simulate_click(model_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("gpt-5.4");
+    draw(window);
+    let apply = window.debug_bounds("teams-settings-model-apply-m1").expect("m1 apply");
+    window.simulate_click(apply.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *model_switches.lock().unwrap(),
+        vec![("proj".to_owned(), "m1".to_owned(), "".to_owned(), "gpt-5.4".to_owned(), true)]
+    );
 }
 
 #[gpui::test]

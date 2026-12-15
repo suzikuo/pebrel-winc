@@ -1047,7 +1047,18 @@ impl Render for TeamsPanel {
             root = root.child(strip);
         }
         root = root.child(self.render_segment_row(cx));
-        root = root.child(
+        root = root.child(if self.segment == Segment::Messages {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pl_3()
+                .pr_2()
+                .pb_2()
+                .debug_selector(|| "teams-panel-body".to_owned())
+                .child(self.render_active_view(cx))
+                .into_any_element()
+        } else {
             div()
                 .flex_1()
                 .min_h_0()
@@ -1057,12 +1068,14 @@ impl Render for TeamsPanel {
                 .child(
                     v_flex()
                         .w_full()
-                        .px_2()
+                        .pl_3()
+                        .pr_2()
                         .pb_2()
                         .gap_2()
                         .child(self.render_active_view(cx)),
-                ),
-        );
+                )
+                .into_any_element()
+        });
         if let Some(menu) = self.render_member_menu() {
             root = root.child(menu);
         }

@@ -1,0 +1,517 @@
+//! Discussion threads, protocol state projections and human override decisions.
+
+use std::collections::BTreeMap;
+
+use super::{HubClient, HubError, Member, Message, encode_path_segment};
+
+/// One collaboration thread (`GET /threads` or `snapshot.threads`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ThreadInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Protocol state projection returned by `/snapshot` (`protocols[]`),
+/// `GET /threads/:id/protocol` and `POST /threads/:id/human_override`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ThreadProtocol {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub participants: BTreeMap<String, String>,
+    #[serde(default)]
+    pub moderator: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub terminals: Vec<String>,
+    #[serde(default)]
+    pub current: ProtocolCurrentState,
+    #[serde(default)]
+    pub obligations: Vec<ProtocolObligation>,
+}
+
+impl ThreadProtocol {
+    /// True once the protocol has reached one of its declared terminal states.
+    pub fn is_terminal(&self) -> bool {
+        self.current.terminal || self.terminals.iter().any(|terminal| terminal == &self.state)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ProtocolCurrentState {
+    #[serde(default)]
+    pub terminal: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub executor: Option<String>,
+    #[serde(default)]
+    pub owners: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ProtocolObligation {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+/// Backend protocol presets offered when creating a native discussion group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadPreset {
+    PairChat,
+    ReviewPair,
+    Brainstorm,
+}
+
+impl ThreadPreset {
+    pub fn protocol_id(self) -> &'static str {
+        match self {
+            Self::PairChat => "pair-chat",
+            Self::ReviewPair => "review-pair",
+            Self::Brainstorm => "brainstorm",
+        }
+    }
+
+    pub fn min_participants(self) -> usize {
+        match self {
+            Self::PairChat | Self::ReviewPair => 2,
+            Self::Brainstorm => 1,
+        }
+    }
+}
+
+/// Request payload to create a new protocol discussion group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateThreadRequest {
+    pub title: String,
+    pub preset: ThreadPreset,
+    pub participant_ids: Vec<String>,
+}
+
+/// Result returned after creating a discussion group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreateThreadOutcome {
+    pub thread: ThreadInfo,
+    pub protocol: Option<ThreadProtocol>,
+}
+
+/// Outcome of updating a member's model either live or in `team.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberModelUpdateOutcome {
+    HotSwitched,
+    SavedNextStart,
+}
+
+/// Build a deterministic ASCII thread id from a user-entered title and clock.
+pub fn build_thread_id(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            if slug.is_empty() && lower.is_ascii_digit() {
+                slug.push_str("t-");
+            }
+            slug.push(lower);
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() % 1_000_000)
+        .unwrap_or(1);
+    if slug.is_empty() {
+        format!("chat-{suffix}")
+    } else {
+        format!("{slug}-{suffix}")
+    }
+}
+
+/// Map selected roster members to the backend protocol's required role names
+/// so `POST /threads` never triggers `protocol_owner_missing`.
+pub fn build_protocol_participants(
+    preset: ThreadPreset,
+    participant_ids: &[String],
+    roster: &[Member],
+) -> Result<(BTreeMap<String, String>, Option<String>), HubError> {
+    let mut unique: Vec<String> = Vec::new();
+    for id in participant_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique.iter().any(|existing| existing == trimmed) {
+            unique.push(trimmed.to_owned());
+        }
+    }
+    if unique.len() < preset.min_participants() {
+        return Err(HubError::Rejected {
+            status: 400,
+            message: if preset.min_participants() >= 2 {
+                "at least two participants are required".to_owned()
+            } else {
+                "at least one participant is required".to_owned()
+            },
+        });
+    }
+
+    let mut roles = BTreeMap::new();
+    match preset {
+        ThreadPreset::PairChat => {
+            for (index, id) in unique.iter().enumerate() {
+                roles.insert(id.clone(), if index == 0 { "first" } else { "second" }.to_owned());
+            }
+            Ok((roles, None))
+        }
+        ThreadPreset::ReviewPair => {
+            let is_reviewer = |id: &str| {
+                let lower = id.to_ascii_lowercase();
+                if matches!(lower.as_str(), "pm" | "qa" | "lead" | "review" | "reviewer") {
+                    return true;
+                }
+                roster.iter().find(|member| member.id == id).is_some_and(|member| {
+                    let role = member.role.to_ascii_lowercase();
+                    member.is_coordinator
+                        || role.contains("review")
+                        || role.contains("主管")
+                        || role.contains("测试")
+                        || role.contains("产品")
+                })
+            };
+            let mut reviewer_count = 0usize;
+            let mut impl_count = 0usize;
+            for id in &unique {
+                if is_reviewer(id) {
+                    roles.insert(id.clone(), "review".to_owned());
+                    reviewer_count += 1;
+                } else {
+                    roles.insert(id.clone(), "impl".to_owned());
+                    impl_count += 1;
+                }
+            }
+            if reviewer_count == 0 {
+                if let Some(last) = unique.last() {
+                    roles.insert(last.clone(), "review".to_owned());
+                }
+            } else if impl_count == 0 {
+                if let Some(first) = unique.first() {
+                    roles.insert(first.clone(), "impl".to_owned());
+                }
+            }
+            Ok((roles, None))
+        }
+        ThreadPreset::Brainstorm => {
+            for id in &unique {
+                roles.insert(id.clone(), "participant".to_owned());
+            }
+            let moderator = unique
+                .iter()
+                .find(|id| {
+                    roster
+                        .iter()
+                        .find(|member| &member.id == *id)
+                        .is_some_and(|member| member.is_coordinator)
+                })
+                .cloned()
+                .or_else(|| unique.first().cloned());
+            Ok((roles, moderator))
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ThreadsResponse {
+    #[serde(default)]
+    threads: Vec<ThreadInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct ThreadMessagesResponse {
+    #[serde(default)]
+    messages: Vec<Message>,
+}
+
+#[derive(serde::Deserialize)]
+struct ThreadProtocolResponse {
+    protocol: ThreadProtocol,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateThreadResponse {
+    #[serde(default)]
+    thread: Option<ThreadInfo>,
+    #[serde(default)]
+    protocol: Option<ThreadProtocol>,
+}
+
+impl HubClient {
+    pub fn list_threads(&self, project_id: &str) -> Result<Vec<ThreadInfo>, HubError> {
+        let response: ThreadsResponse = self.get_json(&format!(
+            "/api/projects/{}/threads",
+            encode_path_segment(project_id)
+        ))?;
+        Ok(response.threads)
+    }
+
+    pub fn list_thread_messages(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<Message>, HubError> {
+        let response: ThreadMessagesResponse = self.get_json(&format!(
+            "/api/projects/{}/threads/{}/messages",
+            encode_path_segment(project_id),
+            encode_path_segment(thread_id)
+        ))?;
+        Ok(response.messages)
+    }
+
+    pub fn thread_protocol(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+    ) -> Result<ThreadProtocol, HubError> {
+        let response: ThreadProtocolResponse = self.get_json(&format!(
+            "/api/projects/{}/threads/{}/protocol",
+            encode_path_segment(project_id),
+            encode_path_segment(thread_id)
+        ))?;
+        Ok(response.protocol)
+    }
+
+    pub fn create_thread(
+        &self,
+        project_id: &str,
+        request: &CreateThreadRequest,
+        roster: &[Member],
+    ) -> Result<CreateThreadOutcome, HubError> {
+        let title = request.title.trim();
+        if title.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "thread title is required".to_owned(),
+            });
+        }
+        let (participants, moderator) =
+            build_protocol_participants(request.preset, &request.participant_ids, roster)?;
+        let id = build_thread_id(title);
+        let mut payload = serde_json::json!({
+            "id": id,
+            "title": title,
+            "protocol": request.preset.protocol_id(),
+            "participants": participants,
+        });
+        if let Some(moderator) = moderator {
+            payload["moderator"] = serde_json::json!(moderator);
+        }
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!("/api/projects/{}/threads", encode_path_segment(project_id)));
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        let parsed: CreateThreadResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let thread = parsed.thread.unwrap_or(ThreadInfo {
+            id,
+            title: title.to_owned(),
+            kind: "protocol".to_owned(),
+            ..ThreadInfo::default()
+        });
+        Ok(CreateThreadOutcome { thread, protocol: parsed.protocol })
+    }
+
+    pub fn send_thread_message(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        to_id: &str,
+        body: &str,
+        kind: &str,
+    ) -> Result<(), HubError> {
+        let thread_id = thread_id.trim();
+        let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
+        let to_id = to_id.trim();
+        let body = body.trim();
+        if to_id.is_empty() || body.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "recipient and message body are required".to_owned(),
+            });
+        }
+        let payload = serde_json::json!({
+            "thread_id": thread_id,
+            "from_id": "human",
+            "to_id": to_id,
+            "kind": kind,
+            "body": body,
+        });
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!("/api/projects/{}/messages", encode_path_segment(project_id)));
+        self.execute_with_rejection("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Finalize/override a protocol discussion via `POST /threads/:tid/human_override`.
+    /// When `note` is provided, posts a decision record to the thread after the
+    /// protocol state transition succeeds.
+    pub fn human_override_thread(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        revision: u64,
+        target_state: &str,
+        note: Option<&str>,
+    ) -> Result<ThreadProtocol, HubError> {
+        let target_state = target_state.trim();
+        if thread_id.trim().is_empty() || target_state.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "thread id and target state are required".to_owned(),
+            });
+        }
+        let payload = serde_json::json!({
+            "revision": revision,
+            "state": target_state,
+        });
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/threads/{}/human_override",
+            encode_path_segment(project_id),
+            encode_path_segment(thread_id)
+        ));
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        let parsed: ThreadProtocolResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if let Some(note) = note.map(str::trim).filter(|text| !text.is_empty()) {
+            let _ = self.send_thread_message(project_id, thread_id, "all", note, "decision");
+        }
+        Ok(parsed.protocol)
+    }
+
+    /// Hot-switch a running non-protected worker's model via
+    /// `POST /api/projects/:id/members/:member/switch-agent`.
+    pub fn switch_member_model(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        cli: &str,
+        model: &str,
+    ) -> Result<(), HubError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "model is required".to_owned(),
+            });
+        }
+        let mut payload = serde_json::json!({ "model": model });
+        let cli = cli.trim();
+        if !cli.is_empty() {
+            payload["cli"] = serde_json::json!(cli);
+        }
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/switch-agent",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        self.execute_with_rejection("POST", &url, Some(&body))?;
+        Ok(())
+    }
+
+    /// Update a member's configured model in `team.json` via `GET/PUT /team`.
+    pub fn update_member_model_roster(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        model: &str,
+    ) -> Result<MemberModelUpdateOutcome, HubError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "model is required".to_owned(),
+            });
+        }
+        #[derive(serde::Deserialize)]
+        struct TeamResponse {
+            #[serde(default)]
+            team: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PutTeamResponse {
+            #[serde(default)]
+            applied_to_daemon: bool,
+        }
+        let team_path = format!("/api/projects/{}/team", encode_path_segment(project_id));
+        let response: TeamResponse = self.get_json(&team_path)?;
+        let mut team = response.team.filter(serde_json::Value::is_object).ok_or_else(|| {
+            HubError::Rejected { status: 404, message: "team not found".to_owned() }
+        })?;
+        let members = team
+            .get_mut("members")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| HubError::Rejected {
+                status: 400,
+                message: "team roster is not editable".to_owned(),
+            })?;
+        let Some(entry) = members
+            .iter_mut()
+            .find(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(member_id))
+        else {
+            return Err(HubError::Rejected {
+                status: 404,
+                message: "member not found".to_owned(),
+            });
+        };
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("model".to_owned(), serde_json::json!(model));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "team": team }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let url = self.url(&team_path);
+        let put_response = self.execute_with_rejection("PUT", &url, Some(&body))?;
+        let parsed: PutTeamResponse =
+            serde_json::from_slice(&put_response.body).unwrap_or(PutTeamResponse {
+                applied_to_daemon: false,
+            });
+        Ok(if parsed.applied_to_daemon {
+            MemberModelUpdateOutcome::HotSwitched
+        } else {
+            MemberModelUpdateOutcome::SavedNextStart
+        })
+    }
+}

@@ -32,33 +32,37 @@ mod tests;
 mod views;
 mod actions;
 mod agent_stream;
+mod chat;
 mod command_center;
 mod create;
 mod feedback;
 mod fetch;
-mod member_ops;
 mod format;
 mod header;
+mod member_ops;
+mod settings_dialog;
 
 use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
 pub(super) use fetch::{
-    ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsDecide,
-    TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsReportContent, TeamsReports,
-    TeamsResetRecovery, TeamsRestartMember, TeamsSendMessage, TeamsSnapshot, TeamsStart, TeamsStop,
-    TeamsStopMember, TeamsToggleConpty, TeamsToggleRecovery, TeamsToggleScript,
-    TeamsUpdateApproval,
+    ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
+    TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
+    TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember, TeamsSendMessage,
+    TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
+    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleConpty, TeamsToggleRecovery,
+    TeamsToggleScript, TeamsUpdateApproval,
 };
 use fetch::{
-    default_add_member, default_bind_member, default_bind_member_current, default_decide,
-    default_fetch, default_report_content, default_reports, default_reset_recovery,
-    default_restart_member, default_send_message, default_start, default_stop, default_stop_member,
-    default_toggle_conpty, default_toggle_recovery, default_toggle_script, default_update_approval,
-    is_wsl_unc,
+    default_add_member, default_bind_member, default_bind_member_current, default_create_thread,
+    default_decide, default_fetch, default_override_thread, default_report_content,
+    default_reports, default_reset_recovery, default_restart_member, default_send_message,
+    default_send_thread_message, default_start, default_stop, default_stop_member,
+    default_switch_member_model, default_templates, default_toggle_conpty, default_toggle_recovery,
+    default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
     approval_mode_label, disband_partial_detail, disband_success_detail, is_active_state,
     is_terminal_state, member_channel_label, message_kind_label, participant_label,
-    primary_model_label, progress_summary, risk_state, sanitize_message_body, script_state_key,
+    progress_summary, risk_state, sanitize_message_body, script_state_key,
     script_toggle_action, select_active_run, short_time, state_color, station_state,
     station_state_label, watchers_expanded, StationState,
 };
@@ -71,7 +75,6 @@ pub(in crate::gpui_shell::workspace) type TeamsDisband =
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const START_COMMAND: &str = "orch hub start";
 const HUB_START_GRACE: Duration = Duration::from_millis(700);
-const RECENT_MESSAGE_LIMIT: usize = 20;
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
 pub(super) struct FocusPaneRequested {
@@ -203,7 +206,32 @@ pub(super) struct TeamsPanel {
     pub(super) approval_saving: bool,
     /// Add/adopt member request in flight (re-entry guard).
     pub(super) adding_member: bool,
+    /// Selected discussion thread in the Group Chat segment (`"general"` by default).
+    pub(super) selected_thread_id: String,
+    pub(super) chat_scroll: gpui::ScrollHandle,
+    /// New discussion group creation in flight.
+    pub(super) creating_thread: bool,
+    /// Protocol human_override request in flight.
+    pub(super) overriding_thread: bool,
+    /// Inline error shown inside the decision confirmation dialog on failure.
+    pub(super) decide_dialog_error: Option<String>,
+    /// Offline/on-leave group expansion toggle in the Overview station roster.
+    pub(super) offline_members_expanded: bool,
+    /// Feedback shown inside the Team Settings dialog (`(ok, text)`).
+    pub(super) settings_feedback: Option<(bool, String)>,
+    /// Cached CLI/model catalog from `/api/templates` for the settings dialog.
+    pub(super) cli_catalog: Option<Vec<crate::teams::TeamCli>>,
+    pub(super) cli_catalog_loading: bool,
+    /// Member ids whose model switch/save is in flight.
+    pub(super) switching_models: std::collections::HashSet<String>,
+    /// Set by tests that replace `send_thread_message_fn` directly.
+    pub(super) send_thread_message_overridden: bool,
     pub(super) send_message_fn: TeamsSendMessage,
+    pub(super) create_thread_fn: TeamsCreateThread,
+    pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) override_thread_fn: TeamsOverrideThread,
+    pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
+    pub(super) templates_fn: TeamsTemplates,
     pub(super) update_approval_fn: TeamsUpdateApproval,
     pub(super) add_member_fn: TeamsAddMember,
     pub(super) reports_fn: TeamsReports,
@@ -284,7 +312,23 @@ impl TeamsPanel {
             chat_sending: false,
             approval_saving: false,
             adding_member: false,
+            selected_thread_id: "general".to_owned(),
+            chat_scroll: gpui::ScrollHandle::new(),
+            creating_thread: false,
+            overriding_thread: false,
+            decide_dialog_error: None,
+            offline_members_expanded: false,
+            settings_feedback: None,
+            cli_catalog: None,
+            cli_catalog_loading: false,
+            switching_models: std::collections::HashSet::new(),
+            send_thread_message_overridden: false,
             send_message_fn: Arc::new(default_send_message),
+            create_thread_fn: Arc::new(default_create_thread),
+            send_thread_message_fn: Arc::new(default_send_thread_message),
+            override_thread_fn: Arc::new(default_override_thread),
+            switch_member_model_fn: Arc::new(default_switch_member_model),
+            templates_fn: Arc::new(default_templates),
             update_approval_fn: Arc::new(default_update_approval),
             add_member_fn: Arc::new(default_add_member),
             reports_fn: Arc::new(default_reports),
@@ -374,6 +418,7 @@ impl TeamsPanel {
             cwd: self.cwd.clone(),
             resolve: std::mem::take(&mut self.resolve_pending),
             project_id: self.selected_project.clone(),
+            thread_id: Some(self.active_thread_id()),
         };
         let generation = self.generation;
         self.loading = true;
@@ -435,6 +480,10 @@ impl TeamsPanel {
                     self.reports_task = None;
                     self.expanded_job = None;
                     self.expanded_messages.clear();
+                    self.selected_thread_id = "general".to_owned();
+                    self.decide_dialog_error = None;
+                    self.offline_members_expanded = false;
+                    self.settings_feedback = None;
                     self.report_run_toggled.clear();
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
@@ -1124,7 +1173,7 @@ impl TeamsPanel {
 
     /// Success banner with an already-formatted step summary (disband). It
     /// fades out exactly like the static success notices.
-    fn feedback_success_detail(&mut self, detail: String, cx: &mut Context<Self>) {
+    pub(super) fn feedback_success_detail(&mut self, detail: String, cx: &mut Context<Self>) {
         let key = detail.clone();
         let feedback =
             self.new_feedback(FeedbackKind::Success, FeedbackSource::Notice, detail, None);
@@ -1242,10 +1291,15 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn toggle_message(&mut self, message_id: String, cx: &mut Context<Self>) {
+    pub(super) fn toggle_message(&mut self, message_id: String, cx: &mut Context<Self>) {
         if !self.expanded_messages.remove(&message_id) {
             self.expanded_messages.insert(message_id);
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_offline_members(&mut self, cx: &mut Context<Self>) {
+        self.offline_members_expanded = !self.offline_members_expanded;
         cx.notify();
     }
 
@@ -1400,6 +1454,10 @@ impl TeamsPanel {
         self.reports_task = None;
         self.expanded_job = None;
         self.expanded_messages.clear();
+        self.selected_thread_id = "general".to_owned();
+        self.decide_dialog_error = None;
+        self.offline_members_expanded = false;
+        self.settings_feedback = None;
         self.report_run_toggled.clear();
         self.approvals_expanded = false;
         self.watchers_toggled = false;

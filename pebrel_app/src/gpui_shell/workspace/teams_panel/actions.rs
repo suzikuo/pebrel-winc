@@ -84,17 +84,21 @@ impl TeamsPanel {
         self.chat_input = Some(input);
     }
 
-    pub(super) fn resolve_chat_recipient(&self) -> Option<String> {
-        let members = || self.data.members.iter().filter(|member| !member.id.trim().is_empty());
+    pub(super) fn resolve_chat_recipient(&self) -> String {
         if let Some(selected) = self.chat_recipient.as_deref() {
-            if members().any(|member| member.id == selected) {
-                return Some(selected.to_owned());
+            if selected == "all" {
+                return "all".to_owned();
+            }
+            if self
+                .data
+                .members
+                .iter()
+                .any(|member| !member.id.trim().is_empty() && member.id == selected)
+            {
+                return selected.to_owned();
             }
         }
-        members()
-            .find(|member| member.is_coordinator)
-            .or_else(|| members().next())
-            .map(|member| member.id.clone())
+        "all".to_owned()
     }
 
     pub(super) fn set_chat_recipient(&mut self, id: String, cx: &mut Context<Self>) {
@@ -106,7 +110,7 @@ impl TeamsPanel {
     }
 
     pub(super) fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_sending {
+        if self.chat_sending || !self.online {
             return;
         }
         let Some(input) = self.chat_input.clone() else {
@@ -122,18 +126,23 @@ impl TeamsPanel {
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
             return;
         };
-        let Some(to_id) = self.resolve_chat_recipient() else {
-            return;
-        };
+        let thread_id = self.active_thread_id();
+        let to_id = self.resolve_chat_recipient();
         if self.feedback.is_some() {
             self.feedback = None;
         }
         self.chat_sending = true;
-        let send = self.send_message_fn.clone();
+        let send_general = self.send_message_fn.clone();
+        let send_thread = self.send_thread_message_fn.clone();
+        let use_thread_fn = self.send_thread_message_overridden || thread_id != "general";
         let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (send)(&project_id, &to_id, &body) });
+        let task = cx.background_executor().spawn(async move {
+            if use_thread_fn {
+                (send_thread)(&project_id, &thread_id, &to_id, &body)
+            } else {
+                (send_general)(&project_id, &to_id, &body)
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |panel, window, cx| {
@@ -150,7 +159,11 @@ impl TeamsPanel {
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
                         panel.start_fetch(cx);
                     }
-                    Err(detail) => panel.feedback_error(FeedbackSource::Chat, detail),
+                    Err(detail) => {
+                        let language = crate::gpui_shell::config::ui_language(cx);
+                        let formatted = format::format_hub_action_error(language, &detail);
+                        panel.feedback_error(FeedbackSource::Chat, formatted);
+                    }
                 }
                 cx.notify();
             });
@@ -172,11 +185,7 @@ impl TeamsPanel {
     }
 
     pub(super) fn approval_params_locked(&self) -> bool {
-        self.approval_saving
-            || self.data.daemon_offline
-            || self.data.approval_config.daemon_offline
-            || !self.online
-            || self.data.project.is_none()
+        self.approval_saving || !self.online || self.data.project.is_none()
     }
 
     pub(super) fn request_approval_mode(
@@ -185,7 +194,15 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.approval_params_locked() {
+        if self.approval_saving {
+            return;
+        }
+        if !self.online || self.data.project.is_none() {
+            let language = crate::gpui_shell::config::ui_language(cx);
+            let msg = format::format_hub_action_error(language, "daemon_unreachable");
+            self.settings_feedback = Some((false, msg.clone()));
+            self.feedback_error(FeedbackSource::Approval, msg);
+            cx.notify();
             return;
         }
         if self
@@ -276,7 +293,9 @@ impl TeamsPanel {
         if self.feedback.is_some() {
             self.feedback = None;
         }
+        self.settings_feedback = None;
         self.approval_saving = true;
+        let requested_mode = update.mode.clone();
         let update_fn = self.update_approval_fn.clone();
         let generation = self.generation;
         let task = cx
@@ -290,13 +309,42 @@ impl TeamsPanel {
                     cx.notify();
                     return;
                 }
+                let language = crate::gpui_shell::config::ui_language(cx);
                 match result {
                     Ok(config) => {
+                        let applied = config.applied.clone();
+                        let active_mode = [
+                            config.mode.as_str(),
+                            config.approval_mode.as_str(),
+                            config.approval_engine.mode.as_str(),
+                        ]
+                        .into_iter()
+                        .map(str::trim)
+                        .find(|m| !m.is_empty())
+                        .or(requested_mode.as_deref())
+                        .unwrap_or("")
+                        .to_owned();
                         panel.data.approval_config = config;
-                        panel.feedback_success(Message::CommonSaved, cx);
+                        let detail = if applied.as_deref() == Some("next_start") {
+                            language.text(Message::WorkspaceTeamsSettingsSavedNextStart).to_owned()
+                        } else if requested_mode.is_some() && !active_mode.is_empty() {
+                            let mode_label = format::approval_mode_label(language, &active_mode);
+                            language.format(
+                                Message::WorkspaceTeamsSettingsModeUpdated,
+                                &[("mode", &mode_label)],
+                            )
+                        } else {
+                            language.text(Message::CommonSaved).to_owned()
+                        };
+                        panel.settings_feedback = Some((true, detail.clone()));
+                        panel.feedback_success_detail(detail, cx);
                         panel.start_fetch(cx);
                     }
-                    Err(detail) => panel.feedback_error(FeedbackSource::Approval, detail),
+                    Err(detail) => {
+                        let formatted = format::format_hub_action_error(language, &detail);
+                        panel.settings_feedback = Some((false, formatted.clone()));
+                        panel.feedback_error(FeedbackSource::Approval, formatted);
+                    }
                 }
                 cx.notify();
             });
@@ -306,113 +354,13 @@ impl TeamsPanel {
     }
 
     pub(super) fn toggle_unattended(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.approval_params_locked() {
+        if self.approval_saving || !self.online || self.data.project.is_none() {
             return;
         }
         self.save_approval_config(
             ApprovalConfigUpdate { unattended_mode: Some(enabled), ..Default::default() },
             cx,
         );
-    }
-
-    pub(super) fn open_timeout_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.approval_params_locked() {
-            return;
-        }
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let title = language.text(Message::WorkspaceTeamsParamsTimeoutTitle);
-        let hint = language.text(Message::WorkspaceTeamsParamsTimeoutHint);
-        let invalid = language.text(Message::WorkspaceTeamsParamsTimeoutInvalid);
-        let cancel_label = language.text(Message::CommonCancel);
-        let confirm_label = language.text(Message::CommonSave);
-        let current = self.data.approval_config.escalation.timeout_sec;
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("0–86400")
-                .default_value(current.to_string())
-        });
-        let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let dialog_input = input.clone();
-            let value = dialog_input.read(cx).value();
-            let parsed = parse_timeout_sec(&value);
-            let invalid_hint = parsed.is_none().then(|| invalid.to_owned());
-            let confirm_owner = owner.clone();
-            let confirm_input = dialog_input.clone();
-            center_modal_dialog(dialog, window, 260.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title)
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .debug_selector(|| "teams-params-timeout-dialog".to_owned())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(hint),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "teams-timeout-input".to_owned())
-                                .w_full()
-                                .child(
-                                    Input::new(&dialog_input)
-                                        .w_full()
-                                        .accessibility_id("teams-timeout-value"),
-                                ),
-                        )
-                        .when_some(invalid_hint, |column, invalid| {
-                            column.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().danger)
-                                    .debug_selector(|| "teams-timeout-invalid".to_owned())
-                                    .child(invalid),
-                            )
-                        }),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("teams-timeout-cancel")
-                                .debug_selector(|| "teams-timeout-cancel".to_owned())
-                                .label(cancel_label)
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(CancelDialog), cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("teams-timeout-confirm")
-                                .debug_selector(|| "teams-timeout-confirm".to_owned())
-                                .disabled(parsed.is_none())
-                                .label(confirm_label)
-                                .on_click(move |_, window, cx| {
-                                    let value = confirm_input.read(cx).value();
-                                    let Some(seconds) = parse_timeout_sec(&value) else {
-                                        return;
-                                    };
-                                    if let Some(owner) = confirm_owner.upgrade() {
-                                        owner.update(cx, |panel, cx| {
-                                            panel.save_approval_config(
-                                                ApprovalConfigUpdate {
-                                                    timeout_sec: Some(seconds),
-                                                    ..Default::default()
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                )
-                .on_ok(|_, _, _| false)
-        });
     }
 
     pub(super) fn open_add_member_dialog(
