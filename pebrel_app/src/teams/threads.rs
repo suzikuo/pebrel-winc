@@ -364,6 +364,7 @@ impl HubClient {
         to_id: &str,
         body: &str,
         kind: &str,
+        reply_to: Option<&str>,
     ) -> Result<(), HubError> {
         let thread_id = thread_id.trim();
         let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
@@ -375,13 +376,16 @@ impl HubClient {
                 message: "recipient and message body are required".to_owned(),
             });
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "thread_id": thread_id,
             "from_id": "human",
             "to_id": to_id,
             "kind": kind,
             "body": body,
         });
+        if let Some(id) = reply_to {
+            payload["reply_to"] = id.into();
+        }
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!("/api/projects/{}/messages", encode_path_segment(project_id)));
@@ -425,7 +429,7 @@ impl HubClient {
         let parsed: ThreadProtocolResponse = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;
         if let Some(note) = note.map(str::trim).filter(|text| !text.is_empty()) {
-            let _ = self.send_thread_message(project_id, thread_id, "all", note, "decision");
+            let _ = self.send_thread_message(project_id, thread_id, "all", note, "decision", None);
         }
         Ok(parsed.protocol)
     }

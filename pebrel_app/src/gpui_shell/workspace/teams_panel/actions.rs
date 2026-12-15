@@ -87,8 +87,15 @@ impl TeamsPanel {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&input, window, |panel, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                panel.send_chat(window, cx);
+            if matches!(event, InputEvent::Change) {
+                panel.mention_index = 0;
+            } else if matches!(event, InputEvent::PressEnter { .. }) {
+                let candidates = panel.mentions(cx);
+                if let Some(id) = candidates.get(panel.mention_index) {
+                    panel.insert_mention(id, window, cx);
+                } else {
+                    panel.send_chat(window, cx);
+                }
             }
         }).detach();
         self.chat_input = Some(input);
@@ -101,27 +108,6 @@ impl TeamsPanel {
             !m.id.trim().is_empty() && !m.is_approver && m.id != "approver"
                 && (id == "general" || protocol.is_some_and(|p| p.participants.contains_key(&m.id)))
         })
-    }
-
-    pub(super) fn resolve_chat_recipient(&self) -> String {
-        if let Some(selected) = self.chat_recipient.as_deref() {
-            if selected == "all" {
-                return "all".to_owned();
-            }
-            if self.chat_targets().any(|member| member.id == selected)
-            {
-                return selected.to_owned();
-            }
-        }
-        "all".to_owned()
-    }
-
-    pub(super) fn set_chat_recipient(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.chat_recipient.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        self.chat_recipient = Some(id);
-        cx.notify();
     }
 
     pub(super) fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,22 +128,17 @@ impl TeamsPanel {
             return;
         };
         let thread_id = self.active_thread_id();
-        let to_id = self.resolve_chat_recipient();
+        let reply = self.reply.clone();
+        let reply_id = reply.as_ref().map(|r| r.0.clone());
         if self.feedback.is_some() {
             self.feedback = None;
         }
         self.chat_sending = true;
         let submitted = body.clone();
-        let send_general = self.send_message_fn.clone();
         let send_thread = self.send_thread_message_fn.clone();
-        let use_thread_fn = self.send_thread_message_overridden || thread_id != "general";
         let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
-            if use_thread_fn {
-                (send_thread)(&project_id, &thread_id, &to_id, &body)
-            } else {
-                (send_general)(&project_id, &to_id, &body)
-            }
+            (send_thread)(&project_id, &thread_id, &body, reply_id.as_deref())
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -169,6 +150,7 @@ impl TeamsPanel {
                 }
                 match result {
                     Ok(()) => {
+                        if panel.reply == reply { panel.reply = None; }
                         if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }

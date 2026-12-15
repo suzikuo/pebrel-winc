@@ -23,10 +23,7 @@ impl TeamsPanel {
             Message::WorkspaceTeamsWatchersAlert,
             &[("recovery", &recovery.to_string()), ("scripts", &scripts.to_string())],
         );
-        let url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(|(endpoint, project)| {
-            watchers_deep_link(&endpoint.url, &project.id)
-        });
-        let mut row = h_flex()
+        let row = h_flex()
             .items_center()
             .gap_2()
             .px_2()
@@ -49,17 +46,6 @@ impl TeamsPanel {
                     .text_color(danger)
                     .child(label),
             );
-        if let Some(url) = url {
-            row = row.child(
-                Button::new("teams-watcher-alert-open")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ExternalLink)
-                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpen))
-                    .debug_selector(|| "teams-watcher-alert-open".to_owned())
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
         Some(row.into_any_element())
     }
 
@@ -74,9 +60,6 @@ impl TeamsPanel {
         let scripts = &self.data.scripts_summary;
         let has_script_items = !scripts.items.is_empty();
         let expanded = watchers_expanded(has_script_items, self.has_watcher_alert(), self.watchers_toggled);
-        let url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(|(endpoint, project)| {
-            watchers_deep_link(&endpoint.url, &project.id)
-        });
         let state_label =
             if recovery.enabled { Message::WorkspaceTeamsWatchersOn } else { Message::WorkspaceTeamsWatchersOff };
         let counts = language.format(
@@ -91,7 +74,7 @@ impl TeamsPanel {
             counts,
         );
         let section_id = "teams-watchers-header";
-        let mut header = h_flex()
+        let header = h_flex()
             .id("teams-watchers-header")
             .items_center()
             .gap_2()
@@ -108,20 +91,6 @@ impl TeamsPanel {
                     .text_color(muted)
                     .child(title),
             );
-        if let Some(url) = url {
-            header = header.child(
-                Button::new("teams-watchers-open")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ExternalLink)
-                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpen))
-                    .debug_selector(|| "teams-watchers-open".to_owned())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_url(&url);
-                    })),
-            );
-        }
 
         let mut section = v_flex()
             .mt_2()
@@ -256,12 +225,8 @@ impl TeamsPanel {
             script.id.clone()
         };
         let toggle_id = format!("teams-watcher-script-toggle-{}", script.id);
-        let logs_id = format!("teams-watcher-script-logs-{}", script.id);
         let script_for_toggle = script.clone();
         let project_for_toggle = self.data.project.as_ref().map(|project| project.id.clone());
-        let logs_url = self.endpoint.as_ref().zip(self.data.project.as_ref()).map(
-            |(endpoint, project)| script_logs_deep_link(&endpoint.url, &project.id, &script.id),
-        );
         let mut row = h_flex()
             .items_center()
             .gap_2()
@@ -302,17 +267,6 @@ impl TeamsPanel {
                             cx,
                         )
                     })),
-            );
-        }
-        if let Some(url) = logs_url {
-            row = row.child(
-                Button::new(SharedString::from(logs_id.clone()))
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ExternalLink)
-                    .tooltip(language.text(Message::WorkspaceTeamsWatchersOpenLogs))
-                    .debug_selector(move || logs_id.clone())
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
             );
         }
         row.into_any_element()

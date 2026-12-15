@@ -272,6 +272,17 @@ impl HubClient {
         Ok(response.session)
     }
 
+    pub fn member_stream(&self, project: &str, member: &str, since: u64) -> Result<StreamPage, HubError> {
+        let path = format!("/api/projects/{}/members/{}/stream?since_seq={since}&limit=50",
+            encode_path_segment(project), encode_path_segment(member));
+        let page: StreamPage = self.get_json(&path)?;
+        if (!page.member_id.is_empty() && page.member_id != member)
+            || page.events.iter().any(|e| !e.member_id.is_empty() && e.member_id != member) {
+            return Err(HubError::Decode("成员不匹配".into()));
+        }
+        Ok(page)
+    }
+
     pub fn probe(&self) -> bool {
         match self.transport.execute("GET", &self.url("/api/health"), None) {
             Ok(response) => response.status == 200,
@@ -365,7 +376,7 @@ impl HubClient {
         to_id: &str,
         body: &str,
     ) -> Result<(), HubError> {
-        self.send_thread_message(project_id, "general", to_id, body, "chat")
+        self.send_thread_message(project_id, "general", to_id, body, "chat", None)
     }
 
     /// Append a member to the project roster and optionally bind it to a pane.
@@ -1526,7 +1537,16 @@ pub struct ApprovalConpty {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct StreamPage {
+    pub member_id: String,
+    pub seq: u64,
+    pub events: Vec<RpcEvent>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct RpcSession {
     pub id: String,
     pub paused: bool,
@@ -1535,16 +1555,23 @@ pub struct RpcSession {
     pub events: Vec<RpcEvent>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct RpcPane {
-    pub pane_id: i64,
+    pub pane_id: Option<i64>,
     pub task_state: String,
     pub exit_code: Option<i64>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct RpcEvent {
+    pub seq: u64,
+    pub member_id: String,
+    pub turn_id: Option<String>,
+    #[serde(rename = "type", alias = "kind")]
     pub kind: String,
+    pub data: serde_json::Value,
     pub text: Option<String>,
     pub tool_name: Option<String>,
     pub truncated: Option<bool>,
@@ -1613,6 +1640,8 @@ pub struct Message {
     pub status: String,
     #[serde(default)]
     pub receipts_json: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
 }

@@ -13,12 +13,11 @@ use gpui_component::menu::PopupMenuItem;
 use std::cell::Cell;
 
 impl TeamsPanel {
-    /// One-line hub status: dot + online/offline, refresh, and the web console
-    /// shortcut. Always visible, including on the offline/unbound states.
+    /// Hub connection status and refresh.
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let mut row = h_flex()
+        h_flex()
             .items_center()
             .gap_1()
             .px_2()
@@ -54,19 +53,7 @@ impl TeamsPanel {
                     .debug_selector(|| "teams-refresh".to_owned())
                     .disabled(self.loading)
                     .on_click(cx.listener(|panel, _, _, cx| panel.refresh(cx))),
-            );
-        if let Some(endpoint) = self.endpoint.clone() {
-            row = row.child(
-                Button::new("teams-open-console")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ExternalLink)
-                    .tooltip(language.text(Message::SettingsSkillsHubOpenConsole))
-                    .debug_selector(|| "teams-open-console".to_owned())
-                    .on_click(move |_, _, cx| cx.open_url(&endpoint.url)),
-            );
-        }
-        row
+            )
     }
 
     /// Capsule row shown only when one cwd matches several repos. The current
@@ -289,17 +276,13 @@ impl TeamsPanel {
             )
     }
 
-    /// `⋯`: task board, console (web), `team.json`, with the design's duplicate
-    /// "edit" entry merged into a single open item.
     fn render_more_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let endpoint = self.endpoint.clone();
         let team_json = self.team_json_path();
         let entity = cx.entity().downgrade();
         let board_label = language.text(Message::WorkspaceTeamsOpenTaskBoard);
         let board_project = self.data.project.clone();
         let board_disabled = board_project.is_none();
-        let console_label = language.text(Message::WorkspaceTeamsOpenWebConsole);
         let open_label = language.text(Message::WorkspaceTeamsOpenTeamJson);
         let hint_label = language.text(Message::WorkspaceTeamsTeamJsonUnavailable);
         let disband_label = language.text(Message::WorkspaceTeamsDisbandMenu).to_owned();
@@ -333,16 +316,6 @@ impl TeamsPanel {
                             }
                         })
                         .disabled(board_disabled),
-                    );
-                }
-                if let Some(endpoint) = endpoint.clone() {
-                    menu = menu.item(
-                        PopupMenuItem::element(move |_, _| {
-                            div()
-                                .debug_selector(|| "teams-menu-open-console".to_owned())
-                                .child(console_label)
-                        })
-                        .on_click(move |_, _, cx| cx.open_url(&endpoint.url)),
                     );
                 }
                 match team_json.clone() {
@@ -903,6 +876,11 @@ impl TeamsPanel {
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        if self.agent_stream.is_some() {
+            return v_flex().id("teams-panel").size_full().gap_2().text_sm()
+                .child(self.render_status_bar(cx)).children(self.render_feedback_banner(cx))
+                .child(self.render_agent_stream(cx)).into_any_element();
+        }
         if self.wide_chat || self.segment == Segment::Messages {
             self.ensure_chat_input(_window, cx);
         }
@@ -911,10 +889,6 @@ impl Render for TeamsPanel {
                 .children(self.render_feedback_banner(cx))
                 .child(self.render_group_chat_view(cx))
                 .children(self.render_member_menu()).into_any_element();
-        }
-        if self.agent_stream.is_some() {
-            return v_flex().id("teams-panel").size_full().gap_2().text_sm()
-                .child(self.render_status_bar(cx)).child(self.render_agent_stream(cx)).into_any_element();
         }
         // A hub-proxied report takes over the body until it is closed; the
         // chrome (status bar) stays so the user can still see the endpoint.

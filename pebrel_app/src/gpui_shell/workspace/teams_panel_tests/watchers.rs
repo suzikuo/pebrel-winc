@@ -77,18 +77,6 @@ fn script_status_and_toggle_mapping_covers_every_state() {
     assert_eq!(script_toggle_action(&tripped), ScriptAction::ResetThenStart);
 }
 
-#[test]
-fn watchers_deep_links_encode_the_project_and_script() {
-    assert_eq!(
-        super::super::views::watchers_deep_link("http://127.0.0.1:4318/", "proj 1"),
-        "http://127.0.0.1:4318/#/p/proj%201?tab=watchers"
-    );
-    assert_eq!(
-        super::super::views::script_logs_deep_link("http://127.0.0.1:4318", "proj", "rate/limit"),
-        "http://127.0.0.1:4318/#/p/proj?tab=watchers&script=rate%2Flimit"
-    );
-}
-
 #[gpui::test]
 fn watchers_section_folds_when_empty_and_opens_on_click(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
@@ -129,7 +117,7 @@ fn watchers_section_opens_by_default_when_scripts_exist(cx: &mut TestAppContext)
     assert!(
         window
             .debug_bounds("teams-watcher-script-logs-rate-limit-watch")
-            .is_some()
+            .is_none()
     );
 }
 

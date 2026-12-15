@@ -47,7 +47,94 @@ fn receipt_labels_follow_inbox_status_and_broadcast_members() {
     assert_eq!(tip.unwrap(), "已读  pm\n未读  dev");
 }
 
+fn quote(sender: &str, body: &str) -> String {
+    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let preview: String = chars.by_ref().take(40).collect();
+    let suffix = if chars.next().is_some() { "…" } else { "" };
+    format!("↩ 回复 {sender}：{preview}{suffix}")
+}
+
+fn mention_prefix(text: &str, cursor: usize) -> Option<&str> {
+    let (before, prefix) = text.get(..cursor)?.rsplit_once('@')?;
+    if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') || prefix.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(prefix)
+}
+
 impl TeamsPanel {
+    pub(super) fn mentions(&self, cx: &Context<Self>) -> Vec<String> {
+        let Some(input) = &self.chat_input else { return vec![] };
+        let state = input.read(cx);
+        let text = state.value();
+        let Some(prefix) = mention_prefix(&text, state.cursor()) else { return vec![] };
+        self.chat_targets().filter(|m| m.id.starts_with(prefix) || m.role.starts_with(prefix))
+            .map(|m| m.id.clone()).collect()
+    }
+
+    pub(super) fn insert_mention(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.chat_input else { return };
+        input.update(cx, |state, cx| {
+            let end = state.cursor();
+            let text = state.value();
+            if let Some(prefix) = mention_prefix(&text, end) {
+                state.set_selected_range(end - prefix.len()..end, cx);
+                state.replace(format!("{id} "), window, cx);
+                state.focus(window, cx);
+            }
+        });
+        self.mention_index = 0;
+        cx.notify();
+    }
+
+    fn message_menu(&mut self, message: TeamMessage, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.entity().downgrade();
+        let sender = participant_label(crate::gpui_shell::config::ui_language(cx), &self.data.members, &message.from_id);
+        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            for (action, label) in [("reply", "引用回复"), ("copy", "复制内容")] {
+                let owner = owner.clone();
+                let reply = (message.id.clone(), quote(&sender, &message.body));
+                let body = message.body.clone();
+                menu = menu.item(PopupMenuItem::element(move |_, _| {
+                    div().debug_selector(move || format!("teams-chat-{action}")).child(label)
+                }).on_click(move |_, window, cx| {
+                    if let Some(panel) = owner.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            panel.member_menu = None;
+                            if action == "reply" {
+                                panel.reply = Some(reply.clone());
+                                if let Some(input) = &panel.chat_input {
+                                    input.update(cx, |state, cx| state.focus(window, cx));
+                                }
+                            } else {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(body.clone()));
+                            }
+                            cx.notify();
+                        });
+                    }
+                }));
+            }
+            menu
+        });
+        self.show_context_menu(menu, position, window, cx);
+    }
+
+    pub(super) fn approval_banner(&self, approval: &Approval, cx: &Context<Self>) -> gpui::AnyElement {
+        let detail = approval.command.as_deref().or(approval.summary_zh.as_deref()).or(approval.target_path.as_deref()).unwrap_or(&approval.id);
+        let label = format!("{} 待审批 · {} {}", approval.member_id.as_deref().unwrap_or_default(), approval.risk, detail);
+        let mut row = h_flex().gap_1().p_1().rounded_md().bg(cx.theme().warning.opacity(0.15))
+            .debug_selector(|| "teams-approval-banner".into())
+            .child(div().id(SharedString::from(format!("approval-info-{}", approval.id))).flex_1().min_w_0().text_xs().truncate()
+                .child(label.clone()).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)));
+        for (decision, text) in [(ApprovalDecision::Allow, "允许"), (ApprovalDecision::Deny, "拒绝")] {
+            let key = (approval.project_id.clone(), approval.id.clone());
+            row = row.child(Button::new(SharedString::from(format!("{text}-{}", approval.id))).small().label(text)
+                .disabled(self.deciding.contains(&key) || !self.online || self.endpoint.is_none())
+                .on_click(cx.listener(move |panel, _, _, cx| panel.decide(key.0.clone(), key.1.clone(), decision, cx))));
+        }
+        row.into_any_element()
+    }
     pub(super) fn active_thread_id(&self) -> String {
         let current = self.selected_thread_id.trim();
         if current.is_empty() || current == "general" {
@@ -85,7 +172,8 @@ impl TeamsPanel {
             return;
         }
         self.selected_thread_id = thread_id;
-        self.chat_recipient = Some(self.resolve_chat_recipient());
+        self.reply = None;
+        self.mention_index = 0;
         self.start_fetch(cx);
     }
 
@@ -218,12 +306,23 @@ impl TeamsPanel {
     }
 
     pub(super) fn processing_label(&self) -> Option<String> {
-        // A seen receipt can outlive the turn. Only current work drives the indicator.
-        let running: Vec<_> = self.chat_targets()
-            .filter(|member| member.state == "running" && !member.on_leave)
-            .map(|member| member.id.as_str())
-            .collect();
-        (!running.is_empty()).then(|| format!("【{}】正在处理中...", running.join("、")))
+        let thread = self.active_thread_id();
+        let mut busy = vec![];
+        let mut working = vec![];
+        for member in self.chat_targets().filter(|m| m.state == "running" && !m.on_leave) {
+            let latest = self.messages(&thread).rev().find_map(|m| {
+                if m.to_id == member.id { return Some(m.status.clone()); }
+                if m.to_id != "all" { return None; }
+                let receipts: serde_json::Value = serde_json::from_str(m.receipts_json.as_deref()?).ok()?;
+                receipts.get(&member.id)?.as_str().map(str::to_owned)
+            });
+            if latest.as_deref() == Some("queued") { busy.push(member.id.as_str()); }
+            else { working.push(member.id.as_str()); }
+        }
+        let mut labels = vec![];
+        if !busy.is_empty() { labels.push(format!("【{}】忙碌中（新消息已排队，空闲后自动送达）", busy.join("、"))); }
+        if !working.is_empty() { labels.push(format!("【{}】正在处理中...", working.join("、"))); }
+        (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
     fn render_conversation(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
@@ -362,6 +461,9 @@ impl TeamsPanel {
             .gap_2()
             .debug_selector(|| "teams-view-messages".to_owned())
             .child(bar)
+            .when_some(self.data.project.as_ref().and_then(|p| self.pending_approvals(p).into_iter().next()), |column, approval| {
+                column.child(self.approval_banner(&approval, cx))
+            })
             .child(status_bar)
             .child(stream)
             .when_some(self.processing_label(), |view, label| {
@@ -409,6 +511,19 @@ impl TeamsPanel {
             .min_w_0()
             .flex_shrink_0()
             .bg(bubble)
+            .on_mouse_down(MouseButton::Right, cx.listener({
+                let message = message.clone();
+                move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    panel.message_menu(message.clone(), event.position, window, cx);
+                }
+            }))
+            .when_some(message.reply_to.as_deref(), |card, id| {
+                let line = self.messages(&self.active_thread_id()).find(|m| m.id == id)
+                    .map(|m| quote(&participant_label(language, &self.data.members, &m.from_id), &m.body))
+                    .unwrap_or_else(|| format!("↩ 回复 {id}"));
+                card.child(div().text_xs().truncate().text_color(theme.muted_foreground).child(line))
+            })
             .border_1()
             .border_color(if own { theme.primary } else { theme.border })
             .debug_selector({
@@ -514,7 +629,7 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let recipient = self.resolve_chat_recipient();
+        let candidates = self.mentions(cx);
         let sending = self.chat_sending;
         let offline = self.data.daemon_offline || self.data.approval_config.daemon_offline;
         let draft = self
@@ -528,46 +643,6 @@ impl TeamsPanel {
             .filter(|proto| !proto.is_terminal() && proto.terminals.iter().any(|s| s != "aborted"))
             .cloned();
 
-        let mut target_row = h_flex()
-            .items_center()
-            .gap_1()
-            .flex_wrap()
-            .text_xs()
-            .debug_selector(|| "teams-chat-targets".to_owned())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(muted)
-                    .child(language.text(Message::WorkspaceTeamsChatTarget)),
-            )
-            .child(
-                selectors::selectable_chip("teams-chat-target-all", recipient == "all")
-                    .debug_selector(|| "teams-chat-target-all".to_owned())
-                    .label(language.text(Message::WorkspaceTeamsChatTargetAll))
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.set_chat_recipient("all".to_owned(), cx);
-                    })),
-            );
-
-        for member in self.chat_targets() {
-            let id = member.id.clone();
-            let selected = recipient == member.id;
-            let label = if member.role.trim().is_empty() {
-                format!("@{}", member.id)
-            } else {
-                format!("@{}", member.role.trim())
-            };
-            let selector = format!("teams-chat-target-{}", member.id);
-            target_row = target_row.child(
-                selectors::selectable_chip(SharedString::from(selector.clone()), selected)
-                    .debug_selector(move || selector.clone())
-                    .label(label)
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.set_chat_recipient(id.clone(), cx);
-                    })),
-            );
-        }
-
         let mut composer = v_flex()
             .gap_1()
             .p_2()
@@ -576,7 +651,40 @@ impl TeamsPanel {
             .border_color(theme.border)
             .bg(theme.background)
             .debug_selector(|| "teams-chat-composer".to_owned())
-            .child(div().max_h(px(72.)).overflow_y_scrollbar().child(target_row));
+            .when(self.reply.is_some(), |column| column.capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
+                panel.reply = None;
+                cx.stop_propagation();
+                cx.notify();
+            })))
+            .when(!candidates.is_empty(), |column| {
+                let len = candidates.len();
+                column.capture_action(cx.listener(move |panel, _: &gpui_component::input::MoveUp, _, cx| {
+                    panel.mention_index = (panel.mention_index + len - 1) % len;
+                    cx.stop_propagation();
+                    cx.notify();
+                })).capture_action(cx.listener(move |panel, _: &gpui_component::input::MoveDown, _, cx| {
+                    panel.mention_index = (panel.mention_index + 1) % len;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            })
+            .when_some(self.reply.as_ref(), |column, (_, line)| column.child(h_flex()
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(line.clone()))
+                .child(Button::new("cancel-reply").small().ghost().label("×").on_click(cx.listener(|panel, _, _, cx| {
+                    panel.reply = None;
+                    cx.notify();
+                })))));
+        if !candidates.is_empty() {
+            let mut list = v_flex().p_1().bg(theme.secondary).rounded_md();
+            for (index, id) in candidates.into_iter().enumerate() {
+                let selector = format!("teams-mention-{id}");
+                list = list.child(selectors::selectable_chip(SharedString::from(selector.clone()), index == self.mention_index)
+                    .debug_selector(move || selector.clone()).label(format!("@{id}"))
+                    .on_click(cx.listener(move |panel, _, window, cx| panel.insert_mention(&id, window, cx))));
+            }
+            composer = composer.relative().child(div().absolute().bottom(gpui::relative(1.)).left_0().w_full()
+                .max_h(px(160.)).overflow_y_scrollbar().child(list));
+        }
 
         if let Some(input) = &self.chat_input {
             let mut action_row = h_flex()
@@ -626,6 +734,16 @@ impl TeamsPanel {
         }
         composer.into_any_element()
     }
+}
+
+#[test]
+fn reply_preview_and_multiple_mentions_use_utf8_boundaries() {
+    assert_eq!(quote("甲", " 一\r\n 二\t三 "), "↩ 回复 甲：一 二 三");
+    assert_eq!(quote("乙", &"好".repeat(41)), format!("↩ 回复 乙：{}…", "好".repeat(40)));
+    let text = "请 @dev @pm 处理";
+    assert_eq!(mention_prefix(text, "请 @dev @p".len()), Some("p"));
+    assert_eq!(mention_prefix(text, text.len()), None);
+    assert_eq!(mention_prefix("a@b", 3), None);
 }
 
 fn thread_sort_rank(thread: &ThreadInfo, protocol: Option<&ThreadProtocol>) -> u8 {

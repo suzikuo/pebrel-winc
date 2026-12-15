@@ -51,7 +51,7 @@ fn embedded_manifest_installs_both_official_skills() {
     assert!(marker["files"]["SKILL.md"].as_str().is_some());
 
     // The runtime half must be executable as-is on Linux: real shebangs, LF,
-    // scripts and web assets present (a lone SKILL.md causes ERR_MODULE_NOT_FOUND).
+    // and executable modules present (a lone SKILL.md causes ERR_MODULE_NOT_FOUND).
     let daemon = fs::read(root.join("pebrel-multi-agent").join("v2").join("orch-daemon.mjs"))
         .expect("orch-daemon");
     assert!(daemon.starts_with(b"#!/usr/bin/env node\n"));
@@ -59,7 +59,7 @@ fn embedded_manifest_installs_both_official_skills() {
     let team =
         fs::read(root.join("pebrel-multi-agent").join("v2").join("team.mjs")).expect("team.mjs");
     assert!(team.starts_with(b"#!/usr/bin/env node\n"));
-    assert!(root.join("pebrel-multi-agent").join("v2/web/index.html").is_file());
+    assert!(root.join("pebrel-multi-agent").join("v2/orch-hub.mjs").is_file());
     assert!(root.join("pebrel-multi-agent").join("team-templates.json").is_file());
 }
 

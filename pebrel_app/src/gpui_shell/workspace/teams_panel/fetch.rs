@@ -105,15 +105,12 @@ pub(in crate::gpui_shell::workspace) type TeamsBindCurrentMember =
 /// Open/close the approver ConPTY fallback pane and return the refreshed config.
 pub(in crate::gpui_shell::workspace) type TeamsToggleConpty =
     Arc<dyn Fn(&str, bool) -> Result<ApprovalConfig, String> + Send + Sync>;
-/// Send one direct chat/interjection message to a team member.
-pub(in crate::gpui_shell::workspace) type TeamsSendMessage =
-    Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
 /// Create a new discussion group (`POST /api/projects/:id/threads`).
 pub(in crate::gpui_shell::workspace) type TeamsCreateThread =
     Arc<dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String> + Send + Sync>;
 /// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
 pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
-    Arc<dyn Fn(&str, &str, &str, &str) -> Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, &str, Option<&str>) -> Result<(), String> + Send + Sync>;
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
@@ -677,16 +674,6 @@ pub(super) fn default_toggle_conpty(
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn default_send_message(
-    project_id: &str,
-    to_id: &str,
-    body: &str,
-) -> Result<(), String> {
-    default_hub_client()
-        .send_chat_message(project_id, to_id, body)
-        .map_err(|error| error.to_string())
-}
-
 pub(super) fn default_create_thread(
     project_id: &str,
     request: CreateThreadRequest,
@@ -700,11 +687,11 @@ pub(super) fn default_create_thread(
 pub(super) fn default_send_thread_message(
     project_id: &str,
     thread_id: &str,
-    to_id: &str,
     body: &str,
+    reply_to: Option<&str>,
 ) -> Result<(), String> {
     default_hub_client()
-        .send_thread_message(project_id, thread_id, to_id, body, "chat")
+        .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to)
         .map_err(|error| error.to_string())
 }
 

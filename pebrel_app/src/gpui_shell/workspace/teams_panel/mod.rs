@@ -51,7 +51,7 @@ use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
 pub(super) use fetch::{
     ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
-    TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember, TeamsSendMessage,
+    TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
     TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleConpty, TeamsToggleRecovery,
     TeamsToggleScript, TeamsUpdateApproval,
@@ -59,7 +59,7 @@ pub(super) use fetch::{
 use fetch::{
     default_add_member, default_bind_member, default_bind_member_current, default_create_thread,
     default_decide, default_fetch, default_override_thread, default_report_content,
-    default_reports, default_reset_recovery, default_restart_member, default_send_message,
+    default_reports, default_reset_recovery, default_restart_member,
     default_send_thread_message, default_start, default_stop, default_stop_member,
     default_switch_member_model, default_templates, default_toggle_conpty, default_toggle_recovery,
     default_toggle_script, default_update_approval, is_wsl_unc,
@@ -203,8 +203,8 @@ pub(super) struct TeamsPanel {
     pub(super) conpty_busy: bool,
     /// Direct chat composer input, created when the Messages segment opens.
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
-    /// Explicit chat recipient picked by the user; falls back to the coordinator.
-    pub(super) chat_recipient: Option<String>,
+    pub(super) reply: Option<(String, String)>,
+    pub(super) mention_index: usize,
     /// Direct chat send request in flight (re-entry guard).
     pub(super) chat_sending: bool,
     /// Approval config update in flight (re-entry guard).
@@ -232,9 +232,6 @@ pub(super) struct TeamsPanel {
     pub(super) cli_catalog_loading: bool,
     /// Member ids whose model switch/save is in flight.
     pub(super) switching_models: std::collections::HashSet<String>,
-    /// Set by tests that replace `send_thread_message_fn` directly.
-    pub(super) send_thread_message_overridden: bool,
-    pub(super) send_message_fn: TeamsSendMessage,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
     pub(super) override_thread_fn: TeamsOverrideThread,
@@ -317,7 +314,8 @@ impl TeamsPanel {
             toggle_conpty_fn: Arc::new(default_toggle_conpty),
             conpty_busy: false,
             chat_input: None,
-            chat_recipient: None,
+            reply: None,
+            mention_index: 0,
             chat_sending: false,
             approval_saving: false,
             pending_mode: None,
@@ -334,8 +332,6 @@ impl TeamsPanel {
             cli_catalog: None,
             cli_catalog_loading: false,
             switching_models: std::collections::HashSet::new(),
-            send_thread_message_overridden: false,
-            send_message_fn: Arc::new(default_send_message),
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
             override_thread_fn: Arc::new(default_override_thread),
@@ -473,8 +469,10 @@ impl TeamsPanel {
                 let last = self.last_chat_id();
                 self.data = snapshot;
                 fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
-                self.selected_thread_id = self.active_thread_id();
-                self.chat_recipient = Some(self.resolve_chat_recipient());
+                if self.selected_thread_id != self.active_thread_id() {
+                    self.selected_thread_id = self.active_thread_id();
+                    self.reply = None;
+                }
                 if last != self.last_chat_id() {
                     self.chat_scroll.scroll_to_bottom();
                 }
@@ -512,7 +510,8 @@ impl TeamsPanel {
                     self.expanded_job = None;
                     self.in_conversation = false;
                     self.chat_input = None;
-                    self.chat_recipient = None;
+                    self.reply = None;
+                    self.agent_stream = None;
                     self.selected_thread_id = "general".to_owned();
                     self.decide_dialog_error = None;
                     self.offline_members_expanded = false;
@@ -955,7 +954,10 @@ impl TeamsPanel {
                     return;
                 }
                 match result {
-                    Ok(()) => panel.start_fetch(cx),
+                    Ok(()) => {
+                        panel.data.approvals.retain(|a| a.project_id != lookup.0 || a.id != lookup.1);
+                        panel.start_fetch(cx);
+                    }
                     Err(message) => {
                         panel.feedback_error(FeedbackSource::Decision, message)
                     },
@@ -1456,7 +1458,8 @@ impl TeamsPanel {
         self.expanded_job = None;
         self.in_conversation = false;
         self.chat_input = None;
-        self.chat_recipient = None;
+        self.reply = None;
+        self.agent_stream = None;
         self.selected_thread_id = "general".to_owned();
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;
