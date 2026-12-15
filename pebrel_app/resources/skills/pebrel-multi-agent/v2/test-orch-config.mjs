@@ -184,9 +184,28 @@ test("CLI and MCP see live effective configuration including hot approval update
   // Explicit auto-all hot update & stats check (never default).
   const hotAll = await request("/approval/config", { mode: "auto-all" }, "PUT");
   assert.equal(hotAll.mode, "auto-all");
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, "team.json"), "utf8"));
+  assert.equal(saved.members.length, 2);
+  assert.equal(saved.approval_mode, "auto-all");
+  assert.equal(saved.approval_policy.audit_file_mirror, false);
+  await daemon.stop();
+  daemon = await startDaemon({ busDir: dir, projectRoot: dir, enablePebrel: false, hubMetaDir: path.join(dir, "no-hub") });
+  const restarted = await (await fetch(`${daemon.meta.url}/approval/config`, {
+    headers: { authorization: `Bearer ${daemon.meta.token}` },
+  })).json();
+  assert.equal(restarted.mode_source, "team.json");
+  assert.equal(restarted.mode, "auto-all");
+  assert.equal(restarted.policy.audit_file_mirror, false);
+  fs.writeFileSync(path.join(dir, "team.json"), "{broken");
+  const refused = await fetch(`${daemon.meta.url}/approval/config`, {
+    method: "PUT", headers: { authorization: `Bearer ${daemon.meta.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ mode: "smart" }),
+  });
+  assert.equal((await refused.json()).error, "team_write_failed");
+  assert.equal(fs.readFileSync(path.join(dir, "team.json"), "utf8"), "{broken");
 });
 
-test("auto-all approval mode is opt-in only and allows all operations without blocking on redlines", async (t) => {
+test("auto-all is opt-in and keeps system redlines and memory ownership", async (t) => {
   const dir = fixture(t);
   const defCfg = loadOrchConfig(dir);
   assert.equal(defCfg.approvalMode, "auto-safe");
@@ -204,9 +223,9 @@ test("auto-all approval mode is opt-in only and allows all operations without bl
     command: "git push --force origin main",
     worktree: dir,
   });
-  assert.equal(redlinePass.decision, "allow");
-  assert.equal(redlinePass.layer, "L2-auto-all");
-  assert.equal(redlinePass.rule, "auto-all-pass");
+  assert.equal(redlinePass.decision, "escalate");
+  assert.equal(redlinePass.layer, "L2-redline");
+  assert.equal(redlinePass.hard_deny, true);
 
   const memPass = await approver.evaluate({
     member_id: "dev",
@@ -214,7 +233,7 @@ test("auto-all approval mode is opt-in only and allows all operations without bl
     target_path: path.join(dir, "memory", "MEMORY.md"),
     member_approve: "off",
   });
-  assert.equal(memPass.decision, "allow");
-  assert.equal(memPass.layer, "L2-auto-all");
-  assert.equal(approver.getConfig().stats.allowed_auto_all, 2);
+  assert.equal(memPass.decision, "escalate");
+  assert.equal(memPass.rule, "memory-skeleton-protected");
+  assert.equal(approver.getConfig().stats.allowed_auto_all, 0);
 });

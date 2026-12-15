@@ -39,9 +39,9 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { getDefaultCliValue, getTuiCommand, hasAcp, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
+import { getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
-import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig } from "./approval-config-http.mjs";
+import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
 
 export { APPROVAL_MODES, normalizeApprovalPolicy };
 export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
@@ -2451,9 +2451,7 @@ export async function startHub({
   }
 
   async function spawnMemberTab(project, m, group) {
-    const normCli = normalizeCliName(m.cli);
-    const usesAdapterHost = ["rpc", "acp"].includes(m.transport) && (normCli === "pi" || hasAcp(normCli));
-    if (usesAdapterHost && project.control_plane === "mounted") {
+    if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m.transport)) {
       const cwd = projectWorkRoot(project) || project.root;
       const launched = await runPaneCli(["tab", "new", "--cwd", cwd, "--group", group], 12_000);
       const action = launched?.result?.action;
@@ -5022,11 +5020,11 @@ export async function startHub({
           }
           if (lifecycleOnly || (!mode && !policy)) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
           if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-          const teamPath = path.join(project.bus, "team.json");
-          const next = readJsonSafe(teamPath, null) || {};
-          if (mode) next.approval_mode = mode;
-          if (policy) next.approval_policy = { ...(next.approval_policy || {}), ...policy };
-          writeJsonAtomic(teamPath, next, 0o644);
+          try {
+            persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: err.message });
+          }
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, 200, { ...offline(), applied: "next_start" });

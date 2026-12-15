@@ -2,11 +2,21 @@
 // V2 memory layer (pure functions + MEMORY.md file I/O, no SQLite access):
 // skeleton validation/atomic write, CJK-bigram tokenizer, trigger matching,
 // brief-head signal extraction, report candidate parsing and the <=200-char
-// injection formatter consumed by team_inbox enrichment.
+// formatter for explicit memory matching and job claims.
 // Zero external dependencies — only node: builtins.
 
 import fs from "node:fs";
 import path from "node:path";
+
+export const MEMORY_MATCH_TOOL = {
+  name: "memory_match",
+  description: "Find relevant active team memories on demand without recording hits.",
+  inputSchema: { type: "object", properties: {
+    role: { type: "string" }, title: { type: "string" }, query: { type: "string" },
+    brief_path: { type: "string" }, file_paths: { type: "array", items: { type: "string" } },
+    commands: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 },
+  } },
+};
 
 export const MAX_SKELETON_LINES = 80;
 export const MAX_SKELETON_BYTES = 6144;

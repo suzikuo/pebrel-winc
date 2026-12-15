@@ -13,6 +13,7 @@ import { parseAttentionScreen } from "./attention-screen.mjs";
 import {
   buildMemberArgs,
   getCli,
+  usesAdapterHost,
   getTuiCommand,
   isTuiReady,
   normalizeCliName,
@@ -166,6 +167,7 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
     is_coordinator: Boolean(member.is_coordinator),
     is_approver: Boolean(member.is_approver),
     cli: cliNorm,
+    adapter_host: usesAdapterHost(cliNorm, effective.transport),
     tui: { clear: getTuiCommand(cliNorm, "clear"), exit: getTuiCommand(cliNorm, "exit") },
     managed_kind: managedKind || cliNorm,
     model: effective.model || "default",
@@ -438,10 +440,16 @@ async function spawnTeamWorker(root, args) {
     addDirs.push(busDir);
   }
   const spawnOpts = { addDirs, prompt: initialPrompt };
-  const v2Active = Boolean(args.v2 || fs.existsSync(path.join(busDir, "v2", "daemon.json")));
+  const v2DaemonFile = path.join(busDir, "v2", "daemon.json");
+  const v2Active = Boolean(args.v2 || fs.existsSync(v2DaemonFile));
   const preview = resolveTeamRole(team, args.role, fbIdx);
   const mcp = getCli(preview?.cli)?.mcp;
-  if (v2Active && (mcp?.config_flag || mcp?.extension_flag)) {
+  // A mounted controller starts the adapter on registration. Never launch a second TUI there.
+  let adapterHost = Boolean(args["adapter-host"]);
+  if (!adapterHost && preview?.adapter_host && v2Active && !args["no-register"] && !initialPrompt) {
+    try { adapterHost = JSON.parse(fs.readFileSync(v2DaemonFile, "utf8")).mounted === true; } catch {}
+  }
+  if (!adapterHost && v2Active && (mcp?.config_flag || mcp?.extension_flag)) {
     // The stdio bridge reads daemon metadata on each call, including after a restart.
     spawnOpts.mcpConfig = writeMcpConfigFile(busDir, preview.id, { transport: "stdio", registration: mcp.registration });
   }
@@ -461,7 +469,6 @@ async function spawnTeamWorker(root, args) {
     }
   }
 
-  const v2DaemonFile = path.join(busDir, "v2", "daemon.json");
   const v2McpConfig = spawnOpts.mcpConfig || null;
   const spawnArgv = resolved.argv;
 
@@ -486,7 +493,7 @@ async function spawnTeamWorker(root, args) {
   // WSL native tab spawn: wrap the CLI argv so a login shell restores PATH,
   // publishes OSC 7 (view.cwd) and execs via positional args (zero escaping).
   let wslWrap = null;
-  if (isWsl()) {
+  if (!adapterHost && isWsl()) {
     const interop = checkWslInterop();
     if (!interop.ok) {
       return { ok: false, error: interop.code, hint: interop.message, resolved };
@@ -508,7 +515,7 @@ async function spawnTeamWorker(root, args) {
     if (tabCwd) a.push("--cwd", tabCwd);
     if (args.window != null) a.push("--window", String(args.window));
     if (withGroup && targetGroup) a.push("--group", targetGroup);
-    a.push("--command", ...(wslWrap ? wslWrap.argv : spawnArgv));
+    if (!adapterHost) a.push("--command", ...(wslWrap ? wslWrap.argv : spawnArgv));
     return a;
   };
 
@@ -543,7 +550,7 @@ async function spawnTeamWorker(root, args) {
   let trustedFolder = false;
   let lastState = null;
 
-  while (Date.now() < deadline) {
+  while (!adapterHost && Date.now() < deadline) {
     sleepSync(1200);
     const readRes = runPebrelJson(
       ["pane", "read", String(paneId), "--window", String(windowId), "--lines", "45"],
@@ -660,7 +667,8 @@ async function spawnTeamWorker(root, args) {
     focused_back: focusedBack,
     trusted_folder: trustedFolder,
     dispatched: Boolean(initialPrompt),
-    ready,
+    adapter_host: adapterHost,
+    ready: adapterHost ? v2Registered : ready,
     last_state: lastState,
     v2_active: v2Active,
     v2_mcp_config: v2McpConfig,

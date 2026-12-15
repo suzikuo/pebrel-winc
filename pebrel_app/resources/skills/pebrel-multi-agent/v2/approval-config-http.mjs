@@ -1,5 +1,22 @@
+import fs from "node:fs";
+import path from "node:path";
 import { APPROVAL_MODES, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { conptyPayload, APPROVER_PANE_ACTIONS } from "./approver-conpty.mjs";
+
+// Both writers merge against the latest roster. Only a missing file means an empty team.
+export function persistApprovalConfig(bus, mode, policy, writeAtomic) {
+  const file = path.join(bus, "team.json");
+  let team = {};
+  try {
+    team = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (!team || typeof team !== "object" || Array.isArray(team)) throw new Error("invalid_team_json");
+  if (mode) team.approval_mode = mode;
+  if (policy) team.approval_policy = { ...normalizeApprovalPolicy(team.approval_policy), ...policy };
+  writeAtomic(file, team, 0o644);
+}
 
 export function offlineApprovalConfig(bus, unavailable = false) {
   const disk = loadOrchConfig(bus);
@@ -44,7 +61,9 @@ export function approvalUpdate(body, lifecycleOnly) {
   if (mode !== null && !APPROVAL_MODES.has(mode)) return { error: "invalid_approval_mode" };
 
   const hasPolicy = body?.policy !== undefined || body?.approval_policy !== undefined;
-  const policy = hasPolicy ? normalizeApprovalPolicy(body.policy ?? body.approval_policy) : null;
+  const rawPolicy = body.policy ?? body.approval_policy;
+  if (hasPolicy && (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy))) return { error: "invalid_approval_policy" };
+  const policy = hasPolicy ? normalizeApprovalPolicy(rawPolicy) : null;
   if (policy) {
     const errors = approvalPolicyErrors(policy);
     if (errors.length) return { error: "invalid_approval_policy", errors };

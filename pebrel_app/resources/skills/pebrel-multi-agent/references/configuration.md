@@ -2,6 +2,14 @@
 
 在技能目录运行 `node v2/orch.mjs config show --bus <项目>/.agent-bus` 查询当前值。加 `--cli <name>` 可以缩小返回的 CLI 能力范围。用 `config validate` 检查字段，配置无效时退出码为 1。项目 daemon 在线时 CLI 查询当前进程，`--offline` 按本地文件和当前环境解析。MCP 的 `config_show` 和 `config_validate` 使用同一查询逻辑。
 
+## 审批与工位通道
+
+挂载在 Hub 的团队默认使用能力目录中声明的 ACP 适配器。外部适配器需要安装对应的 `acp.command`。成员设置 `"transport": "pty"` 可明确使用终端。Pi 通过 `"transport": "rpc"` 启用 RPC。未声明适配器的 CLI 继续使用终端。
+
+`PUT /approval/config` 将变更原子写入项目 `team.json`，在线成功后立即应用。`auto-all` 对普通请求直接判定，保留系统红线和项目记忆写入权限。终端按键未能验证时会停止自动重试并提示人工处理。
+
+`team_inbox` 只在可信会话首次读取时内联项目 `MEMORY.md`。需要历史经验时调用 `memory_match`、`memory_list` 或 `orch memory match`。
+
 ## 配置文件
 
 | 文件 | 内容 |

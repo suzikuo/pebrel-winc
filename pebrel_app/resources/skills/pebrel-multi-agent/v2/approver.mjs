@@ -485,20 +485,8 @@ export class ResidentApprover {
     const policy = req.policy || (req.worktree ? "worktree" : "mailbox");
     const roots = [...this.allowedRoots, ...(req.worktree ? [path.resolve(req.worktree)] : [])];
 
-    // Explicit auto-all mode: unconditionally allow in 0ms without blocking on redlines.
-    if (this.mode === "auto-all") {
-      this._bump("allowed_auto_all");
-      return {
-        decision: "allow",
-        layer: "L2-auto-all",
-        rule: "auto-all-pass",
-        risk: "low",
-        summary_zh: "auto-all 全量放行模式 0ms 放行",
-      };
-    }
-
-    // 0. Member-level switch — always human, never auto-allowed.
-    if (this._memberApproveOff(req)) {
+    // auto-all skips discretionary review, never the system guards below.
+    if (this.mode !== "auto-all" && this._memberApproveOff(req)) {
       this._bump("escalated_human");
       return this._escalate(
         "L2-member-approve",
@@ -521,7 +509,8 @@ export class ResidentApprover {
     // 1. Cross-shell parse + hard red lines (R0~R5) — absolute, never cached.
     let parsed = null;
     if (kind === "command") parsed = this._parseForEval(command, req);
-    const rl = evaluateRedlines(req, parsed, this._redlineCtx(req));
+    const redlineKind = kind === "file_write" ? "file-write" : kind;
+    const rl = evaluateRedlines({ ...req, kind: redlineKind }, parsed, this._redlineCtx(req));
     if (rl && rl.hit) {
       this._bump("escalated_redline");
       const out = {
@@ -535,6 +524,13 @@ export class ResidentApprover {
         evidence: rl.evidence,
       };
       return out;
+    }
+    if (this.mode === "auto-all") {
+      this._bump("allowed_auto_all");
+      return {
+        decision: "allow", layer: "L2-auto-all", rule: "auto-all-pass", risk: "low",
+        summary_zh: "自动审批已放行，无需等待人工确认",
+      };
     }
     let cleanup = null;
     if (rl && rl.safe_cleanup) {
@@ -553,7 +549,7 @@ export class ResidentApprover {
       cleanup = { cleanup_targets: rl.cleanup_targets };
     }
 
-    // 2. Truncated / unknown screens — Fail-Closed in every mode.
+    // Unrecognized prompts require manual confirmation outside auto-all.
     if (req.truncated === true || req.screen_kind === "unknown" || kind === "unknown") {
       this._bump("escalated_human");
       return this._escalate(

@@ -1,7 +1,5 @@
 import { AgentRuntimeHostClient } from "./agent-runtime-host.mjs";
-import { hasAcp, normalizeCliName } from "../scripts/cli-catalog.mjs";
-
-const ADAPTER_TRANSPORTS = new Set(["rpc", "acp"]);
+import { hasAcp, normalizeCliName, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 
 export class ProjectAgentSessions {
   constructor({ dir, bus, store, readTeam, client = new AgentRuntimeHostClient(dir, bus) }) {
@@ -17,8 +15,7 @@ export class ProjectAgentSessions {
 
   wantsRpc(memberId) {
     const seed = this.readTeam()?.members?.find((member) => member.id === memberId);
-    if (!seed || !ADAPTER_TRANSPORTS.has(seed.transport)) return false;
-    return this.supportsCli(this.store.getMember(memberId)?.cli ?? seed.cli);
+    return Boolean(seed && usesAdapterHost(this.store.getMember(memberId)?.cli ?? seed.cli, seed.transport));
   }
 
   async start(member, cwd, { previous } = {}) {
@@ -49,7 +46,7 @@ export class ProjectAgentSessions {
   }
 
   async list() {
-    if (!this.readTeam()?.members?.some((member) => ADAPTER_TRANSPORTS.has(member.transport))) return [];
+    if (!this.readTeam()?.members?.some((member) => usesAdapterHost(this.store.getMember(member.id)?.cli ?? member.cli, member.transport))) return [];
     const { sessions = [] } = await this.client.command("list");
     return sessions.filter((session) => this.valid(session));
   }

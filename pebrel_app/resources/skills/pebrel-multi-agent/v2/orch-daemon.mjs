@@ -22,6 +22,7 @@ import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborat
 import { collaborationError } from "./turn-ledger.mjs";
 import { formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
 import {
+  MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
   MAX_INJECTION_CHARS,
   readSkeleton,
@@ -43,6 +44,7 @@ import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
 import {
   PebrelEventBridge,
   AttentionDispatcher,
+  unverifiedVerdict,
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
 import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
@@ -51,7 +53,8 @@ import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { parseAttentionScreen } from "./attention-screen.mjs";
-import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { persistApprovalConfig } from "./approval-config-http.mjs";
+import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { dismissedRosterIds } from "./local-overview.mjs";
@@ -1248,7 +1251,7 @@ export async function startDaemon({
   }
 
   async function evaluateRequest(req) {
-    const rules = getSessionRules();
+    const rules = currentMode() === "auto-all" ? [] : getSessionRules();
     const evalRes = await approver.evaluate({ ...req, session_rules: rules });
     if (evalRes?.layer === "L2-session-allowlist") {
       const hit = rules.find((r) => r.pattern === evalRes.rule);
@@ -1846,6 +1849,7 @@ export async function startDaemon({
       verifyLeftAttention: (paneId, windowId, beforeSeq, timeoutMs) =>
         verifyPaneLeftAttention(paneId, windowId, beforeSeq, timeoutMs),
       readPaneSeq: (paneId) => readPaneSeqFromList(paneId),
+      currentMode,
       evaluate: ({ req }) => evaluateRequest(req),
       onVerdict: async (verdict, pane, ctx) => {
         const { req, fp, verified, latency_ms, member } = ctx || {};
@@ -2006,7 +2010,7 @@ export async function startDaemon({
     },
     launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
       mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
-      rpcSessions, useRpc: ["rpc", "acp"].includes(memberSeed(member.id)?.transport), close: discardMemberAgent,
+      rpcSessions, useRpc: usesAdapterHost(target?.cli ?? member.cli, memberSeed(member.id)?.transport), close: discardMemberAgent,
       openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
         ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
     }),
@@ -2272,7 +2276,7 @@ export async function startDaemon({
         }
         return;
       }
-      const saved = bindSpawnedSeat(current, receipt);
+      const saved = await bindSpawnedSeat(current, receipt);
       announceResident("resident_auto_restarted", incident, { pane_id: saved.pane_id, attempts: plan.attempts.length, cleanup });
       setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
     } catch (err) {
@@ -2310,6 +2314,7 @@ export async function startDaemon({
     const args = [
       "--disable-warning=ExperimentalWarning", teamSpawnScript, "spawn", "--root", teamRoot, "--bus", absBus,
       "--cwd", workRoot, "--role", memberId, "--group", groupName, "--no-register",
+      ...(rpcSessions?.wantsRpc?.(memberId) ? ["--adapter-host"] : []),
     ];
     // Let the parent own registration so a completed child cannot undo a concurrent stop/remove.
     return new Promise((resolve, reject) => {
@@ -2326,7 +2331,7 @@ export async function startDaemon({
     });
   }
 
-  function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
+  async function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
     const saved = store.upsertMember({
       ...seed,
       pebrel_process_id: receipt.pebrel_process_id,
@@ -2338,6 +2343,7 @@ export async function startDaemon({
       state,
     });
     persistMemberRepoRoot(saved.id, receipt.repo_root);
+    if (receipt.adapter_host) await rpcSessions.start(saved, saved.worktree || absRoot);
     return saved;
   }
 
@@ -2754,11 +2760,8 @@ export async function startDaemon({
     return fresh;
   }
 
-  // Enrich an inbox package with active team memories matched against the first
-  // actionable job's title/summary/brief head. Injection stays <= MAX_INJECTION_CHARS.
-  function enrichInboxWithMemories(memberId, pkg) {
-    const jobs = Array.isArray(pkg?.jobs) ? pkg.jobs : [];
-    const job = jobs.find((j) => j.state === "assigned") || jobs.find((j) => j.state === "running") || jobs[0];
+  // Only an explicit claim records hits. Reading the inbox never performs a match.
+  function claimMemories(memberId, job) {
     if (!job) return { memories: [], memory_hint: "" };
     let role = normalizeRole(job.role || "");
     if (!role) role = normalizeRole(store.getMember(memberId)?.role || "");
@@ -2790,6 +2793,28 @@ export async function startDaemon({
     };
   }
 
+  function matchMemories(body) {
+    const role = body.role || "";
+    let signals;
+    try {
+      signals = extractJobContextSignals(
+        { title: body.title || "", summary: body.query || "", role, brief_path: body.brief_path || null },
+        memoryAllowedRoots,
+      );
+    } catch {
+      signals = { role: normalizeRole(role), filePaths: [], commands: [], text: body.query || body.title || "" };
+    }
+    const matches = store.matchMemories({
+      role: role || signals.role || "",
+      queryText: body.query || signals.text || "",
+      filePaths: Array.isArray(body.file_paths) ? body.file_paths : signals.filePaths || [],
+      commands: Array.isArray(body.commands) ? body.commands : signals.commands || [],
+      limit: body.limit || 3,
+    });
+    const hint = formatMemoryInjection(matches, { maxChars: MAX_INJECTION_CHARS });
+    return { ok: true, memories: matches.map(publicMatchedMemory), memory_hint: hint, char_count: Array.from(hint).length };
+  }
+
   function inferMemoryScope(job) {
     const hay = `${job?.brief_path || ""} ${job?.title || ""}`;
     if (/(?:^|[\\/])v2(?:[\\/]|$)/i.test(hay) || /^v2[\\/]/i.test(hay)) return "module:v2";
@@ -2818,9 +2843,11 @@ export async function startDaemon({
     return { lines: kept, redacted };
   }
 
-  // Project MEMORY.md is inlined on the first team_inbox call of each trusted
-  // runtime session, capped at MAX_SKELETON_LINES. Existing inbox package,
-  // obligations and memory_hint semantics are untouched; this adds one field.
+  function inboxPayload(memberId, pkg) {
+    return { ok: true, ...pkg, memories: [], memory_hint: "", project_memory: projectMemoryForInbox(memberId) };
+  }
+
+  // Inline only the bounded project skeleton, once per trusted runtime session.
   function projectMemoryForInbox(memberId) {
     const identity = memberSessionIdentity(memberId);
     const base = { path: "memory/MEMORY.md", session_id: identity.session_id, source: identity.source };
@@ -3367,13 +3394,13 @@ export async function startDaemon({
           if (hasNativeHooks(m.cli)) continue;
           if (m.pane_id == null) continue;
           const p = paneById.get(Number(m.pane_id));
-          if (!p || p.exited) continue;
+          if (!p || p.exited || p.rpc_session) continue;
           const st = String(p.task_state || "").toLowerCase();
           if (st !== "attention" && st !== "waiting-input") continue;
           activeAttentionPanes.add(Number(m.pane_id));
           const screenRes = await readPane(m.pane_id, m.window_id ?? p.window_id, 90);
-          if (!screenRes?.ok) continue;
-          const parsed = parseAttentionScreen(screenRes.result?.text || "");
+          if (!screenRes?.ok || !screenRes.result?.text?.trim()) continue;
+          const parsed = parseAttentionScreen(screenRes.result.text);
           if (!parsed || parsed.kind === "none") continue;
 
           const req = {
@@ -3391,6 +3418,7 @@ export async function startDaemon({
             is_pm: m.id === reviewRoute(),
           };
           const fp = computeFingerprint(req);
+          if (store.listApprovals("pending").some((row) => row.source === "screen" && row.pane_id === m.pane_id && row.fingerprint === fp)) continue;
           const evalRes = await evaluateRequest(req);
           if (evalRes.decision === "allow") {
             resetDenyStreak(m.id);
@@ -3400,6 +3428,10 @@ export async function startDaemon({
             if (sent?.ok) {
               const check = await verifyPaneLeftAttention(req.pane_id, req.window_id, seqBefore, 1500);
               verified = check.verified;
+            }
+            if (!verified) {
+              escalateVerdict({ req, evalRes: unverifiedVerdict(), fingerprint: fp, source: "screen" });
+              continue;
             }
             auditApprovalDecision({
               actor: `approver:${evalRes.layer}`,
@@ -3901,7 +3933,7 @@ export async function startDaemon({
         try {
           const receipt = await spawnResidentSeat(mid, team, body.group);
           await refreshPaneOwnership();
-          const saved = bindSpawnedSeat(seed, receipt, "idle");
+          const saved = await bindSpawnedSeat(seed, receipt, "idle");
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
           return sendJson(res, 200, { ok: true, member: saved, pane_id: Number(receipt.pane_id), window_id: receipt.window_id ?? null });
         } catch (err) {
@@ -3955,8 +3987,7 @@ export async function startDaemon({
         const pkg = url.searchParams.get("seen") === "1"
           ? collaboration.inbox(member, { include_acked: includeAcked })
           : store.packageInbox(member, { include_acked: includeAcked });
-        const enriched = enrichInboxWithMemories(member, pkg);
-        return sendJson(res, 200, { ok: true, ...pkg, ...enriched, project_memory: projectMemoryForInbox(member) });
+        return sendJson(res, 200, inboxPayload(member, pkg));
       }
       if (req.method === "GET" && pathname === "/inbox-page") {
         try {
@@ -4146,31 +4177,7 @@ export async function startDaemon({
         });
       }
       if (req.method === "POST" && pathname === "/memories/match") {
-        const body = await readJsonBody(req);
-        const role = body.role || "";
-        let signals;
-        try {
-          signals = extractJobContextSignals(
-            { title: body.title || "", summary: body.query || "", role, brief_path: body.brief_path || null },
-            memoryAllowedRoots,
-          );
-        } catch {
-          signals = { role: normalizeRole(role), filePaths: [], commands: [], text: body.query || body.title || "" };
-        }
-        const matches = store.matchMemories({
-          role: role || signals.role || "",
-          queryText: body.query || signals.text || "",
-          filePaths: Array.isArray(body.file_paths) ? body.file_paths : signals.filePaths || [],
-          commands: Array.isArray(body.commands) ? body.commands : signals.commands || [],
-          limit: body.limit || 3,
-        });
-        const hint = formatMemoryInjection(matches, { maxChars: MAX_INJECTION_CHARS });
-        return sendJson(res, 200, {
-          ok: true,
-          memories: matches.map(publicMatchedMemory),
-          memory_hint: hint,
-          char_count: Array.from(hint).length,
-        });
+        return sendJson(res, 200, matchMemories(await readJsonBody(req)));
       }
       const memoryCurateMatch = pathname.match(/^\/memories\/([^/]+)\/curate$/);
       if (req.method === "POST" && memoryCurateMatch) {
@@ -4260,7 +4267,7 @@ export async function startDaemon({
         const body = await readJsonBody(req);
         requireCurrentMember(body.member_id);
         const job = store.claimJob(decodeURIComponent(claimMatch[1]), body.member_id);
-        const enriched = enrichInboxWithMemories(body.member_id, { jobs: [job] });
+        const enriched = claimMemories(body.member_id, job);
         return sendJson(res, 200, { ok: true, job, ...enriched });
       }
       const jobAckMatch = pathname.match(/^\/jobs\/([^/]+)\/ack$/);
@@ -4364,11 +4371,8 @@ export async function startDaemon({
           }
           if (nextMode || policyPatch) {
             try {
-              const teamPath = path.join(absBus, "team.json");
-              const team = readTeamJson() || {};
-              if (nextMode) team.approval_mode = targetMode;
-              if (policyPatch) team.approval_policy = { ...normalizeApprovalPolicy(team.approval_policy), ...policyPatch };
-              writeFileAtomicMode(teamPath, JSON.stringify(team, null, 2), 0o644);
+              persistApprovalConfig(absBus, nextMode, policyPatch, (file, team, mode) =>
+                writeFileAtomicMode(file, JSON.stringify(team, null, 2) + "\n", mode));
             } catch (err) {
               return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: String(err?.message || err) });
             }
@@ -4630,6 +4634,7 @@ export async function startDaemon({
           { name: "memory_skeleton_read", description: "Read MEMORY.md skeleton (path/exists/content/line_count/byte_length/updated_at).", inputSchema: { type: "object", properties: {} } },
           { name: "memory_skeleton_update", description: "Curator-only: overwrite MEMORY.md (UTF-8 no BOM, <=80 lines / 6KB, no secrets).", inputSchema: { type: "object", required: ["content"], properties: { content: { type: "string" }, actor_id: { type: "string" } } } },
           { name: "memory_propose", description: "Propose a candidate memory (never auto-active).", inputSchema: { type: "object", required: ["title", "rule"], properties: { title: { type: "string" }, rule: { type: "string" }, scope: { type: "string" }, role: { type: "string" }, triggers: { type: "array", items: { type: "string" } }, rationale: { type: "string" }, source_run: { type: "string" }, source_job: { type: "string" }, proposed_by: { type: "string" } } } },
+          MEMORY_MATCH_TOOL,
           { name: "memory_list", description: "List memories by status/role/scope/query; includes queue stats.", inputSchema: { type: "object", properties: { status: { type: "string" }, role: { type: "string" }, scope: { type: "string" }, q: { type: "string" }, stale_days: { type: "number" }, limit: { type: "number" } } } },
           { name: "memory_curate", description: "Curator-only: approve/update/supersede/reject a candidate memory.", inputSchema: { type: "object", required: ["memory_id", "action"], properties: { memory_id: { type: "string" }, action: { type: "string" }, patch: { type: "object" }, replacement_id: { type: "string" }, replacement: { type: "object" }, reason: { type: "string" }, actor_id: { type: "string" } } } },
           { name: "run_distill", description: "Curator-only: mark a run distilled (unblock gc); optional auto_gc.", inputSchema: { type: "object", required: ["run_id"], properties: { run_id: { type: "string" }, auto_gc: { type: "boolean" }, actor_id: { type: "string" } } } },
@@ -4671,7 +4676,7 @@ export async function startDaemon({
             }
           } else if (tn === "team_inbox") {
             const pkg = collaboration.inbox(memberId, ta);
-            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg), project_memory: projectMemoryForInbox(memberId) };
+            resultObj = inboxPayload(memberId, pkg);
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"
@@ -4691,7 +4696,7 @@ export async function startDaemon({
           } else if (tn === "job_claim") {
             const claimer = ta.member_id || memberId;
             const claimedJob = store.claimJob(ta.job_id, claimer);
-            const enriched = enrichInboxWithMemories(claimer, { jobs: [claimedJob] });
+            const enriched = claimMemories(claimer, claimedJob);
             resultObj = { ok: true, job: claimedJob, ...enriched };
           } else if (tn === "job_ack") {
             try {
@@ -4782,6 +4787,8 @@ export async function startDaemon({
               { secrets: [token], actor: memberId },
             );
             resultObj = { ok: true, ...created };
+          } else if (tn === "memory_match") {
+            resultObj = matchMemories(ta);
           } else if (tn === "memory_list") {
             resultObj = { ok: true, memories: store.listMemories(pickMemoryListArgs(ta)), stats: store.memoryStats() };
           } else if (tn === "memory_skeleton_update") {

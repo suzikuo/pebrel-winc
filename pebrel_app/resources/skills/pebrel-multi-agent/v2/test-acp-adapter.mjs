@@ -475,7 +475,7 @@ test("AgentRuntimeHost runs ACP and Pi sessions, supports client reattachment an
   });
   assert.equal(started.ok, true, JSON.stringify(started));
   assert.equal(started.session.pane.agent.kind, "agy");
-  assert.equal(spawnedOpts[0].mode, "accept-edits"); // win32/catalog downgrade respected
+  assert.equal(spawnedOpts[0].mode, process.platform === "win32" ? "accept-edits" : "auto");
   assert.equal(spawnedOpts[0].mcpServers[0].name, "pebrel-orch");
   assert.deepEqual(spawnedOpts[0].mcpServers[0].env, {
     ORCH_BUS_DIR: bus,
@@ -544,7 +544,7 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
       approval_policy: { unattended: true },
       members: [
         { id: "lead", role: "CEO", cli: "agy", is_coordinator: true },
-        { id: "dev-opus", role: "dev", cli: "agy", model: "gemini-4-hydrogen-high", transport: "rpc" },
+        { id: "dev-opus", role: "dev", cli: "agy", model: "gemini-4-hydrogen-high" },
       ],
     }),
   );
@@ -655,7 +655,7 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
   assert.equal((await decideRes.json()).ok, true);
   assert.deepEqual((await waitReply("p-ask"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
 
-  // 4) Explicit auto-all mode -> even redline commands allow in 0ms and write an audit row.
+  // 4) auto-all keeps hard redlines and immediately resolves ordinary structured permissions.
   const autoAllReq = await fetch(`${daemon.meta.url}/approval/config`, {
     method: "PUT",
     headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
@@ -669,7 +669,14 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
     options: REAL_PERMISSION_OPTIONS,
   });
   await daemon.reconcile();
-  assert.deepEqual((await waitReply("p-auto-all"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
+  assert.deepEqual((await waitReply("p-auto-all"))?.result, { outcome: { outcome: "selected", optionId: "deny" } });
+  acpChildren[0].sendServerRequest("p-auto-ordinary", "session/request_permission", {
+    sessionId: started.pane.agent.session_id,
+    toolCall: REAL_PERMISSION_TOOLCALL_MCP,
+    options: REAL_PERMISSION_OPTIONS,
+  });
+  await daemon.reconcile();
+  assert.deepEqual((await waitReply("p-auto-ordinary"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
   assert.equal(daemon.store.listApprovals("pending").length, 0);
   const auditRows = daemon.store.listAudit(50).filter((row) => row.actor === "acp:L2-auto-all" && row.layer === "L2-auto-all");
   assert.equal(auditRows.length, 1);
