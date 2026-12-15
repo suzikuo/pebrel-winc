@@ -88,21 +88,6 @@ async function hubRequest(baseUrl, method, apiPath, body = null, timeoutMs = 300
   return data;
 }
 
-function openBrowser(url) {
-  try {
-    if (process.platform === "win32") {
-      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    } else if (process.platform === "darwin") {
-      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
-    } else {
-      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function killPidTree(pid) {
   if (process.platform === "win32") {
     try {
@@ -197,7 +182,6 @@ async function hubStart(opts) {
     killPidTree(child.pid);
     return { ok: false, error: "hub_start_timeout", log: logTail };
   }
-  if (!opts["no-open"]) openBrowser(meta.url);
   return { ok: true, already_running: false, url: meta.url, port: meta.port, pid: meta.pid, registry: registryPath, log: logPath, background: true };
 }
 
@@ -254,13 +238,6 @@ async function hubPair(opts) {
   return hubRequest(url, "POST", "/api/auth/pair", body, 3000);
 }
 
-async function hubOpen(opts) {
-  const registryPath = hubRegistryPath(opts);
-  const meta = readHubJson(registryPath);
-  if (!meta?.url) throw new Error("hub is not running (missing hub.json)");
-  return { ok: openBrowser(meta.url), opened: meta.url };
-}
-
 async function hubCommand(sub, opts) {
   switch (sub) {
     case "start":
@@ -271,8 +248,6 @@ async function hubCommand(sub, opts) {
       return hubStop(opts);
     case "pair":
       return hubPair(opts);
-    case "open":
-      return hubOpen(opts);
     default:
       throw new Error(`unknown hub command: ${sub}`);
   }
@@ -959,11 +934,10 @@ Commands:
   switch-agent --member <id> [--cli <cli>] [--model <model>] | --fallback-index <n>
   retry-quota --member <id>
   mcp-config --member <id>   (writes --mcp-config JSON file for qodercli/claude)
-  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--no-open] [--legacy-daemons]
+  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--legacy-daemons]
   hub status [--registry <path>]
   hub stop   [--registry <path>]
   hub pair   [--registry <path>] [--base-url <url>] [--qr]   (prints pairing code + pair_url; --qr also renders ASCII QR on stderr)
-  hub open   [--registry <path>]
   recovery status                       (self-healing policy, breaker states, recent events)
   recovery toggle --on|--off [--member <id>]   (toggle recovery globally or per member)
   recovery reset [--job <id>] [--member <id>] [--all]   (clear breakers; --resume-now to re-evaluate)

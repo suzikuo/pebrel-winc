@@ -339,8 +339,7 @@
     },
     "skills": {
       "hub_url": "地址",
-      "hub_open_console": "控制台",
-      "hub_hint": "启动 orch-hub 打开控制台。",
+      "hub_hint": "请启动 orch-hub 连接团队服务。",
       "loading": "加载中…",
       "empty": "未找到技能。",
       "failed": "无法加载技能。",
@@ -1908,7 +1907,6 @@
       "run_label": "Run {run}",
       "more_actions": "更多团队操作",
       "open_task_board": "打开任务看板",
-      "open_web_console": "打开 Web 控制台",
       "approvals_more": "还有 {count} 条 · 展开全部",
       "approval_engine": "审批引擎",
       "approval_engine_online": "引擎运行中",
@@ -1921,14 +1919,6 @@
       "approval_mode_auto_safe": "自动安全",
       "approval_mode_smart": "智能审批",
       "approval_mode_manual": "手动确认",
-      "conpty_open": "开启兜底窗格",
-      "conpty_close": "关闭兜底窗格",
-      "conpty_opening": "兜底窗格开启中…",
-      "conpty_closing": "兜底窗格关闭中…",
-      "conpty_required": "智能审批需要兜底窗格",
-      "conpty_pane": "Pane {id}",
-      "conpty_unavailable": "当前 Runtime 不支持 ConPTY 操作",
-      "conpty_updated": "审批兜底窗格状态已更新",
       "approval_control_failed": "审批操作失败：{error}",
       "offline_snapshot": "daemon 未运行 · 本地快照",
       "offline_snapshot_hint": "已从 team.json 与只读历史库加载名单、任务池与 Run 历史；绑定、成员上下线与实时审批需启动团队后可用。",
@@ -2155,9 +2145,7 @@
       "watchers_script_reset": "脚本已重置并启动",
       "watchers_recovery_enabled": "自愈已开启",
       "watchers_recovery_disabled": "自愈已关闭",
-      "watchers_recovery_reset": "自愈已重置",
-      "watchers_open": "在 Web 控制台打开",
-      "watchers_open_logs": "在 Web 控制台打开脚本日志"
+      "watchers_recovery_reset": "自愈已重置"
     },
     "pane": {
       "drag_hint": "拖动移动 · 双击重命名 · 右键打开分屏菜单",

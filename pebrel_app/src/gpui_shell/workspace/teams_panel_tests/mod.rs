@@ -838,7 +838,7 @@ fn stop_item_shows_for_workers_only(cx: &mut TestAppContext) {
     open_member_menu(window, "teams-member-approver");
     assert!(
         window.debug_bounds("teams-member-menu-stop-approver").is_none(),
-        "the approver's ConPTY tab is daemon-owned"
+        "the built-in approval engine is not a user-managed member"
     );
 }
 

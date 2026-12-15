@@ -6,8 +6,7 @@
 //   3. Single-project reverse proxy to its `orch-daemon` (token auto-injected)
 //   4. Auth: loopback pass-through, hub-token Bearer, pairing-code -> HttpOnly cookie
 //   5. Aggregated SSE stream (per-daemon upstream `/events` subscriptions)
-//   6. Static serving of `v2/web/*` (traversal-safe, zero build)
-//   7. Daemon self-registration endpoints (register / heartbeat / unregister)
+//   6. Daemon self-registration endpoints (register / heartbeat / unregister)
 //
 // Zero dependencies. Run: `node --disable-warning=ExperimentalWarning v2/orch-hub.mjs --port 4318`
 
@@ -20,7 +19,6 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { cleanTerminalText } from "./web/terminal-text.mjs";
 import { qrSvg, qrAscii } from "./qr.mjs";
 import { linuxToWslUnc, LOGIN_WRAP_SCRIPT, localWslNodeError, probeWslNode } from "./wsl-env.mjs";
 import {
@@ -72,20 +70,6 @@ const SUMMARY_TTL_MS = 3000;
 const HEARTBEAT_STALE_MS = 30_000;
 
 const LOCAL_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".txt": "text/plain; charset=utf-8",
-};
-
 export function defaultRegistryPath() {
   return path.join(os.homedir(), ".pebrel-orch", "registry.json");
 }
@@ -577,7 +561,13 @@ export function coordinatorCwdMatches(pane, project, team, existingMembers = [])
 }
 
 function parseTerminalConversation(rawText) {
-  const allLines = cleanTerminalText(rawText).split("\n");
+  const allLines = String(rawText ?? "")
+    // Strip OSC, other control strings, CSI and simple ESC sequences.
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-Z\\-_]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").split("\n");
 
   let end = allLines.length;
   while (end > 0) {
@@ -803,7 +793,6 @@ export async function startHub({
   host = "127.0.0.1",
   port = 4318,
   registryPath,
-  webDir,
   quiet = false,
   notifyFetch = globalThis.fetch,
   pebrelRunner = null,
@@ -827,7 +816,6 @@ export async function startHub({
   const hubToken = fs.readFileSync(tokenPath, "utf8").trim();
 
   const hubJsonPath = path.join(registryDir, "hub.json");
-  const staticDir = path.resolve(webDir || path.join(SCRIPT_DIR, "web"));
   const daemonScript = path.join(SCRIPT_DIR, "orch-daemon.mjs");
 
   let registry = readJsonSafe(registryFile, null);
@@ -942,11 +930,6 @@ export async function startHub({
   const APPROVAL_NOTIFY_TTL_MS = 10 * 60_000;
   const WATCHER_NOTIFY_TTL_MS = 5 * 60_000;
 
-  function panelUrlFor(projectId) {
-    const { public_url, lan_url } = pairingAddresses();
-    return `${public_url || lan_url}/#/p/${encodeURIComponent(String(projectId || ""))}`;
-  }
-
   async function dispatchNotification(event, project, content) {
     const data = loadNotifications(registryDir);
     const channels = (data.channels || []).filter(
@@ -957,7 +940,6 @@ export async function startHub({
       event,
       title: content.title,
       detail: content.detail,
-      panel_url: panelUrlFor(project?.id || ""),
       project: { id: project?.id || "", name: project?.name || "" },
     };
     await Promise.all(
@@ -1002,13 +984,12 @@ export async function startHub({
     for (const [k, ts] of notifiedWatchers) if (now - ts > WATCHER_NOTIFY_TTL_MS) notifiedWatchers.delete(k);
     if (notifiedWatchers.has(key)) return;
     notifiedWatchers.set(key, now);
-    const watchersUrl = `${panelUrlFor(project.id)}?tab=watchers`;
     const residentCircuit = kind === "recovery.circuit_open" && payload.rule_id === "resident_auto_restart";
     const detail = residentCircuit
-      ? `常驻成员 ${payload.member_id} 在 10 分钟内已重试 ${payload.attempts} 次，暂停至 ${payload.retry_at} · ${watchersUrl}`
+      ? `常驻成员 ${payload.member_id} 在 10 分钟内已重试 ${payload.attempts} 次，暂停至 ${payload.retry_at}`
       : kind === "script.circuit_open"
-        ? `脚本 ${payload.script_id || "?"} 熔断：${payload.reason || "circuit_open"}（${payload.triggers_last_hour ?? "?"} 次/时） · ${watchersUrl}`
-        : `Job ${payload.job_id || "?"} / 成员 ${payload.member_id || "?"} 熔断：${payload.tripped_reason || payload.rule_id || "unknown"} · ${watchersUrl}`;
+        ? `脚本 ${payload.script_id || "?"} 熔断：${payload.reason || "circuit_open"}（${payload.triggers_last_hour ?? "?"} 次/时）`
+        : `Job ${payload.job_id || "?"} / 成员 ${payload.member_id || "?"} 熔断：${payload.tripped_reason || payload.rule_id || "unknown"}`;
     fireNotification(kind, project, {
       title: kind === "script.circuit_open" ? `【脚本熔断】${project.name}` : `【自愈熔断】${project.name}`,
       detail,
@@ -1053,7 +1034,6 @@ export async function startHub({
             entity_id: runId,
             payload: {
               ...content,
-              panel_url: panelUrlFor(project.id),
               run_id: runId,
               done,
               failed,
@@ -1164,7 +1144,7 @@ export async function startHub({
       entity_type: ev.entity_type,
       entity_id: ev.entity_id,
       payload: approvalNotice
-        ? { ...ev.payload, ...approvalNotice, panel_url: panelUrlFor(project.id) }
+        ? { ...ev.payload, ...approvalNotice }
         : ev.payload ?? {},
       created_at: ev.created_at,
     }, Boolean(approvalNotice));
@@ -3690,7 +3670,7 @@ export async function startHub({
       kind: "daemon.offline",
       entity_type: "daemon",
       entity_id: project.id,
-      payload: { ...content, panel_url: panelUrlFor(project.id), reason, last_seen_at: entry.last_seen_at || null },
+      payload: { ...content, reason, last_seen_at: entry.last_seen_at || null },
       created_at: nowIso(),
     }, true);
     if (notify) fireNotification("daemon.offline", project, content);
@@ -3776,44 +3756,6 @@ export async function startHub({
   }, WSL_BEACON_POLL_MS);
   wslScanTimer.unref();
   scanWslDaemons().catch(() => {});
-
-  // ---- static files ----
-  function serveStatic(req, res, pathname) {
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("method_not_allowed");
-    }
-    let decoded;
-    try {
-      decoded = decodeURIComponent(pathname);
-    } catch {
-      decoded = pathname;
-    }
-    if (decoded.includes("\0")) {
-      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("bad_request");
-    }
-    const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
-    const resolved = path.resolve(staticDir, rel);
-    if (resolved !== staticDir && !resolved.startsWith(staticDir + path.sep)) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("forbidden");
-    }
-    let stat;
-    try {
-      stat = fs.statSync(resolved);
-    } catch {
-      stat = null;
-    }
-    if (!stat || !stat.isFile()) {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("not_found");
-    }
-    const mime = MIME[path.extname(resolved).toLowerCase()] || "application/octet-stream";
-    res.writeHead(200, { "Content-Type": mime, "Content-Length": stat.size, "Cache-Control": "no-cache" });
-    if (req.method === "HEAD") return res.end();
-    fs.createReadStream(resolved).pipe(res);
-  }
 
   // ---- reports ----
   function listReports(project) {
@@ -4326,7 +4268,6 @@ export async function startHub({
           event: "test",
           title: "【测试推送】Pebrel Orch",
           detail: "通道配置正常，这是一条测试消息。",
-          panel_url: panelUrlFor(""),
           project: { id: "", name: "pebrel-orch" },
         };
         const results = await Promise.all(
@@ -5072,11 +5013,6 @@ export async function startHub({
         const publicDaemons = registry.daemons.map(({ token, ...rest }) => rest);
         sseWrite(res, "hello", { projects, daemons: publicDaemons });
         return;
-      }
-
-      // ---- static (v2/web) ----
-      if (!pathname.startsWith("/api/")) {
-        return serveStatic(req, res, pathname);
       }
 
       return sendJson(res, 404, { ok: false, error: `not_found:${pathname}` });

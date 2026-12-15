@@ -60,7 +60,7 @@ const DEST_SKILL = path.join(DEST, "pebrel-multi-agent");
 const DEST_RUNTIME = path.join(DEST, "pebrel-runtime");
 const MANIFEST_PATH = path.join(DEST, "manifest.json");
 
-const DEFAULT_MULTI_VERSION = "2.8.14";
+const DEFAULT_MULTI_VERSION = "2.8.15";
 
 const EXCLUDED_FILE = (rel) =>
   rel === ".pebrel-managed" ||
@@ -81,8 +81,7 @@ function include(rel) {
     /^references\/[^/]+\.(?:json|md)$/.test(rel) ||
     (/^scripts\/[^/]+\.mjs$/.test(rel) && !rel.includes("/test-")) ||
     (/^v2\/[^/]+\.mjs$/.test(rel) && !rel.includes("/test-")) ||
-    /^v2\/protocols\/[^/]+\.json$/.test(rel) ||
-    rel.startsWith("v2/web/")
+    /^v2\/protocols\/[^/]+\.json$/.test(rel)
   );
 }
 

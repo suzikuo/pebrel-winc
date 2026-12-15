@@ -225,13 +225,13 @@ export function publicChannelList(channels) {
   return (Array.isArray(channels) ? channels : []).map(publicChannel);
 }
 
-export function buildMessage({ title, detail, panel_url }) {
-  return `${title}\n${detail}\n面板: ${panel_url}`;
+export function buildMessage({ title, detail }) {
+  return `${title}\n${detail}`;
 }
 
 // Build the per-type HTTP request. Pure: no I/O.
-export function buildDelivery(channel, { event, title, detail, panel_url, project }) {
-  const text = buildMessage({ title, detail, panel_url });
+export function buildDelivery(channel, { event, title, detail, project }) {
+  const text = buildMessage({ title, detail });
   const jsonHeaders = { "Content-Type": "application/json" };
   switch (channel.type) {
     case "feishu":
@@ -248,7 +248,7 @@ export function buildDelivery(channel, { event, title, detail, panel_url, projec
       return {
         url: channel.url,
         headers: jsonHeaders,
-        body: { title, body: detail, group: "pebrel-orch", url: panel_url },
+        body: { title, body: detail, group: "pebrel-orch" },
       };
     case "generic":
       return {
@@ -259,7 +259,6 @@ export function buildDelivery(channel, { event, title, detail, panel_url, projec
           title,
           text,
           project: { id: project?.id ?? "", name: project?.name ?? "" },
-          panel_url,
         },
       };
     default:

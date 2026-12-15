@@ -1,5 +1,5 @@
 //! Member lifecycle actions and dialogs for the teams panel: restart,
-//! resume, bind, approval conpty toggle, dismiss and stop.
+//! resume, bind, dismiss and stop.
 
 use super::*;
 
@@ -243,49 +243,6 @@ impl TeamsPanel {
                         panel.start_fetch(cx);
                     },
                     Err(detail) => panel.feedback_error(FeedbackSource::Bind, detail),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Open or close the approver ConPTY fallback pane through the dedicated
-    /// lifecycle endpoint. The hub validates the target and returns the refreshed
-    /// approval config; the panel adopts it and re-polls to catch the pane event.
-    pub(super) fn toggle_approval_conpty(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.conpty_busy {
-            return;
-        }
-        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
-            return;
-        };
-        self.conpty_busy = true;
-        if self.feedback.is_some() {
-            self.feedback = None;
-        }
-        let toggle = self.toggle_conpty_fn.clone();
-        let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (toggle)(&project_id, enabled) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                if panel.generation != generation {
-                    return;
-                }
-                panel.conpty_busy = false;
-                match result {
-                    Ok(config) => {
-                        panel.data.approval_config = config;
-                        panel.feedback_success(Message::WorkspaceTeamsConptyUpdated, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(detail) => {
-                        panel.feedback_error(FeedbackSource::Approval, detail);
-                    },
                 }
                 cx.notify();
             });

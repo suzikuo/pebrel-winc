@@ -53,7 +53,7 @@ pub(super) use fetch::{
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
-    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleConpty, TeamsToggleRecovery,
+    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery,
     TeamsToggleScript, TeamsUpdateApproval,
 };
 use fetch::{
@@ -61,7 +61,7 @@ use fetch::{
     default_decide, default_fetch, default_override_thread, default_report_content,
     default_reports, default_reset_recovery, default_restart_member,
     default_send_thread_message, default_start, default_stop, default_stop_member,
-    default_switch_member_model, default_templates, default_toggle_conpty, default_toggle_recovery,
+    default_switch_member_model, default_templates, default_toggle_recovery,
     default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
@@ -198,9 +198,6 @@ pub(super) struct TeamsPanel {
     pub(super) bind_member_fn: TeamsBindMember,
     pub(super) bind_current_member_fn: TeamsBindCurrentMember,
     pub(super) stop_member_fn: TeamsStopMember,
-    pub(super) toggle_conpty_fn: TeamsToggleConpty,
-    /// ConPTY open/close request in flight.
-    pub(super) conpty_busy: bool,
     /// Direct chat composer input, created when the Messages segment opens.
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
     pub(super) reply: Option<(String, String)>,
@@ -311,8 +308,6 @@ impl TeamsPanel {
             bind_member_fn: Arc::new(default_bind_member),
             bind_current_member_fn: Arc::new(default_bind_member_current),
             stop_member_fn: Arc::new(default_stop_member),
-            toggle_conpty_fn: Arc::new(default_toggle_conpty),
-            conpty_busy: false,
             chat_input: None,
             reply: None,
             mention_index: 0,

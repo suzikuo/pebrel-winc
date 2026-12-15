@@ -304,31 +304,12 @@ impl HubClient {
         self.get_json(&format!("/api/projects/{}/snapshot", encode_path_segment(project_id)))
     }
 
-    /// Effective approval settings: built-in engine state, mode and the ConPTY
-    /// fallback pane. The hub answers this offline too (with `daemon_offline`).
+    /// Effective approval settings are available offline too (`daemon_offline`).
     pub fn approval_config(&self, project_id: &str) -> Result<ApprovalConfig, HubError> {
         self.get_json(&format!(
             "/api/projects/{}/approval/config",
             encode_path_segment(project_id)
         ))
-    }
-
-    /// Open or close the approver ConPTY fallback pane (`PUT /approval/conpty`).
-    /// The response is the refreshed approval config so the caller can render
-    /// the new state without a second round-trip.
-    pub fn set_approval_conpty(
-        &self,
-        project_id: &str,
-        enabled: bool,
-    ) -> Result<ApprovalConfig, HubError> {
-        let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
-            .map_err(|error| HubError::Decode(error.to_string()))?;
-        let url = self.url(&format!(
-            "/api/projects/{}/approval/conpty",
-            encode_path_segment(project_id)
-        ));
-        let response = self.execute("PUT", &url, Some(&body))?;
-        serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
     }
 
     /// Update approval mode/escalation settings (`PUT /approval/config`). The
@@ -1489,8 +1470,6 @@ pub struct ApprovalConfig {
     #[serde(default)]
     pub escalation: ApprovalEscalation,
     #[serde(default)]
-    pub conpty: ApprovalConpty,
-    #[serde(default)]
     pub daemon_offline: bool,
     #[serde(default)]
     pub applied: Option<String>,
@@ -1516,25 +1495,6 @@ pub struct ApprovalEngine {
     pub state: String,
     #[serde(default)]
     pub mode: String,
-}
-
-/// Fallback ConPTY pane bound to the approval engine.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-pub struct ApprovalConpty {
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub pane_id: Option<i64>,
-    #[serde(default)]
-    pub runtime_available: bool,
-    #[serde(default)]
-    pub can_open: bool,
-    #[serde(default)]
-    pub can_close: bool,
-    #[serde(default)]
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]

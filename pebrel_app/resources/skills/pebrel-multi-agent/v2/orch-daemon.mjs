@@ -752,7 +752,7 @@ export async function startDaemon({
     notifyMember: notifyMergeMember,
     notifyPm: notifyMergePm,
     // Reuse the existing events table/SSE stream (no second channel): the hub
-    // relays these as "daemon" events and the Web panel refreshes on merge.*.
+    // relays these as "daemon" events.
     onEvent: (name, evt) =>
       emitDaemonEvent(name, "merge", evt?.id ?? "", {
         id: evt?.id ?? null,

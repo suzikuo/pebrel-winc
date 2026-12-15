@@ -31,7 +31,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub recovery_summary: RecoverySummary,
     /// Managed-script counters carried by the same `/snapshot` poll.
     pub scripts_summary: ScriptsSummary,
-    /// Approval engine/mode plus ConPTY fallback state from `/approval/config`.
+    /// Approval engine and mode from `/approval/config`.
     pub approval_config: ApprovalConfig,
     /// `daemon` for a live snapshot, `local` when the hub served `team.json`
     /// and the read-only history database.
@@ -102,9 +102,6 @@ pub(in crate::gpui_shell::workspace) type TeamsBindMember =
 /// verifies it server-side.
 pub(in crate::gpui_shell::workspace) type TeamsBindCurrentMember =
     Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
-/// Open/close the approver ConPTY fallback pane and return the refreshed config.
-pub(in crate::gpui_shell::workspace) type TeamsToggleConpty =
-    Arc<dyn Fn(&str, bool) -> Result<ApprovalConfig, String> + Send + Sync>;
 /// Create a new discussion group (`POST /api/projects/:id/threads`).
 pub(in crate::gpui_shell::workspace) type TeamsCreateThread =
     Arc<dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String> + Send + Sync>;
@@ -662,15 +659,6 @@ pub(super) fn default_bind_member_current(
 ) -> Result<(), String> {
     default_hub_client()
         .bind_member_current(project_id, member_id)
-        .map_err(|error| error.to_string())
-}
-
-pub(super) fn default_toggle_conpty(
-    project_id: &str,
-    enabled: bool,
-) -> Result<ApprovalConfig, String> {
-    default_hub_client()
-        .set_approval_conpty(project_id, enabled)
         .map_err(|error| error.to_string())
 }
 

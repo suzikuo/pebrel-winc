@@ -135,6 +135,11 @@ test('Hub forwards member stream cursors and keeps each project scoped', async t
   };
   hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false, agentSessions } });
   const base = `${hub.meta.url}/api/projects/alpha`;
+  for (const path of ['/', '/index.html', '/app.js']) {
+    const response = await fetch(`${hub.meta.url}${path}`);
+    assert.equal(response.status, 404);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+  }
   await send(`${base}/mount`);
   await send(`${base}/members`, { id: 'dev' });
   const page = await (await fetch(`${base}/members/dev/stream?since_seq=12&limit=2`)).json();

@@ -1,6 +1,6 @@
 //! Compact overview status bar and modal "团队设置" (Team Settings) dialog:
 //! approval mode (including auto-all confirmation), timeout, unattended switch,
-//! ConPTY fallback pane and per-member model switching.
+//! and per-member model switching.
 
 use super::*;
 use crate::teams::{
@@ -144,7 +144,6 @@ impl TeamsPanel {
                 approval_config,
                 effective_mode,
                 saving,
-                conpty_busy,
                 settings_feedback,
                 members,
                 cli_catalog,
@@ -158,7 +157,6 @@ impl TeamsPanel {
                     panel.data.approval_config.clone(),
                     panel.pending_mode.clone().or_else(|| panel.effective_approval_mode().map(str::to_owned)),
                     panel.approval_saving,
-                    panel.conpty_busy,
                     panel.settings_feedback.clone(),
                     panel.data.members.clone(),
                     panel.cli_catalog.clone(),
@@ -244,74 +242,6 @@ impl TeamsPanel {
                     )
                     .child(mode_buttons),
             );
-
-            // Optional ConPTY fallback pane control when smart mode uses it or pane exists.
-            let conpty = &approval_config.conpty;
-            if conpty.required
-                || conpty.pane_id.is_some()
-                || matches!(conpty.state.as_str(), "open" | "opening" | "closing" | "failed")
-            {
-                let busy =
-                    conpty_busy || matches!(conpty.state.as_str(), "opening" | "closing");
-                let mut conpty_row = h_flex().items_center().gap_2().text_xs();
-                if let Some(pane) = conpty.pane_id {
-                    conpty_row = conpty_row.child(
-                        div()
-                            .text_color(muted)
-                            .debug_selector(|| "teams-conpty-pane".to_owned())
-                            .child(language.format(
-                                Message::WorkspaceTeamsConptyPane,
-                                &[("id", &pane.to_string())],
-                            )),
-                    );
-                }
-                if busy {
-                    let msg = if conpty.state == "opening" {
-                        Message::WorkspaceTeamsConptyOpening
-                    } else {
-                        Message::WorkspaceTeamsConptyClosing
-                    };
-                    conpty_row = conpty_row.child(
-                        div()
-                            .text_color(muted)
-                            .debug_selector(|| "teams-conpty-busy".to_owned())
-                            .child(language.text(msg)),
-                    );
-                } else if conpty.pane_id.is_some() && conpty.can_close {
-                    let click_owner = owner.clone();
-                    conpty_row = conpty_row.child(
-                        Button::new("teams-conpty-toggle")
-                            .xsmall()
-                            .ghost()
-                            .debug_selector(|| "teams-conpty-toggle".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsConptyClose))
-                            .on_click(move |_, _, cx| {
-                                if let Some(panel) = click_owner.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.toggle_approval_conpty(false, cx);
-                                    });
-                                }
-                            }),
-                    );
-                } else if conpty.can_open {
-                    let click_owner = owner.clone();
-                    conpty_row = conpty_row.child(
-                        Button::new("teams-conpty-toggle")
-                            .xsmall()
-                            .ghost()
-                            .debug_selector(|| "teams-conpty-toggle".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsConptyOpen))
-                            .on_click(move |_, _, cx| {
-                                if let Some(panel) = click_owner.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.toggle_approval_conpty(true, cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-                content = content.child(conpty_row);
-            }
 
             // 2. Approval timeout input + save
             let timeout_val = timeout_input.read(cx).value();
