@@ -227,6 +227,10 @@ export function uniquePaneIds(panes) {
   const next = new Map();
   const ambiguous = new Set();
   for (const p of panes) {
+    if (p?.rpc_session && p.pane_id == null && p.member_id) {
+      next.set(p.member_id, p);
+      continue;
+    }
     const pid = Number(p?.pane_id);
     if (!Number.isFinite(pid) || ambiguous.has(pid)) continue;
     if (next.has(pid) && next.get(pid).window_id !== p.window_id) {

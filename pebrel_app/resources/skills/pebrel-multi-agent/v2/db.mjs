@@ -4,7 +4,7 @@
 // Decouples:
 //   1. Team & Messaging (members, threads, messages with queued->delivered->acked)
 //   2. Task Pool & Merge Queue (runs, jobs DAG, merge_queue)
-//   3. Approvals & Audit (approvals from Hook or Screen, audit_log, events stream)
+//   3. Approvals & Audit (approvals from Hook or ACP, audit_log, events stream)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -351,7 +351,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   pane_id INTEGER,
   window_id INTEGER,
   member_id TEXT,
-  source TEXT NOT NULL DEFAULT 'screen',
+  source TEXT NOT NULL DEFAULT 'hook',
   kind TEXT NOT NULL DEFAULT 'command',
   tool_name TEXT DEFAULT 'Bash',
   command TEXT DEFAULT '',
@@ -552,7 +552,29 @@ export class OrchStore {
     const jobCols = new Set(this.db.prepare("PRAGMA table_info(jobs)").all().map((c) => c.name));
     if (!jobCols.has("assigned_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN assigned_at TEXT");
     if (!jobCols.has("lease_expires_at")) this.db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at TEXT");
+    this.headless = new Set();
     this.db.exec(TURN_SCHEMA);
+    const columns = this.db.prepare('PRAGMA table_info(turns)').all();
+    // The SQLite driver cannot drop NOT NULL in place on older runtimes.
+    if (columns.some(c => c.name === 'pane_id' && c.notnull)) {
+      const ddl = this.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'turns'").get().sql;
+      this.db.exec('PRAGMA foreign_keys = OFF');
+      try {
+        this.db.exec(`BEGIN IMMEDIATE;
+          ${ddl.replace(/\bturns\b/, 'turns_migration').replace(/pane_id INTEGER NOT NULL/i, 'pane_id INTEGER')};
+          INSERT INTO turns_migration SELECT * FROM turns;
+          DROP TABLE turns;
+          ALTER TABLE turns_migration RENAME TO turns;
+          ${TURN_SCHEMA}
+          COMMIT;`);
+      } finally {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+        this.db.exec('PRAGMA foreign_keys = ON');
+      }
+    }
+    for (const name of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens']) {
+      if (!columns.some(c => c.name === name)) this.db.exec(`ALTER TABLE turns ADD COLUMN ${name} INTEGER`);
+    }
     this.db.exec(`CREATE TABLE IF NOT EXISTS inbox_memory_injections (
       member_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -978,12 +1000,20 @@ export class OrchStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
       )
       .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
-    if (to_id === "all" && ["human", "user"].includes(from_id) && kind === "chat") {
-      this.db.prepare(`UPDATE messages SET receipts_json = (
-        SELECT json_group_object(id, 'queued') FROM members WHERE pane_id IS NOT NULL AND id <> 'approver' AND (? = 'general' OR id IN (
-          SELECT j.key FROM thread_protocols p, json_each(p.participants_json) j
-          WHERE p.thread_id = ? AND p.state NOT IN ('aborted','archived')
-        ))) WHERE id = ?`).run(thread_id, thread_id, msgId);
+    if (to_id === "all" && ["human", "user"].includes(from_id) && ["chat", "reply"].includes(kind)) {
+      const roster = this.db.prepare(`SELECT id, pane_id, state FROM members WHERE id <> 'approver' AND (? = 'general' OR id IN (
+        SELECT j.key FROM thread_protocols p, json_each(p.participants_json) j
+        WHERE p.thread_id = ? AND p.state NOT IN ('aborted','archived')
+      ))`).all(thread_id, thread_id);
+      const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
+      const targets = roster.filter(m => mentions.has(m.id));
+      const recipients = targets.length ? targets : roster.filter(m => m.pane_id != null || (this.headless.has(m.id) && m.state !== 'offline'));
+      this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
+        .run(JSON.stringify(Object.fromEntries(recipients.map(m => [m.id, 'queued']))), msgId);
+    }
+    if (reply_to) {
+      const original = this.getMessage(reply_to);
+      if (original?.thread_id === thread_id && (original.to_id === from_id || original.to_id === 'all')) this._ackMessage(emit, reply_to, from_id, ts);
     }
     const saved = this.getMessage(msgId);
     emit("message.queued", "message", msgId, saved);
@@ -1001,12 +1031,46 @@ export class OrchStore {
       .prepare(
         `SELECT m.*, COALESCE(r.value, m.status) AS inbox_status FROM messages m
          LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
-         WHERE (m.to_id = ? OR (r.key IS NOT NULL AND m.acked_at IS NULL))
+         WHERE (m.to_id = ? OR (r.key IS NOT NULL AND (m.acked_at IS NULL OR r.value = 'acked')))
          AND COALESCE(r.value, m.status) IN (${placeholders})
          ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, m.id ASC LIMIT ?`,
       )
       .all(String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
     return rows.map(({ inbox_status, ...r }) => ({ ...r, status: inbox_status, attachments: safeJsonParse(r.attachments_json, []) }));
+  }
+
+  skipOldBroadcasts(now, starts = new Map()) {
+    const cutoff = new Date(now - 30 * 60_000).toISOString();
+    const rows = this.db.prepare(`SELECT m.id, m.created_at, r.key FROM messages m, json_each(m.receipts_json) r
+      WHERE m.to_id = 'all' AND m.acked_at IS NULL AND r.value IN ('queued','delivered')`).all();
+    const skip = this.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'skipped')) WHERE id = ?`);
+    for (const row of rows) {
+      if (row.created_at < cutoff || Date.parse(row.created_at) < starts.get(row.key)) skip.run(row.key, row.id);
+    }
+  }
+
+  threadContext(member, session, thread, triggers) {
+    if (!thread || (thread !== 'general' && !this.db.prepare(`SELECT 1 FROM thread_protocols p, json_each(p.participants_json) j
+      WHERE p.thread_id = ? AND j.key = ?`).get(thread, member))) return null;
+    const previous = session && this.db.prepare(`SELECT started_at FROM turns WHERE member_id = ? AND session_id = ?
+      AND thread_id = ? AND ended_at IS NOT NULL AND COALESCE(end_reason, '') <> 'not_submitted' ORDER BY turn_epoch DESC LIMIT 1`).get(member, session, thread);
+    const ids = JSON.stringify(triggers.map(m => m.id));
+    const cursor = previous && this.db.prepare(`SELECT m.created_at, m.rowid AS seq FROM messages m
+      LEFT JOIN json_each(m.receipts_json) r ON r.key = ? WHERE m.thread_id = ? AND m.kind IN ('chat','reply')
+      AND m.id NOT IN (SELECT value FROM json_each(?)) AND (m.to_id = ? OR r.key IS NOT NULL)
+      AND COALESCE(r.value, m.status) IN ('seen','acked') ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`).get(member, thread, ids, member);
+    const rows = this.db.prepare(`SELECT id, from_id, kind, substr(body,1,600) AS body, created_at, COUNT(*) OVER () AS total FROM messages
+      WHERE thread_id = ? AND kind IN ('chat','reply') AND (created_at, rowid) > (?, ?)
+      AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(thread, cursor?.created_at ?? (previous ? new Date(previous.started_at).toISOString() : ''), cursor?.seq ?? 0, ids, previous ? 15 : 8);
+    const messages = [];
+    let budget = (previous ? 4096 : 2048) - Buffer.byteLength(JSON.stringify({ thread_id: thread, messages, omitted_count: rows[0]?.total ?? 0 }));
+    for (const { total, ...row } of rows) {
+      budget -= Buffer.byteLength(JSON.stringify(row)) + Number(messages.length > 0);
+      if (budget < 0) break;
+      messages.unshift(row);
+    }
+    return { thread_id: thread, messages, omitted_count: (rows[0]?.total ?? 0) - messages.length };
   }
 
   listThreadMessages(threadId, limit = 100) {
@@ -1069,7 +1133,29 @@ export class OrchStore {
     return this.withTx((emit) => this._ackMessage(emit, msgId, actorId, ts)).result;
   }
 
+  ackThread(threadId, actorId) {
+    if (!actorId || !threadId) throw new Error('thread and actor required');
+    return this.withTx(emit => {
+      const messages = this.listInbox(actorId, { thread_id: threadId, statuses: ['queued', 'delivered', 'seen'], limit: -1 });
+      const ts = this._nowIso();
+      for (const m of messages) this._ackMessage(emit, m.id, actorId, ts);
+      return { acked_count: messages.length };
+    }).result;
+  }
+
   _ackMessage(emit, msgId, actorId, ts) {
+    const original = this.getMessage(msgId);
+    if (original?.to_id === 'all' && original.receipts_json) {
+      const receipts = JSON.parse(original.receipts_json);
+      if (!Object.hasOwn(receipts, actorId) || ['acked', 'skipped'].includes(receipts[actorId])) return original;
+      receipts[actorId] = 'acked';
+      const done = Object.values(receipts).every(s => ['acked', 'skipped'].includes(s));
+      this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'acked' ELSE status END,
+        acked_at = CASE WHEN ? THEN ? ELSE acked_at END WHERE id = ?`).run(JSON.stringify(receipts), +done, +done, ts, msgId);
+      const saved = this.getMessage(msgId);
+      emit('message.acked', 'message', msgId, { ...saved, acked_by: actorId });
+      return saved;
+    }
     const { changes } = this.db
       .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND acked_at IS NULL")
       .run(ts, String(msgId));
@@ -1419,8 +1505,9 @@ export class OrchStore {
     const messages = mark_seen ? this.withTx((emit) => read().map((message) => {
       if (message.to_id === 'all') {
         const receipts = JSON.parse(message.receipts_json);
+        if (!['queued', 'delivered'].includes(receipts[mid])) return message;
         receipts[mid] = 'seen';
-        const allSeen = Object.values(receipts).every(s => s === 'seen');
+        const allSeen = Object.values(receipts).every(s => ['seen', 'acked', 'skipped'].includes(s));
         this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'seen' ELSE status END WHERE id = ?`)
           .run(JSON.stringify(receipts), Number(allSeen), message.id);
         return { ...message, receipts_json: JSON.stringify(receipts), status: 'seen' };
@@ -1855,7 +1942,7 @@ export class OrchStore {
           item.pane_id != null ? Number(item.pane_id) : null,
           item.window_id != null ? Number(item.window_id) : null,
           item.member_id || null,
-          item.source || "screen",
+          item.source || "hook",
           item.kind || "command",
           item.tool_name || "Bash",
           item.command || "",

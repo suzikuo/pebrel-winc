@@ -166,9 +166,10 @@ export class Collaboration {
 
   send(actor, input) {
     if (input.kind === "ask") throw collaborationError("use_team_ask", 400);
-    if (input.reply_to && this.store.getMessage(input.reply_to)?.kind === "ask") throw collaborationError("use_reply_ask", 400);
+    const original = input.reply_to ? this.store.getMessage(input.reply_to) : null;
+    if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
     const active = this.ledger.active(actor)?.thread_id;
-    const threadId = input.thread_id || active || "general";
+    const threadId = input.thread_id || original?.thread_id || active || 'general';
     if (active && threadId !== active) throw collaborationError("active_thread_mismatch");
     this.checkThread(threadId, actor, input.to);
     return this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,

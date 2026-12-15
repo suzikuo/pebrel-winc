@@ -8,6 +8,7 @@ export class PiProviderAdapter {
   #listeners = new Set();
   #state = "idle";
   #stopReason = null;
+  #usage = {};
   #quota = null;
   #exit = undefined;
   #dialogs = new Set();
@@ -95,15 +96,20 @@ export class PiProviderAdapter {
 
   #receive(event) {
     if (event.type === "agent_start") {
+      this.#usage = {};
       this.#state = "running";
       this.#stopReason = null;
       this.#quota = null;
       this.#emit({ kind: "running" });
-    } else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
-      this.#emit({ kind: "text_delta", text: String(event.assistantMessageEvent.delta).slice(0, 32768) });
+    } else if (event.type === 'message_update' && ['text_delta', 'thinking_delta'].includes(event.assistantMessageEvent?.type)) {
+      this.#emit({ kind: event.assistantMessageEvent.type, text: String(event.assistantMessageEvent.delta).slice(0, 32768) });
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-      this.#emit({ kind: event.type, tool_name: event.toolName ?? "", failed: Boolean(event.isError) });
+      this.#emit({ kind: event.type, tool_call_id: event.toolCallId, tool_name: event.toolName ?? "", failed: Boolean(event.isError) });
     } else if (event.type === "message_end" && event.message?.role === "assistant") {
+      for (const [key, field] of Object.entries({ input: 'input_tokens', output: 'output_tokens', cacheRead: 'cache_read_tokens', cacheWrite: 'cache_write_tokens' })) {
+        const n = event.message.usage?.[key];
+        if (Number.isSafeInteger(n) && n >= 0) this.#usage[field] = (this.#usage[field] ?? 0) + n;
+      }
       this.#stopReason = event.message.stopReason ?? null;
       this.#quota = this.#stopReason === "error" ? providerQuota(event.message.error ?? event.message.errorMessage) : null;
     } else if (event.type === "auto_retry_end") {
@@ -112,6 +118,7 @@ export class PiProviderAdapter {
       this.#state = "finished";
       this.#emit({
         kind: "turn_end",
+        usage: Object.keys(this.#usage).length ? this.#usage : null,
         stop_reason: this.#stopReason,
         truncated: this.#stopReason === "length",
         aborted: Boolean(event.aborted),

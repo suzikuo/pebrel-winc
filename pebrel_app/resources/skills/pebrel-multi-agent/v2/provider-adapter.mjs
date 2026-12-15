@@ -38,7 +38,10 @@ export function assertProviderAdapter(adapter) {
 export class BaseAgentSession extends EventEmitter {
   #adapter;
   #tail = Promise.resolve();
-  #history = [];
+  #history = []; // One bucket per turn, including session state until the next start.
+  #turn = 0;
+  #startedAt = Date.now();
+  #usage = null;
   #held = [];
   #sequence = 0;
   #stateSequence = 0;
@@ -61,10 +64,36 @@ export class BaseAgentSession extends EventEmitter {
     this.#unsubscribe = adapter.subscribe((event) => this.#onAdapterEvent(event));
   }
 
-  #publish(kind, data = {}) {
-    const event = { seq: ++this.#sequence, kind, ...data };
-    this.#history.push(event);
-    if (this.#history.length > 256) this.#history.shift();
+  #publish(type, data = {}) {
+    let kind = type;
+    let phase;
+    if (type === 'running' || type === 'turn_end') {
+      kind = 'turn';
+      phase = type === 'running' ? 'start' : 'end';
+      if (phase === 'start') {
+        this.#turn++;
+        this.#usage = null;
+        if (this.#history.length === 40) this.#history.shift();
+        this.#history.push([]);
+      } else {
+        this.#usage = data.usage ?? null;
+        data.usage = this.#usage;
+      }
+    } else if (type === 'tool_execution_start' || type === 'tool_execution_end') {
+      kind = 'tool_call';
+      phase = type === 'tool_execution_start' ? 'start' : 'end';
+    } else if (type === 'permission_ask' || type === 'permission_resolved') {
+      kind = 'permission';
+      phase = type === 'permission_ask' ? 'ask' : 'resolved';
+    } else if (type !== 'text_delta' && type !== 'thinking_delta') {
+      kind = 'session_state';
+      phase = type;
+      if (type === 'context_changed') this.#startedAt = Date.now();
+    }
+    const event = { seq: ++this.#sequence, member_id: this.target.member_id, session_id: this.contextId,
+      turn: this.#turn, at: Date.now(), kind, phase, ...data };
+    if (!this.#history.length) this.#history.push([]);
+    this.#history.at(-1).push(event);
     this.emit(kind, event);
     return event;
   }
@@ -80,7 +109,8 @@ export class BaseAgentSession extends EventEmitter {
   #onAdapterEvent(event) {
     if (!event || typeof event.kind !== "string") return;
     if (event.kind === "running") {
-      if (this.state !== "running") this.#stateSequence++;
+      if (this.state === 'running') return;
+      this.#stateSequence++;
       this.state = "running";
       this.stopReason = null;
       this.quota = null;
@@ -114,6 +144,7 @@ export class BaseAgentSession extends EventEmitter {
     }
     if (event.kind === "permission_resolved") {
       this.#pendingPermissions.delete(String(event.id));
+      this.#publish('permission_resolved', { id: String(event.id) });
       return;
     }
     if (event.kind === "context_changed") {
@@ -149,6 +180,7 @@ export class BaseAgentSession extends EventEmitter {
   async ready() {
     await this.#adapter.start();
     this.#syncFromStatus();
+    this.#publish('ready');
   }
 
   get pane() {
@@ -156,6 +188,8 @@ export class BaseAgentSession extends EventEmitter {
     const waiting = Boolean(st.waitingInput || this.#pendingPermissions.size > 0);
     return {
       ...this.target,
+      session_started_at: this.#startedAt,
+      turn_usage: this.#usage,
       task_state: this.state,
       state_change_seq: this.#stateSequence,
       ...(this.quota?.context ? { provider_quota: this.quota } : {}),
@@ -182,8 +216,9 @@ export class BaseAgentSession extends EventEmitter {
       exit: this.exit,
       stop_reason: this.stopReason,
       last_seq: this.#sequence,
-      missed: since > 0 && since < (this.#history[0]?.seq ?? 1) - 1,
-      events: this.#history.filter(({ seq }) => seq > since),
+      missed: since > 0 && since < (this.#history[0]?.[0]?.seq ?? 1) - 1,
+      events: since >= this.#sequence ? [] : this.#history.flatMap(bucket =>
+        bucket.at(-1)?.seq > since ? bucket.filter(event => event.seq > since) : []),
       pending_permissions: [...this.#pendingPermissions.values()],
     };
   }
@@ -206,6 +241,7 @@ export class BaseAgentSession extends EventEmitter {
       if (reply?.data?.disposition === "handled" || reply?.disposition === "handled") {
         this.state = "finished";
         this.#stateSequence += 2;
+        this.#publish('running');
         this.#publish("turn_end", { handled: true });
       } else if (reply?.data?.disposition === "started" || reply?.disposition === "started") {
         this.state = "running";
@@ -254,8 +290,7 @@ export class BaseAgentSession extends EventEmitter {
         this.#publish("context_changed");
       } else if (action === "permission") {
         const key = String(permission_id ?? id ?? "");
-        const pending = this.#pendingPermissions.has(key)
-          || this.#history.some((event) => event.kind === "permission_ask" && String(event.id) === key);
+        const pending = this.#pendingPermissions.has(key);
         const validDecision = typeof confirmed === "boolean"
           || ["allow", "deny", "cancel", "cancelled"].includes(decision)
           || (typeof optionId === "string" && optionId.length > 0);

@@ -158,17 +158,19 @@ export async function startAgentRuntimeHost({
       let sessions = projects.get(project);
       if (action === "list") {
         const data = [...(sessions?.values() ?? [])]
-          .filter((entry) => entry.session)
+          .filter((entry) => entry.session && (!input.bindings || entry.paneId != null ||
+            entry.key === (input.bindings[entry.memberId] ?? null)))
           .map(({ session }) => session.snapshot(Number.MAX_SAFE_INTEGER));
         return json(res, 200, { ok: true, sessions: data });
       }
       if (!member || typeof member.id !== "string" || !member.id) throw new Error("invalid_member_identity");
       if (action === "start") {
-        if (!target || !Number.isSafeInteger(target.pane_id) || !target.pebrel_generation) {
+        const headless = target?.pane_id === null && target.window_id == null;
+        if (!target || target.member_id !== member.id || (!headless && (!Number.isSafeInteger(target.pane_id) || !target.pebrel_generation))) {
           throw new Error("invalid_pane_binding");
         }
         if (!sessions) projects.set(project, (sessions = new Map()));
-        const slot = member.session_key ? `${member.id}:${target.pane_id}:${target.pebrel_generation}` : member.id;
+        const slot = member.session_key ? `${member.id}:${member.session_key}` : member.id;
         let entry = sessions.get(slot);
         if (entry) {
           const current = await entry.ready;
@@ -190,6 +192,7 @@ export async function startAgentRuntimeHost({
         const session = createSession({ target, cwd, member, project, ...launch });
         entry = {
           memberId: member.id,
+          key: member.session_key ?? null,
           paneId: target.pane_id,
           ready: session.ready().then(() => (entry.session = session)),
         };
@@ -206,7 +209,8 @@ export async function startAgentRuntimeHost({
       const entries = [...(sessions?.entries() ?? [])].filter(([, entry]) => entry.memberId === member.id);
       const [slot, entry] =
         entries.find(
-          ([, item]) => (id == null || item.session?.id === id) && (pane_id == null || item.paneId === pane_id),
+          ([, item]) => (id == null || item.session?.id === id) && (pane_id == null || item.paneId === pane_id) &&
+            (id != null || member.session_key === undefined || item.key === member.session_key),
         ) ?? [];
       const session = entry && (await entry.ready);
       if (!session) {
@@ -218,7 +222,7 @@ export async function startAgentRuntimeHost({
       if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since) });
       if (action === "close") {
         await session.close();
-        if (slot !== member.id && sessions.get(slot) === entry) sessions.delete(slot);
+        if (sessions.get(slot) === entry) sessions.delete(slot);
         return json(res, 200, { ok: true });
       }
       if (action === "send_turn") await session.send_turn(text, context);

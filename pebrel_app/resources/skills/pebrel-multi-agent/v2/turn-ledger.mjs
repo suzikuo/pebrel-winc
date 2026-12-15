@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS turns (
   turn_epoch INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   member_id TEXT NOT NULL,
-  pane_id INTEGER NOT NULL,
+  pane_id INTEGER,
   session_id TEXT NOT NULL,
   start_seq INTEGER NOT NULL,
   running_seq INTEGER,
@@ -79,7 +79,7 @@ export class TurnLedger {
     return this.store.withTx((emit) => {
       if (this.active(memberId)) throw collaborationError("turn_already_active");
       const receipt = this.db.prepare(`INSERT INTO turns (thread_id, member_id, pane_id, session_id, start_seq, started_at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(threadId, memberId, Number(pane.pane_id), session, seq, this.now());
+        VALUES (?, ?, ?, ?, ?, ?)`).run(threadId, memberId, pane.pane_id ?? null, session, seq, this.now());
       const epoch = Number(receipt.lastInsertRowid);
       const bind = this.db.prepare(`UPDATE obligations SET turn_epoch = ? WHERE id = ? AND member_id = ? AND thread_id = ?
         AND state = 'open' AND turn_epoch IS NULL`);
@@ -92,7 +92,7 @@ export class TurnLedger {
   observe(panes, { completeSnapshot = false, skipMember = () => false } = {}) {
     for (const turn of this.db.prepare("SELECT * FROM turns WHERE ended_at IS NULL").all()) {
       if (skipMember(turn.member_id)) continue;
-      const pane = panes.get(turn.pane_id);
+      const pane = panes.get(turn.pane_id ?? turn.member_id);
       if (!pane) {
         if (completeSnapshot) this.end(turn.member_id, turn.turn_epoch, "pane_closed");
         continue;
@@ -108,16 +108,18 @@ export class TurnLedger {
             WHERE turn_epoch = ? AND ended_at IS NULL`).run(seq, turn.turn_epoch);
         } else if (["idle", "finished"].includes(state)
             && (turn.running_seq != null ? seq > turn.running_seq : state === "finished" && seq > turn.start_seq + 1)) {
-          this.end(turn.member_id, turn.turn_epoch, "turn_end");
+          this.end(turn.member_id, turn.turn_epoch, "turn_end", pane.turn_usage);
         }
       }
     }
   }
 
-  end(memberId, epoch, reason) {
+  end(memberId, epoch, reason, usage = {}) {
     return this.store.withTx((emit) => {
-      const changed = this.db.prepare(`UPDATE turns SET ended_at = ?, end_reason = ?
-        WHERE turn_epoch = ? AND member_id = ? AND ended_at IS NULL`).run(this.now(), reason, epoch, memberId);
+      const changed = this.db.prepare(`UPDATE turns SET ended_at = ?, end_reason = ?, input_tokens = ?, output_tokens = ?,
+        cache_read_tokens = ?, cache_write_tokens = ? WHERE turn_epoch = ? AND member_id = ? AND ended_at IS NULL`)
+        .run(this.now(), reason, usage?.input_tokens ?? null, usage?.output_tokens ?? null,
+          usage?.cache_read_tokens ?? null, usage?.cache_write_tokens ?? null, epoch, memberId);
       if (!changed.changes) return false;
       emit("turn.ended", "turn", epoch, { turn_epoch: epoch, member_id: memberId, reason });
       if (reason === "not_submitted" || reason === "member_suspended") {

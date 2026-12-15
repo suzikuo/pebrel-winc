@@ -266,7 +266,10 @@ export class AcpProviderAdapter {
         this.#activeTools.clear();
         const truncated = stopReason === "max_tokens" || stopReason === "length";
         const aborted = stopReason === "cancelled";
-        this.#emit({ kind: "turn_end", stop_reason: stopReason, truncated, aborted });
+        const native = res?.usage;
+        const usage = native ? { input_tokens: native.inputTokens, output_tokens: native.outputTokens,
+          cache_read_tokens: native.cachedReadTokens, cache_write_tokens: native.cachedWriteTokens } : null;
+        this.#emit({ kind: "turn_end", stop_reason: stopReason, truncated, aborted, usage });
       },
       (error) => {
         if (this.#state === "exited" || this.#sessionId !== sessionId) return;
@@ -347,13 +350,13 @@ export class AcpProviderAdapter {
     const u = params.update;
     if (!u || typeof u !== "object") return;
     const kind = u.sessionUpdate;
-    if (kind === "agent_message_chunk") {
+    if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
       const text = typeof u.content?.text === "string"
         ? u.content.text
         : typeof u.content === "string"
           ? u.content
           : "";
-      if (text) this.#emit({ kind: "text_delta", text: text.slice(0, 32768) });
+      if (text) this.#emit({ kind: kind === 'agent_thought_chunk' ? 'thinking_delta' : 'text_delta', text: text.slice(0, 32768) });
     } else if (kind === "tool_call") {
       const toolCallId = String(u.toolCallId || "");
       const toolName = String(u.name || u.title || u.kind || "tool");

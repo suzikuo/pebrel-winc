@@ -799,11 +799,6 @@ async function approvalCommand(sub, value, busDir, opts) {
         policy.max_consecutive_denies_per_job = n;
       }
       if (Object.keys(policy).length) body.policy = policy;
-      if (opts["pane-action"] !== undefined) {
-        const action = String(opts["pane-action"]).toLowerCase();
-        if (!["close", "park"].includes(action)) throw new Error("--pane-action must be close|park");
-        body.approver_pane_action = action;
-      }
       if (!body.mode && !body.policy) {
         const cfg = await api(busDir, "GET", "/approval/config");
         return opts.json ? cfg : humanApprovalConfig(cfg);
@@ -948,7 +943,7 @@ Commands:
   thread-create --file <json>                  (create a thread from a protocol and roster)
   thread-show --id <thread_id>
   thread-override --id <thread_id> --file <json> (apply a revision-bound human override)
-  ack --id <msg_id> [--member <id>]
+  ack <msg_id> | --id <msg_id> | --thread <thread_id> [--member <id>]
   run-create --id <id> --title <title> [--goal <text>] [--root <dir>]
   job-add --run <run_id> --id <job_id> --title <title> [--role dev] [--priority 50] [--depends a,b] [--brief <path>] [--report <path>]
   job-complete --id <job_id> [--status done] [--summary <text>] [--report <path>] [--merge]
@@ -957,7 +952,7 @@ Commands:
   job-edit   --id <job_id> [--title <t>] [--role <r>] [--priority <n>] [--depends a,b] [--brief <path>] [--report <path>] [--summary <text>]   (queued only)
   job-delete --id <job_id> [--reason <text>]   (queued only)
   approve --id <apr_id> [--decision allowed|denied|dismissed] [--similar] [--scope project|member] [--reason <text>]
-  approval mode [auto-safe|auto-all|smart|manual] [--pane-action close|park] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
+  approval mode [auto-safe|auto-all|smart|manual] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
   approval allowlist [list | revoke --id <alw_id> | clear]
   config show|validate [--cli <name>] [--offline]  (effective orchestration settings or validation errors)
   approval config [--json]   (print the daemon's effective approval configuration)
@@ -1048,6 +1043,7 @@ Commands:
         model: opts.model || "default",
         mode: opts.mode || null,
         effort: opts.effort || null,
+        adapter_host: Boolean(opts['adapter-host']),
         pane_id: opts.pane != null ? Number(opts.pane) : null,
         window_id: opts.window != null ? Number(opts.window) : null,
         pebrel_generation: opts["pebrel-generation"],
@@ -1115,7 +1111,9 @@ Commands:
       );
       break;
     case "ack":
-      out = await api(busDir, "POST", `/messages/${encodeURIComponent(opts.id)}/ack`, {
+      if (!opts.thread && !opts.id && !pos[1]) throw new Error('ack requires a message id or --thread');
+      out = await api(busDir, "POST", opts.thread ? '/messages/ack-thread' : `/messages/${encodeURIComponent(opts.id || pos[1])}/ack`, {
+        thread_id: opts.thread,
         actor_id: opts.member || process.env.ORCH_MEMBER_ID || null,
       });
       break;

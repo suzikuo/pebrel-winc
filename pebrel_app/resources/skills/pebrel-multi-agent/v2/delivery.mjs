@@ -140,6 +140,7 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
   const label = [];
   const detail = [];
   if (messages.length) {
+    if (messages.length > 1) detail.push(`共 ${messages.length} 条积压未读，请结合最新上下文统一处理，勿逐条补回已过时寒暄`);
     label.push(`inbox(${messages.length})`);
     detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
   }

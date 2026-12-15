@@ -271,6 +271,7 @@ export class ProtocolEngine {
           .run(JSON.stringify(roster), chosen, threadId);
       }
       if (participants !== undefined || state === 'aborted') {
+        // Only prune the original recipients. Joining never subscribes to past broadcasts.
         this.db.prepare(`UPDATE messages SET receipts_json = (
           SELECT json_group_object(key, value) FROM json_each(messages.receipts_json)
           WHERE value <> 'queued' OR key IN (SELECT key FROM json_each(?)))

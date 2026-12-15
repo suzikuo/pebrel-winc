@@ -38,11 +38,11 @@ export function createKeepaliveTick({
       // qualify; member-level activity and the keepalive itself prove nothing.
       const paneResult = await listPanes();
       if (!paneResult?.ok) continue;
-      const pane = uniquePaneIds(paneResult.result?.panes || []).get(Number(member.pane_id));
+      const pane = uniquePaneIds(paneResult.result?.panes || []).get(member.pane_id ?? member.id);
       if (!pane || pane.ambiguous || pane.exited || pane.agent?.session_id == null
           || (pane.member_id != null && String(pane.member_id) !== String(member.id))) continue;
       const current = store.getMember(member.id);
-      if (!current || Number(current.pane_id) !== Number(member.pane_id) || !isKeepaliveTarget(current)) continue;
+      if (!current || current.pane_id !== member.pane_id || !isKeepaliveTarget(current)) continue;
       const cache = sessionCacheState(current, pane);
       if (!cache.enabled || cache.expired) continue;
 

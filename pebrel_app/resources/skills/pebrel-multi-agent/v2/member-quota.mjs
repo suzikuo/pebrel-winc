@@ -30,8 +30,10 @@ export function memberOperationError(code, status = 409) {
 
 export function paneIdentity(pane) {
   const agent = pane?.agent;
-  if (!agent?.kind || !agent.session_id || !Number.isSafeInteger(Number(pane.pane_id))) return null;
-  return JSON.stringify([Number(pane.pane_id), pane.window_id ?? null, agent.kind, agent.session_id, agent.generation ?? null]);
+  if (!agent?.kind || !agent.session_id) return null;
+  const seat = pane.pane_id ?? (pane.rpc_session ? pane.member_id : null);
+  if (seat == null) return null;
+  return JSON.stringify([seat, pane.window_id ?? null, agent.kind, agent.session_id, agent.generation ?? null]);
 }
 
 export function quotaView(member, record) {

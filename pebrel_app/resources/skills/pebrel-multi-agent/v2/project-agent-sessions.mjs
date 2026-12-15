@@ -18,21 +18,23 @@ export class ProjectAgentSessions {
     return Boolean(seed && usesAdapterHost(this.store.getMember(memberId)?.cli ?? seed.cli, seed.transport));
   }
 
-  async start(member, cwd, { previous } = {}) {
-    if (!this.wantsRpc(member.id)) return null;
-    return this.startCandidate(member, cwd, null, previous);
+  activeKey(id) {
+    return this.store.db.prepare('SELECT active_key FROM member_quota WHERE member_id = ?').get(id)?.active_key ?? null;
   }
 
-  async startCandidate(member, cwd, key = null, previous = null) {
+  async start(member, cwd) {
+    if (!this.wantsRpc(member.id) || member.pane_id != null) return null;
+    const session = await this.startCandidate(member, cwd, this.activeKey(member.id));
+    this.store.headless.add(member.id);
+    return session;
+  }
+
+  async startCandidate(member, cwd, key = null) {
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
     const cli = normalizeCliName(member.cli || this.store.getMember(member_id)?.cli || "pi");
-    const prior = previous?.pebrel_generation ? {
-      pane_id: previous.pane_id, window_id: previous.window_id,
-      pebrel_process_id: previous.pebrel_process_id, pebrel_generation: previous.pebrel_generation,
-    } : undefined;
     const result = await this.client.command("start", {
       member: { id: member_id, cli, model: member.model, mode: member.mode, effort: member.effort, session_key: key },
-      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd, previous: prior,
+      target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
     return result.session;
@@ -41,36 +43,38 @@ export class ProjectAgentSessions {
   valid(session) {
     const { target } = session;
     const member = this.store.getMember(target.member_id);
+    if (target.pane_id === null) return member?.pane_id === null && this.wantsRpc(member.id);
     return member?.pane_id === target.pane_id && member?.window_id === target.window_id
       && member?.pebrel_process_id === target.pebrel_process_id && member?.pebrel_generation === target.pebrel_generation;
   }
 
   async list() {
     if (!this.readTeam()?.members?.some((member) => usesAdapterHost(this.store.getMember(member.id)?.cli ?? member.cli, member.transport))) return [];
-    const { sessions = [] } = await this.client.command("list");
+    const bindings = Object.fromEntries(this.store.db.prepare('SELECT member_id, active_key FROM member_quota WHERE active_key IS NOT NULL').all()
+      .map(row => [row.member_id, row.active_key]));
+    const { sessions = [] } = await this.client.command("list", { bindings });
     return sessions.filter((session) => this.valid(session));
   }
 
   async decorate(panes) {
     const sessions = await this.list();
-    const byPane = new Map(sessions.map((session) => [session.target.pane_id, session]));
+    const active = sessions.filter(s => s.target.pane_id === null && !s.pane.exited);
+    this.store.headless = new Set(active.map(s => s.target.member_id));
+    const decorate = (session) => ({ ...session.pane, rpc_session: session.id, rpc_paused: session.paused,
+      rpc_pending_permissions: session.pending_permissions });
+    const byPane = new Map(sessions.filter(s => s.target.pane_id != null).map(s => [s.target.pane_id, s]));
     return panes.map((pane) => {
       const session = byPane.get(pane.pane_id);
       if (!session || pane.exited || (session.target.window_id != null && pane.window_id !== session.target.window_id)) return pane;
-      return {
-        ...pane,
-        ...session.pane,
-        window_id: pane.window_id,
-        rpc_session: session.id,
-        rpc_paused: session.paused,
-        ...(session.pending_permissions?.length ? { rpc_pending_permissions: session.pending_permissions } : {}),
-      };
-    });
+      return { ...pane, ...decorate(session), window_id: pane.window_id };
+    }).concat(active.map(decorate));
   }
 
   async command(memberId, action, input = {}) {
-    const member = { id: memberId };
-    const current = await this.client.command("snapshot", { member, pane_id: this.store.getMember(memberId)?.pane_id, since: input.since });
+    const pane_id = this.store.getMember(memberId)?.pane_id;
+    const member = { id: memberId, session_key: pane_id == null ? this.activeKey(memberId) : undefined };
+    const current = await this.client.command("snapshot", { member, pane_id,
+      id: input.id, since: action === 'snapshot' ? input.since : Number.MAX_SAFE_INTEGER });
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
     if (input.id != null && input.id !== current.session.id) return { ok: false, error: "stale_agent_session" };
@@ -94,5 +98,6 @@ export class ProjectAgentSessions {
     if (!knownRpc) return;
     const current = await this.command(memberId, "snapshot");
     if (current.ok) await this.client.command("close", { member: { id: memberId }, id: current.session.id });
+    this.store.headless.delete(memberId);
   }
 }
