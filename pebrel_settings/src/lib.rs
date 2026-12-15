@@ -46,7 +46,6 @@ pub use custom_theme::{
     ThemeLayout, ThemeTypography, ThemeUiColors, ThemeValidationError, foreground_recommendations,
     meets_wcag_aa, wcag_contrast_ratio,
 };
-mod language;
 mod ligatures;
 pub use ligatures::Ligatures;
 mod text_antialiasing;
@@ -66,7 +65,6 @@ pub use scrolling::{
 mod tab_sleep;
 pub use tab_sleep::TabSleep;
 mod themes;
-pub use language::{LanguageInfo, LanguagePref};
 pub use quick_terminal::{QuickTerminalMode, QuickTerminalSize};
 pub use themes::{FreshPalette, ReviewedPalette};
 mod reset;
@@ -870,7 +868,6 @@ impl ProxyModeName {
 /// 回退（如 font_family 回落 nebula.toml）。
 #[derive(Clone)]
 pub struct RuntimeSettings {
-    pub language: LanguagePref,
     pub theme: ThemeName,
     pub app_icon: AppIconName,
     /// 系统外观变化时自动在主题家族的深浅成员间切换（默认关，尊重显式选择）。
@@ -1081,10 +1078,6 @@ impl RuntimeSettings {
         let opacity_explicit = raw.f32("opacity").is_some();
 
         Self {
-            language: raw
-                .value("language")
-                .and_then(LanguagePref::from_settings)
-                .unwrap_or_default(),
             theme: raw.value("theme").and_then(ThemeName::from_prompt_name).unwrap_or_default(),
             app_icon: raw
                 .value("app_icon")
@@ -1462,7 +1455,6 @@ mod tests {
              startup_directory=\n",
         );
         let settings = RuntimeSettings::from_raw(&raw);
-        assert_eq!(settings.language, LanguagePref::ZhCn);
         assert_eq!(settings.theme, ThemeName::SilverLight);
         assert_eq!(settings.font_family.as_deref(), Some("Maple Mono Normal NF CN"));
         assert_eq!(settings.font_family_cjk.as_deref(), Some("PingFang SC"));
@@ -1511,7 +1503,6 @@ mod tests {
     fn defaults_when_file_content_is_absent_or_junk() {
         let settings = RuntimeSettings::from_raw(&RawSettings::from_text("theme=NoSuchTheme\n"));
         // 出厂默认逐项对照旧壳 nebula_settings_load。
-        assert_eq!(settings.language, LanguagePref::System);
         assert_eq!(settings.theme, ThemeName::Nord);
         assert_eq!(settings.font_family, None);
         assert_eq!(settings.font_family_cjk, None);

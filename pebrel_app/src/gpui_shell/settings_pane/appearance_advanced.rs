@@ -106,12 +106,6 @@ impl SettingsPane {
                 cx,
             ))
             .child(self.select_row(
-                "language",
-                language.text(crate::i18n::Message::CommonLanguage),
-                help("language", language),
-                cx,
-            ))
-            .child(self.select_row(
                 "density",
                 language.text(crate::i18n::Message::SettingsAppearanceInterfaceDensity),
                 help("density", language),

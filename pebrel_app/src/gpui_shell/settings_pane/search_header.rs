@@ -136,9 +136,7 @@ pub(super) fn matching_sections(query: &str, language: crate::display::UiLanguag
         .filter_map(|index| {
             let message = SECTION_SEARCH_TERMS[index];
             let haystack = format!(
-                "{} {} {} {}",
-                crate::display::UiLanguage::EnUs.text(message),
-                crate::display::UiLanguage::ZhCn.text(message),
+                "{} {}",
                 language.text(message),
                 section_label(index, language),
             )
@@ -260,7 +258,7 @@ mod tests {
 
     #[test]
     fn search_filters_navigation_without_an_extra_click() {
-        let en = crate::display::UiLanguage::EnUs;
+        let en = crate::display::UiLanguage::ZhCn;
         let zh = crate::display::UiLanguage::ZhCn;
         assert_eq!(matching_sections(" FONT ", en), vec![1]);
         assert_eq!(matching_sections("字体", zh), vec![1]);
@@ -280,7 +278,7 @@ mod tests {
 
     #[test]
     fn provider_search_no_longer_reaches_a_removed_route() {
-        for &language in crate::display::UiLanguage::ALL {
+        for &language in &[crate::display::UiLanguage::ZhCn] {
             for query in ["prediction", "prompt suggestions", "API Providers", "供应商", "补齐", "预测"] {
                 assert!(!matching_sections(query, language).contains(&3), "{query}");
             }
@@ -306,32 +304,32 @@ mod tests {
             ("キーバインド", 7),
         ] {
             assert_eq!(
-                matching_sections(query, UiLanguage::JaJp).first(),
+                matching_sections(query, UiLanguage::ZhCn).first(),
                 Some(&section),
                 "{query}"
             );
         }
         for (query, language) in [
-            ("blur", UiLanguage::EnUs),
-            ("language", UiLanguage::EnUs),
+            ("blur", UiLanguage::ZhCn),
+            ("language", UiLanguage::ZhCn),
             ("模糊", UiLanguage::ZhCn),
             ("语言", UiLanguage::ZhCn),
         ] {
             assert_eq!(matching_sections(query, language).first(), Some(&1), "{query}");
         }
-        for language in UiLanguage::ALL {
+        for language in &[UiLanguage::ZhCn] {
             for query in ["FONT", "字体"] {
                 assert_eq!(matching_sections(query, *language).first(), Some(&1), "{query}");
             }
         }
-        assert!(matching_sections("存在しない設定", UiLanguage::JaJp).is_empty());
+        assert!(matching_sections("存在しない設定", UiLanguage::ZhCn).is_empty());
     }
 
     #[test]
     fn ai_toast_search_opens_the_terminal_alert_controls() {
         for query in ["AI 消息弹窗", "AI消息通知", "右下角", "ai toast", "notifications"]
         {
-            for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
+            for language in [crate::display::UiLanguage::ZhCn] {
                 assert_eq!(matching_sections(query, language), vec![2], "{query}");
             }
         }
@@ -340,7 +338,7 @@ mod tests {
     #[test]
     fn ctrl_wheel_zoom_search_opens_the_terminal_appearance_controls() {
         for query in ["滚轮", "ctrl wheel", "zoom"] {
-            for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
+            for language in [crate::display::UiLanguage::ZhCn] {
                 assert_eq!(matching_sections(query, language), vec![1], "{query}");
             }
         }

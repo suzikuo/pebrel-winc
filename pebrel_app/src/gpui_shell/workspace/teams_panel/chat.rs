@@ -41,10 +41,10 @@ fn receipt_labels_follow_inbox_status_and_broadcast_members() {
         assert_eq!(receipt(&message, UiLanguage::ZhCn).unwrap().0, label);
     }
     let group = TeamMessage { to_id: "all".into(), receipts_json: Some(r#"{"pm":"seen","dev":"delivered"}"#.into()), ..Default::default() };
-    let (label, complete, tip) = receipt(&group, UiLanguage::EnUs).unwrap();
-    assert_eq!(label, "Read 1/2");
+    let (label, complete, tip) = receipt(&group, UiLanguage::ZhCn).unwrap();
+    assert_eq!(label, "已读 1/2");
     assert!(!complete);
-    assert_eq!(tip.unwrap(), "Read  pm\nUnread  dev");
+    assert_eq!(tip.unwrap(), "已读  pm\n未读  dev");
 }
 
 impl TeamsPanel {
@@ -86,7 +86,6 @@ impl TeamsPanel {
         }
         self.selected_thread_id = thread_id;
         self.chat_recipient = Some(self.resolve_chat_recipient());
-        self.expanded_messages.clear();
         self.start_fetch(cx);
     }
 
@@ -216,6 +215,15 @@ impl TeamsPanel {
             )
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
             .into_any_element()
+    }
+
+    pub(super) fn processing_label(&self) -> Option<String> {
+        // A seen receipt can outlive the turn. Only current work drives the indicator.
+        let running: Vec<_> = self.chat_targets()
+            .filter(|member| member.state == "running" && !member.on_leave)
+            .map(|member| member.id.as_str())
+            .collect();
+        (!running.is_empty()).then(|| format!("【{}】正在处理中...", running.join("、")))
     }
 
     fn render_conversation(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
@@ -356,6 +364,12 @@ impl TeamsPanel {
             .child(bar)
             .child(status_bar)
             .child(stream)
+            .when_some(self.processing_label(), |view, label| {
+                view.child(div().w_full().flex_shrink_0().truncate().text_xs()
+                    .text_color(theme.muted_foreground)
+                    .debug_selector(|| "teams-chat-processing".to_owned())
+                    .child(label))
+            })
             .child(self.render_group_chat_composer(active_protocol.as_ref(), cx))
             .into_any_element()
     }
@@ -367,7 +381,6 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let expanded = self.expanded_messages.contains(&message.id);
         let from = participant_label(language, &self.data.members, &message.from_id);
         let to_trimmed = message.to_id.trim();
         let target_tag = (!to_trimmed.is_empty() && to_trimmed != "all")
@@ -384,8 +397,8 @@ impl TeamsPanel {
         let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
         let own = matches!(message.from_id.as_str(), "human" | "user");
         let avatar = from.chars().next().unwrap_or('?').to_string();
-        let fg = if own { theme.primary_foreground } else { theme.foreground };
-        let bubble = if own { theme.primary } else { theme.secondary };
+        let fg = theme.foreground;
+        let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
         let mut card = v_flex()
             .id(SharedString::from(format!("teams-message-row-{}", message.id)))
             .gap_1()
@@ -398,8 +411,6 @@ impl TeamsPanel {
             .bg(bubble)
             .border_1()
             .border_color(if own { theme.primary } else { theme.border })
-            .cursor_pointer()
-            .hover(|card| card.bg(bubble.opacity(0.9)))
             .debug_selector({
                 let id = message.id.clone();
                 move || format!("teams-message-{}", id)
@@ -448,36 +459,23 @@ impl TeamsPanel {
                     .child(div().flex_shrink_0().text_xs().text_color(fg).child(time)),
             );
 
-        let multi_line = body.lines().count() > 3;
-        if expanded || !multi_line {
-            card = card.child(
-                div()
-                    .text_sm()
-                    .text_color(fg)
-                    .debug_selector({
-                        let id = message.id.clone();
-                        move || format!("teams-message-full-{}", id)
-                    })
-                    .child(body),
-            );
-        } else {
-            let mut summary = v_flex().min_w_0().debug_selector({
-                let id = message.id.clone();
-                move || format!("teams-message-summary-{}", id)
-            });
-            for line in body.lines().take(2) {
-                summary =
-                    summary.child(div().text_sm().text_color(fg).truncate().child(line.to_owned()));
-            }
-            card = card.child(summary);
-        }
+        let id = message.id.clone();
+        card = card.child(
+            div().min_w_0().w_full().text_sm().text_color(fg)
+                .id(SharedString::from(format!("chat-body-{id}")))
+                .overflow_x_scroll()
+                .debug_selector(move || format!("teams-message-full-{id}"))
+                .child(gpui_component::text::TextView::markdown(
+                    SharedString::from(format!("chat-markdown-{}", message.id)), body,
+                ).selectable(true).min_w_0().w_full()),
+        );
 
         if own && let Some((label, read, details)) = receipt(message, language) {
             let id = message.id.clone();
             let mark = div().id(SharedString::from(format!("receipt-{id}")))
                 .debug_selector(move || format!("teams-message-receipt-{id}"))
                 .text_xs().text_color(fg.opacity(0.85))
-                .when(read, |mark| mark.px_1().rounded_md().bg(fg).text_color(theme.primary))
+                .when(read, |mark| mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground))
                 .when_some(details, |mark, text| mark.tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
                 })).child(label);
@@ -504,10 +502,7 @@ impl TeamsPanel {
                         .child(avatar),
                 )
             })
-            .child(card.on_click(cx.listener({
-                let id = message.id.clone();
-                move |panel, _, _, cx| panel.toggle_message(id.clone(), cx)
-            })))
+            .child(card)
             .into_any_element()
     }
 

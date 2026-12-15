@@ -570,8 +570,7 @@ pub(super) fn reveal_in_file_manager(path: &Path) {
 }
 
 fn workspace_ui_language() -> crate::display::UiLanguage {
-    crate::display::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 fn new_tab_insert_index(

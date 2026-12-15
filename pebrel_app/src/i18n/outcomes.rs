@@ -100,10 +100,6 @@ mod tests {
         let outcome =
             crate::proxy_test::ProxyTestOutcome::Success(crate::proxy_test::ProxyTestRoute::Direct);
         assert_eq!(
-            UiLanguage::EnUs.proxy_test_message(&outcome, 12),
-            "Network connection succeeded via Direct connection in 12 ms"
-        );
-        assert_eq!(
             UiLanguage::ZhCn.proxy_test_message(&outcome, 12),
             "网络连接正常 · 直接连接 · 12 ms"
         );

@@ -32,7 +32,7 @@
   },
   "prompt_suggestions": {
     "title": "提示词预测",
-    "description": "为 Claude Code、Pi 和 OpenCode 的原生空输入框预测下一句话。新会话生效，语言跟随软件设置。",
+    "description": "为 Claude Code、Pi 和 OpenCode 的原生空输入框预测下一句话。新会话生效。",
     "provider": "供应商",
     "model": "预测模型",
     "choose_provider": "选择供应商",
@@ -188,12 +188,6 @@
     "input_needed": "需要你的确认或输入",
     "turn_finished": "回合完成，等待下一条指令"
   },
-  "language": {
-    "self_name": "简体中文",
-    "system": "跟随系统",
-    "zh_cn": "简体中文",
-    "en_us": "English"
-  },
   "reader": {
     "terminal": "终端",
     "title": "{provider} · 最近完整回答",
@@ -261,7 +255,7 @@
     "search": {
       "terms": {
         "application": "应用 更新 版本 支持",
-        "appearance": "连字 外观 侧栏 标签 分组 主题 自定义 模板 字体 透明度 背景 壁纸 图片 模糊 语言 视频 动图 光标 平滑 动画 滚轮 缩放",
+        "appearance": "连字 外观 侧栏 标签 分组 主题 自定义 模板 字体 透明度 背景 壁纸 图片 模糊 视频 动图 光标 平滑 动画 滚轮 缩放",
         "profiles": "配置文件 终端 补全 命令历史 启动 环境变量 刷新 通知 弹窗 铃声 时长 常驻 自动关闭 命令输出 视图 右下角 ai消息通知 ai 消息通知 ai消息弹窗 ai 消息弹窗 命令输出自动渲染",
         "providers": "供应商 服务商 模型 补齐 预测",
         "ssh": "主机 远程 连接",
@@ -769,8 +763,6 @@
       "when_disabled_the_image_appears": "关闭后，图片只显示在终端区域。",
       "when_disabled_the_cursor_stays": "关闭后，光标保持常亮。",
       "middle_click_still_closes_tabs": "隐藏后，仍可用鼠标中键关闭标签。",
-      "changes_only_the_application_interface": "只更改应用界面的语言。",
-      "programs_inside_the_terminal_choose": "终端内程序的输出语言由各自的环境设置决定。",
       "adjusts_interface_spacing_without_changing": "调整界面留白，不改变终端行距。",
       "chooses_the_window_background_effect": "选择窗口背景的模糊效果。",
       "mica_effects_use_fewer_resources": "Mica 系列开销较低；Aero 和 Acrylic 实时模糊窗口后方的内容，开销较高。",
@@ -852,7 +844,6 @@
     "link_command_click": "Command+左键跳转",
     "link_ctrl_click": "Ctrl+左键跳转",
     "settings": "设置",
-    "language": "语言",
     "about": "关于",
     "theme": "主题",
     "app_icon": "应用图标",

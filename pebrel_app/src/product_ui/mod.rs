@@ -51,7 +51,7 @@ mod text_path_model;
 mod toast_kind;
 pub mod ui;
 
-pub use crate::i18n::{LanguagePreference, UiLanguage};
+pub use crate::i18n::UiLanguage;
 pub use program_identity::AiLogo;
 pub use size_info::SizeInfo;
 pub(crate) use ssh_ui::merge_ssh_hosts;

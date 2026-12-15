@@ -22,16 +22,6 @@ pub(super) fn localized_select_labels(
             language.text(crate::i18n::Message::WallpaperVideo),
             language.text(crate::i18n::Message::WallpaperGif),
         ],
-        "language" => pebrel_settings::LanguagePref::ALL
-            .iter()
-            .map(|preference| {
-                if *preference == pebrel_settings::LanguagePref::System {
-                    language.tr("language.system")
-                } else {
-                    preference.native_name()
-                }
-            })
-            .collect(),
         "quick_terminal_mode" => vec![
             language.text(crate::i18n::Message::SettingsQuickTerminalDedicated),
             language.text(crate::i18n::Message::SettingsQuickTerminalExisting),

@@ -303,7 +303,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
         let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::JaJp;
+        settings.ui_language = crate::display::UiLanguage::ZhCn;
         cx.set_global(settings);
     });
     let mut pane = None;
@@ -529,33 +529,11 @@ fn settings_nav_starts_with_application_then_frequent_options() {
             "备份"
         ]
     );
-    let en_labels: Vec<_> = visible
-        .iter()
-        .map(|index| section_label(*index, crate::display::UiLanguage::EnUs))
-        .collect();
-    assert_eq!(
-        en_labels,
-        vec![
-            "Application",
-            "Appearance",
-            "Terminal",
-            "Agents",
-            "Plugins",
-            "Skills",
-            "Interaction",
-            "Key Bindings",
-            "SSH",
-            "Network",
-            "Advanced",
-            "Backup",
-        ]
-    );
 }
 
 #[test]
 fn localized_select_labels_keep_stable_value_cardinality() {
     let cases: &[(&str, &[&str])] = &[
-        ("language", pebrel_settings::LanguagePref::VALUES),
         ("cursor_shape", &["beam", "underline", "block", "hollow"]),
         ("tabs_position", &["sidebar", "top"]),
         ("bell", &["off", "visual", "sound", "both"]),
@@ -563,40 +541,23 @@ fn localized_select_labels_keep_stable_value_cardinality() {
         ("completion_style", &pebrel_settings::CompletionStyleName::VALUES),
     ];
     for (key, values) in cases {
-        for language in crate::display::UiLanguage::ALL {
+        for language in &[crate::display::UiLanguage::ZhCn] {
             assert_eq!(localized_select_labels(key, values, *language).len(), values.len());
         }
     }
     assert_eq!(
-        localized_select_labels("tabs_position", cases[2].1, crate::display::UiLanguage::EnUs),
-        vec![SharedString::from("Left sidebar"), SharedString::from("Top")]
+        localized_select_labels("tabs_position", cases[1].1, crate::display::UiLanguage::ZhCn),
+        vec![SharedString::from("左侧边栏"), SharedString::from("顶部")]
     );
-}
-
-#[test]
-fn language_picker_uses_native_names_and_translated_system_option() {
-    let labels = localized_select_labels(
-        "language",
-        pebrel_settings::LanguagePref::VALUES,
-        crate::display::UiLanguage::FrFr,
-    );
-    assert_eq!(labels[0], SharedString::from("Suivre le système"));
-    assert!(labels.contains(&SharedString::from("Français")));
-    assert!(labels.contains(&SharedString::from("日本語")));
 }
 
 #[test]
 fn cached_semantic_statuses_render_in_the_current_language() {
     let backup = BackupStatus::CredentialSaved;
     assert_eq!(backup.text(crate::display::UiLanguage::ZhCn), "凭据已写入系统凭据管理器");
-    assert_eq!(
-        backup.text(crate::display::UiLanguage::EnUs),
-        "Credential saved to the system credential manager"
-    );
 
     let ssh = SshStatus::Opening("server.example".to_owned());
     assert_eq!(ssh.text(crate::display::UiLanguage::ZhCn), "正在打开 server.example…");
-    assert_eq!(ssh.text(crate::display::UiLanguage::EnUs), "Opening server.example…");
 }
 
 /// Every row, including the import action, has the same icon slot height.

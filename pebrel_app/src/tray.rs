@@ -34,8 +34,7 @@ pub struct TrayAgent {
 
 /// 托盘在独立线程上构建，拿不到 GPUI 应用状态里的语言，只能读已保存的设置。
 pub(crate) fn menu_language() -> crate::i18n::UiLanguage {
-    crate::i18n::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 #[cfg(all(windows, feature = "gpui-shell"))]
@@ -680,7 +679,7 @@ mod win {
         #[test]
         fn native_tray_menu_follows_ui_language() {
             let agents = [TrayAgent { pane: 22, label: "Claude".into(), needs_attention: true }];
-            let menu = Menu(build_menu(&agents, UiLanguage::EnUs));
+            let menu = Menu(build_menu(&agents, UiLanguage::ZhCn));
             let text = |index| {
                 let mut text = [0u16; 128];
                 // SAFETY: 句柄有效，索引受构建的菜单长度约束，字符缓冲可写。

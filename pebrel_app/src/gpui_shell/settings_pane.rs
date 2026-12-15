@@ -287,52 +287,12 @@ impl SettingsPane {
         );
         self.runtime = runtime.clone();
         let settings = crate::gpui_shell::config::Settings::load_with_runtime(theme, runtime);
-        gpui_component::set_locale(settings.ui_language.gpui_component_locale());
+        gpui_component::set_locale("zh-CN");
         cx.set_global(settings);
         if updates.iter().any(|(key, _)| matches!(*key, "ssh_proxy_mode" | "ssh_proxy_url")) {
             self.invalidate_proxy_test();
         }
         cx.emit(SettingsPaneEvent::Changed);
-        cx.notify();
-    }
-
-    /// 语言切换不重建输入/下拉实体：重建会丢焦点、编辑值、undo 和订阅。
-    /// 固定候选按稳定 value 保留索引，随后仅替换显示项与 placeholder。
-    fn refresh_localized_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        for (key, select, values) in &self.selects {
-            let selected = select.read(cx).selected_index(cx);
-            let items = localized_select_labels(key, values, language);
-            select.update(cx, |state, cx| {
-                state.set_items(items, window, cx);
-                state.set_selected_index(selected, window, cx);
-            });
-        }
-        self.refresh_shell_items(window, cx);
-
-        for (input, key) in [
-            (&self.ssh_label_input, "ssh_label"),
-            (&self.ssh_password_input, "ssh_password"),
-            (&self.ssh_proxy_username_input, "ssh_proxy_username"),
-            (&self.ssh_proxy_password_input, "ssh_proxy_password"),
-            (&self.ssh_jump_host_input, "ssh_jump_host"),
-            (&self.ssh_icon_filter_input, "ssh_icon_filter"),
-            (&self.font_family_input, "font_family"),
-            (&self.font_family_cjk_input, "font_family"),
-            (&self.ui_font_family_input, "font_family"),
-            (&self.backup_pass_input, "backup_password"),
-            (&self.backup_secret_input, "backup_secret"),
-        ] {
-            let placeholder = localized_input_placeholder(key, language);
-            input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
-        }
-        self.settings_search_input.update(cx, |state, cx| {
-            state.set_placeholder(
-                language.text(crate::i18n::Message::CommonSearchSettings),
-                window,
-                cx,
-            )
-        });
         cx.notify();
     }
 
@@ -821,7 +781,6 @@ impl SettingsPane {
             "background_image_blur" => flag!(background_image_blur),
             "background_image_cover_chrome" => flag!(background_image_cover_chrome),
             "background_media_kind" => pick!(background_media_kind),
-            "language" => pick!(language),
             "accept" => pick!(accept),
             "completion_style" => pick!(completion_style),
             "tabs_position" => pick!(tabs_position),

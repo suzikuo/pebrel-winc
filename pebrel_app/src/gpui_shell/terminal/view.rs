@@ -197,8 +197,7 @@ fn paste_needs_confirmation(text: &str, mode: TermMode) -> bool {
 /// 当前 UI 语言。`RuntimeSettings` 每次读盘，所以只在用户动作（复制提示、
 /// 粘贴确认）时取，不进渲染热路径。
 fn ui_language() -> crate::display::UiLanguage {
-    crate::display::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 /// 终端视图对宿主（Panel/Workspace）暴露的状态变化。

@@ -36,7 +36,7 @@ impl Snapshot {
     fn load(revision: u64) -> Self {
         let runtime = pebrel_settings::RuntimeSettings::load();
         let settings = runtime.prompt_suggestions;
-        let language = crate::i18n::LanguagePreference::from(runtime.language).resolved();
+        let language = crate::i18n::UiLanguage::ZhCn;
         let client = settings
             .enabled
             .then(|| {

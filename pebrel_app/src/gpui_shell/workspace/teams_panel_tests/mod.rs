@@ -1787,7 +1787,7 @@ fn job_cards_show_meta_and_flag_unmet_dependencies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn messages_show_latest_fifty_and_expand_to_the_full_body(cx: &mut TestAppContext) {
+fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
@@ -1822,16 +1822,13 @@ fn messages_show_latest_fifty_and_expand_to_the_full_body(cx: &mut TestAppContex
         window.debug_bounds("teams-message-msg-04").is_none(),
         "only the newest 50 are rendered in the chat stream"
     );
-    assert!(window.debug_bounds("teams-message-full-msg-54").is_none());
+    assert!(window.debug_bounds("teams-message-full-msg-54").is_some());
 
     panel.update(window, |panel, cx| {
         assert!(panel.chat_scroll.max_offset().y > px(0.));
         assert_eq!(panel.chat_scroll.offset().y, -panel.chat_scroll.max_offset().y);
         cx.notify();
     });
-    draw(window);
-    let card = window.debug_bounds("teams-message-msg-54").unwrap();
-    window.simulate_click(card.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-message-full-msg-54").is_some());
 }

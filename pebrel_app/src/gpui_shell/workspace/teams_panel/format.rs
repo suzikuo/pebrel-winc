@@ -525,6 +525,9 @@ fn strip_internal_terms(line: &str) -> String {
         }
         current.replace_range(start..cursor, "");
     }
+    if current == line {
+        return current;
+    }
     let mut cleaned = current.split_whitespace().collect::<Vec<_>>().join(" ");
     for pair in ["()", "（）", "[]", "【】"] {
         cleaned = cleaned.replace(pair, "");
@@ -535,7 +538,7 @@ fn strip_internal_terms(line: &str) -> String {
 /// Hide internal protocol field names from message bodies without touching the
 /// snapshot data itself.
 pub(super) fn sanitize_message_body(body: &str, language: UiLanguage) -> String {
-    let lines: Vec<String> = body.lines().map(strip_internal_terms).filter(|line| !line.is_empty()).collect();
+    let lines: Vec<String> = body.lines().map(strip_internal_terms).collect();
     let cleaned = lines.join("\n");
     if cleaned.trim().is_empty() && !body.trim().is_empty() {
         language.text(Message::WorkspaceTeamsMessageHidden).to_owned()

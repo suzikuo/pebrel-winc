@@ -70,8 +70,6 @@ mod tests {
         assert_eq!(original_selection, "fix");
         for (language, expected) in [
             (UiLanguage::ZhCn, "提交信息…"),
-            (UiLanguage::for_locale(Some("en-GB")), "Commit message..."),
-            (UiLanguage::FrFr, "Commit message..."),
             (UiLanguage::ZhCn, "提交信息…"),
         ] {
             cx.update(|window, cx| {

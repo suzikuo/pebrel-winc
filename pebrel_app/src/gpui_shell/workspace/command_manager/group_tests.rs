@@ -29,9 +29,9 @@ fn command_search_tracks_language_without_replacing_the_query(cx: &mut TestAppCo
     let original_id = input.entity_id();
     let original_cursor = input.read_with(&cx, |input, _| input.cursor_position());
     for (language, expected) in [
-        (UiLanguage::EnUs, "Search saved commands…"),
+        (UiLanguage::ZhCn, "Search saved commands…"),
         (UiLanguage::ZhCn, "搜索已保存命令…"),
-        (UiLanguage::EnUs, "Search saved commands…"),
+        (UiLanguage::ZhCn, "Search saved commands…"),
     ] {
         cx.update(|window, cx| {
             let mut settings =
@@ -475,7 +475,7 @@ fn builtin_delete_can_be_cancelled_and_stays_deleted_after_reopening(cx: &mut Te
     assert!(
         saved
             .builtin_commands(
-                crate::i18n::UiLanguage::EnUs,
+                crate::i18n::UiLanguage::ZhCn,
                 crate::saved_commands::builtins::CommandPlatform::Windows
             )
             .iter()

@@ -67,9 +67,7 @@ impl SettingsPane {
     fn confirmation_shortcuts_search_text(language: crate::display::UiLanguage) -> String {
         let message = crate::i18n::Message::CommonConfirmationDialogShortcuts;
         format!(
-            "{} {} {} Enter / Esc",
-            crate::i18n::UiLanguage::ZhCn.text(message),
-            crate::i18n::UiLanguage::EnUs.text(message),
+            "{} Enter / Esc",
             language.text(message),
         )
         .to_lowercase()
@@ -874,7 +872,7 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-            settings.ui_language = UiLanguage::JaJp;
+            settings.ui_language = UiLanguage::ZhCn;
             cx.set_global(settings);
         });
         let mut pane = None;
@@ -909,7 +907,7 @@ mod tests {
 
                 // The same pane uses the current language without a cached search index.
                 cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language =
-                    UiLanguage::FrFr;
+                    UiLanguage::ZhCn;
                 pane.settings_search_input
                     .update(cx, |input, cx| input.set_value("Copier", window, cx));
                 assert_eq!(pane.keymap_visible(cx), vec![copy_row]);

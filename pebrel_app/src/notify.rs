@@ -280,8 +280,7 @@ impl Notification {
 }
 
 fn notification_language() -> crate::i18n::UiLanguage {
-    crate::i18n::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 fn turn_issue_text(
@@ -553,21 +552,17 @@ mod delivery_tests {
     fn notification_fallbacks_follow_the_requested_language() {
         use crate::i18n::UiLanguage;
         for (notification, expected) in [
-            (Notification::Bell { program: None }, "Terminal bell"),
+            (Notification::Bell { program: None }, "终端响铃"),
             (
                 Notification::AiTurn { program: "worker".into(), message: None, attention: true },
-                "Confirmation or input is needed",
+                "需要你的确认或输入",
             ),
             (
                 Notification::AiTurn { program: "worker".into(), message: None, attention: false },
-                "Turn finished. Ready for the next instruction.",
+                "回合完成，等待下一条指令",
             ),
         ] {
-            let english = notification.raw_toast_text_in(UiLanguage::EnUs);
-            let chinese = notification.raw_toast_text_in(UiLanguage::ZhCn);
-            assert_eq!(english.1, expected);
-            assert_eq!(chinese.0, english.0);
-            assert_ne!(chinese.1, english.1);
+            assert_eq!(notification.raw_toast_text_in(UiLanguage::ZhCn).1, expected);
         }
     }
 
@@ -578,7 +573,7 @@ mod delivery_tests {
             message: Some("原文 {error}".into()),
             attention: true,
         };
-        for language in [crate::i18n::UiLanguage::EnUs, crate::i18n::UiLanguage::ZhCn] {
+        for language in [crate::i18n::UiLanguage::ZhCn] {
             assert_eq!(
                 notification.raw_toast_text_in(language),
                 ("程序 {source}".into(), "原文 {error}".into())
@@ -686,8 +681,8 @@ mod delivery_tests {
             "请求失败：overloaded"
         );
         assert_eq!(
-            turn_issue_text(AiTurnOutcome::Failed, None, crate::i18n::UiLanguage::EnUs),
-            "Request failed. Check the terminal for details."
+            turn_issue_text(AiTurnOutcome::Failed, None, crate::i18n::UiLanguage::ZhCn),
+            "请求失败，请查看终端中的错误详情。"
         );
     }
 

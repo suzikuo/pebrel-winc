@@ -311,7 +311,7 @@ fn init(cx: &mut App, startup_window: config::StartupWindow) {
         theme::system_is_light(cx),
     );
     let settings = config::Settings::load_with_runtime(theme, runtime);
-    gpui_component::set_locale(settings.ui_language.gpui_component_locale());
+    gpui_component::set_locale("zh-CN");
     cx.set_global(settings);
     cx.set_global(startup_window);
     theme::apply_chrome_theme(cx);

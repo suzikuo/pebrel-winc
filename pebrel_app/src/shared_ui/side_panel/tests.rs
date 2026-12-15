@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(panel.root_notice().as_deref(), Some("所选目录不可用，已跟随当前目录"));
 
         assert_eq!(
-            panel.localized_root_notice(crate::i18n::UiLanguage::EnUs).as_deref(),
+            panel.localized_root_notice(crate::i18n::UiLanguage::ZhCn).as_deref(),
             Some("The selected directory is unavailable; following the current directory")
         );
 

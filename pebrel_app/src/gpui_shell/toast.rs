@@ -386,10 +386,7 @@ pub(crate) fn reply_to_choice(
         .is_some_and(|view| view.update(cx, |view, cx| view.answer_choice(request_id, choice, cx)));
     if !applied && let Some(feedback) = feedback {
         let _ = feedback.update(cx, |_, window, cx| {
-            let language = crate::display::LanguagePreference::from(
-                pebrel_settings::RuntimeSettings::load().language,
-            )
-            .resolved();
+            let language = crate::i18n::UiLanguage::ZhCn;
             toast(
                 window,
                 cx,

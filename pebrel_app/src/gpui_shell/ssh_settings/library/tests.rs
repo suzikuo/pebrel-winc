@@ -4,7 +4,7 @@ use super::*;
 fn pairing_design_ssh_auth_description_uses_metadata_not_a_saved_password_claim() {
     let profiles = crate::ssh_profiles::SshProfiles::default();
     let mut profile = profiles.for_destination("example");
-    let language = crate::display::UiLanguage::EnUs;
+    let language = crate::display::UiLanguage::ZhCn;
     assert_eq!(host_auth_label(&profile, language), "Automatic");
     profile.auth = crate::ssh_profiles::SshAuthMode::Password;
     assert_eq!(host_auth_label(&profile, language), "Password");

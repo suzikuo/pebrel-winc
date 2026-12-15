@@ -55,7 +55,7 @@ mod title_bar_panel_control_tests {
                 )
                 .child(div().w(px(64.0)).h(px(48.0)).flex().items_end().child(
                     super::top_tabs::top_new_tab_control(
-                        crate::i18n::UiLanguage::EnUs,
+                        crate::i18n::UiLanguage::ZhCn,
                         cx.listener(|this, _, _, _| this.tab_count += 1),
                     ),
                 ))
@@ -96,7 +96,7 @@ mod title_bar_panel_control_tests {
                 .child(super::top_tabs::top_tab_action_slot(
                     row_height.into(),
                     super::top_tabs::top_new_tab_control(
-                        crate::i18n::UiLanguage::EnUs,
+                        crate::i18n::UiLanguage::ZhCn,
                         |_, _, _| {},
                     )
                     .debug_selector(|| "top-new-tab-geometry-probe".to_owned()),
@@ -104,7 +104,7 @@ mod title_bar_panel_control_tests {
                 .child(super::top_tabs::top_tab_action_slot(
                     row_height.into(),
                     h_flex().debug_selector(|| "top-tabs-menu-geometry-probe".to_owned()).child(
-                        super::top_tabs::top_tabs_menu_button(false, crate::i18n::UiLanguage::EnUs),
+                        super::top_tabs::top_tabs_menu_button(false, crate::i18n::UiLanguage::ZhCn),
                     ),
                 ))
         }
@@ -843,7 +843,7 @@ fn ai_session_palette_exposes_verified_resume_and_fork_commands() {
             "Unsupported",
         ),
     ];
-    let rows = ai_session_palette_rows(sessions, crate::i18n::UiLanguage::EnUs);
+    let rows = ai_session_palette_rows(sessions, crate::i18n::UiLanguage::ZhCn);
     assert_eq!(rows.len(), 2, "Claude supports resume and fork; Aider supports neither");
     assert_eq!(rows[0].label, "Fix resize");
     assert!(rows[0].hint.starts_with("Resume · "));

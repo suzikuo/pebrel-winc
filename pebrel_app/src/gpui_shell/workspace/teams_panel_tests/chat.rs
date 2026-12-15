@@ -77,7 +77,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             id: "mine".into(),
             thread_id: "general".into(),
             from_id: "human".into(),
-            body: "go".into(),
+            body: "## **进展**\n\n- `go`\n\n```rust\n    let xs = [];\n```".into(),
             status: "seen".into(),
             to_id: "pm".into(),
             ..Default::default()
@@ -202,7 +202,15 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     );
     assert!(window.debug_bounds("teams-message-user").unwrap().origin.x > window.debug_bounds("teams-message-lead").unwrap().origin.x);
     assert_eq!(window.debug_bounds("teams-message-lead").unwrap().origin.x, window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x);
+    assert!(window.debug_bounds("teams-message-full-mine").is_some());
+    assert!(window.debug_bounds("teams-message-target-mine").is_some());
     assert!(window.debug_bounds("teams-message-receipt-mine").is_some());
+    assert!(window.debug_bounds("teams-chat-processing").is_some());
+    panel.update(window, |panel, cx| {
+        panel.data.members.push(Member { id: "qa".into(), state: "running".into(), ..Default::default() });
+        assert_eq!(panel.processing_label().as_deref(), Some("【pm、qa】正在处理中..."));
+        cx.notify();
+    });
     assert!(window.debug_bounds("teams-message-receipt-msg-general-1").is_none());
     assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
     assert!(
@@ -223,6 +231,15 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     draw(window);
     assert!(window.debug_bounds("teams-message-msg-arch-1").is_some());
     assert!(window.debug_bounds("teams-message-target-msg-arch-1").is_some());
+    panel.update(window, |panel, cx| {
+        panel.data.members.push(Member { id: "outside".into(), state: "running".into(), ..Default::default() });
+        assert_eq!(panel.processing_label().as_deref(), Some("【pm】正在处理中..."));
+        panel.data.members[0].state = "idle".into();
+        assert_eq!(panel.processing_label(), None);
+        cx.notify();
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-processing").is_none());
     assert!(
         window.debug_bounds("teams-chat-decide").is_some(),
         "protocol thread exposes decide button"

@@ -12,7 +12,7 @@ fn command_palette_labels_follow_the_active_language(cx: &mut TestAppContext) {
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         let runtime = pebrel_settings::RuntimeSettings::from_raw(&Default::default());
         let mut settings = Settings::load_with_runtime(pebrel_settings::ThemeName::Nord, runtime);
-        settings.ui_language = UiLanguage::EnUs;
+        settings.ui_language = UiLanguage::ZhCn;
         cx.set_global(settings);
     });
     let mut workspace = None;
@@ -55,7 +55,7 @@ fn command_palette_labels_follow_the_active_language(cx: &mut TestAppContext) {
             assert_eq!(chinese.search, english.search);
             assert_eq!(chinese.hint, english.hint);
 
-            cx.update_global::<Settings, _>(|settings, _| settings.ui_language = UiLanguage::EnUs);
+            cx.update_global::<Settings, _>(|settings, _| settings.ui_language = UiLanguage::ZhCn);
             assert_eq!(row(workspace, cx, PaletteAction::NewTab).label, "New tab");
         });
     });

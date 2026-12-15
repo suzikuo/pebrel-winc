@@ -58,10 +58,7 @@ impl SettingsPane {
                             } else {
                                 this.persist(&[(key, (*value).to_string())], cx);
                             }
-                            if key == "language" {
-                                this.refresh_localized_controls(window, cx);
-                                cx.refresh_windows();
-                            }
+
                         }
                     }
                 },
@@ -80,13 +77,6 @@ impl SettingsPane {
         );
         let shell_current = crate::platform::shell::effective_shell_id(runtime.shell.as_deref());
 
-        add_select(
-            "language",
-            pebrel_settings::LanguagePref::VALUES,
-            runtime.language.settings_value(),
-            window,
-            cx,
-        );
         add_select(
             "quick_terminal_mode",
             &["dedicated", "existing"],

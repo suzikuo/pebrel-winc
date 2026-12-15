@@ -38,7 +38,7 @@ fn backup_errors_and_password_help_keep_their_full_layout(cx: &mut gpui::TestApp
         });
         gpui_component::Root::new(view, window, cx)
     });
-    for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
+    for language in [crate::display::UiLanguage::ZhCn] {
         for width in [800.0, 1280.0] {
             cx.update(|_, cx| {
                 cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language = language;
@@ -238,7 +238,7 @@ fn issue_354_storage_menu_accepts_mouse_and_keyboard_inside_drawer(cx: &mut gpui
 
 #[gpui::test]
 fn backup_form_columns_and_password_group_follow_prototype(cx: &mut gpui::TestAppContext) {
-    check_backup_form_layout(cx, crate::display::UiLanguage::EnUs);
+    check_backup_form_layout(cx, crate::display::UiLanguage::ZhCn);
 }
 
 #[gpui::test]
@@ -368,7 +368,7 @@ fn backup_provider_rows_contain_titles_and_wrapped_hints(cx: &mut gpui::TestAppC
     let pane = pane.unwrap();
     for mode in [gpui_component::ThemeMode::Light, gpui_component::ThemeMode::Dark] {
         cx.update(|window, cx| gpui_component::Theme::change(mode, Some(window), cx));
-        for language in [crate::display::UiLanguage::EnUs, crate::display::UiLanguage::ZhCn] {
+        for language in [crate::display::UiLanguage::ZhCn] {
             cx.update(|_, cx| {
                 cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language = language;
             });

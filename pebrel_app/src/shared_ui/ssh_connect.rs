@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn buttons_and_logs_toggle_hit_where_they_are_drawn() {
         let size = probe_size();
-        let lang = UiLanguage::EnUs;
+        let lang = UiLanguage::ZhCn;
         let state = SshConnectState::new("root@h".into());
         let l = layout(&state, &size, VIEW, 1.0, lang, Density::Standard);
 
@@ -650,7 +650,7 @@ mod tests {
     #[test]
     fn failed_card_offers_retry_to_the_left_of_close() {
         let size = probe_size();
-        let lang = UiLanguage::EnUs;
+        let lang = UiLanguage::ZhCn;
         let mut state = SshConnectState::new("root@h".into());
         state.set_stage(SshStage::Failed("boom".into()));
         let l = layout(&state, &size, VIEW, 1.0, lang, Density::Standard);
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn opening_the_log_makes_the_card_taller_not_narrower() {
         let size = probe_size();
-        let lang = UiLanguage::EnUs;
+        let lang = UiLanguage::ZhCn;
         let mut state = SshConnectState::new("root@h".into());
         let before = layout(&state, &size, VIEW, 1.0, lang, Density::Standard).card;
         state.toggle_logs();

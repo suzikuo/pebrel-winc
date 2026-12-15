@@ -11,7 +11,7 @@ use pebrel_settings::{BlurModeName, CursorShapeName, RuntimeSettings};
 use pebrel_terminal::vte::ansi::CursorShape;
 use serde::Deserialize;
 
-use crate::display::{LanguagePreference, UiLanguage};
+use crate::display::UiLanguage;
 use crate::gpui_shell::terminal::colors::Palette;
 
 pub(crate) mod source;
@@ -115,7 +115,7 @@ impl Global for Settings {}
 /// GPUI 壳唯一的界面语言入口。应用初始化会先注册 [`Settings`]；测试或极早期
 /// 回调若尚未注册则回退英文，不能为取语言把磁盘 I/O 带进渲染路径。
 pub(crate) fn ui_language(cx: &App) -> UiLanguage {
-    cx.try_global::<Settings>().map(|settings| settings.ui_language).unwrap_or(UiLanguage::EnUs)
+    cx.try_global::<Settings>().map(|settings| settings.ui_language).unwrap_or(UiLanguage::ZhCn)
 }
 
 pub(crate) fn panel_resize(cx: &App) -> bool {
@@ -139,11 +139,6 @@ pub(crate) fn ai_toasts_enabled(cx: &App) -> bool {
 /// 标签标题固定在目录/主机名上：只读内存快照，渲染路径不做磁盘 I/O。
 pub(crate) fn static_tab_titles(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|settings| settings.static_tab_titles)
-}
-
-#[inline]
-fn resolve_ui_language(preference: pebrel_settings::LanguagePref) -> UiLanguage {
-    LanguagePreference::from(preference).resolved()
 }
 
 fn effective_font_sizes(
@@ -201,7 +196,7 @@ impl Settings {
     pub fn load_with_runtime(theme: pebrel_settings::ThemeName, runtime: RuntimeSettings) -> Self {
         let resolved_theme =
             Arc::new(crate::gpui_shell::theme::ResolvedTheme::from_runtime(&runtime, theme));
-        let ui_language = resolve_ui_language(runtime.language);
+        let ui_language = UiLanguage::ZhCn;
         let mut load_notice = resolved_theme.notice.clone();
         let raw = source::raw(&mut load_notice).unwrap_or_else(|| {
             find_config_file()
@@ -866,14 +861,14 @@ fn build_palette(raw: &RawColors) -> Palette {
 mod tests {
     use super::{
         RawColors, Settings, StartupWindow, apply_resolved_theme, apply_theme, build_palette,
-        effective_font_sizes, effective_theme_line_height, resolve_ui_language, rgba8,
+        effective_font_sizes, effective_theme_line_height, rgba8,
         runtime_background, startup_grid,
     };
     use crate::config::window::Dimensions;
     use crate::display::UiLanguage;
     use crate::gpui_shell::terminal::colors::Palette;
     use pebrel_settings::{
-        BlurModeName, LanguagePref, RawSettings, RuntimeSettings, ThemeDefinition, ThemeName,
+        BlurModeName, RawSettings, RuntimeSettings, ThemeDefinition, ThemeName,
     };
 
     #[test]
@@ -898,11 +893,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn explicit_runtime_languages_resolve_without_reading_system_locale() {
-        assert_eq!(resolve_ui_language(LanguagePref::ZhCn), UiLanguage::ZhCn);
-        assert_eq!(resolve_ui_language(LanguagePref::EnUs), UiLanguage::EnUs);
-    }
 
     #[test]
     fn startup_window_uses_the_config_file_selected_by_cli() {
@@ -970,7 +960,7 @@ mod tests {
         cx.update(|cx| {
             for (theme, language, panel_resize) in [
                 (ThemeName::Nord, UiLanguage::ZhCn, false),
-                (ThemeName::Paper, UiLanguage::EnUs, true),
+                (ThemeName::Paper, UiLanguage::ZhCn, true),
             ] {
                 let mut runtime = RuntimeSettings::from_raw(&RawSettings::default());
                 runtime.panel_resize = panel_resize;

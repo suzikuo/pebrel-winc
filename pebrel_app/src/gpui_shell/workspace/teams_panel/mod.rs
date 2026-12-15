@@ -174,8 +174,6 @@ pub(super) struct TeamsPanel {
     pub(super) approvals_expanded: bool,
     /// Job id whose detail block is expanded in the Jobs segment.
     pub(super) expanded_job: Option<String>,
-    /// Message ids whose full body is expanded in the Messages segment.
-    pub(super) expanded_messages: std::collections::HashSet<String>,
     /// Report runs the user flipped away from the default (first run open).
     pub(super) report_run_toggled: std::collections::HashSet<String>,
     /// Overview watcher strip flipped away from its default expansion.
@@ -297,7 +295,6 @@ impl TeamsPanel {
             segment: Segment::Overview,
             approvals_expanded: false,
             expanded_job: None,
-            expanded_messages: std::collections::HashSet::new(),
             report_run_toggled: std::collections::HashSet::new(),
             watchers_toggled: false,
             toggling_scripts: std::collections::HashSet::new(),
@@ -513,7 +510,6 @@ impl TeamsPanel {
                     self.reports_loading = false;
                     self.reports_task = None;
                     self.expanded_job = None;
-                    self.expanded_messages.clear();
                     self.in_conversation = false;
                     self.chat_input = None;
                     self.chat_recipient = None;
@@ -1303,13 +1299,6 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    pub(super) fn toggle_message(&mut self, message_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_messages.remove(&message_id) {
-            self.expanded_messages.insert(message_id);
-        }
-        cx.notify();
-    }
-
     pub(super) fn toggle_offline_members(&mut self, cx: &mut Context<Self>) {
         self.offline_members_expanded = !self.offline_members_expanded;
         cx.notify();
@@ -1465,7 +1454,6 @@ impl TeamsPanel {
         self.reports_loading = false;
         self.reports_task = None;
         self.expanded_job = None;
-        self.expanded_messages.clear();
         self.in_conversation = false;
         self.chat_input = None;
         self.chat_recipient = None;
