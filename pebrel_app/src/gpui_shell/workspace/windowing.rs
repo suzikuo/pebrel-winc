@@ -476,7 +476,7 @@ fn open_workspace_window_with_visibility(
         role,
         configured_position_pending,
     });
-    crate::gpui_shell::visual_effects::refresh(cx);
+    crate::gpui_shell::wallpaper::refresh(cx);
     if deferred_show {
         crate::platform::startup::first_frame::present_then_show(handle, cx);
     }

@@ -5288,6 +5288,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-av-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "478ae33fcac9df0a18db8302387c666b8ef08a3e2d62b510ca4fc278a384b6c0"
+dependencies = [
+ "bitflags 2.13.0",
+ "objc2 0.6.3",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+]
+
+[[package]]
 name = "objc2-cloud-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5809,6 +5822,7 @@ version = "2.9.0"
 dependencies = [
  "aes-gcm",
  "ahash",
+ "anyhow",
  "argon2",
  "ashpd",
  "base64 0.22.1",
@@ -5821,6 +5835,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "getrandom 0.3.4",
+ "gif 0.14.2",
  "glob",
  "global-hotkey",
  "gpui",
@@ -5831,13 +5846,17 @@ dependencies = [
  "home",
  "image",
  "libc",
+ "libloading",
  "log",
  "markdown",
  "notify 8.2.0",
  "notify-rust",
  "objc2 0.6.3",
  "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "parking_lot",
  "pebrel-completions",
  "pebrel-settings",

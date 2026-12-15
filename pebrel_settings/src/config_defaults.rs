@@ -50,6 +50,7 @@ pub fn ui_value_kind(key: &str) -> Option<UiValueKind> {
         | "fetch"
         | "tray"
         | "silent_start"
+        | "background_image_blur"
         | "background_image_cover_chrome"
         | "panel_resize"
         | "pane_card_shadow" => Boolean,

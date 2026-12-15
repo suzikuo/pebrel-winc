@@ -2,6 +2,12 @@ use super::*;
 
 impl SettingsPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |pane, window, cx| {
+            if !window.is_window_active() {
+                pane.set_wallpaper_peek(false, cx);
+            }
+        })
+        .detach();
         let runtime = RuntimeSettings::load();
         let language = crate::gpui_shell::config::ui_language(cx);
         let mut selects: Vec<(&'static str, SharedSelect, &'static [&'static str])> = Vec::new();
@@ -35,6 +41,10 @@ impl SettingsPane {
                     if let SelectEvent::Confirm(Some(_)) = event {
                         let row = entity.read(cx).selected_index(cx).map(|path| path.row);
                         if let Some(value) = row.and_then(|row| values.get(row)) {
+                            if key == "background_media_kind" {
+                                this.set_background_kind(value, window, cx);
+                                return;
+                            }
                             if key == "cursor_motion" {
                                 this.set_cursor_motion(value, window, cx);
                                 return;
@@ -202,6 +212,51 @@ impl SettingsPane {
             window,
             cx,
         );
+        add_select(
+            "background_media_kind",
+            pebrel_settings::BackgroundMediaKind::VALUES,
+            runtime.background_media_kind.settings_value(),
+            window,
+            cx,
+        );
+        // 壁纸 fit/对齐：存原文，经旧壳 renderer::image 的 parse 归一化
+        // （兼容 cover/contain 等别名），展示用规范记号。
+        let bgimg_fit = crate::renderer::image::BackgroundImageFit::parse(
+            runtime.background_image_fit.as_deref().unwrap_or(""),
+        )
+        .unwrap_or_default()
+        .settings_value();
+        // 顺序与文案照抄旧壳 `BACKGROUND_FIT_OPTIONS` / `background_image_fit_label`。
+        add_select(
+            "background_image_fit",
+            &["fill", "uniform", "uniform_to_fill", "none"],
+            bgimg_fit,
+            window,
+            cx,
+        );
+        let bgimg_align = crate::renderer::image::BackgroundImageAlignment::parse(
+            runtime.background_image_alignment.as_deref().unwrap_or(""),
+        )
+        .unwrap_or_default()
+        .settings_value();
+        // 九宫格顺序照抄旧壳 `BACKGROUND_ALIGNMENT_OPTIONS`（左上 → 右下）。
+        add_select(
+            "background_image_alignment",
+            &[
+                "top_left",
+                "top",
+                "top_right",
+                "left",
+                "center",
+                "right",
+                "bottom_left",
+                "bottom",
+                "bottom_right",
+            ],
+            bgimg_align,
+            window,
+            cx,
+        );
 
         // 与旧壳的默认 Shell 菜单共用检测层：不能在设置页另维护一份两项
         // 白名单，否则 CMD/Nushell/WSL 会出现在新建终端菜单，却无法设为默认。
@@ -285,6 +340,21 @@ impl SettingsPane {
                 this.set_opacity(value.start(), cx);
             }
         }));
+        let wallpaper_opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.05)
+                .max(1.00)
+                .step(0.05)
+                .default_value(runtime.background_image_opacity)
+        });
+        subscriptions.push(cx.subscribe(
+            &wallpaper_opacity_slider,
+            |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    this.set_wallpaper_opacity(value.start(), cx);
+                }
+            },
+        ));
         let (proxy_protocol, proxy_address) =
             crate::display::manual_proxy_parts(&runtime.ssh_proxy_url);
         let proxy_protocol_ix = crate::display::MANUAL_PROXY_PROTOCOL_OPTIONS
@@ -564,6 +634,8 @@ impl SettingsPane {
             skills: skills::SkillsState::new(),
             appearance_picker: None,
             appearance_picker_seq: 0,
+            media_picker: None,
+            media_picker_generation: 0,
             theme_picker_trigger: cx.focus_handle(),
             icon_picker_trigger: cx.focus_handle(),
             expanded_setting_help: std::collections::HashSet::new(),
@@ -589,6 +661,9 @@ impl SettingsPane {
             theme_foreground_input_syncing: false,
             theme_foreground_picker: theme_foreground::ThemeForegroundState::new(cx),
             opacity_slider,
+            wallpaper_opacity_slider,
+            wallpaper_peek: false,
+            wallpaper_peek_changed: false,
             appearance_expanded: true,
             appearance_section: None,
             scroll_speed_slider,

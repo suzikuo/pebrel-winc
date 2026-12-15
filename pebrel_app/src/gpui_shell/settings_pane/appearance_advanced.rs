@@ -11,9 +11,56 @@ impl SettingsPane {
         let font_picker = self.font_picker_dropdown(window, cx);
         let cjk_font_picker = self.cjk_font_picker_dropdown(window, cx);
         let opacity: SharedString = format!("{:.0}%", self.runtime.opacity * 100.0).into();
+        let wallpaper_opacity: SharedString =
+            format!("{:.0}%", self.runtime.background_image_opacity * 100.0).into();
         let custom_background = self
             .group(language.text(crate::i18n::Message::SettingsAppearanceCustomBackground), cx)
-            .child(self.background_color_row(cx));
+            .child(self.background_color_row(cx))
+            .child(self.select_row(
+                "background_media_kind",
+                language.text(crate::i18n::Message::WallpaperKind),
+                language.text(crate::i18n::Message::WallpaperKindDescription),
+                cx,
+            ))
+            .child(self.background_image_row(cx))
+            .when(self.runtime.background_image.is_some(), |group| {
+                group.child(crate::gpui_shell::wallpaper::preview::layer(&self.runtime, cx))
+            })
+            .when(!self.runtime.background_media_kind.is_animated(), |group| {
+                group.child(self.switch_row(
+                    "background_image_blur",
+                    language.text(crate::i18n::Message::WallpaperBlur),
+                    language.text(crate::i18n::Message::WallpaperBlurDescription),
+                    self.runtime.background_image_blur,
+                    cx,
+                ))
+            })
+            .child(self.select_row(
+                "background_image_fit",
+                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageFit),
+                help("background_image_fit", language),
+                cx,
+            ))
+            .child(self.select_row(
+                "background_image_alignment",
+                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageAlignment),
+                help("background_image_alignment", language),
+                cx,
+            ))
+            .child(self.slider_row(
+                language.text(crate::i18n::Message::SettingsAppearanceBackgroundImageOpacity),
+                help("background_image_opacity", language),
+                &self.wallpaper_opacity_slider,
+                wallpaper_opacity,
+                cx,
+            ))
+            .child(self.switch_row(
+                "background_image_cover_chrome",
+                language.text(crate::i18n::Message::SettingsAppearanceExtendTheBackgroundImageInto),
+                help("background_image_cover_chrome", language),
+                self.runtime.background_image_cover_chrome,
+                cx,
+            ));
         let cursor = self
             .group(language.text(crate::i18n::Message::CommonCursor), cx)
             .child(self.select_row(
@@ -167,5 +214,4 @@ impl SettingsPane {
                     .then_some(custom_background),
             )
     }
-
 }

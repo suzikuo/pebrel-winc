@@ -987,6 +987,8 @@ pub struct RuntimeSettings {
     pub background_media_kind: BackgroundMediaKind,
     /// 壁纸自身透明度，独立于窗口 opacity（保文字对比度，旧壳同语义）。
     pub background_image_opacity: f32,
+    /// Select the cached soft image independently of the native window material.
+    pub background_image_blur: bool,
     pub background_image_fit: Option<String>,
     pub background_image_alignment: Option<String>,
     /// 壁纸铺满整窗（含侧栏/标题栏）而非仅终端卡。
@@ -1202,6 +1204,7 @@ impl RuntimeSettings {
                 .f32("background_image_opacity")
                 .map(|o| o.clamp(0.0, 1.0))
                 .unwrap_or(DEFAULT_BACKGROUND_IMAGE_OPACITY),
+            background_image_blur: raw.bool_on("background_image_blur").unwrap_or(false),
             background_image_fit: raw.value("background_image_fit").map(str::to_owned),
             background_image_alignment: raw.value("background_image_alignment").map(str::to_owned),
             background_image_cover_chrome: raw

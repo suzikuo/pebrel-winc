@@ -940,7 +940,7 @@ impl NebulaWorkspace {
             _sidebar_resize_keys: Self::subscribe_sidebar_resize_cancel(window, cx),
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: PaneBoundsStore::default(),
-            window_backdrop: window_titlebar::WindowBackdrop::new(),
+            window_backdrop: window_titlebar::WindowBackdrop::new(cx),
             theme_transition: crate::gpui_shell::theme::ThemeTransition::default(),
             command_palette_open: false,
             command_palette_input,

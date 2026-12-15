@@ -82,6 +82,7 @@ path = "../pebrel-completions"
 version = "2.5.0"
 
 [dependencies]
+anyhow = { version = "=1.0.104", optional = true }
 ahash = { version = "0.8.6", features = ["no-rng"] }
 base64 = "0.22.0"
 # 复用 GPUI 已锁定的 SVG 渲染器；AI 标志嵌入 SVGZ，按实际 DPI 栅格化。
@@ -150,9 +151,14 @@ image = { version = "0.25.8", default-features = false, features = ["bmp", "gif"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha1 = "0.11.0"
 
-# Native window and display handles are shared across shells.
+# Native window and display handles are shared across shells, including builds without video.
 raw-window-handle = "=0.6.2"
 smol_str = "0.2.2"
+gif = { version = "=0.14.2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies.libloading]
+version = "0.8.9"
+optional = true
 
 [build-dependencies]
 pebrel-settings = { path = "../pebrel_settings", version = "2.5.0" }
@@ -197,6 +203,27 @@ objc2-app-kit = { version = "0.3.1", default-features = false, features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
+] }
+# 视频背景：系统 AVPlayer 解码到 GPUI 视图下方的原生图层，仅随 video-background 启用。
+objc2-av-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "AVAnimation",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerLayer",
+    "AVPlayerLooper",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "CALayer",
+    "CATransaction",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "CFCGTypes",
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -272,7 +299,8 @@ embed-resource = "3.0.2"
 
 [features]
 # 正式产品只有 GPUI 壳。
-default = ["gpui-shell"]
+# 默认产品带媒体能力；实际播放仍由用户的独立设置显式开启。
+default = ["gpui-shell", "gif-background"]
 
 nightly = []
 # GPUI UI 层（产品代码在 src/gpui_shell/），也是默认与正式发布 UI。
@@ -285,8 +313,23 @@ gpui-shell = [
     "dep:pebrel-split",
     "dep:futures",
 ]
-# 真实 GPUI hitbox / 鼠标路由测试显式启用；不能放进 dev-dependencies，
-# 否则不带 gpui-shell 的默认 `cargo test -p pebrel` 也会编译整棵 GPUI。
+# Windows Media Foundation、Linux GStreamer 和 macOS AVPlayer 使用系统解码器。
+video-background = [
+    "dep:libloading",
+    "gpui-shell",
+    "dep:anyhow",
+    "windows/Win32_Media_MediaFoundation",
+    "dep:objc2-av-foundation",
+    "dep:objc2-quartz-core",
+    "dep:objc2-core-foundation",
+    "objc2-app-kit/NSGraphics",
+    "objc2-app-kit/objc2-quartz-core",
+    "objc2-foundation/NSGeometry",
+    "objc2-foundation/NSURL",
+    "objc2-foundation/NSArray",
+]
+gif-background = ["video-background", "dep:gif"]
+# 真实 GPUI hitbox / 鼠标路由测试显式启用。
 gpui-test-support = ["gpui-shell", "gpui/test-support", "gpui-component/test-support"]
 # Explicit local updater acceptance harness; compile-rejected in release builds.
 update-test-source = ["gpui-shell"]
