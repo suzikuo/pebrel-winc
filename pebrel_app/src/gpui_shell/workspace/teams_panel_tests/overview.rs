@@ -199,6 +199,49 @@ fn station_labels_channels_and_message_sanitizing_are_plain() {
         format::station_state_label(zh, format::StationState::Pending),
         "待处理"
     );
+    let quota_paused = Member {
+        state: "quota_paused".into(),
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state(&quota_paused, &ApprovalConfig::default()),
+        format::StationState::Pending
+    );
+    let offline = Member {
+        state: "offline".into(),
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state(&offline, &ApprovalConfig::default()),
+        format::StationState::OfflineOrLeave
+    );
+    let on_leave = Member {
+        state: "idle".into(),
+        on_leave: true,
+        ..Member::default()
+    };
+    assert_eq!(
+        format::station_state(&on_leave, &ApprovalConfig::default()),
+        format::StationState::OfflineOrLeave
+    );
+    assert_eq!(
+        format::station_state_label(zh, format::StationState::OfflineOrLeave),
+        "离线/冻结"
+    );
+    assert_eq!(
+        format::station_state_label(UiLanguage::EnUs, format::StationState::OfflineOrLeave),
+        "Offline/Frozen"
+    );
+    for (key, chinese, english) in [
+        (Message::WorkspaceTeamsStopMember, "离线", "Take offline"),
+        (Message::WorkspaceTeamsFreezeMember, "冻结", "Freeze"),
+        (Message::WorkspaceTeamsFrozen, "冻结", "Frozen"),
+        (Message::WorkspaceTeamsRemoveMember, "移除", "Remove"),
+        (Message::WorkspaceTeamsAdoptPane, "接入当前终端", "Connect current terminal"),
+    ] {
+        assert_eq!(zh.text(key), chinese);
+        assert_eq!(UiLanguage::EnUs.text(key), english);
+    }
     let idle = Member {
         state: "idle".into(),
         ..Member::default()
@@ -279,10 +322,32 @@ fn station_labels_channels_and_message_sanitizing_are_plain() {
         format::sanitize_message_body("rework_count=2 turn_epoch=7", zh),
         "（内部协议消息已隐藏）"
     );
+
+    let orch_noise = TeamMessage {
+        id: "n1".into(),
+        kind: "dispatch".into(),
+        body: "[orch · job dev-1] 待签收".into(),
+        ..TeamMessage::default()
+    };
+    assert!(format::is_noise_message(&orch_noise, zh));
+    let json_noise = TeamMessage {
+        id: "n2".into(),
+        kind: "system".into(),
+        body: r#"{"obligation_id":"1","turn_epoch":2}"#.into(),
+        ..TeamMessage::default()
+    };
+    assert!(format::is_noise_message(&json_noise, zh));
+    let real_chat = TeamMessage {
+        id: "c1".into(),
+        kind: "chat".into(),
+        body: "方案 A 更稳妥，先按这个推进。".into(),
+        ..TeamMessage::default()
+    };
+    assert!(!format::is_noise_message(&real_chat, zh));
 }
 
 #[gpui::test]
-fn overview_shows_readonly_summary_station_and_params(cx: &mut TestAppContext) {
+fn overview_shows_compact_status_bar_merged_progress_and_four_state_stations(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
@@ -320,6 +385,19 @@ fn overview_shows_readonly_summary_station_and_params(cx: &mut TestAppContext) {
             model: "default".into(),
             ..Member::default()
         },
+        Member {
+            id: "off1".into(),
+            role: "测试".into(),
+            state: "offline".into(),
+            ..Member::default()
+        },
+        Member {
+            id: "leave1".into(),
+            role: "设计师".into(),
+            state: "idle".into(),
+            on_leave: true,
+            ..Member::default()
+        },
     ];
     data.jobs = vec![job("j1", "原生团队面板", "running")];
     data.approval_config = ApprovalConfig {
@@ -337,7 +415,23 @@ fn overview_shows_readonly_summary_station_and_params(cx: &mut TestAppContext) {
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
 
-    assert!(window.debug_bounds("teams-progress-summary").is_some());
+    assert!(window.debug_bounds("teams-overview-status-bar").is_some());
+    assert!(window.debug_bounds("teams-settings-button").is_some());
+    assert!(window.debug_bounds("teams-approval-mode").is_some());
+    assert!(window.debug_bounds("teams-common-params").is_none(), "common params moved into settings dialog");
+    assert!(window.debug_bounds("teams-approval-engine").is_none(), "duplicate approval strip removed");
+
+    let run_progress = window.debug_bounds("teams-run-progress").expect("run progress card");
+    let summary = window.debug_bounds("teams-progress-summary").expect("merged summary");
+    assert!(summary.top() >= run_progress.top() && summary.bottom() <= run_progress.bottom());
+
+    let panel_body = window.debug_bounds("teams-panel-body").expect("panel body");
+    let station_title =
+        window.debug_bounds("teams-station-overview-title").expect("station title");
+    assert!(
+        station_title.left() >= panel_body.left() + px(12.0),
+        "station overview must have clean left breathing room: title={station_title:?} body={panel_body:?}"
+    );
     assert!(window.debug_bounds("teams-station-overview").is_some());
     assert!(window.debug_bounds("teams-station-counts").is_some());
     assert!(window.debug_bounds("teams-member-channel-pm").is_some());
@@ -346,12 +440,15 @@ fn overview_shows_readonly_summary_station_and_params(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-member-state-pm").is_some());
     assert!(window.debug_bounds("teams-member-state-be").is_some());
     assert!(window.debug_bounds("teams-member-state-fe").is_some());
-    assert!(window.debug_bounds("teams-common-params").is_some());
-    assert!(window.debug_bounds("teams-params-approval-mode").is_some());
-    assert!(window.debug_bounds("teams-params-primary-model").is_some());
-    assert!(window.debug_bounds("teams-params-approval-timeout").is_some());
-    assert!(window.debug_bounds("teams-params-unattended").is_some());
-    assert!(window.debug_bounds("teams-approval-mode").is_some());
+    assert!(window.debug_bounds("teams-offline-members-toggle").is_some());
+    assert!(window.debug_bounds("teams-member-off1").is_none(), "offline group collapsed by default");
+    assert!(window.debug_bounds("teams-member-leave1").is_none(), "on-leave group collapsed by default");
+
+    let toggle = window.debug_bounds("teams-offline-members-toggle").unwrap();
+    window.simulate_click(toggle.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-member-off1").is_some());
+    assert!(window.debug_bounds("teams-member-leave1").is_some());
 }
 
 #[gpui::test]
@@ -400,7 +497,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             from_id: "merge-worker".into(),
             to_id: "pm".into(),
             kind: "merge_failed".into(),
-            body: "合并失败，需要返工".into(),
+            body: "合并失败，需要返工\n第二行\n第三行\n第四行".into(),
             status: "delivered".into(),
             created_at: Some("2026-12-07T14:36:12.248Z".into()),
         },
@@ -412,12 +509,18 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
+    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").unwrap();
+    window.simulate_click(thread_tab.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-message-msg-plain").is_some());
-    assert!(window.debug_bounds("teams-message-msg-internal").is_some());
+    assert!(
+        window.debug_bounds("teams-message-msg-internal").is_none(),
+        "pure internal protocol noise is filtered out of group chat"
+    );
     assert!(window.debug_bounds("teams-message-msg-merge").is_some());
-    assert!(window.debug_bounds("teams-message-kind-msg-internal").is_some());
-    let card = window.debug_bounds("teams-message-msg-plain").unwrap();
+    assert!(window.debug_bounds("teams-message-kind-msg-merge").is_some());
+    let card = window.debug_bounds("teams-message-msg-merge").unwrap();
     window.simulate_click(card.center(), Modifiers::default());
     draw(window);
-    assert!(window.debug_bounds("teams-message-full-msg-plain").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-merge").is_some());
 }

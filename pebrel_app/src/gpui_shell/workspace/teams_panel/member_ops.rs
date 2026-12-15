@@ -309,19 +309,10 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let is_zh = language.code().starts_with("zh");
-        let title = if is_zh {
-            format!("开除成员「{member_name}」？")
-        } else {
-            format!("Dismiss {member_name}?")
-        };
-        let body = if is_zh {
-            "将关闭其窗格、退回进行中的任务，并永久从 team.json 移出团队。".to_owned()
-        } else {
-            "Closes the pane, requeues active jobs, and removes this seat from team.json.".to_owned()
-        };
+        let title = language.format(Message::WorkspaceTeamsRemoveTitle, &[("name", &member_name)]);
+        let body = language.text(Message::WorkspaceTeamsRemoveBody).to_owned();
         let cancel_label = language.text(Message::CommonCancel).to_owned();
-        let confirm_label = if is_zh { "确认开除" } else { "Dismiss" }.to_owned();
+        let confirm_label = language.text(Message::WorkspaceTeamsRemoveMember).to_owned();
         let owner = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
@@ -381,7 +372,7 @@ impl TeamsPanel {
         let success_message = if dismiss {
             Message::WorkspaceTeamsDismissDone
         } else {
-            Message::WorkspaceTeamsStopDone
+            Message::WorkspaceTeamsFreezeDone
         };
         let endpoint_opt = self.endpoint.clone();
         let task = cx.background_executor().spawn(async move {

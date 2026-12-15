@@ -11,9 +11,15 @@ use std::time::Duration;
 
 mod command_center;
 mod create;
+mod threads;
 pub use command_center::{InboxMessage, InboxPage};
 pub use create::{
-    InitProjectOptions, InitProjectResult, TeamMemberOverride, TeamTemplateCatalog, TeamTemplateMember,
+    InitProjectOptions, InitProjectResult, TeamCli, TeamMemberOverride, TeamTemplateCatalog,
+    TeamTemplateMember,
+};
+pub use threads::{
+    CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
+    ThreadInfo, ThreadPreset, ThreadProtocol, build_protocol_participants,
 };
 
 const HUB_FILE_DIR: &str = ".pebrel-orch";
@@ -223,6 +229,34 @@ impl HubClient {
         Ok(response)
     }
 
+    pub(crate) fn execute_with_rejection(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, HubError> {
+        let response =
+            self.transport.execute(method, url, body).map_err(HubError::Unavailable)?;
+        if !(200..300).contains(&response.status) {
+            #[derive(serde::Deserialize)]
+            struct Rejection {
+                message: Option<String>,
+                error: Option<String>,
+                detail: Option<String>,
+            }
+            let detail = serde_json::from_slice::<Rejection>(&response.body)
+                .ok()
+                .and_then(|failure| failure.message.or(failure.detail).or(failure.error))
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            return Err(match detail {
+                Some(message) => HubError::Rejected { status: response.status, message },
+                None => HubError::Http(response.status),
+            });
+        }
+        Ok(response)
+    }
+
     pub fn rpc_session(&self, project: &str, member: &str, command: Option<serde_json::Value>) -> Result<RpcSession, HubError> {
         let path = format!("/api/projects/{}/agent-sessions/{}", encode_path_segment(project), encode_path_segment(member));
         #[derive(serde::Deserialize)]
@@ -319,7 +353,7 @@ impl HubClient {
             "/api/projects/{}/approval/config",
             encode_path_segment(project_id)
         ));
-        let response = self.execute("PUT", &url, Some(&body))?;
+        let response = self.execute_with_rejection("PUT", &url, Some(&body))?;
         serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
     }
 
@@ -331,29 +365,7 @@ impl HubClient {
         to_id: &str,
         body: &str,
     ) -> Result<(), HubError> {
-        let to_id = to_id.trim();
-        let body = body.trim();
-        if to_id.is_empty() || body.is_empty() {
-            return Err(HubError::Rejected {
-                status: 400,
-                message: "recipient and message body are required".to_owned(),
-            });
-        }
-        let payload = serde_json::json!({
-            "thread_id": "general",
-            "from_id": "human",
-            "to_id": to_id,
-            "kind": "chat",
-            "body": body,
-        });
-        let body =
-            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
-        let url = self.url(&format!(
-            "/api/projects/{}/messages",
-            encode_path_segment(project_id)
-        ));
-        self.execute("POST", &url, Some(&body))?;
-        Ok(())
+        self.send_thread_message(project_id, "general", to_id, body, "chat")
     }
 
     /// Append a member to the project roster and optionally bind it to a pane.
@@ -1279,6 +1291,10 @@ pub struct TeamSnapshot {
     pub runs: Vec<Run>,
     #[serde(default)]
     pub recent_messages: Vec<Message>,
+    #[serde(default)]
+    pub threads: Vec<ThreadInfo>,
+    #[serde(default)]
+    pub protocols: Vec<ThreadProtocol>,
     /// Lightweight self-healing counters from `/snapshot`; hubs that predate
     /// P26 omit the field and decode to the zero value.
     #[serde(default)]
@@ -1457,6 +1473,8 @@ pub struct ApprovalConfig {
     pub conpty: ApprovalConpty,
     #[serde(default)]
     pub daemon_offline: bool,
+    #[serde(default)]
+    pub applied: Option<String>,
 }
 
 /// Effective escalation settings of the approval engine.
@@ -1569,7 +1587,7 @@ pub struct Run {
     pub state: String,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Message {
     #[serde(default)]
     pub id: String,

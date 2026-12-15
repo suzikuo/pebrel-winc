@@ -1088,3 +1088,167 @@ fn hub_tab_runs_the_skill_script_in_the_foreground_without_a_console_launcher() 
         "no cmd.exe in the launch argv, got {args:?}"
     );
 }
+
+#[test]
+fn thread_create_builds_protocol_participants_and_validates_inputs() {
+    let roster = vec![
+        super::Member {
+            id: "lead".to_owned(),
+            role: "CEO".to_owned(),
+            is_coordinator: true,
+            ..Default::default()
+        },
+        super::Member {
+            id: "dev".to_owned(),
+            role: "研发".to_owned(),
+            ..Default::default()
+        },
+        super::Member {
+            id: "qa".to_owned(),
+            role: "测试".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let (pair_roles, pair_mod) = super::build_protocol_participants(
+        super::ThreadPreset::PairChat,
+        &["lead".to_owned(), "dev".to_owned()],
+        &roster,
+    )
+    .expect("pair-chat roles");
+    assert_eq!(pair_roles.get("lead").map(String::as_str), Some("first"));
+    assert_eq!(pair_roles.get("dev").map(String::as_str), Some("second"));
+    assert_eq!(pair_mod, None);
+
+    let (rev_roles, _) = super::build_protocol_participants(
+        super::ThreadPreset::ReviewPair,
+        &["dev".to_owned(), "qa".to_owned()],
+        &roster,
+    )
+    .expect("review-pair roles");
+    assert_eq!(rev_roles.get("dev").map(String::as_str), Some("impl"));
+    assert_eq!(rev_roles.get("qa").map(String::as_str), Some("review"));
+
+    let (brain_roles, brain_mod) = super::build_protocol_participants(
+        super::ThreadPreset::Brainstorm,
+        &["dev".to_owned(), "lead".to_owned()],
+        &roster,
+    )
+    .expect("brainstorm roles");
+    assert_eq!(brain_roles.get("dev").map(String::as_str), Some("participant"));
+    assert_eq!(brain_mod.as_deref(), Some("lead"));
+
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"thread":{"id":"arch-1","title":"架构评审","kind":"protocol"},"protocol":{"thread_id":"arch-1","state":"implementing","revision":1,"protocol":"review-pair","terminals":["approved","aborted"],"current":{"owners":["dev"]}}}"#,
+    ));
+    let outcome = client
+        .create_thread(
+            "proj",
+            &super::CreateThreadRequest {
+                title: "架构评审".to_owned(),
+                preset: super::ThreadPreset::ReviewPair,
+                participant_ids: vec!["dev".to_owned(), "qa".to_owned()],
+            },
+            &roster,
+        )
+        .expect("create thread");
+    assert_eq!(outcome.thread.id, "arch-1");
+    assert_eq!(outcome.protocol.expect("protocol").state, "implementing");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/projects/proj/threads"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload["protocol"], "review-pair");
+    assert_eq!(payload["participants"], serde_json::json!({"dev": "impl", "qa": "review"}));
+
+    assert!(matches!(
+        client.create_thread(
+            "proj",
+            &super::CreateThreadRequest {
+                title: "   ".to_owned(),
+                preset: super::ThreadPreset::Brainstorm,
+                participant_ids: vec!["dev".to_owned()],
+            },
+            &roster,
+        ),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+}
+
+#[test]
+fn human_override_submits_revision_and_surfaces_conflict_errors() {
+    let (client, recorded) = scripted_client(vec![
+        ok_json(
+            r#"{"ok":true,"protocol":{"thread_id":"t1","state":"approved","revision":5,"protocol":"review-pair","terminals":["approved","aborted"],"current":{"terminal":true,"owners":[]}}}"#,
+        ),
+        ok_json(r#"{"ok":true,"message":{"id":"m9"}}"#),
+    ]);
+    let updated = client
+        .human_override_thread("proj", "t1", 4, "approved", Some("确认采用方案 B"))
+        .expect("override");
+    assert_eq!(updated.state, "approved");
+    assert!(updated.is_terminal());
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].1.ends_with("/api/projects/proj/threads/t1/human_override"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"revision": 4, "state": "approved"}));
+    assert!(requests[1].1.ends_with("/api/projects/proj/messages"));
+    let msg_payload: serde_json::Value =
+        serde_json::from_slice(requests[1].2.as_ref().expect("body")).expect("json");
+    assert_eq!(msg_payload["thread_id"], "t1");
+    assert_eq!(msg_payload["kind"], "decision");
+    assert_eq!(msg_payload["to_id"], "all");
+    assert_eq!(msg_payload["body"], "确认采用方案 B");
+
+    let (client, recorded) = client_with(Ok(HttpResponse {
+        status: 409,
+        body: br#"{"ok":false,"error":"stale_protocol_revision"}"#.to_vec(),
+    }));
+    let err = client
+        .human_override_thread("proj", "t1", 3, "approved", Some("not sent"))
+        .expect_err("stale revision must fail");
+    assert_eq!(
+        err,
+        HubError::Rejected { status: 409, message: "stale_protocol_revision".to_owned() }
+    );
+    assert_eq!(recorded.requests().len(), 1, "conflict must not post decision message");
+}
+
+#[test]
+fn approval_config_and_member_model_updates_handle_applied_and_rejections() {
+    let config = r#"{"ok":true,"mode":"auto-safe","approval_mode":"auto-safe","applied":"next_start","daemon_offline":true}"#;
+    let (client, _) = client_with(ok_json(config));
+    let updated = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("auto-safe".to_owned()), ..Default::default() },
+        )
+        .expect("offline update");
+    assert_eq!(updated.applied.as_deref(), Some("next_start"));
+
+    let (client, _) = client_with(Ok(HttpResponse {
+        status: 404,
+        body: br#"{"ok":false,"error":"unknown_route"}"#.to_vec(),
+    }));
+    let err = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("manual".to_owned()), ..Default::default() },
+        )
+        .expect_err("404 must fail");
+    assert_eq!(
+        err,
+        HubError::Rejected { status: 404, message: "unknown_route".to_owned() }
+    );
+
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.switch_member_model("proj", "dev", "codex", "gpt-5.2").expect("switch");
+    let requests = recorded.requests();
+    assert!(requests[0].1.ends_with("/api/projects/proj/members/dev/switch-agent"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"cli": "codex", "model": "gpt-5.2"}));
+}

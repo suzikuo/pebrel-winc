@@ -1,0 +1,295 @@
+//! Native group chat ("群聊") GPUI tests: discussion switching, creating a
+//! protocol thread, noise filtering, @member/all sending, and decision ("拍板")
+//! with draft-preserving failure protection.
+
+use super::*;
+use crate::teams::{
+    CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadPreset, ThreadProtocol,
+};
+
+fn chat_snapshot() -> TeamsSnapshot {
+    let mut data = snapshot();
+    data.approvals.clear();
+    data.members = vec![
+        Member {
+            id: "pm".to_owned(),
+            role: "产研主管".to_owned(),
+            state: "running".to_owned(),
+            is_coordinator: true,
+            ..Member::default()
+        },
+        Member {
+            id: "dev".to_owned(),
+            role: "研发".to_owned(),
+            state: "idle".to_owned(),
+            ..Member::default()
+        },
+    ];
+    data.threads = vec![
+        ThreadInfo {
+            id: "general".to_owned(),
+            title: "general".to_owned(),
+            kind: "team".to_owned(),
+            ..ThreadInfo::default()
+        },
+        ThreadInfo {
+            id: "review-arch".to_owned(),
+            title: "架构方案评审".to_owned(),
+            kind: "protocol".to_owned(),
+            ..ThreadInfo::default()
+        },
+    ];
+    data.protocols = vec![ThreadProtocol {
+        thread_id: "review-arch".to_owned(),
+        state: "reviewing".to_owned(),
+        revision: 3,
+        paused: false,
+        protocol: "review-pair".to_owned(),
+        title: Some("架构方案评审".to_owned()),
+        terminals: vec!["approved".to_owned(), "aborted".to_owned()],
+        current: ProtocolCurrentState {
+            terminal: false,
+            owners: vec!["pm".to_owned()],
+            ..ProtocolCurrentState::default()
+        },
+        ..ThreadProtocol::default()
+    }];
+    data.recent_messages = vec![
+        TeamMessage {
+            id: "msg-general-1".to_owned(),
+            thread_id: "general".to_owned(),
+            from_id: "pm".to_owned(),
+            to_id: "all".to_owned(),
+            kind: "chat".to_owned(),
+            body: "大家好，今天集中推进反馈改造。".to_owned(),
+            status: "delivered".to_owned(),
+            created_at: Some("2026-12-15T09:00:00.000Z".to_owned()),
+        },
+        TeamMessage {
+            id: "msg-orch-noise".to_owned(),
+            thread_id: "general".to_owned(),
+            from_id: "scheduler".to_owned(),
+            to_id: "dev".to_owned(),
+            kind: "dispatch".to_owned(),
+            body: "[orch · job dev-1] 待签收".to_owned(),
+            status: "delivered".to_owned(),
+            created_at: Some("2026-12-15T09:01:00.000Z".to_owned()),
+        },
+        TeamMessage {
+            id: "msg-arch-1".to_owned(),
+            thread_id: "review-arch".to_owned(),
+            from_id: "dev".to_owned(),
+            to_id: "pm".to_owned(),
+            kind: "report".to_owned(),
+            body: "已完成原生群聊方案，请产研主管评审。".to_owned(),
+            status: "delivered".to_owned(),
+            created_at: Some("2026-12-15T09:05:00.000Z".to_owned()),
+        },
+    ];
+    data
+}
+
+fn shared_fetch(state: Arc<std::sync::Mutex<TeamsSnapshot>>) -> TeamsFetch {
+    Arc::new(move |_query: TeamsFetchQuery| TeamsFetchResult {
+        endpoint: Some(endpoint()),
+        online: true,
+        snapshot: Ok(state.lock().unwrap().clone()),
+        matches: Vec::new(),
+    })
+}
+
+#[gpui::test]
+fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let state = Arc::new(std::sync::Mutex::new(chat_snapshot()));
+    let state_for_create = state.clone();
+    let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let created_sink = created.clone();
+    panel.update(window, |panel, _| {
+        panel.fetch = shared_fetch(state);
+        panel.create_thread_fn = Arc::new(move |project, req, _roster| {
+            created_sink.lock().unwrap().push((
+                project.to_owned(),
+                req.title.clone(),
+                req.preset,
+                req.participant_ids.clone(),
+            ));
+            let thread = ThreadInfo {
+                id: "topic-2".to_owned(),
+                title: req.title.clone(),
+                kind: "protocol".to_owned(),
+                ..ThreadInfo::default()
+            };
+            let protocol = ThreadProtocol {
+                thread_id: "topic-2".to_owned(),
+                state: "propose".to_owned(),
+                revision: 1,
+                protocol: "brainstorm".to_owned(),
+                title: Some(req.title),
+                terminals: vec!["done".to_owned(), "aborted".to_owned()],
+                current: ProtocolCurrentState {
+                    owners: vec!["pm".to_owned(), "dev".to_owned()],
+                    ..ProtocolCurrentState::default()
+                },
+                ..ThreadProtocol::default()
+            };
+            let mut guard = state_for_create.lock().unwrap();
+            guard.threads.push(thread.clone());
+            guard.protocols.push(protocol.clone());
+            Ok(CreateThreadOutcome { thread, protocol: Some(protocol) })
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let messages_tab = window.debug_bounds("teams-segment-messages").expect("messages segment");
+    window.simulate_click(messages_tab.center(), Modifiers::default());
+    draw(window);
+
+    assert!(window.debug_bounds("teams-chat-threads").is_some());
+    assert!(window.debug_bounds("teams-chat-protocol-status").is_some());
+    assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
+    assert!(
+        window.debug_bounds("teams-message-msg-orch-noise").is_none(),
+        "[orch ...] dispatch noise must be filtered out"
+    );
+    assert!(
+        window.debug_bounds("teams-chat-decide").is_none(),
+        "general thread has no protocol decide button"
+    );
+
+    let arch = window.debug_bounds("teams-chat-thread-review-arch").expect("arch thread");
+    window.simulate_click(arch.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-message-msg-arch-1").is_some());
+    assert!(
+        window.debug_bounds("teams-chat-decide").is_some(),
+        "protocol thread exposes decide button"
+    );
+
+    let new_btn = window.debug_bounds("teams-chat-new-thread").expect("new thread button");
+    window.simulate_click(new_btn.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-new-thread-dialog").is_some());
+
+    let title_input = window.debug_bounds("teams-new-thread-title").expect("title input");
+    window.simulate_click(title_input.center(), Modifiers::default());
+    window.simulate_input("UI 细节脑暴");
+    draw(window);
+    let brainstorm =
+        window.debug_bounds("teams-new-thread-preset-brainstorm").expect("brainstorm preset");
+    window.simulate_click(brainstorm.center(), Modifiers::default());
+    draw(window);
+    let confirm = window.debug_bounds("teams-new-thread-confirm").expect("create confirm");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+
+    {
+        let created = created.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].1, "UI 细节脑暴");
+        assert_eq!(created[0].2, ThreadPreset::Brainstorm);
+    }
+    assert!(window.debug_bounds("teams-new-thread-dialog").is_none());
+    assert!(window.debug_bounds("teams-chat-thread-topic-2").is_some());
+}
+
+#[gpui::test]
+fn group_chat_decide_previews_and_preserves_draft_on_failure(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let state_store = Arc::new(std::sync::Mutex::new(chat_snapshot()));
+    let state_for_override = state_store.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = attempts.clone();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_sink = recorded.clone();
+
+    panel.update(window, |panel, _| {
+        panel.fetch = shared_fetch(state_store);
+        panel.override_thread_fn = Arc::new(move |project, tid, rev, target_state, note| {
+            let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+            recorded_sink.lock().unwrap().push((
+                project.to_owned(),
+                tid.to_owned(),
+                rev,
+                target_state.to_owned(),
+                note.map(str::to_owned),
+            ));
+            if n == 0 {
+                return Err("stale_protocol_revision (HTTP 409)".to_owned());
+            }
+            let updated = ThreadProtocol {
+                thread_id: tid.to_owned(),
+                state: target_state.to_owned(),
+                revision: rev + 1,
+                protocol: "review-pair".to_owned(),
+                title: Some("架构方案评审".to_owned()),
+                terminals: vec!["approved".to_owned(), "aborted".to_owned()],
+                current: ProtocolCurrentState {
+                    terminal: true,
+                    owners: Vec::new(),
+                    ..ProtocolCurrentState::default()
+                },
+                ..ThreadProtocol::default()
+            };
+            let mut guard = state_for_override.lock().unwrap();
+            guard.protocols.retain(|proto| proto.thread_id != updated.thread_id);
+            guard.protocols.push(updated.clone());
+            Ok(updated)
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+
+    let messages_tab = window.debug_bounds("teams-segment-messages").unwrap();
+    window.simulate_click(messages_tab.center(), Modifiers::default());
+    draw(window);
+    let arch = window.debug_bounds("teams-chat-thread-review-arch").unwrap();
+    window.simulate_click(arch.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+
+    let input = window.debug_bounds("teams-chat-input").expect("chat input");
+    window.simulate_click(input.center(), Modifiers::default());
+    window.simulate_input("拍板采用方案 A");
+    draw(window);
+
+    let decide = window.debug_bounds("teams-chat-decide").expect("decide button");
+    window.simulate_click(decide.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-decide-dialog").is_some());
+
+    // First attempt fails -> dialog stays open with error AND draft is preserved!
+    let confirm = window.debug_bounds("teams-decide-confirm").expect("decide confirm");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-decide-dialog").is_some());
+    assert!(window.debug_bounds("teams-decide-error").is_some());
+    let draft = panel.read_with(window, |panel, cx| {
+        panel.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
+    });
+    assert_eq!(draft.as_deref(), Some("拍板采用方案 A"), "failed override must keep draft");
+
+    // Second attempt succeeds -> closes dialog, clears draft, transitions to terminal!
+    let confirm = window.debug_bounds("teams-decide-confirm").expect("decide confirm");
+    window.simulate_click(confirm.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-decide-dialog").is_none());
+    let draft = panel.read_with(window, |panel, cx| {
+        panel.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
+    });
+    assert_eq!(draft.as_deref(), Some(""));
+    assert!(
+        window.debug_bounds("teams-chat-decide").is_none(),
+        "decide button hides once the protocol thread reaches terminal state"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+    assert_eq!(recorded.lock().unwrap()[1].3, "approved");
+    assert_eq!(recorded.lock().unwrap()[1].4.as_deref(), Some("拍板采用方案 A"));
+}

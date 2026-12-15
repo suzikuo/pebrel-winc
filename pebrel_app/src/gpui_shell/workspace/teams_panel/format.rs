@@ -3,7 +3,10 @@
 
 use super::ScriptAction;
 use crate::i18n::{Message, UiLanguage};
-use crate::teams::{ApprovalConfig, DisbandResult, Job, Member, Run, ScriptItem};
+use crate::teams::{
+    ApprovalConfig, DisbandResult, Job, Member, Message as TeamMessage, Run, ScriptItem,
+    ThreadProtocol,
+};
 
 pub(super) fn state_color(theme: &gpui_component::Theme, state: &str) -> gpui::Hsla {
     match state {
@@ -211,6 +214,7 @@ pub(super) enum StationState {
     Working,
     Pending,
     Idle,
+    OfflineOrLeave,
 }
 
 impl StationState {
@@ -219,21 +223,29 @@ impl StationState {
             Self::Working => Message::WorkspaceTeamsStationWorking,
             Self::Pending => Message::WorkspaceTeamsStationPending,
             Self::Idle => Message::WorkspaceTeamsStationIdle,
+            Self::OfflineOrLeave => Message::WorkspaceTeamsStationOfflineLeave,
         }
     }
 }
 
 pub(super) fn station_state(member: &Member, config: &ApprovalConfig) -> StationState {
-    if (member.is_approver || member.id == "approver")
-        && config.approval_engine.state == "online"
-    {
-        return StationState::Working;
+    if member.is_approver || member.id == "approver" {
+        return match config.approval_engine.state.as_str() {
+            "online" => StationState::Working,
+            "unavailable" => StationState::Pending,
+            "" if member.state == "running" => StationState::Working,
+            _ => StationState::OfflineOrLeave,
+        };
+    }
+    if member.on_leave {
+        return StationState::OfflineOrLeave;
     }
     match member.state.to_ascii_lowercase().as_str() {
+        "offline" | "stopped" | "exited" => StationState::OfflineOrLeave,
         "running" | "working" | "busy" | "in_progress" => StationState::Working,
-        "assigned" | "offline" | "quota_paused" | "switching_agent" | "error" | "failed"
-        | "blocked" | "attention" => StationState::Pending,
-        _ if member.on_leave => StationState::Pending,
+        "assigned" | "quota_paused" | "switching_agent" | "error" | "failed" | "blocked"
+        | "attention" => StationState::Pending,
+        _ if member.agent_action_error.is_some() => StationState::Pending,
         _ => StationState::Idle,
     }
 }
@@ -276,13 +288,17 @@ pub(super) fn approval_mode_label(language: UiLanguage, mode: &str) -> String {
 
 /// Team primary model: coordinator's CLI/model first, then the first member
 /// that reports one. `default` is shown as a plain "default model" label.
-pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> Option<String> {
+pub(super) fn primary_member(members: &[Member]) -> Option<&Member> {
     let has_model =
         |member: &Member| !member.model.trim().is_empty() || !member.cli.trim().is_empty();
-    let member = members
+    members
         .iter()
         .find(|member| member.is_coordinator && has_model(member))
-        .or_else(|| members.iter().find(|member| has_model(member)))?;
+        .or_else(|| members.iter().find(|member| has_model(member)))
+}
+
+pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> Option<String> {
+    let member = primary_member(members)?;
     let cli = member.cli.trim();
     let model = member.model.trim();
     let model_label = if model.is_empty() || model.eq_ignore_ascii_case("default") {
@@ -388,6 +404,7 @@ pub(super) fn message_kind_label(language: UiLanguage, kind: &str) -> String {
         "reply" | "answer" => Message::WorkspaceTeamsMessageKindReply,
         "report" => Message::WorkspaceTeamsMessageKindReport,
         "review" => Message::WorkspaceTeamsMessageKindReview,
+        "decision" | "override" => Message::WorkspaceTeamsMessageKindDecision,
         "done" | "complete" | "completed" => Message::WorkspaceTeamsMessageKindDone,
         "failed" | "error" | "blocked" => Message::WorkspaceTeamsMessageKindFailed,
         "handoff" => Message::WorkspaceTeamsMessageKindHandoff,
@@ -406,6 +423,12 @@ pub(super) fn participant_label(
     let id = id.trim();
     if id.is_empty() {
         return String::new();
+    }
+    if id == "human" {
+        return language.text(Message::WorkspaceTeamsParticipantHuman).to_owned();
+    }
+    if id == "all" {
+        return language.text(Message::WorkspaceTeamsParticipantAll).to_owned();
     }
     if matches!(id, "system" | "daemon" | "scheduler") || id.starts_with("daemon:") {
         return language.text(Message::WorkspaceTeamsParticipantSystem).to_owned();
@@ -519,4 +542,190 @@ pub(super) fn sanitize_message_body(body: &str, language: UiLanguage) -> String 
     } else {
         cleaned
     }
+}
+
+/// Filter out scheduler/orchestrator dispatch boilerplate, pure ack/heartbeat
+/// noise, raw JSON payloads and pure internal protocol messages so the group
+/// chat stays human-readable.
+pub(super) fn is_noise_message(message: &TeamMessage, language: UiLanguage) -> bool {
+    let trimmed = message.body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower_body = trimmed.to_ascii_lowercase();
+    if lower_body.starts_with("[orch ")
+        || lower_body.starts_with("[orch·")
+        || lower_body.starts_with("[orch]")
+    {
+        return true;
+    }
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return true;
+    }
+    let kind = message.kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "wake" | "ack" | "heartbeat" | "ping") {
+        return true;
+    }
+    if kind == "system"
+        && matches!(lower_body.as_str(), "ack" | "seen" | "ok" | "heartbeat" | "ping")
+    {
+        return true;
+    }
+    let sanitized = sanitize_message_body(trimmed, language);
+    sanitized.trim().is_empty() || sanitized == language.text(Message::WorkspaceTeamsMessageHidden)
+}
+
+/// One concise human-readable progress line driven by the backend protocol.
+pub(super) fn protocol_progress_line(
+    language: UiLanguage,
+    protocol: Option<&ThreadProtocol>,
+    members: &[Member],
+) -> String {
+    let Some(protocol) = protocol else {
+        return language.text(Message::WorkspaceTeamsChatStatusFree).to_owned();
+    };
+    let state = protocol.state.trim().to_ascii_lowercase();
+    if state == "approved" {
+        return language.text(Message::WorkspaceTeamsChatStatusApproved).to_owned();
+    }
+    if state == "aborted" {
+        return language.text(Message::WorkspaceTeamsChatStatusAborted).to_owned();
+    }
+    if state == "done" || protocol.is_terminal() {
+        return language.text(Message::WorkspaceTeamsChatStatusDone).to_owned();
+    }
+    if protocol.paused {
+        return language.text(Message::WorkspaceTeamsChatStatusPaused).to_owned();
+    }
+    let separator = if language.code().starts_with("zh") { "、" } else { ", " };
+    let owners: Vec<String> = protocol
+        .current
+        .owners
+        .iter()
+        .map(|id| participant_label(language, members, id))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let who = if owners.is_empty() {
+        language.text(Message::WorkspaceTeamsMembers).to_owned()
+    } else {
+        owners.join(separator)
+    };
+    match state.as_str() {
+        "reviewing" | "accept" => {
+            language.format(Message::WorkspaceTeamsChatStatusWaitingReview, &[("who", &who)])
+        }
+        "implementing" | "plan" => {
+            language.format(Message::WorkspaceTeamsChatStatusWaitingImpl, &[("who", &who)])
+        }
+        "propose" => {
+            language.format(Message::WorkspaceTeamsChatStatusWaitingPropose, &[("who", &who)])
+        }
+        "critique" => {
+            language.format(Message::WorkspaceTeamsChatStatusWaitingCritique, &[("who", &who)])
+        }
+        "synthesize" => {
+            language.format(Message::WorkspaceTeamsChatStatusWaitingSynth, &[("who", &who)])
+        }
+        "execute" => language.text(Message::WorkspaceTeamsChatStatusExecuting).to_owned(),
+        _ => language.format(Message::WorkspaceTeamsChatStatusWaitingTurn, &[("who", &who)]),
+    }
+}
+
+/// Short badge label and semantic state key for a protocol thread pill.
+pub(super) fn protocol_short_badge(
+    language: UiLanguage,
+    protocol: &ThreadProtocol,
+) -> (&'static str, &'static str) {
+    let state = protocol.state.trim().to_ascii_lowercase();
+    if state == "aborted" {
+        (language.text(Message::WorkspaceTeamsChatBadgeAborted), "aborted")
+    } else if state == "approved" || state == "done" || protocol.is_terminal() {
+        (language.text(Message::WorkspaceTeamsChatBadgeDone), "done")
+    } else if protocol.paused {
+        (language.text(Message::WorkspaceTeamsChatBadgePaused), "paused")
+    } else if matches!(state.as_str(), "reviewing" | "accept" | "synthesize") {
+        (language.text(Message::WorkspaceTeamsChatBadgeReview), "review")
+    } else {
+        (language.text(Message::WorkspaceTeamsChatBadgeActive), "active")
+    }
+}
+
+/// Human-friendly label for a protocol terminal outcome in the decision dialog.
+pub(super) fn terminal_action_label(language: UiLanguage, terminal: &str) -> String {
+    let is_zh = language.code().starts_with("zh");
+    match terminal.trim().to_ascii_lowercase().as_str() {
+        "approved" => if is_zh { "定稿通过" } else { "Approve & finalize" }.to_owned(),
+        "done" => if is_zh { "定稿并结束讨论" } else { "Finalize & close" }.to_owned(),
+        "aborted" => if is_zh { "终止讨论" } else { "Abort discussion" }.to_owned(),
+        other => {
+            if is_zh {
+                format!("定稿（{other}）")
+            } else {
+                format!("Finalize ({other})")
+            }
+        }
+    }
+}
+
+/// Translate raw hub/daemon codes into actionable user-facing messages without
+/// exposing internal state-machine terminology.
+pub(super) fn format_hub_action_error(language: UiLanguage, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let is_zh = language.code().starts_with("zh");
+    if lower.contains("stale_protocol_revision") {
+        return language.text(Message::WorkspaceTeamsChatDecideStale).to_owned();
+    }
+    if lower.contains("protocol_forbidden") {
+        return if is_zh {
+            "当前无权执行该讨论操作（仅协调者/管理员可操作）"
+        } else {
+            "Not authorized to perform this discussion action"
+        }
+        .to_owned();
+    }
+    if lower.contains("protocol_thread_not_found") {
+        return if is_zh {
+            "未找到对应的协议讨论群"
+        } else {
+            "Discussion thread not found"
+        }
+        .to_owned();
+    }
+    if lower.contains("http 404") || lower.contains("http 405") || lower.contains("(http 404)") || lower.contains("(http 405)") {
+        return language.text(Message::WorkspaceTeamsSettingsHubOutdated).to_owned();
+    }
+    if lower.contains("daemon_offline") || lower.contains("daemon_unreachable") || lower.contains("http 502") || lower.contains("http 503") {
+        return if is_zh {
+            "团队进程未启动或无响应，请先启动团队后再试"
+        } else {
+            "Team daemon is offline or unreachable; start the team and try again"
+        }
+        .to_owned();
+    }
+    if lower.contains("approval_update_unconfirmed") || lower.contains("http 504") {
+        return if is_zh {
+            "操作超时未确认，请检查团队状态后重试"
+        } else {
+            "Update timed out before confirmation; check team status and retry"
+        }
+        .to_owned();
+    }
+    if lower.contains("protected_member") {
+        return language.text(Message::WorkspaceTeamsSettingsModelLockedCoordinator).to_owned();
+    }
+    if lower.contains("member_action_in_progress") {
+        return language.text(Message::WorkspaceTeamsSettingsModelLockedSwitching).to_owned();
+    }
+    if lower.contains("invalid_approval_mode") || lower.contains("invalid_approval_policy") {
+        return if is_zh {
+            "参数无效，请检查审批模式或超时秒数"
+        } else {
+            "Invalid settings; check approval mode or timeout value"
+        }
+        .to_owned();
+    }
+    raw.to_owned()
 }

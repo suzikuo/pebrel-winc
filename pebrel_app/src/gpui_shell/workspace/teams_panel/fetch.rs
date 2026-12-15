@@ -6,8 +6,9 @@
 
 use super::*;
 use crate::teams::{
-    ApprovalConfig, ApprovalConfigUpdate, HubClient, NewTeamMember, RecoverySummary,
-    ScriptsSummary, TeamSnapshot, discover_hub,
+    ApprovalConfig, ApprovalConfigUpdate, CreateThreadOutcome, CreateThreadRequest, HubClient,
+    MemberModelUpdateOutcome, NewTeamMember, RecoverySummary, ScriptsSummary, TeamSnapshot,
+    TeamTemplateCatalog, ThreadInfo, ThreadProtocol, discover_hub,
 };
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
@@ -22,6 +23,10 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub jobs: Vec<Job>,
     pub runs: Vec<Run>,
     pub recent_messages: Vec<TeamMessage>,
+    pub threads: Vec<ThreadInfo>,
+    pub protocols: Vec<ThreadProtocol>,
+    pub thread_messages: Vec<TeamMessage>,
+    pub active_thread_id: Option<String>,
     /// Self-healing counters carried by the same `/snapshot` poll.
     pub recovery_summary: RecoverySummary,
     /// Managed-script counters carried by the same `/snapshot` poll.
@@ -66,6 +71,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cwd: Option<PathBuf>,
     pub resolve: bool,
     pub project_id: Option<String>,
+    pub thread_id: Option<String>,
 }
 
 pub(in crate::gpui_shell::workspace) type TeamsFetch =
@@ -99,6 +105,21 @@ pub(in crate::gpui_shell::workspace) type TeamsToggleConpty =
 /// Send one direct chat/interjection message to a team member.
 pub(in crate::gpui_shell::workspace) type TeamsSendMessage =
     Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+/// Create a new discussion group (`POST /api/projects/:id/threads`).
+pub(in crate::gpui_shell::workspace) type TeamsCreateThread =
+    Arc<dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String> + Send + Sync>;
+/// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
+pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
+    Arc<dyn Fn(&str, &str, &str, &str) -> Result<(), String> + Send + Sync>;
+/// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
+pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
+    Arc<dyn Fn(&str, &str, u64, &str, Option<&str>) -> Result<ThreadProtocol, String> + Send + Sync>;
+/// Switch or save a member's model (`switch-agent` when live, `PUT /team` when offline).
+pub(in crate::gpui_shell::workspace) type TeamsSwitchMemberModel =
+    Arc<dyn Fn(&str, &str, &str, &str, bool) -> Result<MemberModelUpdateOutcome, String> + Send + Sync>;
+/// Fetch available CLI/model catalog (`GET /api/templates`).
+pub(in crate::gpui_shell::workspace) type TeamsTemplates =
+    Arc<dyn Fn() -> Result<TeamTemplateCatalog, String> + Send + Sync>;
 /// Update approval mode/escalation settings and adopt the returned config.
 pub(in crate::gpui_shell::workspace) type TeamsUpdateApproval =
     Arc<dyn Fn(&str, ApprovalConfigUpdate) -> Result<ApprovalConfig, String> + Send + Sync>;
@@ -198,6 +219,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             jobs,
             runs,
             recent_messages,
+            mut threads,
+            protocols,
             recovery_summary,
             scripts_summary,
             source,
@@ -212,6 +235,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     jobs,
                     runs,
                     recent_messages,
+                    threads,
+                    protocols,
                     recovery_summary,
                     scripts_summary,
                     source,
@@ -224,6 +249,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     jobs,
                     runs,
                     recent_messages,
+                    threads,
+                    protocols,
                     recovery_summary,
                     scripts_summary,
                     source,
@@ -233,6 +260,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     degradation,
                 ),
                 Err(_) => (
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -251,6 +280,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 RecoverySummary::default(),
                 ScriptsSummary::default(),
                 String::new(),
@@ -259,6 +290,31 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 false,
                 Vec::new(),
             ),
+        };
+        if let Some(project) = &project {
+            if !daemon_offline {
+                if let Ok(extra_threads) = client.list_threads(&project.id) {
+                    for thread in extra_threads {
+                        if !threads.iter().any(|existing| existing.id == thread.id) {
+                            threads.push(thread);
+                        }
+                    }
+                }
+            }
+        }
+        ensure_general_thread(&mut threads);
+        let active_thread_id = query.thread_id.clone().filter(|id| !id.trim().is_empty());
+        let thread_messages = match (&project, active_thread_id.as_deref()) {
+            (Some(project), Some(tid)) => {
+                if daemon_offline {
+                    fallback_thread_messages(&recent_messages, tid)
+                } else {
+                    client
+                        .list_thread_messages(&project.id, tid)
+                        .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid))
+                }
+            }
+            _ => Vec::new(),
         };
         let approval_config = project
             .as_ref()
@@ -271,6 +327,10 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             jobs,
             runs,
             recent_messages,
+            threads,
+            protocols,
+            thread_messages,
+            active_thread_id,
             recovery_summary,
             scripts_summary,
             approval_config,
@@ -624,6 +684,88 @@ pub(super) fn default_send_message(
     default_hub_client()
         .send_chat_message(project_id, to_id, body)
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_create_thread(
+    project_id: &str,
+    request: CreateThreadRequest,
+    roster: Vec<Member>,
+) -> Result<CreateThreadOutcome, String> {
+    default_hub_client()
+        .create_thread(project_id, &request, &roster)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_send_thread_message(
+    project_id: &str,
+    thread_id: &str,
+    to_id: &str,
+    body: &str,
+) -> Result<(), String> {
+    default_hub_client()
+        .send_thread_message(project_id, thread_id, to_id, body, "chat")
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_override_thread(
+    project_id: &str,
+    thread_id: &str,
+    revision: u64,
+    target_state: &str,
+    note: Option<&str>,
+) -> Result<ThreadProtocol, String> {
+    default_hub_client()
+        .human_override_thread(project_id, thread_id, revision, target_state, note)
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_switch_member_model(
+    project_id: &str,
+    member_id: &str,
+    cli: &str,
+    model: &str,
+    live_switch: bool,
+) -> Result<MemberModelUpdateOutcome, String> {
+    let client = default_hub_client();
+    if live_switch {
+        client
+            .switch_member_model(project_id, member_id, cli, model)
+            .map(|()| MemberModelUpdateOutcome::HotSwitched)
+            .map_err(|error| error.to_string())
+    } else {
+        client
+            .update_member_model_roster(project_id, member_id, model)
+            .map_err(|error| error.to_string())
+    }
+}
+
+pub(super) fn default_templates() -> Result<TeamTemplateCatalog, String> {
+    default_hub_client().team_templates().map_err(|error| error.to_string())
+}
+
+pub(super) fn ensure_general_thread(threads: &mut Vec<ThreadInfo>) {
+    if !threads.iter().any(|thread| thread.id == "general") {
+        threads.insert(
+            0,
+            ThreadInfo {
+                id: "general".to_owned(),
+                title: "general".to_owned(),
+                kind: "team".to_owned(),
+                ..ThreadInfo::default()
+            },
+        );
+    }
+}
+
+fn fallback_thread_messages(recent: &[TeamMessage], thread_id: &str) -> Vec<TeamMessage> {
+    recent
+        .iter()
+        .filter(|message| {
+            message.thread_id == thread_id
+                || (thread_id == "general" && message.thread_id.trim().is_empty())
+        })
+        .cloned()
+        .collect()
 }
 
 pub(super) fn default_update_approval(

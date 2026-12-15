@@ -97,6 +97,7 @@ fn snapshot() -> TeamsSnapshot {
         daemon_status: "online".to_owned(),
         degraded: false,
         degradation: Vec::new(),
+        ..TeamsSnapshot::default()
     }
 }
 
@@ -275,8 +276,11 @@ fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTe
     });
     let mut panel = None;
     let (_, window) = cx.add_window_view(|window, cx| {
-        let view = cx.new(TeamsPanel::new);
-        panel = Some(view.clone());
+        let view = cx.new(|cx| {
+            let mut panel = TeamsPanel::new(cx);
+            panel.templates_fn = Arc::new(|| Err("offline catalog fixture".into()));
+            panel
+        });
         let probe = cx.new(|_| PanelRoot { panel: view });
         gpui_component::Root::new(probe, window, cx)
     });
@@ -457,6 +461,9 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
+    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").unwrap();
+    window.simulate_click(thread_tab.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-message-msg1").is_some());
     let overview = window.debug_bounds("teams-segment-overview").unwrap();
     window.simulate_click(overview.center(), Modifiers::default());
@@ -467,6 +474,7 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     window.run_until_parked();
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
 
+    let before_approve = calls.load(Ordering::SeqCst);
     let approve = window.debug_bounds("teams-approve-ap1").unwrap();
     window.simulate_click(approve.center(), Modifiers::default());
     window.run_until_parked();
@@ -475,7 +483,11 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
         *decisions.lock().unwrap(),
         vec![("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow)]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "a successful decision refetches the snapshot");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before_approve + 1,
+        "a successful decision refetches the snapshot"
+    );
 }
 
 #[gpui::test]
@@ -696,7 +708,9 @@ fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext)
     draw(window);
     open_member_menu(window, "teams-member-m1");
     assert!(window.debug_bounds("teams-member-menu").is_some());
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-leave-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-dismiss-m1").is_some());
     assert!(
         window.debug_bounds("teams-restart-member-m1").is_none(),
         "online members are not restarted from the menu"
@@ -711,14 +725,15 @@ fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext)
     );
     assert!(events.borrow().is_empty(), "opening the menu must not focus the pane");
 
-    let focus = window.debug_bounds("teams-member-menu-focus-m1").unwrap();
-    window.simulate_click(focus.center(), Modifiers::default());
+    close_member_menu(&panel, window);
+    let row = window.debug_bounds("teams-member-m1").unwrap();
+    window.simulate_click(row.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
     assert!(
         window.debug_bounds("teams-member-menu").is_none(),
-        "acting closes the menu"
+        "row focus keeps the menu closed"
     );
 }
 
@@ -739,7 +754,8 @@ fn hover_button_opens_the_same_menu_without_focusing_the_row(cx: &mut TestAppCon
     window.simulate_click(button.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-bind-m1").is_some());
     assert!(events.borrow().is_empty(), "the ⋯ must not double as row focus");
 }
 
@@ -1700,10 +1716,17 @@ fn overview_shows_run_progress_and_sorts_members(cx: &mut TestAppContext) {
     let pm = top("teams-member-pm", window);
     let be = top("teams-member-be", window);
     let fe = top("teams-member-fe", window);
-    let offline = top("teams-member-off", window);
     assert!(pm < be, "coordinator first, then busy");
     assert!(be < fe, "busy before idle");
-    assert!(fe < offline, "offline last");
+    assert!(
+        window.debug_bounds("teams-member-off").is_none(),
+        "offline/leave members are collapsed by default when active seats exist"
+    );
+    let toggle = window.debug_bounds("teams-offline-members-toggle").expect("offline toggle");
+    window.simulate_click(toggle.center(), Modifiers::default());
+    draw(window);
+    let offline = top("teams-member-off", window);
+    assert!(fe < offline, "offline last after expanding");
 }
 
 #[gpui::test]
@@ -1759,14 +1782,16 @@ fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppConte
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
-    data.recent_messages = (0..25)
+    data.recent_messages = (0..55)
         .map(|index| TeamMessage {
             id: format!("msg-{index:02}"),
             thread_id: "run:run1".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "fe".to_owned(),
             kind: "report".to_owned(),
-            body: format!("line one {index}\nline two {index}\nline three {index}"),
+            body: format!(
+                "line one {index}\nline two {index}\nline three {index}\nline four {index}"
+            ),
             status: "delivered".to_owned(),
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
         })
@@ -1778,18 +1803,26 @@ fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppConte
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
-    assert!(window.debug_bounds("teams-message-msg-24").is_some());
+    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").expect("run thread pill");
+    window.simulate_click(thread_tab.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-message-msg-54").is_some());
     assert!(window.debug_bounds("teams-message-msg-05").is_some());
     assert!(
         window.debug_bounds("teams-message-msg-04").is_none(),
-        "only the newest 20 are rendered"
+        "only the newest 50 are rendered in the chat stream"
     );
-    assert!(window.debug_bounds("teams-message-full-msg-24").is_none());
+    assert!(window.debug_bounds("teams-message-full-msg-54").is_none());
 
-    let card = window.debug_bounds("teams-message-msg-24").unwrap();
+    panel.update(window, |panel, cx| {
+        panel.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    draw(window);
+    let card = window.debug_bounds("teams-message-msg-54").unwrap();
     window.simulate_click(card.center(), Modifiers::default());
     draw(window);
-    assert!(window.debug_bounds("teams-message-full-msg-24").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-54").is_some());
 }
 
 #[gpui::test]
@@ -1912,6 +1945,7 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
 
 mod actions;
 mod board;
+mod chat;
 mod command_center;
 mod create;
 mod disband;

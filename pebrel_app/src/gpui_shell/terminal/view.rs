@@ -897,6 +897,10 @@ impl TerminalView {
     }
 
     /// `Exited` 只对宿主发一次；重复的退出信号（ChildExit 之后必然跟 Exit）只更新文案。
+    pub(in crate::gpui_shell) fn has_live_session(&self) -> bool {
+        self.session.is_some() && self.exited.is_none()
+    }
+
     fn mark_exited(&mut self, message: String, exit_code: Option<i32>, cx: &mut Context<Self>) {
         self.shell_pointer.revoke();
         self.application_mouse = None;
