@@ -310,6 +310,36 @@ test("the periodic reconcile recovers after pane-list failure without an externa
   assert.equal(f.sends.length, 1);
 });
 
+test("HTTP and MCP inboxes only inject the first session skeleton and never query FTS", async (t) => {
+  const f = await fixture(t);
+  f.bind("dev", 10);
+  const { store, reconcile } = f.daemon;
+  store.createRun({ id: "run", title: "Delivery" });
+  job(store, "feature");
+  const dir = path.join(f.root, ".agent-bus", "memory");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "MEMORY.md"), "# Project rule\n");
+  await reconcile();
+  const match = t.mock.method(store, "matchMemories");
+  const first = await f.mcp("dev", "team_inbox");
+  assert.equal(first.jobs[0].id, "feature");
+  assert.equal(first.project_memory.content, "# Project rule");
+  const next = await f.http("/inbox/dev?seen=1");
+  assert.equal(next.project_memory.reason, "already_injected");
+  for (const inbox of [first, next]) {
+    assert.deepEqual(inbox.memories, []);
+    assert.equal(inbox.memory_hint, "");
+  }
+  assert.equal(match.mock.callCount(), 0);
+  assert.equal((await f.mcp("dev", "memory_match", { query: "feature" })).ok, true);
+  assert.equal(match.mock.callCount(), 1);
+  assert.equal((await f.mcp("dev", "memory_list")).ok, true);
+  f.panes.get(10).agent.session_id = "new-session";
+  await reconcile();
+  assert.equal((await f.http("/inbox/dev")).project_memory.injected, true);
+  assert.equal(match.mock.callCount(), 1);
+});
+
 test("job artifact, rework and approval update the Task Pool atomically", async (t) => {
   const f = await fixture(t);
   f.bind("builder", 10, "dev");

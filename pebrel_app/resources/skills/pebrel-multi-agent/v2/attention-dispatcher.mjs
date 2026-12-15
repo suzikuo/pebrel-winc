@@ -487,6 +487,14 @@ function fingerprintReq(req) {
 
 import { hasNativeHooks } from "../scripts/cli-catalog.mjs";
 
+export function unverifiedVerdict() {
+  return {
+    decision: "escalate", layer: "L2-auto-allow-unverified", rule: "auto_allow_unverified",
+    risk: "medium", hard_deny: false,
+    summary_zh: "未能确认窗格已退出等待状态，已停止自动按键。请查看窗格并手动处理。",
+  };
+}
+
 export class AttentionDispatcher {
   constructor({
     paneRead,
@@ -499,6 +507,7 @@ export class AttentionDispatcher {
     getMembers = () => [],
     debounceMs = Number(process.env.ORCH_ATTENTION_DEBOUNCE_MS) || ATTENTION_DEBOUNCE_DEFAULT_MS,
     halfFrameRetries = 2,
+    currentMode = () => null,
     setTimer = setTimeout,
     clearTimer = clearTimeout,
     nowFn = Date.now,
@@ -510,6 +519,7 @@ export class AttentionDispatcher {
     this.sendKey = sendKey;
     this.verifyLeftAttention = verifyLeftAttention;
     this.readPaneSeq = readPaneSeq;
+    this.currentMode = currentMode;
     this.evaluate = evaluate;
     this.onVerdict = onVerdict;
     this.onPaneLeftAttention = onPaneLeftAttention;
@@ -531,9 +541,7 @@ export class AttentionDispatcher {
         inFlight: false,
         rerunNeeded: false,
         retryCount: 0,
-        lastPendingFp: null,
-        enterRetry: 0,
-        lastVerifyAt: 0,
+        unverifiedFp: null,
         timer: null,
         latestPane: null,
         latestMember: null,
@@ -556,7 +564,7 @@ export class AttentionDispatcher {
       if (!Number.isInteger(paneId)) continue;
       const pane = paneMap && typeof paneMap.get === "function" ? paneMap.get(paneId) : null;
       const isAttn = Boolean(
-        pane && !pane.exited && ["attention", "waiting-input"].includes(String(pane.task_state || "").toLowerCase()),
+        pane && !pane.rpc_session && !pane.exited && ["attention", "waiting-input"].includes(String(pane.task_state || "").toLowerCase()),
       );
       const st = this._slot(paneId);
       seen.add(paneId);
@@ -579,8 +587,9 @@ export class AttentionDispatcher {
   _onFallingEdge(paneId, st, member, pane) {
     this._cancelTimer(st);
     st.retryCount = 0;
-    st.lastPendingFp = null;
-    st.enterRetry = 0;
+    st.unverifiedFp = null;
+    st.latestPane = null;
+    st.lastProcessedSeq = -1;
     if (typeof this.onPaneLeftAttention !== "function") return;
     try {
       const out = this.onPaneLeftAttention({ pane_id: paneId, member, pane });
@@ -604,7 +613,7 @@ export class AttentionDispatcher {
     st.timer = this.setTimer(() => {
       st.timer = null;
       this._runPane(paneId, st).catch((err) => stderrWrite(`runPane failed: ${err?.message || err}`));
-    }, this.debounceMs);
+    }, this.currentMode() === "auto-all" ? 0 : this.debounceMs);
     st.timer?.unref?.();
   }
 
@@ -669,7 +678,8 @@ export class AttentionDispatcher {
     let text = await this._readScreen(pane);
     let parsed = parseAttentionScreen(text);
     let retries = 0;
-    while ((!parsed || parsed.kind === "unknown") && retries < this.halfFrameRetries) {
+    const current = () => st.prevAttn && Number(st.latestPane?.state_change_seq || 0) === seq;
+    while (this.currentMode() !== "auto-all" && (!parsed || parsed.kind === "unknown") && retries < this.halfFrameRetries) {
       await this._sleep(HALF_FRAME_RETRY_DELAYS_MS[Math.min(retries, HALF_FRAME_RETRY_DELAYS_MS.length - 1)]);
       retries += 1;
       st.retryCount = retries;
@@ -681,50 +691,24 @@ export class AttentionDispatcher {
         return;
       }
     }
-    if (!parsed || parsed.kind === "none") return;
+    if (!current() || !text.trim() || !parsed || parsed.kind === "none") return;
 
     const req = this._buildReq(member, pane, parsed);
     const fp = fingerprintReq(req);
-    const now = this.nowFn();
-
-    let verdict;
-    if (parsed.kind === "unknown") {
-      verdict = {
-        decision: "escalate",
-        layer: "L2-fail-closed",
-        rule: "screen_unknown_fail_closed",
-        risk: "medium",
-        summary_zh: "屏幕提示无法自动识别，待人工确认",
-        reason: parsed.reason || "no-affirmative-option-highlighted",
-        hard_deny: false,
-      };
-    } else {
-      verdict = await this.evaluate({ pane, screenText: text, parsed, req });
+    if (st.unverifiedFp === fp) {
+      st.lastProcessedSeq = seq;
+      return;
     }
-
-    if (!verdict || typeof verdict !== "object") return;
+    const verdict = await this.evaluate({ pane, screenText: text, parsed, req });
+    if (!current() || !verdict || typeof verdict !== "object") return;
 
     if (verdict.decision === "allow") {
-      // Anti-loop: same fingerprint still stuck right after a resend => escalate, never re-enter.
-      if (st.lastPendingFp === fp && st.enterRetry >= 1 && now - st.lastVerifyAt < 5000) {
-        const esc = {
-          decision: "escalate",
-          layer: "L2-auto-allow-unverified",
-          rule: "auto_allow_unverified",
-          risk: "medium",
-          summary_zh: "自动放行按键未生效，请人工查看窗格",
-          hard_deny: false,
-        };
-        st.lastProcessedSeq = seq;
-        await this.onVerdict(esc, pane, { req, fp, seq, verified: false, latency_ms: this.nowFn() - started, member });
-        return;
-      }
-      if (now - st.lastVerifyAt >= 5000) st.enterRetry = 0;
 
       let verified = false;
       let seqBefore = 0;
       try {
         seqBefore = Number(await this.readPaneSeq(pane.pane_id)) || 0;
+        if (!current() || (seqBefore && seqBefore !== seq)) return;
         const sent = await this.sendKey(pane.pane_id, pane.window_id, "enter");
         if (sent?.ok !== false) {
           const check = await this.verifyLeftAttention(pane.pane_id, pane.window_id, seqBefore, 1200);
@@ -735,43 +719,24 @@ export class AttentionDispatcher {
         verified = false;
       }
 
-      if (!verified && st.enterRetry < 1) {
-        st.enterRetry = 1;
-        try {
-          const seq2 = Number(await this.readPaneSeq(pane.pane_id)) || 0;
-          const sent2 = await this.sendKey(pane.pane_id, pane.window_id, "enter");
-          if (sent2?.ok !== false) {
-            const check2 = await this.verifyLeftAttention(pane.pane_id, pane.window_id, seq2, 1200);
-            verified = Boolean(check2?.verified);
-          }
-        } catch {}
-      }
-
+      // A second Enter might answer a different prompt. Wait for a new request or a falling edge.
       if (!verified) {
-        st.lastPendingFp = fp;
-        st.lastVerifyAt = this.nowFn();
+        if (!st.prevAttn) return;
+        st.unverifiedFp = fp;
         st.lastProcessedSeq = seq;
-        const esc = {
-          decision: "escalate",
-          layer: "L2-auto-allow-unverified",
-          rule: "auto_allow_unverified",
-          risk: "medium",
-          summary_zh: "自动放行按键未生效，请人工查看窗格",
-          hard_deny: false,
-        };
+        const esc = unverifiedVerdict();
         await this.onVerdict(esc, pane, { req, fp, seq, verified: false, latency_ms: this.nowFn() - started, member });
         return;
       }
 
-      st.enterRetry = 0;
-      st.lastPendingFp = null;
+      st.unverifiedFp = null;
       st.lastProcessedSeq = seq;
       await this.onVerdict(verdict, pane, { req, fp, seq, verified, latency_ms: this.nowFn() - started, member });
       return;
     }
 
     st.lastProcessedSeq = seq;
-    st.lastPendingFp = fp;
+    st.unverifiedFp = null;
     await this.onVerdict(verdict, pane, { req, fp, seq, latency_ms: this.nowFn() - started, member });
   }
 

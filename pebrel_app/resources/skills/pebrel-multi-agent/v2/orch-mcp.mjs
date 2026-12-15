@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { readDaemonMeta } from "./orch-daemon.mjs";
+import { MEMORY_MATCH_TOOL } from "./memory.mjs";
 import { CONFIG_TOOLS } from "./orch-config.mjs";
 import { COLLABORATION_TOOLS, COMPOUND_ACTIONS } from "./collaboration.mjs";
 
@@ -80,6 +81,7 @@ async function callDaemon(method, apiPath, body = null, { allowInvalid = false, 
 }
 
 const TOOLS = [
+  MEMORY_MATCH_TOOL,
   ...COLLABORATION_TOOLS,
   {
     name: "team_members",
@@ -423,6 +425,8 @@ async function executeTool(name, args = {}) {
         actor_id: args.actor_id || DEFAULT_MEMBER,
         proposed_by: args.proposed_by || DEFAULT_MEMBER,
       });
+    case "memory_match":
+      return callDaemon("POST", "/memories/match", args);
     case "memory_list": {
       const params = new URLSearchParams();
       for (const f of ["status", "role", "scope", "q", "stale_days", "limit"]) {
