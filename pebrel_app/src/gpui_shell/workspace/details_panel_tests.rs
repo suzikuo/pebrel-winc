@@ -525,15 +525,9 @@ fn hub_tab_opens_in_the_background_with_the_foreground_command(cx: &mut TestAppC
     let launch = LaunchSession::Command {
         name: "orch".to_owned(),
         program: "pebrel-test-missing-node".to_owned(),
-        args: [
-            "--disable-warning=ExperimentalWarning",
-            "orch.mjs",
-            "hub",
-            "start",
-            "--foreground",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
+        args: ["--disable-warning=ExperimentalWarning", "orch.mjs", "hub", "start", "--foreground"]
+            .map(str::to_owned)
+            .to_vec(),
     };
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| view.insert_hub_tab(launch, window, cx));
@@ -602,10 +596,7 @@ fn board_tab_opens_in_the_foreground_with_the_board_command(cx: &mut TestAppCont
         };
         assert!(!program.to_ascii_lowercase().contains("cmd"), "{program}");
         assert!(args.iter().any(|arg| arg.ends_with("board.mjs")), "{args:?}");
-        assert!(
-            args.windows(2).any(|pair| pair == ["--bus", "/work/orch/.agent-bus"]),
-            "{args:?}"
-        );
+        assert!(args.windows(2).any(|pair| pair == ["--bus", "/work/orch/.agent-bus"]), "{args:?}");
     });
 }
 
@@ -613,9 +604,13 @@ fn board_tab_opens_in_the_foreground_with_the_board_command(cx: &mut TestAppCont
 fn files_and_git_share_one_slot_and_one_width(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tabs.md");
-    std::fs::write(&path, "# Heading
+    std::fs::write(
+        &path,
+        "# Heading
 
-Body").unwrap();
+Body",
+    )
+    .unwrap();
     let (workspace, mut cx) = open(path, cx);
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
@@ -631,4 +626,66 @@ Body").unwrap();
         let _ = window.draw(cx);
     });
     assert_eq!(cx.debug_bounds("workspace-details-slot").unwrap().size.width, width);
+}
+
+#[gpui::test]
+fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
+    use super::super::teams_panel::{OpenChatTabRequested, TeamsFetchResult, TeamsSnapshot};
+    let (workspace, mut cx) = open(Default::default(), cx);
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    let panel = cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            let panel = view.ensure_teams_panel(window, cx);
+            panel.update(cx, |panel, _| {
+                panel.fetch = std::sync::Arc::new(|_| TeamsFetchResult {
+                    endpoint: None,
+                    online: true,
+                    snapshot: Ok(TeamsSnapshot {
+                        project: Some(crate::teams::ProjectSummary {
+                            id: "fixture".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    matches: vec![],
+                });
+            });
+            view.select_teams_section(cx);
+            panel
+        })
+    });
+    for id in [
+        "teams-segment-messages",
+        "teams-chat-thread-general",
+        "teams-chat-input",
+        "teams-chat-open-tab",
+    ] {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        if id == "teams-chat-input" {
+            cx.simulate_input("draft");
+        }
+    }
+    for reopen in [false, true] {
+        if reopen {
+            panel.update(&mut cx, |_, cx| cx.emit(OpenChatTabRequested));
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("teams-chat-wide").is_some());
+        assert!(cx.debug_bounds("teams-chat-threads").is_some());
+        assert!(cx.debug_bounds("teams-chat-composer").is_some());
+        workspace.read_with(&cx, |view, cx| {
+            assert_eq!(view.tabs.iter().filter(|t| matches!(t, WorkspaceTab::Chat)).count(), 1);
+            assert_eq!(view.details_panel.teams.as_ref().unwrap().entity_id(), panel.entity_id());
+            assert_eq!(
+                panel.read(cx).chat_input.as_ref().unwrap().read(cx).value().as_ref(),
+                "draft"
+            );
+        });
+    }
 }

@@ -31,6 +31,7 @@ pub(super) struct DetailsPanelState {
     pub(super) teams_open: bool,
     pub(super) teams: Option<Entity<super::teams_panel::TeamsPanel>>,
     teams_subscription: Option<Subscription>,
+    teams_chat_subscription: Option<Subscription>,
     teams_tab_subscription: Option<Subscription>,
     teams_board_subscription: Option<Subscription>,
     teams_document_subscription: Option<Subscription>,
@@ -52,6 +53,7 @@ impl Default for DetailsPanelState {
             teams_open: false,
             teams: None,
             teams_subscription: None,
+            teams_chat_subscription: None,
             teams_tab_subscription: None,
             teams_board_subscription: None,
             teams_document_subscription: None,
@@ -141,6 +143,9 @@ impl NebulaWorkspace {
     }
 
     fn deactivate_teams_panel(&mut self, cx: &mut Context<Self>) {
+        if self.chat_in_main() {
+            return;
+        }
         if let Some(panel) = &self.details_panel.teams {
             panel.update(cx, |panel, cx| panel.set_active(false, None, cx));
         }
@@ -178,7 +183,10 @@ impl NebulaWorkspace {
         let panel = cx.new(|cx| {
             let mut panel = super::teams_panel::TeamsPanel::new(cx);
             panel.pane_choices = Some(Box::new(move |cx| {
-                workspace.upgrade().map(|entity| entity.read(cx).team_pane_choices(cx)).unwrap_or_default()
+                workspace
+                    .upgrade()
+                    .map(|entity| entity.read(cx).team_pane_choices(cx))
+                    .unwrap_or_default()
             }));
             panel
         });
@@ -191,6 +199,13 @@ impl NebulaWorkspace {
              window,
              cx| {
                 this.focus_team_member(event.pane_id, event.window_id, window, cx);
+            },
+        ));
+        self.details_panel.teams_chat_subscription = Some(cx.subscribe_in(
+            &panel,
+            window,
+            |workspace, _, _: &super::teams_panel::OpenChatTabRequested, window, cx| {
+                workspace.open_chat_tab(window, cx);
             },
         ));
         // "Start Hub" no longer spawns a process: the workspace opens a
@@ -247,13 +262,46 @@ impl NebulaWorkspace {
         panel
     }
 
-    /// Teams polling only runs while the drawer is open on the Teams tab.
-    fn sync_teams_activity(
+    fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)) {
+            self.activate_tab(index, window, cx);
+        } else {
+            self.leave_settings(window, cx);
+            self.insert_new_tab(WorkspaceTab::Chat);
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn chat_in_main(&self) -> bool {
+        !self.settings_open && matches!(self.tabs.get(self.active), Some(WorkspaceTab::Chat))
+    }
+
+    // One panel, one polling lifetime. Keep the last terminal context while chatting.
+    pub(super) fn sync_teams_activity(
         &mut self,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wide = self.chat_in_main();
+        if let Some(panel) = &self.details_panel.teams {
+            if wide != panel.read(cx).wide_chat || (wide && !panel.read(cx).active) {
+                panel.update(cx, |panel, cx| {
+                    if panel.wide_chat != wide {
+                        panel.wide_chat = wide;
+                        panel.chat_scroll.scroll_to_bottom();
+                        cx.notify();
+                    }
+                    if wide && !panel.active {
+                        panel.set_active(true, panel.cwd.clone(), cx);
+                    }
+                });
+            }
+        }
+        if wide {
+            return;
+        }
         let active = open && self.details_panel.teams_open;
         if !active {
             self.deactivate_teams_panel(cx);
@@ -416,7 +464,9 @@ impl NebulaWorkspace {
             // 切换偏好时面板可能已经关闭，旧动画标志不得保留布局占位。
             self.side_panel_anim_armed = false;
         }
-        if !self.side_panel_anim_armed && !self.side_panel.open {
+        if (self.chat_in_main() && self.details_panel.teams_open)
+            || (!self.side_panel_anim_armed && !self.side_panel.open)
+        {
             return div().into_any_element();
         }
         let active = self.details_tab(cx);
@@ -426,7 +476,7 @@ impl NebulaWorkspace {
             self.details_panel.transition = self.details_panel.transition.wrapping_add(1);
         }
         let open = self.side_panel.open;
-        self.sync_teams_activity(open, window, cx);
+
         if open {
             self.details_panel.closing_width = None;
         }
@@ -517,7 +567,10 @@ impl NebulaWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.side_panel.open || self.settings_open {
+        if !self.side_panel.open
+            || self.settings_open
+            || (self.chat_in_main() && self.details_panel.teams_open)
+        {
             return None;
         }
         let width = if self.details_panel.resize.is_some() {

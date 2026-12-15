@@ -221,7 +221,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             runs,
             recent_messages,
             mut threads,
-            protocols,
+            mut protocols,
             recovery_summary,
             scripts_summary,
             source,
@@ -303,8 +303,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 }
             }
         }
-        ensure_general_thread(&mut threads);
-        let active_thread_id = query.thread_id.clone().filter(|id| !id.trim().is_empty());
+        normalize_discussions(&mut threads, &mut protocols);
+        let active_thread_id = query.thread_id.clone().filter(|id| threads.iter().any(|t| t.id == *id));
         let thread_messages = match (&project, active_thread_id.as_deref()) {
             (Some(project), Some(tid)) => {
                 if daemon_offline {
@@ -744,7 +744,33 @@ pub(super) fn default_templates() -> Result<TeamTemplateCatalog, String> {
     default_hub_client().team_templates().map_err(|error| error.to_string())
 }
 
-pub(super) fn ensure_general_thread(threads: &mut Vec<ThreadInfo>) {
+/// Only explicit discussions and protocol projections belong to the chat directory.
+/// Recent job messages remain available to the activity views.
+pub(super) fn normalize_discussions(threads: &mut Vec<ThreadInfo>, protocols: &mut Vec<ThreadProtocol>) {
+    let visible = |id: &str| !id.trim().is_empty() && !id.trim().starts_with("run:");
+    let discussion = |thread: &ThreadInfo| {
+        visible(&thread.id)
+            && matches!(thread.kind.as_str(), "team" | "protocol" | "discussion" | "chat" | "")
+    };
+    protocols.retain(|protocol| {
+        visible(&protocol.thread_id)
+            && !threads.iter().any(|t| t.id == protocol.thread_id && !discussion(t))
+    });
+    threads.retain(discussion);
+    ensure_general_thread(threads);
+    for proto in protocols {
+        if !threads.iter().any(|t| t.id == proto.thread_id) {
+            threads.push(ThreadInfo {
+                id: proto.thread_id.clone(),
+                title: proto.title.clone().unwrap_or_default(),
+                kind: "protocol".into(),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+fn ensure_general_thread(threads: &mut Vec<ThreadInfo>) {
     if !threads.iter().any(|thread| thread.id == "general") {
         threads.insert(
             0,

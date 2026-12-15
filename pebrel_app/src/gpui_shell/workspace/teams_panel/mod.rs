@@ -1,8 +1,7 @@
 //! Teams side panel: the team bound to the active pane cwd, its pending
 //! approvals and members.
 //!
-//! The panel owns its polling loop and only runs while the drawer is open on the
-//! Teams tab. Network calls always execute on the background executor; GPUI
+//! The panel owns its polling loop and runs while either Teams surface is visible. Network calls always execute on the background executor; GPUI
 //! updates are guarded by a generation so a late answer cannot overwrite a newer
 //! snapshot. Pane navigation is emitted as [`FocusPaneRequested`] and handled by
 //! the workspace, which owns the private pane focus path.
@@ -33,8 +32,11 @@ mod views;
 mod actions;
 mod agent_stream;
 mod chat;
+mod chat_dialogs;
 mod command_center;
 mod create;
+mod dialog;
+use dialog::teams_dialog;
 mod feedback;
 mod fetch;
 mod format;
@@ -86,6 +88,7 @@ pub(super) struct FocusPaneRequested {
 /// Emitted by "start Hub": the workspace opens the background hub terminal tab.
 /// The panel does not spawn a process itself, so the hub is owned by Pebrel.
 pub(super) struct OpenHubTabRequested;
+pub(super) struct OpenChatTabRequested;
 
 /// Emitted by "open task board": the workspace opens a foreground terminal tab
 /// running the project's TUI board. The panel resolves the launch identity; the
@@ -206,10 +209,13 @@ pub(super) struct TeamsPanel {
     pub(super) chat_sending: bool,
     /// Approval config update in flight (re-entry guard).
     pub(super) approval_saving: bool,
+    pending_mode: Option<String>,
     /// Add/adopt member request in flight (re-entry guard).
     pub(super) adding_member: bool,
     /// Selected discussion thread in the Group Chat segment (`"general"` by default).
     pub(super) selected_thread_id: String,
+    pub(super) wide_chat: bool,
+    pub(super) in_conversation: bool,
     pub(super) chat_scroll: gpui::ScrollHandle,
     /// New discussion group creation in flight.
     pub(super) creating_thread: bool,
@@ -245,6 +251,7 @@ pub(super) struct TeamsPanel {
 }
 
 impl gpui::EventEmitter<FocusPaneRequested> for TeamsPanel {}
+impl gpui::EventEmitter<OpenChatTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenHubTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenBoardTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
@@ -314,8 +321,11 @@ impl TeamsPanel {
             chat_recipient: None,
             chat_sending: false,
             approval_saving: false,
+            pending_mode: None,
             adding_member: false,
             selected_thread_id: "general".to_owned(),
+            wide_chat: false,
+            in_conversation: false,
             chat_scroll: gpui::ScrollHandle::new(),
             creating_thread: false,
             overriding_thread: false,
@@ -352,8 +362,7 @@ impl TeamsPanel {
         self.active_group = group;
     }
 
-    /// Called every frame by the details panel. Polling only runs while the
-    /// Teams tab is the visible drawer content.
+    /// The workspace keeps polling while the drawer or the chat tab is visible.
     pub(super) fn set_active(
         &mut self,
         active: bool,
@@ -418,7 +427,10 @@ impl TeamsPanel {
     }
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
-        if self.command_center.is_some() { self.fetch_command_center(cx); return; }
+        if self.command_center.is_some() && !self.wide_chat {
+            self.fetch_command_center(cx);
+            return;
+        }
         let fetch = self.fetch.clone();
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
@@ -459,7 +471,13 @@ impl TeamsPanel {
         match outcome.snapshot {
             Ok(snapshot) => {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
+                let last = self.last_chat_id();
                 self.data = snapshot;
+                fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
+                self.selected_thread_id = self.active_thread_id();
+                if last != self.last_chat_id() {
+                    self.chat_scroll.scroll_to_bottom();
+                }
                 if self
                     .feedback
                     .as_ref()
@@ -493,6 +511,9 @@ impl TeamsPanel {
                     self.reports_task = None;
                     self.expanded_job = None;
                     self.expanded_messages.clear();
+                    self.in_conversation = false;
+                    self.chat_input = None;
+                    self.chat_recipient = None;
                     self.selected_thread_id = "general".to_owned();
                     self.decide_dialog_error = None;
                     self.offline_members_expanded = false;
@@ -827,21 +848,17 @@ impl TeamsPanel {
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label = language.text(Message::WorkspaceTeamsStopConfirmAction).to_owned();
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
-            center_modal_dialog(dialog, window, 200.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title.clone())
-                .child(
-                    div()
+            teams_dialog(dialog, window, 200.0, &scroll, div()
                         .debug_selector(|| "teams-member-stop-dialog".to_owned())
                         .text_sm()
-                        .child(body.clone()),
-                )
+                        .child(body.clone()))
+                .overlay_closable(true)
+                .title(title.clone())
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
@@ -1260,6 +1277,7 @@ impl TeamsPanel {
             }
             return;
         }
+        self.in_conversation = false;
         self.segment = segment;
         match segment {
             Segment::Reports => self.load_reports(cx),
@@ -1441,6 +1459,9 @@ impl TeamsPanel {
         self.reports_task = None;
         self.expanded_job = None;
         self.expanded_messages.clear();
+        self.in_conversation = false;
+        self.chat_input = None;
+        self.chat_recipient = None;
         self.selected_thread_id = "general".to_owned();
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;

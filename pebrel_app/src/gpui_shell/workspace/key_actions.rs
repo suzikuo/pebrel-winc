@@ -26,6 +26,11 @@ impl NebulaWorkspace {
                     Some(view) => view.read(cx).focus_handle(cx),
                     None => return,
                 },
+                Some(WorkspaceTab::Chat) => {
+                    let Some(panel) = &self.details_panel.teams else { return };
+                    let Some(input) = &panel.read(cx).chat_input else { return };
+                    input.read(cx).focus_handle(cx)
+                },
                 Some(WorkspaceTab::Settings { view, .. }) => view.read(cx).focus_handle(cx),
                 None => return,
             }

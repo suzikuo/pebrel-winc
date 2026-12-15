@@ -473,7 +473,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     data.recent_messages = vec![
         TeamMessage {
             id: "msg-plain".into(),
-            thread_id: "run:run1".into(),
+            thread_id: "general".into(),
             from_id: "pm".into(),
             to_id: "be".into(),
             kind: "dispatch".into(),
@@ -483,7 +483,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
         },
         TeamMessage {
             id: "msg-internal".into(),
-            thread_id: "run:run1".into(),
+            thread_id: "general".into(),
             from_id: "system".into(),
             to_id: "pm".into(),
             kind: "system".into(),
@@ -493,7 +493,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
         },
         TeamMessage {
             id: "msg-merge".into(),
-            thread_id: "run:run1".into(),
+            thread_id: "general".into(),
             from_id: "merge-worker".into(),
             to_id: "pm".into(),
             kind: "merge_failed".into(),
@@ -509,7 +509,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
-    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").unwrap();
+    let thread_tab = window.debug_bounds("teams-chat-thread-general").unwrap();
     window.simulate_click(thread_tab.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-message-msg-plain").is_some());

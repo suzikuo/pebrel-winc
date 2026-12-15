@@ -133,6 +133,8 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     let messages = window.debug_bounds("teams-segment-messages").expect("messages segment");
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
     assert!(window.debug_bounds("teams-chat-composer").is_some());
     assert!(window.debug_bounds("teams-chat-input").is_some());
     let send = window.debug_bounds("teams-chat-send").expect("send button");
@@ -164,8 +166,9 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     });
     draw(window);
 
-    let send = window.debug_bounds("teams-chat-send").expect("send button");
-    window.simulate_click(send.center(), Modifiers::default());
+    assert!(window.debug_bounds("teams-chat-target-m1-checked").is_some());
+    click_control(window, "teams-chat-input");
+    window.simulate_keystrokes("enter");
     window.run_until_parked();
     draw(window);
     assert_eq!(
@@ -195,6 +198,8 @@ fn chat_failure_keeps_draft_and_shows_chat_banner(cx: &mut TestAppContext) {
     draw(window);
     let messages = window.debug_bounds("teams-segment-messages").expect("messages segment");
     window.simulate_click(messages.center(), Modifiers::default());
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
     draw(window);
     let input = window.debug_bounds("teams-chat-input").expect("chat input");
     window.simulate_click(input.center(), Modifiers::default());
@@ -440,6 +445,10 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
+    assert!(window.debug_bounds("teams-settings-model-picker-m1").is_none());
+    click_control(window, "teams-model-toggle");
+    draw(window);
+    assert!(window.debug_bounds("teams-dialog-scroll").unwrap().size.height <= px(560.));
     // Coordinator is locked with an explanation; worker can switch model.
     assert!(window.debug_bounds("teams-settings-model-locked-lead").is_some());
     assert!(window.debug_bounds("teams-settings-model-picker-m1").is_some());
@@ -497,6 +506,13 @@ fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppC
         "teams-member-pane-picker",
     ] {
         assert!(window.debug_bounds(selector).is_some(), "{selector} must render");
+    }
+    for pane in ["teams-member-pane-picker-option-4", "teams-member-pane-picker-option-9"] {
+        click_control(window, "teams-member-pane-picker");
+        draw(window);
+        click_control(window, pane);
+        draw(window);
+        assert!(window.debug_bounds("teams-member-pane-picker-checked").is_some());
     }
     let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
     window.simulate_click(confirm.center(), Modifiers::default());
@@ -680,4 +696,35 @@ fn approval_decision_reentry_guard_sends_one_wire_decision(cx: &mut TestAppConte
         vec![("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow)]
     );
     assert!(panel.read_with(window, |panel, _| panel.deciding.is_empty()));
+}
+
+#[gpui::test]
+fn settings_scrolls_on_short_windows_and_keeps_close_visible(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(config_snapshot("manual", 60, false));
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-settings-button");
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-mode-manual-checked").is_some());
+    window.simulate_resize(size(px(540.), px(340.)));
+    draw(window);
+    let scroll = window.debug_bounds("teams-dialog-scroll").unwrap();
+    let close = window.debug_bounds("teams-settings-close").unwrap();
+    assert!(close.bottom() <= px(340.) && scroll.bottom() <= close.top(), "{scroll:?} {close:?}");
+    let before = window.debug_bounds("teams-model-toggle").unwrap();
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position: scroll.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        modifiers: Default::default(),
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-model-toggle").unwrap().top() < before.top());
+    // The opening animation may still move by a pixel. The same hit target must work.
+    window.simulate_click(close.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-settings-dialog").is_none());
 }

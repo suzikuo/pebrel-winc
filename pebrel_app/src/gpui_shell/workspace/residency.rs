@@ -1015,6 +1015,7 @@ impl NebulaWorkspace {
                             runtime_panes,
                         )
                     },
+                    WorkspaceTab::Chat => ("chat", None, None, None, Vec::new()),
                     WorkspaceTab::Settings { .. } => ("settings", None, None, None, Vec::new()),
                 };
                 RuntimeTab {

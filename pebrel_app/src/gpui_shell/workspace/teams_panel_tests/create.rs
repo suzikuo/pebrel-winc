@@ -37,6 +37,8 @@ fn serve_wizard() -> (HubEndpoint, mpsc::Receiver<serde_json::Value>, std::threa
                     Err(error) => panic!("waiting for {expected}: {error}"),
                 }
             };
+            // Winsock inherits the nonblocking listener mode on accepted sockets.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut first = String::new();

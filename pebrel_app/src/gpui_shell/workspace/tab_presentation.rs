@@ -55,6 +55,8 @@ impl NebulaWorkspace {
             return custom.into();
         }
         match &self.tabs[ix] {
+            WorkspaceTab::Chat => crate::gpui_shell::config::ui_language(cx)
+                .text(crate::i18n::Message::WorkspaceTeamsSegmentMessages).into(),
             WorkspaceTab::Settings { .. } => crate::gpui_shell::config::ui_language(cx)
                 .text(crate::i18n::Message::CommonSettings)
                 .into(),

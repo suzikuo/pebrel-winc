@@ -54,7 +54,31 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         ..ThreadProtocol::default()
     }];
+    data.threads.push(ThreadInfo {
+        id: "run:build".into(),
+        kind: "team".into(),
+        ..Default::default()
+    });
+    data.threads.push(ThreadInfo {
+        id: "pipeline".into(),
+        kind: "run".into(),
+        ..Default::default()
+    });
+    data.protocols.push(ThreadProtocol { thread_id: "run:review".into(), ..Default::default() });
     data.recent_messages = vec![
+        TeamMessage {
+            id: "run-note".into(),
+            thread_id: "run:other".into(),
+            body: "internal".into(),
+            ..Default::default()
+        },
+        TeamMessage {
+            id: "mine".into(),
+            thread_id: "general".into(),
+            from_id: "lead".into(),
+            body: "go".into(),
+            ..Default::default()
+        },
         TeamMessage {
             id: "msg-general-1".to_owned(),
             thread_id: "general".to_owned(),
@@ -148,7 +172,20 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     draw(window);
 
     assert!(window.debug_bounds("teams-chat-threads").is_some());
+    assert!(window.debug_bounds("teams-chat-composer").is_none());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.threads.len(), 2);
+        assert_eq!(panel.available_threads().len(), 2);
+        assert_eq!(panel.data.protocols.len(), 1);
+    });
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
     assert!(window.debug_bounds("teams-chat-protocol-status").is_some());
+    assert!(window.debug_bounds("teams-chat-open-tab").is_some());
+    assert!(
+        window.debug_bounds("teams-message-mine").unwrap().origin.x
+            > window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x
+    );
     assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
     assert!(
         window.debug_bounds("teams-message-msg-orch-noise").is_none(),
@@ -159,6 +196,9 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         "general thread has no protocol decide button"
     );
 
+    click_control(window, "teams-chat-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-composer").is_none());
     let arch = window.debug_bounds("teams-chat-thread-review-arch").expect("arch thread");
     window.simulate_click(arch.center(), Modifiers::default());
     window.run_until_parked();
@@ -169,6 +209,9 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         "protocol thread exposes decide button"
     );
 
+    click_control(window, "teams-chat-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-composer").is_none());
     let new_btn = window.debug_bounds("teams-chat-new-thread").expect("new thread button");
     window.simulate_click(new_btn.center(), Modifiers::default());
     draw(window);
@@ -182,6 +225,13 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         window.debug_bounds("teams-new-thread-preset-brainstorm").expect("brainstorm preset");
     window.simulate_click(brainstorm.center(), Modifiers::default());
     draw(window);
+    assert!(window.debug_bounds("teams-new-thread-preset-brainstorm-checked").is_some());
+    for expected in [false, true] {
+        click_control(window, "teams-new-thread-member-dev");
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(window.debug_bounds("teams-new-thread-member-dev-checked").is_some(), expected);
+    }
     let confirm = window.debug_bounds("teams-new-thread-confirm").expect("create confirm");
     window.simulate_click(confirm.center(), Modifiers::default());
     window.run_until_parked();
@@ -194,7 +244,10 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         assert_eq!(created[0].2, ThreadPreset::Brainstorm);
     }
     assert!(window.debug_bounds("teams-new-thread-dialog").is_none());
-    assert!(window.debug_bounds("teams-chat-thread-topic-2").is_some());
+    click_control(window, "teams-chat-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-composer").is_none());
+    assert!(window.debug_bounds("teams-chat-thread-topic-2-checked").is_some());
 }
 
 #[gpui::test]

@@ -47,7 +47,7 @@ fn job(id: &str, title: &str, state: &str) -> Job {
 fn message() -> TeamMessage {
     TeamMessage {
         id: "msg1".to_owned(),
-        thread_id: "run:run1".to_owned(),
+        thread_id: "general".to_owned(),
         from_id: "pm".to_owned(),
         to_id: "fe".to_owned(),
         kind: "dispatch".to_owned(),
@@ -290,6 +290,11 @@ fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTe
     (panel.unwrap(), window)
 }
 
+fn click_control(window: &mut VisualTestContext, selector: &'static str) {
+    let bounds = window.debug_bounds(selector).expect(selector);
+    window.simulate_click(bounds.center(), Modifiers::default());
+}
+
 fn draw(window: &mut VisualTestContext) {
     window.run_until_parked();
     window.update(|window, cx| {
@@ -462,10 +467,12 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
-    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").unwrap();
+    let thread_tab = window.debug_bounds("teams-chat-thread-general").unwrap();
     window.simulate_click(thread_tab.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-message-msg1").is_some());
+    click_control(window, "teams-chat-back");
+    draw(window);
     let overview = window.debug_bounds("teams-segment-overview").unwrap();
     window.simulate_click(overview.center(), Modifiers::default());
     draw(window);
@@ -1779,14 +1786,14 @@ fn job_cards_show_meta_and_flag_unmet_dependencies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppContext) {
+fn messages_show_latest_fifty_and_expand_to_the_full_body(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
     data.recent_messages = (0..55)
         .map(|index| TeamMessage {
             id: format!("msg-{index:02}"),
-            thread_id: "run:run1".to_owned(),
+            thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "fe".to_owned(),
             kind: "report".to_owned(),
@@ -1804,7 +1811,7 @@ fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppConte
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
-    let thread_tab = window.debug_bounds("teams-chat-thread-run:run1").expect("run thread pill");
+    let thread_tab = window.debug_bounds("teams-chat-thread-general").expect("all members");
     window.simulate_click(thread_tab.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-message-msg-54").is_some());
@@ -1816,7 +1823,8 @@ fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppConte
     assert!(window.debug_bounds("teams-message-full-msg-54").is_none());
 
     panel.update(window, |panel, cx| {
-        panel.chat_scroll.scroll_to_bottom();
+        assert!(panel.chat_scroll.max_offset().y > px(0.));
+        assert_eq!(panel.chat_scroll.offset().y, -panel.chat_scroll.max_offset().y);
         cx.notify();
     });
     draw(window);

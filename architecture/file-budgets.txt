@@ -20,5 +20,4 @@ moved nebula_hook pebrel_hook
 moved nebula_gpui pebrel_gpui
 moved nebula_settings pebrel_settings
 moved nebula_split pebrel_split
-pebrel_app/src/gpui_shell/workspace.rs 4798
 pebrel_terminal/src/term/mod.rs 2713

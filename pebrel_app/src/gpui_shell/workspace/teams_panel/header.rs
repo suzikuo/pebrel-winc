@@ -703,11 +703,7 @@ impl TeamsPanel {
         let mut row = h_flex().w_full().gap_1();
         for (segment, id, label, full) in segments {
             row = row.child(
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .flex_1()
-                    .toggled(self.segment == segment)
+                selectors::selectable_chip(id, self.segment == segment).flex_1()
                     .debug_selector(move || id.to_owned())
                     .label(language.text(label))
                     .tooltip(language.text(full))
@@ -782,6 +778,7 @@ impl TeamsPanel {
         let confirm_owner = owner.clone();
         let close_owner = owner;
         let focus_target = cancel_focus.clone();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
             let can_confirm = dialog_input.read(cx).value() == project_id;
             let remove_bus = dialog_delete_bus.get();
@@ -842,12 +839,9 @@ impl TeamsPanel {
                     ),
             );
 
-            center_modal_dialog(dialog, window, 360.0)
-                .close_button(false)
+            teams_dialog(dialog, window, 360.0, &scroll, content)
                 .overlay_closable(true)
-                .keyboard(true)
                 .title(title.clone())
-                .child(content)
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
@@ -909,6 +903,14 @@ impl TeamsPanel {
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        if self.wide_chat || self.segment == Segment::Messages {
+            self.ensure_chat_input(_window, cx);
+        }
+        if self.wide_chat || (self.segment == Segment::Messages && self.in_conversation) {
+            return v_flex().size_full().p_2().gap_2().text_sm()
+                .children(self.render_feedback_banner(cx))
+                .child(self.render_group_chat_view(cx)).into_any_element();
+        }
         if self.agent_stream.is_some() {
             return v_flex().id("teams-panel").size_full().gap_2().text_sm()
                 .child(self.render_status_bar(cx)).child(self.render_agent_stream(cx)).into_any_element();

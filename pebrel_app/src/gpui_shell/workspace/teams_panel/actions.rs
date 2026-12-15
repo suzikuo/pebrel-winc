@@ -86,6 +86,11 @@ impl TeamsPanel {
         let placeholder = language.text(Message::WorkspaceTeamsChatPlaceholder);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&input, window, |panel, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                panel.send_chat(window, cx);
+            }
+        }).detach();
         self.chat_input = Some(input);
     }
 
@@ -115,7 +120,7 @@ impl TeamsPanel {
     }
 
     pub(super) fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_sending || !self.online {
+        if self.chat_sending || !self.online || self.data.daemon_offline || self.data.approval_config.daemon_offline {
             return;
         }
         let Some(input) = self.chat_input.clone() else {
@@ -137,6 +142,7 @@ impl TeamsPanel {
             self.feedback = None;
         }
         self.chat_sending = true;
+        let submitted = body.clone();
         let send_general = self.send_message_fn.clone();
         let send_thread = self.send_thread_message_fn.clone();
         let use_thread_fn = self.send_thread_message_overridden || thread_id != "general";
@@ -158,7 +164,7 @@ impl TeamsPanel {
                 }
                 match result {
                     Ok(()) => {
-                        if let Some(input) = panel.chat_input.clone() {
+                        if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
@@ -235,19 +241,15 @@ impl TeamsPanel {
         let cancel_label = language.text(Message::CommonCancel);
         let confirm_label = language.text(Message::WorkspaceTeamsAutoAllDialogConfirm);
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
-            center_modal_dialog(dialog, window, 240.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title)
-                .child(
-                    div()
+            teams_dialog(dialog, window, 240.0, &scroll, div()
                         .debug_selector(|| "teams-auto-all-dialog".to_owned())
                         .text_sm()
-                        .child(body),
-                )
+                        .child(body))
+                .overlay_closable(true)
+                .title(title)
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
@@ -301,6 +303,7 @@ impl TeamsPanel {
         self.settings_feedback = None;
         self.approval_saving = true;
         let requested_mode = update.mode.clone();
+        self.pending_mode = requested_mode.clone();
         let update_fn = self.update_approval_fn.clone();
         let generation = self.generation;
         let task = cx
@@ -310,6 +313,7 @@ impl TeamsPanel {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
                 panel.approval_saving = false;
+                panel.pending_mode = None;
                 if panel.generation != generation {
                     cx.notify();
                     return;
@@ -450,6 +454,7 @@ impl TeamsPanel {
         });
 
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
             let muted = cx.theme().muted_foreground;
             let danger = cx.theme().danger;
@@ -564,12 +569,9 @@ impl TeamsPanel {
                 );
             }
 
-            center_modal_dialog(dialog, window, 500.0)
-                .close_button(false)
+            teams_dialog(dialog, window, 500.0, &scroll, form)
                 .overlay_closable(true)
-                .keyboard(true)
                 .title(title)
-                .child(form)
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())

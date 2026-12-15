@@ -125,6 +125,8 @@ impl TeamsPanel {
         }
 
         let owner = cx.entity().downgrade();
+        let expanded = Rc::new(std::cell::Cell::new(false));
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let theme = cx.theme();
@@ -134,8 +136,9 @@ impl TeamsPanel {
             let border = theme.border;
             let secondary = theme.secondary;
 
+            let estimated = if expanded.get() { 720.0 } else { 460.0 };
             let Some(panel_entity) = owner.upgrade() else {
-                return center_modal_dialog(dialog, window, 460.0).title(title.clone());
+                return center_modal_dialog(dialog, window, estimated).title(title.clone());
             };
             let (
                 approval_config,
@@ -153,7 +156,7 @@ impl TeamsPanel {
                 let panel = panel_entity.read(cx);
                 (
                     panel.data.approval_config.clone(),
-                    panel.effective_approval_mode().map(str::to_owned),
+                    panel.pending_mode.clone().or_else(|| panel.effective_approval_mode().map(str::to_owned)),
                     panel.approval_saving,
                     panel.conpty_busy,
                     panel.settings_feedback.clone(),
@@ -215,10 +218,7 @@ impl TeamsPanel {
                 let selector = format!("teams-approval-mode-{spec}");
                 let click_owner = owner.clone();
                 mode_buttons = mode_buttons.child(
-                    Button::new(SharedString::from(selector.clone()))
-                        .xsmall()
-                        .ghost()
-                        .toggled(selected)
+                    selectors::selectable_chip(SharedString::from(selector.clone()), selected)
                         .debug_selector(move || selector.clone())
                         .label(approval_mode_label(language, spec))
                         .disabled(saving)
@@ -226,6 +226,7 @@ impl TeamsPanel {
                             if let Some(panel) = click_owner.upgrade() {
                                 panel.update(cx, |panel, cx| {
                                     panel.request_approval_mode(spec, window, cx);
+                                    window.refresh();
                                 });
                             }
                         }),
@@ -416,10 +417,7 @@ impl TeamsPanel {
                         ),
                     )
                     .child(
-                        Button::new("teams-params-unattended-toggle")
-                            .xsmall()
-                            .ghost()
-                            .toggled(unattended)
+                        selectors::selectable_chip("teams-params-unattended-toggle", unattended)
                             .debug_selector(|| "teams-params-unattended-toggle".to_owned())
                             .label(if unattended {
                                 language.pick("关闭", "Turn off")
@@ -443,6 +441,7 @@ impl TeamsPanel {
             );
 
             // 4. Member models section
+            let toggle = expanded.clone();
             let mut models_section = v_flex()
                 .gap_2()
                 .pt_2()
@@ -454,11 +453,13 @@ impl TeamsPanel {
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(language.text(Message::WorkspaceTeamsSettingsModelsSection)),
+                            Button::new("teams-model-toggle").small().flex_1()
+                                .debug_selector(|| "teams-model-toggle".to_owned())
+                                .label(format!("{} {}", if expanded.get() { "▾" } else { "▸" }, language.text(Message::WorkspaceTeamsSettingsModelsSection)))
+                                .on_click(move |_, window, _| {
+                                    toggle.set(!toggle.get());
+                                    window.refresh();
+                                }),
                         )
                         .when(catalog_loading, |row| {
                             row.child(
@@ -470,7 +471,8 @@ impl TeamsPanel {
                         }),
                 );
 
-            let primary_id = super::format::primary_member(&members).map(|member| &member.id);
+            let members = if expanded.get() { members.as_slice() } else { &[] };
+            let primary_id = super::format::primary_member(members).map(|member| &member.id);
             for member in members
                 .iter()
                 .filter(|m| !m.id.trim().is_empty() && !m.is_approver && m.id != "approver")
@@ -614,12 +616,9 @@ impl TeamsPanel {
             }
             content = content.child(models_section);
 
-            center_modal_dialog(dialog, window, 460.0)
-                .close_button(false)
+            teams_dialog(dialog, window, estimated, &scroll, content)
                 .overlay_closable(true)
-                .keyboard(true)
                 .title(title.clone())
-                .child(content)
                 .footer(
                     DialogFooter::new().child(div().flex_1()).child(
                         Button::new("teams-settings-close")

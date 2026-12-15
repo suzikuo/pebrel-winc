@@ -3,6 +3,32 @@ use super::*;
 use crate::i18n::UiLanguage;
 use crate::teams::TeamCli;
 
+/// Keep button focus, hover and press handling intact for all Teams choices.
+pub(super) fn selectable_chip(id: impl Into<SharedString>, selected: bool) -> Button {
+    let id = id.into();
+    let button = Button::new(id.clone()).xsmall().border_1();
+    if selected {
+        button.primary().child(div().debug_selector(move || format!("{id}-checked")).child("✓"))
+    } else {
+        button.outline()
+    }
+}
+
+fn selectable_row(label: String, selected: bool, cx: &App) -> gpui::Div {
+    let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(if selected { theme.primary } else { theme.border })
+        .when(selected, |row| row.bg(theme.primary).text_color(theme.primary_foreground).child("✓"))
+        .when(!selected, |row| row.hover(|row| row.bg(theme.secondary)))
+        .child(div().flex_1().truncate().child(label))
+}
+
 pub(super) type Choices = Vec<(String, String)>;
 
 pub(super) fn roles(language: UiLanguage) -> Choices {
@@ -71,7 +97,9 @@ pub(super) fn picker(
         .find(|(value, _)| value.as_str() == &*current)
         .map(|(_, label)| label.clone())
         .unwrap_or_else(|| current.to_string());
-    Button::new(SharedString::from(id.clone()))
+    let chosen = choices.iter().any(|(value, _)| value.as_str() == &*current);
+    let picker_id = id.clone();
+    selectable_chip(id.clone(), chosen)
         .small()
         .debug_selector(move || id.clone())
         .dropdown_caret(true)
@@ -83,22 +111,26 @@ pub(super) fn picker(
                 let value = value.clone();
                 let input = input.clone();
                 let model = model_to_reset.clone();
+                let selected = value.as_str() == &*current;
+                let selector = format!("{picker_id}-option-{value}");
+                let label = label.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .checked(value.as_str() == &*current)
-                        .on_click(move |_, window, cx| {
-                            if &*input.read(cx).value() != value.as_str() {
-                                input.update(cx, |state, cx| {
-                                    state.set_value(value.clone(), window, cx)
-                                });
-                                if let Some(model) = &model {
-                                    model.update(cx, |state, cx| {
-                                        state.set_value("default", window, cx)
-                                    });
-                                }
-                                window.refresh();
+                    PopupMenuItem::element(move |_, cx| {
+                        let selector = selector.clone();
+                        selectable_row(label.clone(), selected, cx)
+                            .debug_selector(move || selector.clone())
+                    })
+                    .on_click(move |_, window, cx| {
+                        if &*input.read(cx).value() != value.as_str() {
+                            input
+                                .update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                            if let Some(model) = &model {
+                                model
+                                    .update(cx, |state, cx| state.set_value("default", window, cx));
                             }
-                        }),
+                            window.refresh();
+                        }
+                    }),
                 );
             }
             menu

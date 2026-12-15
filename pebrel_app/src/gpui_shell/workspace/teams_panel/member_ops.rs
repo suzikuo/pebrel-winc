@@ -126,6 +126,7 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsBindPaneAction).to_owned();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
             let dialog_input = input.clone();
             let value = dialog_input.read(cx).value();
@@ -137,13 +138,7 @@ impl TeamsPanel {
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
             let confirm_input = dialog_input.clone();
-            center_modal_dialog(dialog, window, 320.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title.clone())
-                .child(
-                    v_flex()
+            teams_dialog(dialog, window, 320.0, &scroll, v_flex()
                         .w_full()
                         .gap_1()
                         .child(
@@ -170,8 +165,9 @@ impl TeamsPanel {
                                     .debug_selector(|| "teams-bind-pane-invalid".to_owned())
                                     .child(invalid),
                             )
-                        }),
-                )
+                        }))
+                .overlay_closable(true)
+                .title(title.clone())
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
@@ -314,16 +310,14 @@ impl TeamsPanel {
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label = language.text(Message::WorkspaceTeamsRemoveMember).to_owned();
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
-            center_modal_dialog(dialog, window, 200.0)
-                .close_button(false)
+            teams_dialog(dialog, window, 200.0, &scroll, div().text_sm().child(body.clone()))
                 .overlay_closable(true)
-                .keyboard(true)
                 .title(title.clone())
-                .child(div().text_sm().child(body.clone()))
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
