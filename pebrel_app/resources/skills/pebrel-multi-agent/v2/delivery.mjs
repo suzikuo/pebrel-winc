@@ -38,28 +38,27 @@ DROP VIEW IF EXISTS delivery_work;
 CREATE VIEW delivery_work AS
   SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
          thread_id, body, from_id, kind AS message_kind, status, NULL AS run_id, NULL AS title,
-         NULL AS lease_expires_at, 0 AS blocking
+         NULL AS lease_expires_at, 0 AS blocking, id AS wake_key
     FROM messages WHERE status = 'queued' AND to_id <> 'all' AND NOT EXISTS (
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
     )
   UNION ALL
   SELECT 'message', m.id, r.member_id, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
-         r.status, NULL, NULL, NULL, 0
+         r.status, NULL, NULL, NULL, 0, m.id || ':' || r.member_id
     FROM chat_receipts r JOIN messages m ON m.id = r.message_id
     WHERE r.status = 'queued' AND m.acked_at IS NULL
   UNION ALL
   SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
-         'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0
+         'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0, id
     FROM jobs WHERE state = 'assigned' AND assigned_to IS NOT NULL
   UNION ALL
   SELECT 'obligation', id, member_id, generation || ':' || failed_turns, thread_id, NULL, NULL, kind, state,
-         NULL, subject_id, NULL, failed_turns + 1
+         NULL, subject_id, NULL, failed_turns + 1, id
     FROM obligations WHERE state = 'open' AND turn_epoch IS NULL;
 `;
 
 // Keep retry keys per recipient without rewriting existing delivery_wakes tables.
-const wakeKey = `CASE WHEN kind = 'message' THEN item_id || ':' || member_id ELSE item_id END`;
-const generationMatch = `work.kind = wake.kind AND (CASE WHEN work.kind = 'message' THEN work.item_id || ':' || work.member_id ELSE work.item_id END) = wake.item_id
+const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
   AND work.member_id = wake.member_id AND work.generation = wake.generation`;
 
 export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
@@ -85,7 +84,7 @@ export function pruneClosedWakes(store) {
 export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejected = false }) {
   const upsert = store.db.prepare(`
     INSERT INTO delivery_wakes (kind, item_id, member_id, generation, attempts, next_at)
-    SELECT kind, ${wakeKey}, member_id, generation, ?, ? FROM delivery_work
+    SELECT kind, wake_key, member_id, generation, ?, ? FROM delivery_work
      WHERE kind = ? AND item_id = ? AND member_id = ? AND generation = ?
     ON CONFLICT(kind, item_id) DO UPDATE SET member_id = excluded.member_id,
       generation = excluded.generation, attempts = excluded.attempts, next_at = excluded.next_at

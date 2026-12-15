@@ -597,6 +597,8 @@ test('general broadcasts to bound seats and legacy chat can be archived', async 
   f.bind('lead', 1, 'CEO'); f.bind('qa', 2);
   const { store, reconcile } = f.daemon;
   store.upsertMember({ id: 'offline', role: 'dev' });
+  f.bind('busy', 3);
+  store.upsertMember({ id: 'busy', state: 'running' });
   threadMessage(store, 'all', 'general', 'hello', 'human');
   await reconcile();
   assert.deepEqual(f.sends.map(s => s.paneId).sort(), [1, 2]);

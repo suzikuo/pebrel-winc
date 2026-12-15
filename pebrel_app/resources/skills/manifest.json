@@ -124,8 +124,8 @@
           "len": 126650
         },
         "v2/delivery.mjs": {
-          "sha256": "77e5f50ee6283e234b0bbafb9d09fea626263331433a6df69232ded44fecec99",
-          "len": 8304
+          "sha256": "ffd7ba500f9b3ca9de989690227a9afa2f99de412f64eda749a641a828c7c4df",
+          "len": 8173
         },
         "v2/gc.mjs": {
           "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
@@ -172,8 +172,8 @@
           "len": 14374
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "61b39ac59ac08082365f33f4a37574d697cd1d396c530ae4d8e30af3924f2ddc",
-          "len": 247856
+          "sha256": "b0e46ba5b34b28640502e8cd6b352088aa2d4283f79dda2f8242b93742e6e439",
+          "len": 247879
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",

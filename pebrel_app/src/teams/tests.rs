@@ -1178,6 +1178,26 @@ fn thread_create_builds_protocol_participants_and_validates_inputs() {
 }
 
 #[test]
+fn human_override_edits_roster_and_guards_general() {
+    let (client, recorded) = scripted_client(vec![ok_json(
+        r#"{"ok":true,"protocol":{"thread_id":"chat","revision":5,"participants":{"qa":"participant"}}}"#,
+    )]);
+    let change = ThreadChange::Members {
+        participants: [("qa".into(), "participant".into())].into(),
+        moderator: Some("qa".into()),
+    };
+    let updated = client.human_override_thread("proj", "chat", 4, &change).unwrap();
+    assert_eq!(updated.participants["qa"], "participant");
+    let abort = ThreadChange::Decision { state: "aborted".into(), note: None };
+    assert!(client.human_override_thread("proj", "general", 0, &abort).is_err());
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.ends_with("/threads/chat/human_override"));
+    let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"revision":4,"participants":{"qa":"participant"},"moderator":"qa"}));
+}
+
+#[test]
 fn human_override_submits_revision_and_surfaces_conflict_errors() {
     let (client, recorded) = scripted_client(vec![
         ok_json(

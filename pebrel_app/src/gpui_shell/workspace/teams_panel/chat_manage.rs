@@ -9,7 +9,7 @@ impl TeamsPanel {
         id: String,
         position: Point<Pixels>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
     ) {
         let owner = cx.entity().downgrade();
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -63,7 +63,7 @@ impl TeamsPanel {
         id: String,
         dissolve: bool,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
     ) {
         let general = id == "general";
         if self.overriding_thread || (general && dissolve) {
@@ -123,12 +123,16 @@ impl TeamsPanel {
             } else {
                 body = body
                     .child(name.clone())
-                    .child(format!("{} · {} · {}", protocol.protocol, protocol.state, status));
+                    .child(if protocol.state.is_empty() { status.clone() } else {
+                        format!("{} · {} · {}", protocol.protocol, protocol.state, status)
+                    });
                 for member in &roster {
                     let mid = member.id.clone();
                     let checked = general || ids.contains(&mid);
-                    let role = protocol.participants.get(&mid).unwrap_or(&member.role);
-                    let label = format!("{} · {} · {}", mid, member.role, role);
+                    let mut label = format!("{} · {}", mid, member.role);
+                    if let Some(role) = protocol.participants.get(&mid) {
+                        label.push_str(&format!(" · {role}"));
+                    }
                     let selector = format!("teams-group-member-{mid}");
                     let selection = selected.clone();
                     body = body.child(
@@ -184,8 +188,10 @@ impl TeamsPanel {
                 let owner = owner.clone();
                 let id = id.clone();
                 let revision = protocol.revision;
+                let unchanged = ids.len() == protocol.participants.len()
+                    && ids.iter().all(|mid| protocol.participants.contains_key(mid));
                 let button = Button::new("group-confirm")
-                    .disabled(disabled || (!confirm && ids.len() < min));
+                    .disabled(disabled || (!confirm && (unchanged || ids.len() < min)));
                 let button = if confirm {
                     button
                         .danger()

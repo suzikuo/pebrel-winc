@@ -3502,7 +3502,7 @@ export async function startDaemon({
         const pendingForSeat = () => dueWakes(toId).filter(item => {
           const chat = item.message_kind === 'chat' && ['human', 'user'].includes(item.from_id);
           if (target.id === 'lead' && !chat) return false;
-          return !chat || store.getJob(target.current_job_id)?.state !== 'running';
+          return !chat || (target.state !== 'running' && !target.current_job_id && !isApproverSeat(toId));
         });
         if (target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
         const paneId = Number(target.pane_id);
