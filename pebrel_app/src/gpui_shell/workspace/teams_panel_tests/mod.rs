@@ -281,6 +281,7 @@ fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTe
             panel.templates_fn = Arc::new(|| Err("offline catalog fixture".into()));
             panel
         });
+        panel = Some(view.clone());
         let probe = cx.new(|_| PanelRoot { panel: view });
         gpui_component::Root::new(probe, window, cx)
     });

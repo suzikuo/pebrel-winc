@@ -345,6 +345,9 @@ impl TeamsPanel {
 
     /// Workspace context for start requests (focused pane and tab group).
     pub(super) fn set_context(&mut self, pane_id: Option<i64>, group: Option<String>) {
+        if self.active_pane_id != pane_id || self.active_group != group {
+            self.resolve_pending = true;
+        }
         self.active_pane_id = pane_id;
         self.active_group = group;
     }
@@ -358,11 +361,11 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         if active {
-            let cwd_changed = cwd != self.cwd;
-            if cwd_changed {
+            let context_changed = cwd != self.cwd || (self.resolve_pending && self.command_center.is_none());
+            if context_changed {
                 self.cwd = cwd;
                 self.resolve_pending = true;
-                // Capsules and an explicit pick belong to the previous cwd.
+                // Capsules and an explicit pick belong to the previous context.
                 self.matches.clear();
                 self.selected_project = None;
             }
@@ -370,7 +373,7 @@ impl TeamsPanel {
                 self.active = true;
                 self.start_polling(cx);
                 self.start_fetch(cx);
-            } else if cwd_changed {
+            } else if context_changed {
                 self.start_fetch(cx);
             }
         } else if self.active {
@@ -419,6 +422,13 @@ impl TeamsPanel {
         let fetch = self.fetch.clone();
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
+            pane_id: self.active_pane_id,
+            group: self.active_group.clone(),
+            previous_owner: self.data.project.as_ref().and_then(|project| {
+                let pane = self.active_pane_id?;
+                self.data.members.iter().any(|member| member.pane_id == Some(pane))
+                    .then(|| project.id.clone())
+            }),
             resolve: std::mem::take(&mut self.resolve_pending),
             project_id: self.selected_project.clone(),
             thread_id: Some(self.active_thread_id()),

@@ -2041,6 +2041,7 @@ export async function startHub({
             last_seen_at: entry.last_seen_at || null,
           }
         : null,
+      member_bindings: members.map(({ pane_id, worktree }) => ({ pane_id, worktree })),
       members_total: members.length,
       members_active: members.filter((m) => String(m.state || "").toLowerCase() === "running").length,
       members_online: members.filter(

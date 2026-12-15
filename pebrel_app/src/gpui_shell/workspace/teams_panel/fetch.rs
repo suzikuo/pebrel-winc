@@ -69,6 +69,9 @@ impl Default for TeamsFetchResult {
 #[derive(Clone, Debug, Default)]
 pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cwd: Option<PathBuf>,
+    pub pane_id: Option<i64>,
+    pub group: Option<String>,
+    pub previous_owner: Option<String>,
     pub resolve: bool,
     pub project_id: Option<String>,
     pub thread_id: Option<String>,
@@ -189,11 +192,9 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
         // multi-root workspace.
         let project = match query.project_id.as_deref() {
             Some(id) => projects.iter().find(|project| project.id == id).cloned(),
-            None => matches
-                .first()
-                .and_then(|matched| {
-                    projects.iter().find(|project| project.id == matched.project_id).cloned()
-                })
+            None => follow_project(&query, &projects)
+                .or_else(|| matches.first().map(|matched| matched.project_id.as_str()))
+                .and_then(|id| projects.iter().find(|project| project.id == id).cloned())
                 .or_else(|| {
                     select_project(query.cwd.as_deref(), &projects)
                         .map(|index| projects[index].clone())
@@ -834,6 +835,38 @@ pub(super) fn default_report_content(
     HubClient::new(endpoint)
         .read_report(project_id, run_id, name)
         .map_err(|error| error.to_string())
+}
+
+/// Prefer explicit member ownership over unrelated registry roots. Older hubs
+/// can still identify the current project's panes through its last snapshot.
+pub(super) fn follow_project<'a>(query: &TeamsFetchQuery, projects: &'a [ProjectSummary]) -> Option<&'a str> {
+    if let Some(pane) = query.pane_id.filter(|id| *id > 0) {
+        if let Some(owner) = projects.iter().find(|project| {
+            project.member_bindings.iter().flatten().any(|member| member.pane_id == Some(pane))
+        }).or_else(|| projects.iter().find(|project| {
+            project.member_bindings.is_none() && query.previous_owner.as_ref() == Some(&project.id)
+        })) {
+            return Some(&owner.id);
+        }
+    }
+    if let Some(cwd) = query.cwd.as_ref().and_then(|path| path_signature(&path.to_string_lossy())) {
+        let mut best = None;
+        for project in projects {
+            for member in project.member_bindings.iter().flatten() {
+                let Some(root) = member.worktree.as_deref().and_then(path_signature) else { continue };
+                let length = root.canonical.len();
+                if signature_contains(&root, &cwd) && best.is_none_or(|(_, size)| length > size) {
+                    best = Some((project.id.as_str(), length));
+                }
+            }
+        }
+        if let Some((id, _)) = best {
+            return Some(id);
+        }
+    }
+    let group = query.group.as_deref()?.trim();
+    projects.iter().find(|project| !group.is_empty() && project.group.as_deref() == Some(group))
+        .map(|project| project.id.as_str())
 }
 
 /// Longest root prefix wins. No project means the cwd is unbound: the panel then

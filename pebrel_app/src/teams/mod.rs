@@ -1217,6 +1217,8 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub state: String,
     #[serde(default)]
+    pub member_bindings: Option<Vec<MemberBinding>>,
+    #[serde(default)]
     pub members_total: u32,
     #[serde(default)]
     pub members_active: u32,
@@ -1245,6 +1247,12 @@ pub struct ProjectSummary {
     /// WSL distro of a `runtime == "wsl"` project; `None` for local ones.
     #[serde(default)]
     pub wsl_distro: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct MemberBinding {
+    pub pane_id: Option<i64>,
+    pub worktree: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]

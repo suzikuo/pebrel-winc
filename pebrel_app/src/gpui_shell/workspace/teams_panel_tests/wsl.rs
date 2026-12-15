@@ -25,6 +25,54 @@ fn wsl_project(id: &str, roots: &[&str]) -> ProjectSummary {
     project
 }
 
+#[test]
+fn pane_binding_beats_another_projects_worktree_group_and_root() {
+    let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
+        {"id":"other","group":"other","root":"/repo","member_bindings":[{"worktree":"/repo/wt"}]},
+        {"id":"owner","member_bindings":[{"pane_id":42}]}
+    ]"#).unwrap();
+    let query = fetch::TeamsFetchQuery {
+        pane_id: Some(42),
+        group: Some("other".into()),
+        cwd: Some("/repo/wt/src".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+}
+
+#[test]
+fn worktree_matches_whole_components_then_falls_back_to_group_and_roots() {
+    let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
+        {"id":"repo","root":"/repo"},
+        {"id":"group","group":"dev"},
+        {"id":"owner","member_bindings":[{"worktree":"/repo/wt"}]}
+    ]"#).unwrap();
+    let mut query = fetch::TeamsFetchQuery {
+        cwd: Some("/repo/wt/src".into()),
+        group: Some("dev".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    query.cwd = Some("/repo/wt2".into());
+    assert_eq!(fetch::follow_project(&query, &projects), Some("group"));
+    query.group = None;
+    assert_eq!(fetch::follow_project(&query, &projects), None);
+    assert_eq!(fetch::select_project(query.cwd.as_deref(), &projects), Some(0));
+}
+
+#[test]
+fn previous_pane_owner_is_only_used_for_legacy_summaries() {
+    let mut projects = [wsl_project("owner", &["/repo"])];
+    let query = fetch::TeamsFetchQuery {
+        pane_id: Some(42),
+        previous_owner: Some("owner".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    projects[0].member_bindings = Some(Vec::new());
+    assert_eq!(fetch::follow_project(&query, &projects), None);
+}
+
 fn root_hit(cwd: &str, project: &ProjectSummary) -> bool {
     fetch::match_project_roots(Path::new(cwd), project).is_some()
 }
