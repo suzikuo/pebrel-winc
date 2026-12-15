@@ -479,6 +479,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             kind: "dispatch".into(),
             body: "已分派 (rework_count=2) 任务：搭建面板".into(),
             status: "delivered".into(),
+            receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".into()),
         },
         TeamMessage {
@@ -489,6 +490,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             kind: "system".into(),
             body: "obligation=job1 lease_expires_at=2026-12-14".into(),
             status: "delivered".into(),
+            receipts_json: None,
             created_at: Some("2026-12-07T14:35:12.248Z".into()),
         },
         TeamMessage {
@@ -499,6 +501,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             kind: "merge_failed".into(),
             body: "合并失败，需要返工\n第二行\n第三行\n第四行".into(),
             status: "delivered".into(),
+            receipts_json: None,
             created_at: Some("2026-12-07T14:36:12.248Z".into()),
         },
     ];

@@ -53,6 +53,7 @@ fn message() -> TeamMessage {
         kind: "dispatch".to_owned(),
         body: "Assigned job job1".to_owned(),
         status: "delivered".to_owned(),
+        receipts_json: None,
         created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
     }
 }
@@ -1801,6 +1802,7 @@ fn messages_show_latest_fifty_and_expand_to_the_full_body(cx: &mut TestAppContex
                 "line one {index}\nline two {index}\nline three {index}\nline four {index}"
             ),
             status: "delivered".to_owned(),
+            receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
         })
         .collect();

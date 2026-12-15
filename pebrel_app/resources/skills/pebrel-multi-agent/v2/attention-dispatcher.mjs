@@ -709,17 +709,30 @@ export class AttentionDispatcher {
       try {
         seqBefore = Number(await this.readPaneSeq(pane.pane_id)) || 0;
         if (!current() || (seqBefore && seqBefore !== seq)) return;
-        const sent = await this.sendKey(pane.pane_id, pane.window_id, "enter");
-        if (sent?.ok !== false) {
-          const check = await this.verifyLeftAttention(pane.pane_id, pane.window_id, seqBefore, 1200);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const sent = await this.sendKey(pane.pane_id, pane.window_id, "enter");
+          if (sent?.ok !== true) break;
+          const check = await this.verifyLeftAttention(pane.pane_id, pane.window_id, seqBefore, 3000);
           verified = Boolean(check?.verified);
+          if (verified || attempt || !check?.still_attention || !seqBefore || !current()) break;
+          // A fingerprint omits the selected option and unknown screen text.
+          // Recheck the whole frame, live policy and sequence before a single retry.
+          const frame = await this._readScreen(pane);
+          const fresh = parseAttentionScreen(frame);
+          if (!fresh || frame !== text || fresh.truncated || fresh.kind === 'unknown') break;
+          const request = this._buildReq(member, pane, fresh);
+          if (fingerprintReq(request) !== fp) break;
+          const mode = this.currentMode();
+          const decision = await this.evaluate({ pane, screenText: frame, parsed: fresh, req: request });
+          if (decision?.decision !== 'allow' || decision.hard_deny || mode === 'manual'
+            || Number(await this.readPaneSeq(pane.pane_id)) !== seqBefore || mode !== this.currentMode() || !current()) break;
         }
       } catch (err) {
         stderrWrite(`allow send/verify failed: ${err?.message || err}`);
         verified = false;
       }
 
-      // A second Enter might answer a different prompt. Wait for a new request or a falling edge.
+      // Latch unverified prompts until the request changes or attention falls.
       if (!verified) {
         if (!st.prevAttn) return;
         st.unverifiedFp = fp;

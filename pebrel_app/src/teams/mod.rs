@@ -1612,6 +1612,8 @@ pub struct Message {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub receipts_json: Option<String>,
+    #[serde(default)]
     pub created_at: Option<String>,
 }
 

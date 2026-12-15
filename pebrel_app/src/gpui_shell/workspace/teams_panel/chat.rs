@@ -6,6 +6,47 @@ use crate::teams::{ThreadInfo, ThreadProtocol};
 
 const CHAT_STREAM_LIMIT: usize = 50;
 
+fn receipt(message: &TeamMessage, language: UiLanguage) -> Option<(String, bool, Option<String>)> {
+    let read = language.text(Message::WorkspaceTeamsChatRead);
+    let unread = language.text(Message::WorkspaceTeamsChatUnread);
+    if message.to_id == "all" {
+        let statuses: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(message.receipts_json.as_deref()?).ok()?;
+        let total = statuses.len();
+        if total == 0 { return None; }
+        let mut seen = Vec::new();
+        let mut pending = Vec::new();
+        for (member, status) in statuses {
+            if matches!(status.as_str(), "seen" | "acked") {
+                seen.push(member);
+            } else {
+                pending.push(member);
+            }
+        }
+        let details = format!("{read}  {}\n{unread}  {}", seen.join(", "), pending.join(", "));
+        return Some((format!("{read} {}/{total}", seen.len()), pending.is_empty(), Some(details)));
+    }
+    match message.status.as_str() {
+        "queued" => Some((unread.into(), false, None)),
+        "delivered" => Some((language.text(Message::WorkspaceTeamsChatDelivered).into(), false, None)),
+        "seen" | "acked" => Some((format!("{read} ✓"), true, None)),
+        _ => None,
+    }
+}
+
+#[test]
+fn receipt_labels_follow_inbox_status_and_broadcast_members() {
+    for (status, label) in [("queued", "未读"), ("delivered", "已送达"), ("seen", "已读 ✓"), ("acked", "已读 ✓")] {
+        let message: TeamMessage = serde_json::from_value(serde_json::json!({ "status": status, "to_id": "pm" })).unwrap();
+        assert_eq!(receipt(&message, UiLanguage::ZhCn).unwrap().0, label);
+    }
+    let group = TeamMessage { to_id: "all".into(), receipts_json: Some(r#"{"pm":"seen","dev":"delivered"}"#.into()), ..Default::default() };
+    let (label, complete, tip) = receipt(&group, UiLanguage::EnUs).unwrap();
+    assert_eq!(label, "Read 1/2");
+    assert!(!complete);
+    assert_eq!(tip.unwrap(), "Read  pm\nUnread  dev");
+}
+
 impl TeamsPanel {
     pub(super) fn active_thread_id(&self) -> String {
         let current = self.selected_thread_id.trim();
@@ -429,6 +470,18 @@ impl TeamsPanel {
                     summary.child(div().text_sm().text_color(fg).truncate().child(line.to_owned()));
             }
             card = card.child(summary);
+        }
+
+        if own && let Some((label, read, details)) = receipt(message, language) {
+            let id = message.id.clone();
+            let mark = div().id(SharedString::from(format!("receipt-{id}")))
+                .debug_selector(move || format!("teams-message-receipt-{id}"))
+                .text_xs().text_color(fg.opacity(0.85))
+                .when(read, |mark| mark.px_1().rounded_md().bg(fg).text_color(theme.primary))
+                .when_some(details, |mark, text| mark.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                })).child(label);
+            card = card.child(h_flex().justify_end().child(mark));
         }
 
         h_flex()

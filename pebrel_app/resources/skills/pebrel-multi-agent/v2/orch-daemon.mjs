@@ -1854,8 +1854,18 @@ export async function startDaemon({
     attention.dispatcher = new AttentionDispatcher({
       paneRead: (paneId, windowId, lines) => readPane(paneId, windowId, lines),
       sendKey: (paneId, windowId, key) => sendKeyToPane(paneId, windowId, key),
-      verifyLeftAttention: (paneId, windowId, beforeSeq, timeoutMs) =>
-        verifyPaneLeftAttention(paneId, windowId, beforeSeq, timeoutMs),
+      verifyLeftAttention: async (paneId, windowId, beforeSeq, timeoutMs) => {
+        const deadline = Date.now() + timeoutMs;
+        do {
+          await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline - Date.now())));
+          const scan = await listPanes();
+          const pane = scan?.ok && uniquePaneIds(scan.result?.panes || []).get(Number(paneId));
+          if (!pane || pane.ambiguous || (windowId != null && pane.window_id !== windowId)) return { verified: false };
+          if (!['attention', 'waiting-input'].includes(pane.task_state)) return { verified: true };
+          if (paneStateChangeSeq(pane) !== beforeSeq) return { verified: false };
+        } while (Date.now() < deadline);
+        return { verified: false, still_attention: true };
+      },
       readPaneSeq: (paneId) => readPaneSeqFromList(paneId),
       currentMode,
       evaluate: ({ req }) => evaluateRequest(req),

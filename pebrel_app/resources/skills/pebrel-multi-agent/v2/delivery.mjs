@@ -28,12 +28,6 @@ CREATE TABLE IF NOT EXISTS delivery_wakes (
   PRIMARY KEY (kind, item_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
-CREATE TABLE IF NOT EXISTS chat_receipts (
-  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-  member_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued',
-  PRIMARY KEY(message_id, member_id)
-);
 DROP VIEW IF EXISTS delivery_work;
 CREATE VIEW delivery_work AS
   SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
@@ -43,10 +37,10 @@ CREATE VIEW delivery_work AS
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
     )
   UNION ALL
-  SELECT 'message', m.id, r.member_id, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
-         r.status, NULL, NULL, NULL, 0, m.id || ':' || r.member_id
-    FROM chat_receipts r JOIN messages m ON m.id = r.message_id
-    WHERE r.status = 'queued' AND m.acked_at IS NULL
+  SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
+         r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
+    FROM messages m, json_each(m.receipts_json) r
+    WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL
   UNION ALL
   SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
          'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0, id
@@ -96,7 +90,10 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
     const persisted = upsert.run(Math.min(item.attempts + 1, 31), now + delay, kind, id, memberId, generation);
     if (!persisted.changes) continue;
     if (sent && kind === "message") {
-      store.db.prepare("UPDATE chat_receipts SET status = 'delivered' WHERE message_id = ? AND member_id = ? AND status = 'queued'").run(id, memberId);
+      if (item.wake_key !== id) {
+        store.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'delivered')) WHERE id = ?`)
+          .run(memberId, id);
+      }
       if (item.status === "queued") store.markMessageDelivered(id);
       else store.bumpMessageRetry(id);
     }

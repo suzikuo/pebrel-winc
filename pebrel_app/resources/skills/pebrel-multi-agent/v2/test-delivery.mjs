@@ -585,10 +585,13 @@ test('broadcast has independent receipts, honors roster and leaves busy panes al
   assert.equal((await f.mcp('dev', 'team_inbox')).messages[0].id, msg.id);
   assert.equal(store.listInbox('dev').length, 0);
   assert.equal(store.listInbox('qa')[0].status, 'queued');
+  assert.deepEqual(JSON.parse(store.getMessage(msg.id).receipts_json), { dev: 'seen', qa: 'queued' });
   f.paneState(2, 'finished');
   await reconcile();
   assert.deepEqual(f.sends.map(s => s.paneId), [1, 2]);
   assert.equal(store.listThreadMessages('group').length, 1);
+  await f.mcp('qa', 'team_inbox');
+  assert.equal(store.getMessage(msg.id).status, 'seen');
   assert.equal(store.listInbox('other').length, 0);
 });
 

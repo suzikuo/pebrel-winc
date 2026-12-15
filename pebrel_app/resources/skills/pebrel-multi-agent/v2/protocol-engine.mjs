@@ -271,10 +271,11 @@ export class ProtocolEngine {
           .run(JSON.stringify(roster), chosen, threadId);
       }
       if (participants !== undefined || state === 'aborted') {
-        this.db.prepare(`DELETE FROM chat_receipts WHERE status = 'queued'
-          AND message_id IN (SELECT id FROM messages WHERE thread_id = ?)
-          AND member_id NOT IN (SELECT key FROM json_each(?))`)
-          .run(threadId, JSON.stringify(state === 'aborted' ? {} : participants));
+        this.db.prepare(`UPDATE messages SET receipts_json = (
+          SELECT json_group_object(key, value) FROM json_each(messages.receipts_json)
+          WHERE value <> 'queued' OR key IN (SELECT key FROM json_each(?)))
+          WHERE thread_id = ? AND receipts_json IS NOT NULL`)
+          .run(JSON.stringify(state === 'aborted' ? {} : participants), threadId);
       }
       emit("protocol.overridden", "thread", threadId, { from: row.state, to: state ?? row.state });
       return this.enter(emit, this.get(threadId), state ?? row.state, true);

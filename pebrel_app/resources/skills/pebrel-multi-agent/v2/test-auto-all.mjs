@@ -32,7 +32,7 @@ function fixture(mode, verified = true) {
     run?.();
     await new Promise((resolve) => setImmediate(resolve));
   }
-  return { snapshot, keys, delays, evaluations, verdicts, screen(value) { text = value; } };
+  return { dispatcher, snapshot, keys, delays, evaluations, verdicts, screen(value) { text = value; } };
 }
 
 test("unknown screens use the approver, with no debounce or half-frame wait for auto-all", async () => {
@@ -63,6 +63,24 @@ test("an unverified Enter is reported once until the pane leaves attention", asy
   await f.snapshot(3, { task_state: "running" });
   await f.snapshot(4);
   assert.equal(f.keys.length, 2);
+});
+
+test('PTY allow waits 3000ms, retries only the same prompt once and escalates failures', async () => {
+  for (const outcome of ['changed', 'success', 'stuck', 'manual']) {
+    const f = fixture('auto-all');
+    const prompt = 'Permission Required\nTool: Bash\nCommand: git status\n> Yes';
+    f.screen(prompt);
+    f.dispatcher.readPaneSeq = async () => 1;
+    f.dispatcher.verifyLeftAttention = async (_pane, _window, _seq, timeout) => {
+      assert.equal(timeout, 3000);
+      if (outcome === 'changed') f.screen(prompt.replace('status', 'diff'));
+      if (outcome === 'manual') f.dispatcher.currentMode = () => 'manual';
+      return { verified: outcome === 'success' && f.keys.length === 2, still_attention: true };
+    };
+    await f.snapshot(1);
+    assert.equal(f.keys.length, ['changed', 'manual'].includes(outcome) ? 1 : 2, outcome);
+    assert.equal(f.verdicts[0].decision, outcome === 'success' ? 'allow' : 'escalate');
+  }
 });
 
 test("structured requests never enter the screen path and hard redlines never send Enter", async () => {

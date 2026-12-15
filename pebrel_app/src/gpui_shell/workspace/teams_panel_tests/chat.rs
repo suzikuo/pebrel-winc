@@ -78,6 +78,8 @@ fn chat_snapshot() -> TeamsSnapshot {
             thread_id: "general".into(),
             from_id: "human".into(),
             body: "go".into(),
+            status: "seen".into(),
+            to_id: "pm".into(),
             ..Default::default()
         },
         TeamMessage {
@@ -96,6 +98,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             kind: "chat".to_owned(),
             body: "大家好，今天集中推进反馈改造。".to_owned(),
             status: "delivered".to_owned(),
+            receipts_json: None,
             created_at: Some("2026-12-15T09:00:00.000Z".to_owned()),
         },
         TeamMessage {
@@ -106,6 +109,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             kind: "dispatch".to_owned(),
             body: "[orch · job dev-1] 待签收".to_owned(),
             status: "delivered".to_owned(),
+            receipts_json: None,
             created_at: Some("2026-12-15T09:01:00.000Z".to_owned()),
         },
         TeamMessage {
@@ -116,6 +120,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             kind: "report".to_owned(),
             body: "已完成原生群聊方案，请产研主管评审。".to_owned(),
             status: "delivered".to_owned(),
+            receipts_json: None,
             created_at: Some("2026-12-15T09:05:00.000Z".to_owned()),
         },
     ];
@@ -197,6 +202,8 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     );
     assert!(window.debug_bounds("teams-message-user").unwrap().origin.x > window.debug_bounds("teams-message-lead").unwrap().origin.x);
     assert_eq!(window.debug_bounds("teams-message-lead").unwrap().origin.x, window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x);
+    assert!(window.debug_bounds("teams-message-receipt-mine").is_some());
+    assert!(window.debug_bounds("teams-message-receipt-msg-general-1").is_none());
     assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
     assert!(
         window.debug_bounds("teams-message-msg-orch-noise").is_none(),
