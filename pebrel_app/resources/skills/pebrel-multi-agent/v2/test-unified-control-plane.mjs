@@ -117,6 +117,33 @@ test("unified HTTP, SSE and project databases isolate data and degraded mounts",
   assert.equal(await fetch(url("beta", "members")).then((res) => res.status), 200);
 });
 
+test('Hub forwards member stream cursors and keeps each project scoped', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orch-stream-'));
+  let hub;
+  t.after(async () => { await hub?.stop(); await rm(dir, { recursive: true, force: true, maxRetries: 6 }); });
+  const registryPath = path.join(dir, 'registry.json');
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [await project(dir, 'alpha')] }));
+  const agentSessions = {
+    wantsRpc: () => true,
+    command: async (member_id, action, { since, limit }) => {
+      assert.equal(action, 'snapshot');
+      assert.deepEqual([since, limit], [12, 2]);
+      return { ok: true, session: { last_seq: 13, events: [
+        { seq: 13, ts: 100, member_id, type: 'text_delta', data: { text: 'hello' } },
+      ] } };
+    },
+  };
+  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false, agentSessions } });
+  const base = `${hub.meta.url}/api/projects/alpha`;
+  await send(`${base}/mount`);
+  await send(`${base}/members`, { id: 'dev' });
+  const page = await (await fetch(`${base}/members/dev/stream?since_seq=12&limit=2`)).json();
+  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, events: [
+    { seq: 13, ts: 100, member_id: 'dev', type: 'text_delta', data: { text: 'hello' } },
+  ] });
+  assert.equal((await fetch(`${base}/members/unknown/stream`)).status, 404);
+});
+
 test("explicit bind and launchSeat share pane ownership across projects and generations", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-pane-owner-"));
   let hub;

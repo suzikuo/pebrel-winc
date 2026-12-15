@@ -46,9 +46,9 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   await agent.control("resume");
   assert.equal(agent.snapshot().queued, 0);
   assert.deepEqual(client.calls, [["prompt", "scheduled"], ["steer", "intervene"], ["follow_up", "follow"], ["prompt", "after resume"]]);
-  const turn = agent.snapshot().events.find((event) => event.kind === "turn" && event.phase === "end");
-  assert.equal(turn.stop_reason, "length");
-  assert.equal(turn.truncated, true);
+  const turn = agent.snapshot().events.find((event) => event.type === "turn" && event.data.phase === "end");
+  assert.equal(turn.data.stop_reason, "length");
+  assert.equal(turn.data.truncated, true);
   await agent.close();
   assert.equal(agent.snapshot().exit.code, 17);
 });
@@ -68,14 +68,15 @@ test('Pi replays exactly forty complete turns with six event kinds and summed na
   }
   await agent.control('pause');
   client.push('extension_ui_request', { id: 'p', method: 'confirm', title: 'Pebrel permission', message: 'read?' });
+  await agent.control('bind_approval', { permission_id: 'p', approval_id: 'apr_test' });
   const { events, last_seq, missed } = agent.snapshot(1);
   assert.equal(missed, true);
-  assert.equal(events[0].turn, 3);
-  assert.equal(events.filter(e => e.kind === 'turn' && e.phase === 'end').length, 40);
-  assert.deepEqual(new Set(events.map(e => e.kind)), new Set(['turn', 'session_state', 'tool_call', 'permission', 'thinking_delta', 'text_delta']));
-  assert.deepEqual(events.find(e => e.kind === 'turn' && e.phase === 'end').usage,
+  assert.equal(events[0].turn_id, `${agent.id}:3`);
+  assert.equal(events.filter(e => e.type === 'turn' && e.data.phase === 'end').length, 40);
+  assert.deepEqual(new Set(events.map(e => e.type)), new Set(['turn', 'session_state', 'tool_call', 'permission', 'thinking_delta', 'text_delta']));
+  assert.deepEqual(events.find(e => e.type === 'turn' && e.data.phase === 'end').data.usage,
     { input_tokens: 10, output_tokens: 4, cache_read_tokens: 0, cache_write_tokens: 2 });
-  assert.ok(events.every(e => e.member_id === 'dev' && e.session_id && Number.isInteger(e.seq)));
+  assert.ok(events.every(e => e.member_id === 'dev' && e.turn_id && Number.isInteger(e.seq)));
   assert.deepEqual(agent.snapshot(last_seq - 1).events, [events.at(-1)]);
   await agent.close();
 });
@@ -189,9 +190,9 @@ test("real Pi emits native output through the runtime host", { skip: !process.en
     assert.equal(session.pid, pid);
   } while (session.pane.task_state === "running" && Date.now() < deadline);
   assert.equal(session.pane.task_state, "finished");
-  const deltas = session.events.filter((event) => event.kind === "text_delta");
-  assert.match(deltas.map((event) => event.text).join(""), /PHASE2_PI_OK/);
-  assert.equal(session.events.find((event) => event.kind === "turn" && event.phase === "end").stop_reason, "stop");
+  const deltas = session.events.filter((event) => event.type === "text_delta");
+  assert.match(deltas.map((event) => event.data.text).join(""), /PHASE2_PI_OK/);
+  assert.equal(session.events.find((event) => event.type === "turn" && event.data.phase === "end").data.stop_reason, "stop");
   await reconnect.command("pause", { member, id });
   assert.equal((await reconnect.command("inject", { member, id, text: "Reply only with PHASE2_PI_INJECT." })).session.queued, 1);
   assert.equal((await reconnect.command("resume", { member, id })).session.paused, false);

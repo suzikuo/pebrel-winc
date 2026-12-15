@@ -388,10 +388,10 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
   await delay(10);
 
   const events = session.snapshot().events;
-  assert.equal(events.filter((e) => e.kind === "tool_call" && e.phase === "start").length, 1);
-  assert.equal(events.filter((e) => e.kind === "tool_call" && e.phase === "end").length, 1);
-  assert.equal(events.filter((e) => e.kind === "text_delta").map((e) => e.text).join(""), "Hello ACP");
-  assert.equal(events.some((e) => e.kind === "turn" && e.phase === "end" && e.truncated === false), true);
+  assert.equal(events.filter((e) => e.type === "tool_call" && e.data.phase === "start").length, 1);
+  assert.equal(events.filter((e) => e.type === "tool_call" && e.data.phase === "end").length, 1);
+  assert.equal(events.filter((e) => e.type === "text_delta").map((e) => e.data.text).join(""), "Hello ACP");
+  assert.equal(events.some((e) => e.type === "turn" && e.data.phase === "end" && e.data.truncated === false), true);
   assert.equal(session.pane.task_state, "finished");
 
   // Resume drains queued prompt.
@@ -405,7 +405,7 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
   assert.equal(acpChild.records.at(-1).method, "session/cancel");
   acpChild.sendResult(secondPrompt.id, { stopReason: "cancelled" });
   await delay(10);
-  assert.equal(session.snapshot().events.at(-1).aborted, true);
+  assert.equal(session.snapshot().events.at(-1).data.aborted, true);
 
   // New session reset closes old session and opens acp-sess-2.
   await session.control("new_session");
@@ -594,6 +594,8 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   const { member: dev } = await bound.json();
   assert.equal(dev.pane_id, null);
   assert.equal(dev.state, 'idle');
+  const stream = async (since = 0, limit = 50) => (await fetch(
+    `${daemon.meta.url}/members/${actor}/stream?since_seq=${since}&limit=${limit}`, { headers })).json();
   const started = (await daemon.rpcSessions.command(actor, 'snapshot')).session;
   assert.ok(started);
 
@@ -612,9 +614,16 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
     await delay(20);
     await daemon.reconcile();
     const { session } = await (await fetch(`${daemon.meta.url}/agent-sessions/${actor}?since=0`, { headers })).json();
-    assert.ok(session.events.some(e => e.kind === 'thinking_delta'));
-    assert.ok(session.events.some(e => e.kind === 'text_delta'));
-    assert.equal(session.events.at(-1).usage.input_tokens, 31);
+    assert.ok(session.events.some(e => e.type === 'thinking_delta'));
+    assert.ok(session.events.some(e => e.type === 'text_delta'));
+    const page = await stream(0, 2);
+    assert.equal(page.member_id, actor);
+    assert.equal(page.events.length, 2);
+    assert.ok(page.events.every(e => e.member_id === actor && e.ts > 0 && e.type && e.data));
+    const next = await stream(page.events.at(-1).seq);
+    assert.deepEqual([...page.events, ...next.events], session.events);
+    assert.deepEqual((await stream(next.seq)).events, []);
+    assert.equal(session.events.at(-1).data.usage.input_tokens, 31);
     const turn = daemon.store.db.prepare('SELECT * FROM turns WHERE member_id = ? ORDER BY turn_epoch LIMIT 1').get(actor);
     assert.equal(turn.pane_id, null);
     assert.deepEqual([turn.input_tokens, turn.output_tokens, turn.cache_read_tokens, turn.cache_write_tokens], [31, 12, 4, 0]);
@@ -667,6 +676,9 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   assert.equal(pending.length, 1);
   assert.equal(pending[0].source, "acp");
   assert.equal(pending[0].kind, "mcp");
+  const permission = (await stream()).events.find(e => e.type === 'permission');
+  assert.equal(permission.data.approval_id, pending[0].id);
+  assert.equal(permission.data.status, 'pending');
 
   const decideRes = await fetch(`${daemon.meta.url}/approvals/${encodeURIComponent(pending[0].id)}/decide`, {
     method: "POST",
@@ -675,6 +687,10 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   });
   assert.equal((await decideRes.json()).ok, true);
   assert.deepEqual((await waitReply("p-ask"))?.result, { outcome: { outcome: "selected", optionId: "allow" } });
+
+  const resolved = (await stream(permission.seq)).events.find(e => e.type === 'permission');
+  assert.equal(resolved.data.approval_id, pending[0].id);
+  assert.equal(resolved.data.status, 'allowed');
 
   // 4) auto-all keeps hard redlines and immediately resolves ordinary structured permissions.
   const autoAllReq = await fetch(`${daemon.meta.url}/approval/config`, {
@@ -916,10 +932,10 @@ test("live agy acp --stdio smoke via AgentRuntimeHost", { skip: !process.env.PEB
 
   assert.equal(session.pane.task_state, "finished");
   assert.equal(approved, true, "expected agy acp to emit structured session/request_permission");
-  const text = session.events.filter((e) => e.kind === "text_delta").map((e) => e.text).join("");
+  const text = session.events.filter((e) => e.type === "text_delta").map((e) => e.data.text).join("");
   assert.match(text, /LIVE_ACP_SMOKE_OK/);
-  assert.ok(session.events.some((e) => e.kind === "tool_call" && e.phase === "start"));
-  assert.ok(session.events.some((e) => e.kind === "turn" && e.phase === "end"));
+  assert.ok(session.events.some((e) => e.type === "tool_call" && e.data.phase === "start"));
+  assert.ok(session.events.some((e) => e.type === "turn" && e.data.phase === "end"));
 
   const reset = await client.command("new_session", { member: { id: "dev-opus" }, id: started.session.id });
   assert.equal(reset.ok, true);

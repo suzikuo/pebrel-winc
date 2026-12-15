@@ -1286,7 +1286,7 @@ export async function startDaemon({
     const result = await rpcSessions?.command(binding.memberId, "permission", {
       id: binding.sessionId,
       permission_id: binding.permissionId,
-      decision,
+      decision, status,
     }).catch(() => null);
     if (!result?.ok) acpPermissionInFlight.delete(binding.key);
   }
@@ -1335,7 +1335,7 @@ export async function startDaemon({
       const escalation = escalateVerdict({
         req: evalReq,
         evalRes,
-        fingerprint: computeFingerprint(evalReq),
+        fingerprint: `${computeFingerprint(evalReq)}:${key}`,
         source: "acp",
       });
       if (escalation.denied) {
@@ -1354,6 +1354,11 @@ export async function startDaemon({
           permissionId: perm.id,
           key,
         });
+        const result = await rpcSessions.command(member.id, 'bind_approval', {
+          id: pane.rpc_session, permission_id: perm.id, approval_id: escalation.approval_id,
+          command: evalReq.command || evalReq.target_path || evalReq.tool_name,
+        });
+        if (!result.ok) acpPermissionInFlight.delete(key);
       } else {
         acpPermissionInFlight.delete(key);
       }
@@ -3355,6 +3360,20 @@ export async function startDaemon({
         return;
       }
 
+      const streamRoute = pathname.match(/^\/members\/([^/]+)\/stream$/);
+      if (req.method === 'GET' && streamRoute) {
+        const member_id = decodeURIComponent(streamRoute[1]);
+        if (!store.getMember(member_id)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        const since = Number(url.searchParams.get('since_seq') ?? 0);
+        const limit = Number(url.searchParams.get('limit') ?? 50);
+        if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_stream_page' });
+        }
+        const result = await rpcSessions?.command(member_id, 'snapshot', { since, limit: Math.min(limit, 50) });
+        if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
+        const { last_seq: seq, events } = result.session;
+        return sendJson(res, 200, { ok: true, member_id, seq, events });
+      }
       const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
       if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
         const memberId = decodeURIComponent(agentRoute[1]);
@@ -3630,6 +3649,8 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/messages") {
         const body = await readJsonBody(req);
+        body.to_id ??= body.to;
+        body.from_id ??= body.from ?? 'human';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
         const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
           thread_id: body.thread_id }).message : store.sendMessage(body);

@@ -110,6 +110,8 @@ export class PiProviderAdapter {
         const n = event.message.usage?.[key];
         if (Number.isSafeInteger(n) && n >= 0) this.#usage[field] = (this.#usage[field] ?? 0) + n;
       }
+      const cost = event.message.usage?.cost?.total;
+      if (Number.isFinite(cost) && cost >= 0) this.#usage.cost_usd = (this.#usage.cost_usd ?? 0) + cost;
       this.#stopReason = event.message.stopReason ?? null;
       this.#quota = this.#stopReason === "error" ? providerQuota(event.message.error ?? event.message.errorMessage) : null;
     } else if (event.type === "auto_retry_end") {

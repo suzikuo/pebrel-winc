@@ -82,16 +82,20 @@ export class BaseAgentSession extends EventEmitter {
     } else if (type === 'tool_execution_start' || type === 'tool_execution_end') {
       kind = 'tool_call';
       phase = type === 'tool_execution_start' ? 'start' : 'end';
-    } else if (type === 'permission_ask' || type === 'permission_resolved') {
+    } else if (type === 'permission') {
       kind = 'permission';
-      phase = type === 'permission_ask' ? 'ask' : 'resolved';
     } else if (type !== 'text_delta' && type !== 'thinking_delta') {
       kind = 'session_state';
       phase = type;
       if (type === 'context_changed') this.#startedAt = Date.now();
     }
-    const event = { seq: ++this.#sequence, member_id: this.target.member_id, session_id: this.contextId,
-      turn: this.#turn, at: Date.now(), kind, phase, ...data };
+    if (kind === 'turn') data = { phase, status: data.stop_reason ?? this.state, ...data };
+    if (kind === 'tool_call') data = { phase, name: data.tool_name, call_id: data.tool_call_id ?? '',
+      status: data.failed ? 'failed' : phase === 'end' ? 'completed' : 'running' };
+    if (kind === 'session_state') data = { state: phase, pane_id: this.target.pane_id ?? null,
+      transport: this.#adapter.kind === 'pi' ? 'pi-rpc' : 'acp', ...data };
+    const event = { seq: ++this.#sequence, ts: Date.now(), member_id: this.target.member_id,
+      turn_id: this.#turn ? `${this.id}:${this.#turn}` : undefined, type: kind, data };
     if (!this.#history.length) this.#history.push([]);
     this.#history.at(-1).push(event);
     this.emit(kind, event);
@@ -138,13 +142,10 @@ export class BaseAgentSession extends EventEmitter {
         ...(event.tool_call ? { tool_call: event.tool_call } : {}),
         ...(event.options ? { options: event.options } : {}),
       });
-      const { kind: _k, ...rest } = event;
-      this.#publish("permission_ask", { ...rest, id });
       return;
     }
-    if (event.kind === "permission_resolved") {
+    if (event.kind === 'permission_resolved') {
       this.#pendingPermissions.delete(String(event.id));
-      this.#publish('permission_resolved', { id: String(event.id) });
       return;
     }
     if (event.kind === "context_changed") {
@@ -204,7 +205,18 @@ export class BaseAgentSession extends EventEmitter {
     };
   }
 
-  snapshot(since = 0) {
+  snapshot(since = 0, limit = Infinity) {
+    const events = [];
+    if (since < this.#sequence) {
+      for (const bucket of this.#history) {
+        if (bucket.at(-1)?.seq <= since) continue;
+        for (const event of bucket) {
+          if (event.seq > since) events.push(event);
+          if (events.length >= limit) break;
+        }
+        if (events.length >= limit) break;
+      }
+    }
     const st = this.#adapter.status();
     return {
       id: this.id,
@@ -217,8 +229,7 @@ export class BaseAgentSession extends EventEmitter {
       stop_reason: this.stopReason,
       last_seq: this.#sequence,
       missed: since > 0 && since < (this.#history[0]?.[0]?.seq ?? 1) - 1,
-      events: since >= this.#sequence ? [] : this.#history.flatMap(bucket =>
-        bucket.at(-1)?.seq > since ? bucket.filter(event => event.seq > since) : []),
+      events,
       pending_permissions: [...this.#pendingPermissions.values()],
     };
   }
@@ -260,7 +271,7 @@ export class BaseAgentSession extends EventEmitter {
     }
   }
 
-  control(action, { text, id, permission_id, confirmed, decision, optionId, method } = {}) {
+  control(action, { text, id, permission_id, confirmed, decision, optionId, method, approval_id, command, status } = {}) {
     return this.#serialize(async () => {
       if (action === "pause" || action === "resume") {
         this.paused = action === "pause";
@@ -288,15 +299,26 @@ export class BaseAgentSession extends EventEmitter {
         this.#stateSequence++;
         this.#pendingPermissions.clear();
         this.#publish("context_changed");
+      } else if (action === 'bind_approval') {
+        const pending = this.#pendingPermissions.get(String(permission_id));
+        if (!pending || !approval_id) throw codeError('unknown_permission_request');
+        if (pending.approval_id !== approval_id) {
+          pending.approval_id = approval_id;
+          pending.command = command;
+          this.#publish('permission', { approval_id, command, title: pending.message, status: 'pending' });
+        }
       } else if (action === "permission") {
         const key = String(permission_id ?? id ?? "");
-        const pending = this.#pendingPermissions.has(key);
+        const pending = this.#pendingPermissions.get(key);
         const validDecision = typeof confirmed === "boolean"
           || ["allow", "deny", "cancel", "cancelled"].includes(decision)
           || (typeof optionId === "string" && optionId.length > 0);
         if (!pending || !validDecision) throw codeError("unknown_permission_request");
         await this.#adapter.respondPermission(key, { confirmed, decision, optionId });
         this.#pendingPermissions.delete(key);
+        if (pending.approval_id) this.#publish('permission', { approval_id: pending.approval_id,
+          title: pending.message, command: pending.command,
+          status: status ?? (confirmed || decision === 'allow' ? 'allowed' : 'denied') });
       } else if (action === "cancel") {
         if (typeof this.#adapter.cancel === "function") await this.#adapter.cancel();
       } else {

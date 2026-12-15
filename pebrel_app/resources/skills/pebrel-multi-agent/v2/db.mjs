@@ -1006,8 +1006,9 @@ export class OrchStore {
         WHERE p.thread_id = ? AND p.state NOT IN ('aborted','archived')
       ))`).all(thread_id, thread_id);
       const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
-      const targets = roster.filter(m => mentions.has(m.id));
-      const recipients = targets.length ? targets : roster.filter(m => m.pane_id != null || (this.headless.has(m.id) && m.state !== 'offline'));
+      const eligible = roster.filter(m => m.pane_id != null || (this.headless.has(m.id) && m.state !== 'offline'));
+      const targets = (thread_id === 'general' ? eligible : roster).filter(m => mentions.has(m.id));
+      const recipients = targets.length ? targets : eligible;
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
         .run(JSON.stringify(Object.fromEntries(recipients.map(m => [m.id, 'queued']))), msgId);
     }

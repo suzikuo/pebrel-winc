@@ -219,7 +219,7 @@ export async function startAgentRuntimeHost({
           : json(res, 404, { ok: false, error: "rpc_session_not_found" });
       }
       if (id !== session.id && action !== "snapshot") return json(res, 409, { ok: false, error: "stale_agent_session" });
-      if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since) });
+      if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since, input.limit) });
       if (action === "close") {
         await session.close();
         if (sessions.get(slot) === entry) sessions.delete(slot);

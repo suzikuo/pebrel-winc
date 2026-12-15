@@ -651,7 +651,9 @@ test('adjacent mentions only ring named participants, old broadcasts skip and jo
   const beforeStart = threadMessage(store, 'all', 'group', '@pm', 'human');
   store.db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 1900000).toISOString(), old.id);
   f.panes.get(3).agent.started_at = Date.now() + 1;
-  const m = threadMessage(store, 'all', 'group', '@dev@qa @other @dev', 'human');
+  const { message: m } = await f.http('/messages', { thread_id: 'group', to: 'all', from_id: 'human',
+    body: '@dev@qa @other @dev', reply_to: old.id });
+  assert.equal(m.reply_to, old.id);
   await reconcile();
   assert.deepEqual(f.sends.map(s => s.paneId).sort(), [1, 2]);
   assert.deepEqual(JSON.parse(store.getMessage(m.id).receipts_json), { dev: 'delivered', qa: 'delivered' });

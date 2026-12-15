@@ -74,7 +74,7 @@ export class ProjectAgentSessions {
     const pane_id = this.store.getMember(memberId)?.pane_id;
     const member = { id: memberId, session_key: pane_id == null ? this.activeKey(memberId) : undefined };
     const current = await this.client.command("snapshot", { member, pane_id,
-      id: input.id, since: action === 'snapshot' ? input.since : Number.MAX_SAFE_INTEGER });
+      id: input.id, limit: input.limit, since: action === 'snapshot' ? input.since : Number.MAX_SAFE_INTEGER });
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
     if (input.id != null && input.id !== current.session.id) return { ok: false, error: "stale_agent_session" };
