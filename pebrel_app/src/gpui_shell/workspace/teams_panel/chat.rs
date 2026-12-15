@@ -682,8 +682,19 @@ impl TeamsPanel {
                     .debug_selector(move || selector.clone()).label(format!("@{id}"))
                     .on_click(cx.listener(move |panel, _, window, cx| panel.insert_mention(&id, window, cx))));
             }
-            composer = composer.relative().child(div().absolute().bottom(gpui::relative(1.)).left_0().w_full()
-                .max_h(px(160.)).overflow_y_scrollbar().child(list));
+            // Keep positioning and hit testing on the scroll container itself.
+            composer = composer.relative().child(gpui::deferred(
+                div()
+                    .id("teams-mention-list")
+                    .absolute()
+                    .bottom(gpui::relative(1.))
+                    .left_0()
+                    .w_full()
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .occlude()
+                    .child(list),
+            ));
         }
 
         if let Some(input) = &self.chat_input {
