@@ -146,6 +146,26 @@ impl NebulaWorkspace {
         }
     }
 
+    fn team_pane_choices(&self, cx: &App) -> Vec<(String, String)> {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let mut choices = Vec::new();
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let WorkspaceTab::Terminal { panes, .. } = tab else { continue };
+            let title = self.tab_title(ix, cx);
+            for pane in panes {
+                if pane.view.read(cx).has_live_session() {
+                    let id = pane.id.to_string();
+                    let label = language.format(
+                        Message::WorkspaceTeamsPaneChoice,
+                        &[("id", &id), ("title", title.as_ref())],
+                    );
+                    choices.push((id, label));
+                }
+            }
+        }
+        choices
+    }
+
     fn ensure_teams_panel(
         &mut self,
         window: &mut Window,
@@ -154,7 +174,14 @@ impl NebulaWorkspace {
         if let Some(panel) = &self.details_panel.teams {
             return panel.clone();
         }
-        let panel = cx.new(super::teams_panel::TeamsPanel::new);
+        let workspace = cx.entity().downgrade();
+        let panel = cx.new(|cx| {
+            let mut panel = super::teams_panel::TeamsPanel::new(cx);
+            panel.pane_choices = Some(Box::new(move |cx| {
+                workspace.upgrade().map(|entity| entity.read(cx).team_pane_choices(cx)).unwrap_or_default()
+            }));
+            panel
+        });
         self.details_panel.teams_subscription = Some(cx.subscribe_in(
             &panel,
             window,

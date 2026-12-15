@@ -276,8 +276,11 @@ fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTe
     });
     let mut panel = None;
     let (_, window) = cx.add_window_view(|window, cx| {
-        let view = cx.new(TeamsPanel::new);
-        panel = Some(view.clone());
+        let view = cx.new(|cx| {
+            let mut panel = TeamsPanel::new(cx);
+            panel.templates_fn = Arc::new(|| Err("offline catalog fixture".into()));
+            panel
+        });
         let probe = cx.new(|_| PanelRoot { panel: view });
         gpui_component::Root::new(probe, window, cx)
     });
@@ -705,7 +708,9 @@ fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext)
     draw(window);
     open_member_menu(window, "teams-member-m1");
     assert!(window.debug_bounds("teams-member-menu").is_some());
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-leave-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-dismiss-m1").is_some());
     assert!(
         window.debug_bounds("teams-restart-member-m1").is_none(),
         "online members are not restarted from the menu"
@@ -720,14 +725,15 @@ fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext)
     );
     assert!(events.borrow().is_empty(), "opening the menu must not focus the pane");
 
-    let focus = window.debug_bounds("teams-member-menu-focus-m1").unwrap();
-    window.simulate_click(focus.center(), Modifiers::default());
+    close_member_menu(&panel, window);
+    let row = window.debug_bounds("teams-member-m1").unwrap();
+    window.simulate_click(row.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
     assert!(
         window.debug_bounds("teams-member-menu").is_none(),
-        "acting closes the menu"
+        "row focus keeps the menu closed"
     );
 }
 
@@ -748,7 +754,8 @@ fn hover_button_opens_the_same_menu_without_focusing_the_row(cx: &mut TestAppCon
     window.simulate_click(button.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-bind-m1").is_some());
     assert!(events.borrow().is_empty(), "the ⋯ must not double as row focus");
 }
 

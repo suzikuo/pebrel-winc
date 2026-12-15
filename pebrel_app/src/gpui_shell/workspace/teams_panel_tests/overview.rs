@@ -226,8 +226,22 @@ fn station_labels_channels_and_message_sanitizing_are_plain() {
     );
     assert_eq!(
         format::station_state_label(zh, format::StationState::OfflineOrLeave),
-        "离线/休假"
+        "离线/冻结"
     );
+    assert_eq!(
+        format::station_state_label(UiLanguage::EnUs, format::StationState::OfflineOrLeave),
+        "Offline/Frozen"
+    );
+    for (key, chinese, english) in [
+        (Message::WorkspaceTeamsStopMember, "离线", "Take offline"),
+        (Message::WorkspaceTeamsFreezeMember, "冻结", "Freeze"),
+        (Message::WorkspaceTeamsFrozen, "冻结", "Frozen"),
+        (Message::WorkspaceTeamsRemoveMember, "移除", "Remove"),
+        (Message::WorkspaceTeamsAdoptPane, "接入当前终端", "Connect current terminal"),
+    ] {
+        assert_eq!(zh.text(key), chinese);
+        assert_eq!(UiLanguage::EnUs.text(key), english);
+    }
     let idle = Member {
         state: "idle".into(),
         ..Member::default()

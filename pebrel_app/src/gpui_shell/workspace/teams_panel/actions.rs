@@ -56,7 +56,8 @@ fn member_field(
     label: String,
     selector: &'static str,
     accessibility: &'static str,
-    input: &Entity<InputState>,
+    input: Option<&Entity<InputState>>,
+    picker: Option<gpui::AnyElement>,
     muted: gpui::Hsla,
 ) -> gpui::AnyElement {
     v_flex()
@@ -64,10 +65,14 @@ fn member_field(
         .gap_1()
         .child(div().text_xs().text_color(muted).child(label))
         .child(
-            div()
+            h_flex()
+                .gap_1()
                 .debug_selector(move || selector.to_owned())
                 .w_full()
-                .child(Input::new(input).w_full().accessibility_id(accessibility)),
+                .when_some(input, |row, input| {
+                    row.child(div().flex_1().min_w_0().child(Input::new(input).w_full().accessibility_id(accessibility)))
+                })
+                .children(picker),
         )
         .into_any_element()
 }
@@ -377,6 +382,7 @@ impl TeamsPanel {
         {
             return;
         }
+        self.ensure_cli_catalog(cx);
         let language = crate::gpui_shell::config::ui_language(cx);
         let title = language.text(if adopt {
             Message::WorkspaceTeamsAdoptMemberTitle
@@ -394,7 +400,11 @@ impl TeamsPanel {
         let cli_label = language.text(Message::WorkspaceTeamsCreateCli).to_owned();
         let model_label = language.text(Message::WorkspaceTeamsCreateModel).to_owned();
         let pane_label = language.text(Message::WorkspaceTeamsMemberPane).to_owned();
-        let pane_hint = language.text(Message::WorkspaceTeamsMemberPaneHint).to_owned();
+        let pane_hint = language.text(if adopt {
+            Message::WorkspaceTeamsConnectHint
+        } else {
+            Message::WorkspaceTeamsMemberPaneHint
+        }).to_owned();
         let invalid_id = language.text(Message::WorkspaceTeamsMemberInvalidId).to_owned();
         let duplicate_id = language.text(Message::WorkspaceTeamsMemberDuplicateId).to_owned();
         let invalid_pane = language.text(Message::WorkspaceTeamsMemberInvalidPane).to_owned();
@@ -448,17 +458,33 @@ impl TeamsPanel {
             let role = role_input.read(cx).value();
             let role_empty = role.trim().is_empty();
             let cli = cli_input.read(cx).value();
-            let cli_empty = cli.trim().is_empty();
+            let panel = owner.upgrade();
+            let panel = panel.as_ref().map(|panel| panel.read(cx));
+            let catalog = panel.and_then(|panel| panel.cli_catalog.as_deref()).unwrap_or_default();
+            let cli_choices = selectors::clis(catalog);
+            let cli_empty = !cli_choices.iter().any(|(id, _)| id.eq_ignore_ascii_case(cli.trim()));
+            let mut panes = panel.and_then(|panel| panel.pane_choices.as_ref()).map(|list| list(cx));
             let pane = pane_input.read(cx).value();
             let pane_parsed = parse_member_pane(&pane);
+            let invalid_selection = (adopt && pane.is_empty())
+                || (!pane.is_empty() && panes.as_ref().is_some_and(|choices| {
+                    !choices.iter().any(|(id, _)| id.as_str() == &*pane)
+                }));
+            if !adopt && let Some(choices) = &mut panes {
+                choices.insert(0, (String::new(), language.text(Message::WorkspaceTeamsRosterOnly).to_owned()));
+            }
             let duplicate = !id.is_empty()
                 && existing_ids.iter().any(|existing| existing == &id);
             let form_error = if !id.is_empty() && !valid_member_id(&id) {
                 Some(invalid_id.clone())
             } else if duplicate {
                 Some(duplicate_id.clone())
-            } else if !id.is_empty() && (role_empty || cli_empty) {
+            } else if cli_empty {
+                Some(language.text(Message::WorkspaceTeamsChooseCli).to_owned())
+            } else if !id.is_empty() && role_empty {
                 Some(required_fields.clone())
+            } else if invalid_selection {
+                Some(language.text(Message::WorkspaceTeamsConnectHint).to_owned())
             } else if pane_parsed.is_err() {
                 Some(invalid_pane.clone())
             } else {
@@ -468,6 +494,7 @@ impl TeamsPanel {
                 && !duplicate
                 && !role_empty
                 && !cli_empty
+                && !invalid_selection
                 && pane_parsed.is_ok();
 
             let confirm_owner = owner.clone();
@@ -486,35 +513,44 @@ impl TeamsPanel {
                     id_label.clone(),
                     "teams-member-id-input",
                     "teams-member-id",
-                    &id_input,
+                    Some(&id_input),
+                    None,
                     muted,
                 ))
                 .child(member_field(
                     role_label.clone(),
                     "teams-member-role-input",
                     "teams-member-role",
-                    &role_input,
+                    Some(&role_input),
+                    Some(selectors::picker("teams-member-role-picker".into(), &role_input,
+                        selectors::roles(language), None, true, cx)),
                     muted,
                 ))
                 .child(member_field(
                     cli_label.clone(),
                     "teams-member-cli-input",
                     "teams-member-cli",
-                    &cli_input,
+                    None,
+                    Some(selectors::picker("teams-member-cli-picker".into(), &cli_input,
+                        cli_choices, Some(&model_input), false, cx)),
                     muted,
                 ))
                 .child(member_field(
                     model_label.clone(),
                     "teams-member-model-input",
                     "teams-member-model",
-                    &model_input,
+                    Some(&model_input),
+                    Some(selectors::picker("teams-member-model-picker".into(), &model_input,
+                        selectors::models(catalog, &cli, language), None, true, cx)),
                     muted,
                 ))
                 .child(member_field(
                     pane_label.clone(),
                     "teams-member-pane-input",
                     "teams-member-pane",
-                    &pane_input,
+                    panes.is_none().then_some(&pane_input),
+                    panes.map(|choices| selectors::picker("teams-member-pane-picker".into(),
+                        &pane_input, choices, None, false, cx)),
                     muted,
                 ))
                 .child(div().text_xs().text_color(muted).child(pane_hint.clone()));
@@ -559,7 +595,8 @@ impl TeamsPanel {
                                     let Ok(pane_id) = parse_member_pane(&pane_value) else {
                                         return;
                                     };
-                                    if !valid_member_id(&id)
+                                    if !can_confirm || (adopt && pane_id.is_none())
+                                        || !valid_member_id(&id)
                                         || role.is_empty()
                                         || cli.is_empty()
                                         || confirm_existing.iter().any(|existing| existing == &id)

@@ -288,13 +288,17 @@ pub(super) fn approval_mode_label(language: UiLanguage, mode: &str) -> String {
 
 /// Team primary model: coordinator's CLI/model first, then the first member
 /// that reports one. `default` is shown as a plain "default model" label.
-pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> Option<String> {
+pub(super) fn primary_member(members: &[Member]) -> Option<&Member> {
     let has_model =
         |member: &Member| !member.model.trim().is_empty() || !member.cli.trim().is_empty();
-    let member = members
+    members
         .iter()
         .find(|member| member.is_coordinator && has_model(member))
-        .or_else(|| members.iter().find(|member| has_model(member)))?;
+        .or_else(|| members.iter().find(|member| has_model(member)))
+}
+
+pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> Option<String> {
+    let member = primary_member(members)?;
     let cli = member.cli.trim();
     let model = member.model.trim();
     let model_label = if model.is_empty() || model.eq_ignore_ascii_case("default") {

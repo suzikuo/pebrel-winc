@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::teams::{
-    ApprovalConfigUpdate, MemberModelUpdateOutcome, TeamCli,
+    ApprovalConfigUpdate, MemberModelUpdateOutcome,
 };
 use std::collections::HashMap;
 
@@ -470,6 +470,7 @@ impl TeamsPanel {
                         }),
                 );
 
+            let primary_id = super::format::primary_member(&members).map(|member| &member.id);
             for member in members
                 .iter()
                 .filter(|m| !m.id.trim().is_empty() && !m.is_approver && m.id != "approver")
@@ -478,6 +479,11 @@ impl TeamsPanel {
                     member.id.clone()
                 } else {
                     format!("{} ({})", member.role.trim(), member.id)
+                };
+                let role_label = if primary_id == Some(&member.id) {
+                    format!("{} · {role_label}", language.text(Message::WorkspaceTeamsParamsPrimaryModel))
+                } else {
+                    role_label
                 };
                 let cli_name = if member.cli.trim().is_empty() {
                     "default"
@@ -569,6 +575,14 @@ impl TeamsPanel {
                                     .debug_selector(move || input_selector.clone())
                                     .child(Input::new(input).w_full()),
                             )
+                            .child(selectors::picker(
+                                format!("teams-settings-model-picker-{}", member.id),
+                                input,
+                                selectors::models(cli_catalog.as_deref().unwrap_or_default(), cli_name, language),
+                                None,
+                                true,
+                                cx,
+                            ))
                             .child(
                                 Button::new(SharedString::from(button_id.clone()))
                                     .xsmall()
@@ -595,35 +609,6 @@ impl TeamsPanel {
                             ),
                     );
 
-                    // Quick model chips from CLI catalog if available.
-                    if let Some(cli_entry) = cli_catalog
-                        .as_ref()
-                        .and_then(|clis| clis.iter().find(|entry| entry.id.eq_ignore_ascii_case(cli_name)))
-                    {
-                        if !cli_entry.models.is_empty() {
-                            let mut chips = h_flex().items_center().gap_1().flex_wrap();
-                            for model_name in cli_entry.models.iter().take(4) {
-                                let preset_name = model_name.clone();
-                                let chip_input = input.clone();
-                                let chip_id =
-                                    format!("teams-settings-model-chip-{}-{}", member.id, preset_name);
-                                chips = chips.child(
-                                    Button::new(SharedString::from(chip_id))
-                                        .xsmall()
-                                        .ghost()
-                                        .toggled(typed == preset_name)
-                                        .label(preset_name.clone())
-                                        .on_click(move |_, window, cx| {
-                                            chip_input.update(cx, |state, cx| {
-                                                state.set_value(preset_name.clone(), window, cx);
-                                            });
-                                            window.refresh();
-                                        }),
-                                );
-                            }
-                            row = row.child(chips);
-                        }
-                    }
                 }
                 models_section = models_section.child(row);
             }
@@ -649,7 +634,7 @@ impl TeamsPanel {
         });
     }
 
-    fn ensure_cli_catalog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_cli_catalog(&mut self, cx: &mut Context<Self>) {
         if self.cli_catalog.is_some() || self.cli_catalog_loading || !self.online {
             return;
         }
@@ -664,7 +649,7 @@ impl TeamsPanel {
                 if panel.generation != generation {
                     return;
                 }
-                if let Ok(catalog) = result {
+                if let Ok(catalog) = result && !catalog.clis.is_empty() {
                     panel.cli_catalog = Some(catalog.clis);
                 }
                 cx.notify();

@@ -40,6 +40,7 @@ mod fetch;
 mod format;
 mod header;
 mod member_ops;
+mod selectors;
 mod settings_dialog;
 
 use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
@@ -146,6 +147,7 @@ pub(super) struct TeamsPanel {
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
     pub(super) active_pane_id: Option<i64>,
+    pub(super) pane_choices: Option<Box<dyn Fn(&App) -> Vec<(String, String)>>>,
     pub(super) active_group: Option<String>,
     /// Set while the cwd changed; the next fetch resolves it once.
     pub(super) resolve_pending: bool,
@@ -272,6 +274,7 @@ impl TeamsPanel {
             copied: false,
             copy_reset: None,
             active_pane_id: None,
+            pane_choices: None,
             active_group: None,
             resolve_pending: false,
             matches: Vec::new(),
@@ -534,7 +537,6 @@ impl TeamsPanel {
         let daemon_offline = self.data.daemon_offline;
         let coordinator = member.is_coordinator;
         let pane_id = member.pane_id;
-        let window_id = member.window_id;
         // The approver is a daemon-owned built-in engine, not a shift seat: it
         // is never stoppable, restartable or dismissible, and its row is managed
         // from the approval engine strip instead.
@@ -543,7 +545,6 @@ impl TeamsPanel {
         let role = member.role.trim();
         let member_name = if role.is_empty() { member.id.clone() } else { role.to_owned() };
         let language = crate::gpui_shell::config::ui_language(cx);
-        let focus_label = language.text(Message::WorkspaceTeamsFocusPane);
         let stop_label = language.text(if stopping {
             Message::WorkspaceTeamsStopMemberStopping
         } else {
@@ -566,38 +567,14 @@ impl TeamsPanel {
             language.text(Message::WorkspaceTeamsBindSpecifiedPane);
         let on_leave = member.on_leave;
         let engine_note = language.text(Message::WorkspaceTeamsApprovalEngineNote);
-        let is_zh = language.code().starts_with("zh");
-        let leave_label: &'static str =
-            if is_zh { "放假（启动团队不拉起）" } else { "Put on leave" };
-        let dismiss_label: &'static str =
-            if is_zh { "开除（移出团队）" } else { "Dismiss from team" };
+        let leave_label = language.text(Message::WorkspaceTeamsFreezeMember);
+        let dismiss_label = language.text(Message::WorkspaceTeamsRemoveMember);
         let weak = cx.entity().downgrade();
         let menu = PopupMenu::build(window, cx, {
             let weak = weak.clone();
             let member_id = member.id.clone();
             move |menu, _, _| {
-                let focus_entity = weak.clone();
-                let focus_id = member_id.clone();
-                let mut menu = menu.external_link_icon(false).item(
-                    PopupMenuItem::element(move |_, _| {
-                        let id = focus_id.clone();
-                        div()
-                            .debug_selector(move || format!("teams-member-menu-focus-{id}"))
-                            .child(focus_label)
-                    })
-                    .disabled(pane_id.is_none())
-                    .on_click(move |_, _, cx| {
-                        if let Some(panel) = focus_entity.upgrade() {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.member_menu = None;
-                                if let Some(pane_id) = pane_id {
-                                    panel.request_focus(pane_id, window_id, cx);
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }),
-                );
+                let mut menu = menu.external_link_icon(false);
                 if approver {
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| {

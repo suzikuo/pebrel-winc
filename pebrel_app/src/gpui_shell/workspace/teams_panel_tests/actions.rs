@@ -56,6 +56,32 @@ fn member_seam(
 }
 
 #[test]
+fn member_choices_scope_models_to_the_selected_cli_and_keep_offline_defaults() {
+    use crate::i18n::UiLanguage;
+    use crate::teams::TeamCli;
+    let zh = UiLanguage::ZhCn;
+    let roles = selectors::roles(zh);
+    assert_eq!(roles.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        ["研发", "测试", "产研主管", "UI设计师", "架构专家"]);
+    let fallback = selectors::clis(&[]);
+    for id in ["agy", "pi", "codex", "claude", "qodercli"] {
+        assert!(fallback.iter().any(|(key, _)| key == id));
+    }
+    let catalog = [
+        TeamCli { id: "pi".into(), models: vec!["one".into(), "default".into()] },
+        TeamCli { id: "custom".into(), models: (1..=6).map(|i| format!("model-{i}")).collect() },
+    ];
+    assert_eq!(selectors::clis(&catalog).len(), 2);
+    let pi = selectors::models(&catalog, "PI", zh);
+    assert_eq!(pi.len(), 2);
+    assert_eq!(pi[1].0, "one");
+    let custom = selectors::models(&catalog, "custom", zh);
+    assert_eq!(custom.len(), 7);
+    assert_eq!(custom[6].0, "model-6");
+    assert_eq!(selectors::models(&[], "pi", zh)[0].0, "default");
+}
+
+#[test]
 fn action_input_parsers_and_member_id_suggestions_cover_boundaries() {
     assert_eq!(parse_timeout_sec("0"), Some(0));
     assert_eq!(parse_timeout_sec(" 86400 "), Some(86_400));
@@ -416,6 +442,7 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
 
     // Coordinator is locked with an explanation; worker can switch model.
     assert!(window.debug_bounds("teams-settings-model-locked-lead").is_some());
+    assert!(window.debug_bounds("teams-settings-model-picker-m1").is_some());
     let model_input = window.debug_bounds("teams-settings-model-input-m1").expect("m1 model input");
     window.simulate_click(model_input.center(), Modifiers::default());
     window.simulate_keystrokes("ctrl-a");
@@ -444,6 +471,10 @@ fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppC
         panel.add_member_fn = member_seam(recorded.clone());
     });
     panel.update(window, |panel, cx| {
+        panel.pane_choices = Some(Box::new(|_| vec![
+            ("4".into(), "Pane #4 · first".into()),
+            ("9".into(), "Pane #9 · active".into()),
+        ]));
         panel.set_context(Some(9), None);
         panel.set_active(true, None, cx);
     });
@@ -460,6 +491,10 @@ fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppC
         "teams-member-cli-input",
         "teams-member-model-input",
         "teams-member-pane-input",
+        "teams-member-role-picker",
+        "teams-member-cli-picker",
+        "teams-member-model-picker",
+        "teams-member-pane-picker",
     ] {
         assert!(window.debug_bounds(selector).is_some(), "{selector} must render");
     }

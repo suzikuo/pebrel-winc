@@ -829,7 +829,7 @@ impl TeamsPanel {
                 let id = member.id.clone();
                 let on_leave = member.on_leave;
                 let badge_text: &str = if on_leave {
-                    if language.code().starts_with("zh") { "放假" } else { "Leave" }
+                    language.text(Message::WorkspaceTeamsFrozen)
                 } else {
                     language.text(Message::MobileOffline)
                 };
