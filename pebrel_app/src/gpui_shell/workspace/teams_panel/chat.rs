@@ -377,7 +377,7 @@ impl TeamsPanel {
     fn render_chat_message_card(
         &self,
         message: &TeamMessage,
-        cx: &mut Context<'_, Self>,
+        cx: &Context<'_, Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
