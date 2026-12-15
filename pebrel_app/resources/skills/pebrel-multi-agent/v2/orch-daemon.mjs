@@ -85,6 +85,14 @@ const DEFAULT_RESIDENT_GUARD = getDefaultCliValue("resident_guard_spec");
 
 // Extract a concrete run id from a thread id (`run:<id>`); anything else (e.g. `general`)
 // yields null so message wakes cannot be mistaken for a cross-run switch.
+export function needsThreadIsolation({ pmSeat, session, mode, thread, previous, explicit, finished, ttlReset }) {
+  // PM can reset only for cache expiry. A PTY without a session cannot confirm a reset.
+  if ((pmSeat && ttlReset) || !session) return false;
+  if (mode === 'sticky' && !thread.startsWith('run:')) return false;
+  return Boolean((previous && previous !== thread) || mode === 'clean' || (mode === 'snapshot' && previous)
+    || (explicit && !previous && finished));
+}
+
 export function runIdFromThread(threadId) {
   const m = /^run:(.+)$/.exec(String(threadId || "").trim());
   return m ? m[1] : null;
@@ -3489,9 +3497,13 @@ export async function startDaemon({
         if (stopping) break;
         const target = store.getMember(toId);
         if (!target) continue;
-        // Coordinator mailboxes are intentionally manual. Keep messages durable
-        // and unread for inbox surfaces, but never reset or submit their pane.
-        if (target.id === "lead" || (target.is_coordinator && !isPmSeat(target))) continue;
+        // Only human chat can ring the lead's otherwise manual mailbox.
+        if (target.id !== 'lead' && target.is_coordinator && !isPmSeat(target)) continue;
+        const pendingForSeat = () => dueWakes(toId).filter(item => {
+          const chat = item.message_kind === 'chat' && ['human', 'user'].includes(item.from_id);
+          if (target.id === 'lead' && !chat) return false;
+          return !chat || store.getJob(target.current_job_id)?.state !== 'running';
+        });
         if (target.pane_id == null || ledger.active(toId) || memberQuota.frozen(toId)) continue;
         const paneId = Number(target.pane_id);
         const pane = paneById.get(paneId);
@@ -3505,7 +3517,8 @@ export async function startDaemon({
         };
         let expectedPane = pane;
         let job = target.current_job_id ? null : jobByMember.get(toId);
-        const pendingWakes = dueWakes(toId);
+        const pendingWakes = pendingForSeat();
+        if (!job && !pendingWakes.length) continue;
         const next = pendingWakes[0];
         if (next?.kind === "obligation" || (next && job && next.thread_id !== `run:${job.run_id}`)) job = null;
         let jobSync = null;
@@ -3520,12 +3533,11 @@ export async function startDaemon({
         // TTL/cache reset happens before a new round is dispatched or woken, so
         // no dispatch message or wake is produced against a session that must be
         // reset first. A failed transport reset keeps the work queued for retry.
-        const prospectiveThread = job ? `run:${job.run_id}` : dueWakes(toId)[0]?.thread_id;
+        const prospectiveThread = job ? `run:${job.run_id}` : pendingForSeat()[0]?.thread_id;
         if (!prospectiveThread) continue;
         const context = protocol.context(prospectiveThread);
         const session = expectedPane?.agent?.session_id;
         const previous = session ? ledger.lastThread(toId, session) : null;
-        const switchThread = Boolean(previous && previous !== prospectiveThread);
         const explicit = Boolean(protocol.get(prospectiveThread));
         const permanentProtected = String(target.id) === "lead" || Boolean(target.is_coordinator);
         const pmSeat = isPmSeat(target);
@@ -3536,8 +3548,8 @@ export async function startDaemon({
         const ttlReset = enablePebrel && cache.reset_due;
         const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
         const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
-        const contextReset = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished");
+        const contextReset = needsThreadIsolation({ pmSeat, session, ttlReset, mode: context.mode,
+          thread: prospectiveThread, previous, explicit, finished: expectedPane?.task_state === 'finished' });
         const resetRequired = !protectedSeat && !restoredContext && (contextReset || ttlReset);
         const inFlightReset = contextResets.get(toId);
         const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
@@ -3588,7 +3600,7 @@ export async function startDaemon({
         if (job && !store.getMember(toId)?.current_job_id) {
           try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
-        const items = dueWakes(toId);
+        const items = pendingForSeat();
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
         const work = items.filter((item) => item.thread_id === threadId);
@@ -3960,7 +3972,9 @@ export async function startDaemon({
       if (req.method === "POST" && overrideMatch) {
         const body = await readJsonBody(req);
         if (!isCurator(body.actor_id || route("escalation"))) throw collaborationError("protocol_forbidden", 403);
-        const overridden = protocol.override(decodeURIComponent(overrideMatch[1]), body);
+        const threadId = decodeURIComponent(overrideMatch[1]);
+        if (threadId === 'general') throw collaborationError('protocol_forbidden', 403);
+        const overridden = protocol.override(threadId, body);
         try {
           store.recordAudit({ actor: body.actor_id || "human", action: "protocol.human_override",
             target: overridden.thread_id, decision: "allowed", rule: "human_override",

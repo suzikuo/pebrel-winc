@@ -19,7 +19,7 @@ pub use create::{
 };
 pub use threads::{
     CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
-    ThreadInfo, ThreadPreset, ThreadProtocol, build_protocol_participants,
+    ThreadChange, ThreadInfo, ThreadPreset, ThreadProtocol, build_protocol_participants,
 };
 
 const HUB_FILE_DIR: &str = ".pebrel-orch";

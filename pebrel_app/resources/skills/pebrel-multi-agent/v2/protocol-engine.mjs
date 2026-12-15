@@ -250,7 +250,18 @@ export class ProtocolEngine {
 
   override(threadId, { state, participants, moderator, revision }) {
     return this.store.withTx((emit) => {
-      const row = this.get(threadId);
+      let row = this.get(threadId);
+      // Older team chats have no protocol row. Attach the same revisioned roster
+      // on first edit, without starting a workflow or assigning obligations.
+      if (!row && revision === 0 && threadId !== 'general' && !threadId.startsWith('run:')) {
+        const thread = this.store.getThread(threadId);
+        if (thread && !thread.run_id && ['team', 'chat', 'discussion'].includes(thread.kind)) {
+          const definition = { id: 'chat', context_mode: 'sticky', initial: 'active', states: { active: {} }, terminals: ['aborted'] };
+          this.db.prepare(`INSERT INTO thread_protocols (thread_id, definition_json, participants_json, state, revision, entered_at, visits_json)
+            VALUES (?, ?, '{}', 'active', 0, ?, '{}')`).run(threadId, JSON.stringify(definition), this.ledger.now());
+          row = this.get(threadId);
+        }
+      }
       if (!row) throw collaborationError("protocol_thread_not_found", 404);
       if (row.revision !== revision) throw collaborationError("stale_protocol_revision");
       if (participants !== undefined || moderator !== undefined) {
@@ -258,6 +269,12 @@ export class ProtocolEngine {
         const roster = this.participants(participants ?? JSON.parse(row.participants_json), chosen, JSON.parse(row.definition_json), false);
         this.db.prepare("UPDATE thread_protocols SET participants_json = ?, moderator = ? WHERE thread_id = ?")
           .run(JSON.stringify(roster), chosen, threadId);
+      }
+      if (participants !== undefined || state === 'aborted') {
+        this.db.prepare(`DELETE FROM chat_receipts WHERE status = 'queued'
+          AND message_id IN (SELECT id FROM messages WHERE thread_id = ?)
+          AND member_id NOT IN (SELECT key FROM json_each(?))`)
+          .run(threadId, JSON.stringify(state === 'aborted' ? {} : participants));
       }
       emit("protocol.overridden", "thread", threadId, { from: row.state, to: state ?? row.state });
       return this.enter(emit, this.get(threadId), state ?? row.state, true);

@@ -116,7 +116,7 @@ pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
     Arc<dyn Fn(&str, &str, &str, &str) -> Result<(), String> + Send + Sync>;
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
-    Arc<dyn Fn(&str, &str, u64, &str, Option<&str>) -> Result<ThreadProtocol, String> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
 /// Switch or save a member's model (`switch-agent` when live, `PUT /team` when offline).
 pub(in crate::gpui_shell::workspace) type TeamsSwitchMemberModel =
     Arc<dyn Fn(&str, &str, &str, &str, bool) -> Result<MemberModelUpdateOutcome, String> + Send + Sync>;
@@ -712,11 +712,10 @@ pub(super) fn default_override_thread(
     project_id: &str,
     thread_id: &str,
     revision: u64,
-    target_state: &str,
-    note: Option<&str>,
+    change: &ThreadChange,
 ) -> Result<ThreadProtocol, String> {
     default_hub_client()
-        .human_override_thread(project_id, thread_id, revision, target_state, note)
+        .human_override_thread(project_id, thread_id, revision, change)
         .map_err(|error| error.to_string())
 }
 
@@ -756,7 +755,10 @@ pub(super) fn normalize_discussions(threads: &mut Vec<ThreadInfo>, protocols: &m
         visible(&protocol.thread_id)
             && !threads.iter().any(|t| t.id == protocol.thread_id && !discussion(t))
     });
-    threads.retain(discussion);
+    threads.retain(|thread| discussion(thread) && !protocols.iter().any(|p| {
+        p.thread_id == thread.id && matches!(p.state.as_str(), "aborted" | "archived")
+    }));
+    protocols.retain(|p| !matches!(p.state.as_str(), "aborted" | "archived"));
     ensure_general_thread(threads);
     for proto in protocols {
         if !threads.iter().any(|t| t.id == proto.thread_id) {

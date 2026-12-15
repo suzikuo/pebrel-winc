@@ -930,7 +930,7 @@ export class OrchStore {
   }
 
   listThreads(limit = 50) {
-    return this.db.prepare("SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?").all(limit);
+    return this.db.prepare("SELECT t.* FROM threads t LEFT JOIN thread_protocols p ON p.thread_id = t.id WHERE COALESCE(p.state, '') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?").all(limit);
   }
 
   sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
@@ -975,6 +975,13 @@ export class OrchStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
       )
       .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
+    if (to_id === "all" && ["human", "user"].includes(from_id) && kind === "chat") {
+      this.db.prepare(`INSERT INTO chat_receipts(message_id, member_id)
+        SELECT ?, id FROM members WHERE pane_id IS NOT NULL AND (? = 'general' OR id IN (
+          SELECT j.key FROM thread_protocols p, json_each(p.participants_json) j
+          WHERE p.thread_id = ? AND p.state NOT IN ('aborted','archived')
+        ))`).run(msgId, thread_id, thread_id);
+    }
     const saved = this.getMessage(msgId);
     emit("message.queued", "message", msgId, saved);
     return saved;
@@ -989,11 +996,14 @@ export class OrchStore {
     const placeholders = statuses.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages WHERE to_id = ? AND status IN (${placeholders})
+        `SELECT m.*, COALESCE(r.status, m.status) AS inbox_status FROM messages m
+         LEFT JOIN chat_receipts r ON r.message_id = m.id AND r.member_id = ?
+         WHERE (m.to_id = ? OR (r.member_id IS NOT NULL AND m.acked_at IS NULL))
+         AND COALESCE(r.status, m.status) IN (${placeholders})
          ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, id ASC LIMIT ?`,
       )
-      .all(String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
-    return rows.map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+      .all(String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
+    return rows.map(({ inbox_status, ...r }) => ({ ...r, status: inbox_status, attachments: safeJsonParse(r.attachments_json, []) }));
   }
 
   listThreadMessages(threadId, limit = 100) {
@@ -1404,6 +1414,10 @@ export class OrchStore {
     const inboxStatuses = include_acked ? ["queued", "delivered", "seen", "acked"] : statuses;
     const read = () => this.listInbox(mid, { statuses: inboxStatuses, thread_id });
     const messages = mark_seen ? this.withTx((emit) => read().map((message) => {
+      if (message.to_id === 'all') {
+        this.db.prepare("UPDATE chat_receipts SET status = 'seen' WHERE message_id = ? AND member_id = ?").run(message.id, mid);
+        return { ...message, status: 'seen' };
+      }
       const saved = this.db.prepare("UPDATE messages SET status = 'seen' WHERE id = ? AND status IN ('queued','delivered')")
         .run(message.id);
       if (!saved.changes) return message;

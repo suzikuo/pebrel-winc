@@ -279,7 +279,7 @@ fn real_2_8_9_and_p87_2_8_10_markers_upgrade_in_temporary_installs() {
             &fs::read(target.join(".pebrel-managed")).expect("updated marker"),
         )
         .expect("updated marker JSON");
-        assert_eq!(installed["version"], "2.8.12");
+        assert_eq!(installed["version"], "2.8.13");
     }
 }
 

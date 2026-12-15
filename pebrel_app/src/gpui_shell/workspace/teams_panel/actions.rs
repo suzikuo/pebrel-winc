@@ -94,16 +94,21 @@ impl TeamsPanel {
         self.chat_input = Some(input);
     }
 
+    pub(super) fn chat_targets(&self) -> impl Iterator<Item = &Member> {
+        let id = self.active_thread_id();
+        let protocol = self.protocol_for_thread(&id);
+        self.data.members.iter().filter(move |m| {
+            !m.id.trim().is_empty() && !m.is_approver && m.id != "approver"
+                && (id == "general" || protocol.is_some_and(|p| p.participants.contains_key(&m.id)))
+        })
+    }
+
     pub(super) fn resolve_chat_recipient(&self) -> String {
         if let Some(selected) = self.chat_recipient.as_deref() {
             if selected == "all" {
                 return "all".to_owned();
             }
-            if self
-                .data
-                .members
-                .iter()
-                .any(|member| !member.id.trim().is_empty() && member.id == selected)
+            if self.chat_targets().any(|member| member.id == selected)
             {
                 return selected.to_owned();
             }

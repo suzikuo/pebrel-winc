@@ -12,3 +12,10 @@ description: Orchestrate Pebrel teams, member panes and worktrees, tasks, approv
 新会话首次 `team_inbox` 会内联项目 `.agent-bus/memory/MEMORY.md`（同一会话仅一次，`/new` 后重新注入）。同 Run 调度优先复用本 Run 热会话；缓存 TTL、临期重置与 PM/lead 豁免见[配置与运行手册](references/configuration.md)。
 
 沿用任务池分派和报告路径。建队前确认阵容及权限，团队在线时先复用现有工位。设置角色路由、管理团队或操作 Thread 前，阅读[配置与运行手册](references/configuration.md)。
+
+## 减法与工程纪律
+
+- **以新替旧，不留双轨**：重构或重做交互时直接替换旧实现，禁止新旧两套并存或保留死代码壳。
+- **根因修复，禁止叠补丁**：修 Bug 优先改根因或简化结构，禁止在坏抽象上层层打补丁、堆脆弱的兜底分支。
+- **克制扩展**：不未经需求确认就新增独立 Tab、仪表盘、冗余开关或独立配置表。
+- **评审必查**：PM/QA 验收时将「双轨残留、补丁式堆砌、多余抽象」作为退回返工条件。

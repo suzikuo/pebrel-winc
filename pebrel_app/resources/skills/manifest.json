@@ -17,11 +17,11 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.12",
+      "version": "2.8.13",
       "files": {
         "SKILL.md": {
-          "sha256": "cb14ca462a63b24667a614df2100b1a60fe0c400d0a4f4ae711add7e10db16c8",
-          "len": 1250
+          "sha256": "864048fe8c2e9b3a9e17e61d65597ba7071ab588d3c428d947dedef5c0bbd5cf",
+          "len": 1785
         },
         "references/cli-catalog.json": {
           "sha256": "c9afafec531354f350f3316e14f68d07486a27c22081fb6d1961439dff06d82f",
@@ -120,12 +120,12 @@
           "len": 7393
         },
         "v2/db.mjs": {
-          "sha256": "26e1a6a263a5364b60e6936710edaf4374d227ceefa3f6d9c3e51464b42e837e",
-          "len": 125574
+          "sha256": "9f0f2a3c833e27b1e7e103e55cba8010b2d822c97d86a813b8e481d3b79ce50b",
+          "len": 126650
         },
         "v2/delivery.mjs": {
-          "sha256": "83c15b2c48bff80efcfb026ba94ecc2f10446590ce24f2373433dc58dc7d6a16",
-          "len": 7383
+          "sha256": "77e5f50ee6283e234b0bbafb9d09fea626263331433a6df69232ded44fecec99",
+          "len": 8304
         },
         "v2/gc.mjs": {
           "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
@@ -172,8 +172,8 @@
           "len": 14374
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "b66e8a2cb78042810b658734d00776409ebd78dc072377a1c1f57101fdcffbd6",
-          "len": 247029
+          "sha256": "61b39ac59ac08082365f33f4a37574d697cd1d396c530ae4d8e30af3924f2ddc",
+          "len": 247856
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
@@ -232,8 +232,8 @@
           "len": 2526
         },
         "v2/protocol-engine.mjs": {
-          "sha256": "18fec84f95e5f4837e8cef94b2dfc7e4eb17abafab73f694cc9dd8b7e76504b7",
-          "len": 15972
+          "sha256": "5bb09af798450dc2b92cd6702087ddd041c81171fbeda6040904e77df8080171",
+          "len": 17196
         },
         "v2/protocols/brainstorm.json": {
           "sha256": "c4fda82d32db749b31420cd95d588913aa4b0f2d2e193edd71c3577be4cc7737",
@@ -288,8 +288,8 @@
           "len": 36942
         },
         "v2/turn-ledger.mjs": {
-          "sha256": "8af8cebaec30794a5832af4f4bc0c1762080947dfa1852ec0f54330b078c67e1",
-          "len": 9178
+          "sha256": "7160420f1ead8dbcc5f6d075f22366c1c94272ed96583e926d40bdbf16abef8e",
+          "len": 9459
         },
         "v2/web/app.js": {
           "sha256": "e8afcf06f6ff5b97a56b55a0377213cc58051350a8a301c04fd80242ea9f9059",

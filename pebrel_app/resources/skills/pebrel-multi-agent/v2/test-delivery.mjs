@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { startDaemon } from "./orch-daemon.mjs";
+import { needsThreadIsolation, startDaemon } from "./orch-daemon.mjs";
 import { panesFromSnapshot } from "./attention-dispatcher.mjs";
 
 const reset = { ok: false, error: { code: "cli_transport_error", message: "os error 10054" } };
@@ -556,6 +556,103 @@ function protocolThread(store, id, contextMode, snapshot = null) {
     store.db.prepare("INSERT INTO working_snapshots (thread_id, content) VALUES (?, ?)").run(id, snapshot);
   }
 }
+
+test('human chat rings lead without draining internal messages or resetting', async t => {
+  const f = await fixture(t);
+  f.bind('lead', 1);
+  const { store, reconcile } = f.daemon;
+  previousTurn(store, 'lead', 1);
+  const quiet = threadMessage(store, 'lead', 'general');
+  const msg = threadMessage(store, 'lead', 'general', 'question', 'human');
+  await reconcile();
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, new RegExp(msg.id));
+  assert.equal(store.getMessage(quiet.id).status, 'queued');
+});
+
+test('broadcast has independent receipts, honors roster and leaves busy panes alone', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1); f.bind('qa', 2); f.bind('other', 3);
+  const { store, reconcile } = f.daemon;
+  previousTurn(store, 'dev', 1);
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'first', qa: 'second' }));
+  f.paneState(2, 'running');
+  const msg = threadMessage(store, 'all', 'group', 'hello', 'human');
+  await reconcile();
+  assert.deepEqual(f.sends.map(s => s.paneId), [1]);
+  assert.match(f.sends[0].text, new RegExp(msg.id));
+  assert.equal((await f.mcp('dev', 'team_inbox')).messages[0].id, msg.id);
+  assert.equal(store.listInbox('dev').length, 0);
+  assert.equal(store.listInbox('qa')[0].status, 'queued');
+  f.paneState(2, 'finished');
+  await reconcile();
+  assert.deepEqual(f.sends.map(s => s.paneId), [1, 2]);
+  assert.equal(store.listThreadMessages('group').length, 1);
+  assert.equal(store.listInbox('other').length, 0);
+});
+
+test('general broadcasts to bound seats and legacy chat can be archived', async t => {
+  const f = await fixture(t);
+  f.bind('lead', 1, 'CEO'); f.bind('qa', 2);
+  const { store, reconcile } = f.daemon;
+  store.upsertMember({ id: 'offline', role: 'dev' });
+  threadMessage(store, 'all', 'general', 'hello', 'human');
+  await reconcile();
+  assert.deepEqual(f.sends.map(s => s.paneId).sort(), [1, 2]);
+  assert.equal(store.listInbox('offline').length, 0);
+  store.ensureThread({ id: 'legacy', kind: 'team' });
+  const result = await f.http('/threads/legacy/human_override', { state: 'aborted', revision: 0 });
+  assert.equal(result.protocol.state, 'aborted');
+});
+
+test('sessionless finished PM gets an explicit thread wake even across TTL expiry', async t => {
+  const input = { pmSeat: true, session: null, ttlReset: true, explicit: true, finished: true, mode: 'clean', thread: 'run:review' };
+  assert.equal(needsThreadIsolation(input), false);
+  assert.equal(needsThreadIsolation({ ...input, session: 'old' }), false);
+  assert.equal(needsThreadIsolation({ ...input, pmSeat: false }), false);
+  const f = await fixture(t);
+  f.bind('pm', 1);
+  f.panes.get(1).agent.session_id = null;
+  f.paneState(1, 'finished');
+  const { store, reconcile } = f.daemon;
+  protocolThread(store, input.thread, 'clean');
+  f.advance(360_000);
+  const msg = threadMessage(store, 'pm', input.thread, 'review', 'dev');
+  await reconcile();
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0].text, new RegExp(msg.id));
+});
+
+test('sessionless PTY binds and completes an obligation by pane lifecycle', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1); f.bind('pm', 2);
+  f.panes.get(2).agent.session_id = null;
+  f.paneState(2, 'finished');
+  await f.mcp('dev', 'team_ask', { to: 'pm', question: 'Review?', thread_id: 'review' });
+  await f.daemon.reconcile();
+  const inbox = await f.mcp('pm', 'team_inbox');
+  const [ask] = inbox.pending_obligations;
+  assert.ok(ask.turn_epoch);
+  assert.equal(paneSends(f, 2).length, 1);
+  await f.mcp('pm', 'reply_ask', { obligation_id: ask.id, turn_epoch: ask.turn_epoch, body: 'yes' });
+  await f.end(2);
+  assert.equal(f.daemon.store.db.prepare('SELECT end_reason FROM turns WHERE turn_epoch = ?').get(ask.turn_epoch).end_reason, 'turn_end');
+});
+
+test('human override changes participants then archives group', async t => {
+  const f = await fixture(t);
+  f.bind('a', 1, 'CEO'); f.bind('b', 2); f.bind('c', 3);
+  const { protocol } = await f.http('/threads', { id: 'pair', protocol: 'pair-chat', participants: { a: 'first', b: 'second' } });
+  const path = '/threads/pair/human_override';
+  const participants = { a: 'first', c: 'second' };
+  const changed = await f.http(path, { revision: protocol.revision, participants });
+  assert.deepEqual(changed.protocol.participants, participants);
+  const result = await f.http(path, { revision: changed.protocol.revision, state: 'aborted' });
+  assert.equal(result.protocol.state, 'aborted');
+  assert.ok(!(await f.http('/threads')).threads.some(t => t.id === 'pair'));
+  assert.equal((await f.http('/threads/general/human_override', { state: 'aborted' })).ok, false);
+});
 
 const paneSends = (f, paneId) => f.sends.filter(({ paneId: id }) => id === paneId).map(({ text }) => text);
 

@@ -44,6 +44,7 @@ impl TeamsPanel {
             return;
         }
         self.selected_thread_id = thread_id;
+        self.chat_recipient = Some(self.resolve_chat_recipient());
         self.expanded_messages.clear();
         self.start_fetch(cx);
     }
@@ -124,8 +125,12 @@ impl TeamsPanel {
                 .unwrap_or_else(|| language.text(Message::WorkspaceTeamsChatEmptyStream).into());
             let selector = format!("teams-chat-thread-{tid}");
             let selected = tid == self.selected_thread_id;
+            let menu_id = tid.clone();
             list = list.child(
-                selectors::selectable_chip(selector.clone(), selected)
+                div().on_mouse_down(MouseButton::Right, cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    panel.open_group_menu(menu_id.clone(), event.position, window, cx);
+                })).child(selectors::selectable_chip(selector.clone(), selected)
                     .w_full()
                     .h(px(58.))
                     .debug_selector(move || selector.clone())
@@ -144,7 +149,7 @@ impl TeamsPanel {
                     )
                     .on_click(
                         cx.listener(move |panel, _, _, cx| panel.select_thread(tid.clone(), cx)),
-                    ),
+                    )),
             );
         }
         let disabled = !self.online
@@ -191,6 +196,7 @@ impl TeamsPanel {
             .take(CHAT_STREAM_LIMIT)
             .collect();
         messages.reverse();
+        let manage_id = active_id.clone();
         let bar = h_flex()
             .gap_1()
             .items_center()
@@ -215,6 +221,12 @@ impl TeamsPanel {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child(title),
             )
+            .child(Button::new("chat-manage").small().ghost()
+                .label(language.text(Message::WorkspaceTeamsChatThreadMembers))
+                .debug_selector(|| "teams-chat-manage".into())
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.open_group_dialog(manage_id.clone(), false, window, cx);
+                })))
             .when(!self.wide_chat, |bar| {
                 bar.child(
                     Button::new("chat-open")
@@ -329,7 +341,7 @@ impl TeamsPanel {
         };
         let body = sanitize_message_body(&message.body, language);
         let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
-        let own = matches!(message.from_id.as_str(), "human" | "user" | "lead");
+        let own = matches!(message.from_id.as_str(), "human" | "user");
         let avatar = from.chars().next().unwrap_or('?').to_string();
         let fg = if own { theme.primary_foreground } else { theme.foreground };
         let bubble = if own { theme.primary } else { theme.secondary };
@@ -343,6 +355,8 @@ impl TeamsPanel {
             .min_w_0()
             .flex_shrink_0()
             .bg(bubble)
+            .border_1()
+            .border_color(if own { theme.primary } else { theme.border })
             .cursor_pointer()
             .hover(|card| card.bg(bubble.opacity(0.9)))
             .debug_selector({
@@ -364,7 +378,14 @@ impl TeamsPanel {
                             .child(from),
                     )
                     .when_some(target_tag, |row, tag| {
-                        row.child(div().flex_shrink_0().text_xs().text_color(fg).child(tag))
+                        let id = message.id.clone();
+                        row.child(div().text_xs().px_1().rounded_md().border_1()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .bg(if own { theme.primary_foreground } else { theme.primary })
+                            .border_color(fg)
+                            .text_color(if own { theme.primary } else { theme.primary_foreground })
+                            .debug_selector(move || format!("teams-message-target-{id}"))
+                            .child(tag))
                     })
                     .when(show_kind, |row| {
                         row.child(
@@ -456,7 +477,7 @@ impl TeamsPanel {
         let can_send =
             self.data.project.is_some() && !sending && !offline && !draft.is_empty() && self.online;
         let can_decide_protocol = active_protocol
-            .filter(|proto| !proto.is_terminal() && !proto.terminals.is_empty())
+            .filter(|proto| !proto.is_terminal() && proto.terminals.iter().any(|s| s != "aborted"))
             .cloned();
 
         let mut target_row = h_flex()
@@ -480,9 +501,7 @@ impl TeamsPanel {
                     })),
             );
 
-        for member in self.data.members.iter().filter(|member| {
-            !member.id.trim().is_empty() && !member.is_approver && member.id != "approver"
-        }) {
+        for member in self.chat_targets() {
             let id = member.id.clone();
             let selected = recipient == member.id;
             let label = if member.role.trim().is_empty() {
@@ -571,7 +590,7 @@ fn thread_sort_rank(thread: &ThreadInfo, protocol: Option<&ThreadProtocol>) -> u
     }
 }
 
-fn thread_display_title(
+pub(super) fn thread_display_title(
     language: UiLanguage,
     thread: &ThreadInfo,
     protocol: Option<&ThreadProtocol>,

@@ -909,7 +909,8 @@ impl Render for TeamsPanel {
         if self.wide_chat || (self.segment == Segment::Messages && self.in_conversation) {
             return v_flex().size_full().p_2().gap_2().text_sm()
                 .children(self.render_feedback_banner(cx))
-                .child(self.render_group_chat_view(cx)).into_any_element();
+                .child(self.render_group_chat_view(cx))
+                .children(self.render_member_menu()).into_any_element();
         }
         if self.agent_stream.is_some() {
             return v_flex().id("teams-panel").size_full().gap_2().text_sm()

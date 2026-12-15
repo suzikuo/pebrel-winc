@@ -42,6 +42,7 @@ fn chat_snapshot() -> TeamsSnapshot {
     data.protocols = vec![ThreadProtocol {
         thread_id: "review-arch".to_owned(),
         state: "reviewing".to_owned(),
+        participants: [("pm".into(), "review".into()), ("dev".into(), "impl".into())].into(),
         revision: 3,
         paused: false,
         protocol: "review-pair".to_owned(),
@@ -75,8 +76,16 @@ fn chat_snapshot() -> TeamsSnapshot {
         TeamMessage {
             id: "mine".into(),
             thread_id: "general".into(),
-            from_id: "lead".into(),
+            from_id: "human".into(),
             body: "go".into(),
+            ..Default::default()
+        },
+        TeamMessage {
+            id: "user".into(), thread_id: "general".into(), from_id: "user".into(), body: "hi".into(),
+            ..Default::default()
+        },
+        TeamMessage {
+            id: "lead".into(), thread_id: "general".into(), from_id: "lead".into(), body: "ok".into(),
             ..Default::default()
         },
         TeamMessage {
@@ -186,6 +195,8 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         window.debug_bounds("teams-message-mine").unwrap().origin.x
             > window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x
     );
+    assert!(window.debug_bounds("teams-message-user").unwrap().origin.x > window.debug_bounds("teams-message-lead").unwrap().origin.x);
+    assert_eq!(window.debug_bounds("teams-message-lead").unwrap().origin.x, window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x);
     assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
     assert!(
         window.debug_bounds("teams-message-msg-orch-noise").is_none(),
@@ -204,6 +215,7 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     window.run_until_parked();
     draw(window);
     assert!(window.debug_bounds("teams-message-msg-arch-1").is_some());
+    assert!(window.debug_bounds("teams-message-target-msg-arch-1").is_some());
     assert!(
         window.debug_bounds("teams-chat-decide").is_some(),
         "protocol thread exposes decide button"
@@ -251,6 +263,78 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
 }
 
 #[gpui::test]
+fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.members.push(member("qa", "idle", false, Some(9)));
+    let state = Arc::new(std::sync::Mutex::new(data));
+    let source = state.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = shared_fetch(state.clone());
+        panel.override_thread_fn = Arc::new(move |_, id, revision, change| {
+            let mut data = source.lock().unwrap();
+            let p = &mut data.protocols[0];
+            assert_eq!(id, p.thread_id);
+            assert_eq!(revision, p.revision);
+            match change {
+                ThreadChange::Members { participants, .. } => p.participants = participants.clone(),
+                ThreadChange::Decision { state, .. } => p.state = state.clone(),
+            }
+            p.revision += 1;
+            Ok(p.clone())
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    open_member_menu(window, "teams-chat-thread-general");
+    assert!(window.debug_bounds("teams-group-menu-dissolve").is_none());
+    click_control(window, "teams-group-menu-config");
+    draw(window);
+    assert!(window.debug_bounds("teams-group-dialog").is_some());
+    assert!(window.debug_bounds("teams-group-dissolve").is_none());
+    click_control(window, "teams-group-cancel");
+    draw(window);
+    open_member_menu(window, "teams-chat-thread-review-arch");
+    assert!(window.debug_bounds("teams-group-menu-manage").is_some());
+    assert!(window.debug_bounds("teams-group-menu-dissolve").is_some());
+    let opened = Rc::new(std::cell::Cell::new(false));
+    let signal = opened.clone();
+    let _sub = window.update(|_, cx| cx.subscribe(&panel, move |_, _: &OpenChatTabRequested, _| signal.set(true)));
+    click_control(window, "teams-group-menu-open");
+    draw(window);
+    assert!(opened.get());
+    assert!(window.debug_bounds("teams-chat-target-qa").is_none());
+    click_control(window, "teams-chat-target-dev");
+    draw(window);
+    click_control(window, "teams-chat-manage");
+    draw(window);
+    click_control(window, "teams-group-member-dev");
+    draw(window);
+    click_control(window, "teams-group-member-qa");
+    draw(window);
+    click_control(window, "teams-group-save");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-target-qa").is_some());
+    assert!(window.debug_bounds("teams-chat-target-dev").is_none());
+    assert!(window.debug_bounds("teams-chat-target-all-checked").is_some());
+    click_control(window, "teams-chat-manage");
+    draw(window);
+    click_control(window, "teams-group-dissolve");
+    draw(window);
+    assert_eq!(state.lock().unwrap().protocols[0].revision, 4);
+    click_control(window, "teams-group-confirm-dissolve");
+    draw(window);
+    assert_eq!(state.lock().unwrap().protocols[0].state, "aborted");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.active_thread_id(), "general");
+        assert_eq!(panel.available_threads().len(), 1);
+    });
+}
+
+#[gpui::test]
 fn group_chat_decide_previews_and_preserves_draft_on_failure(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
@@ -263,7 +347,9 @@ fn group_chat_decide_previews_and_preserves_draft_on_failure(cx: &mut TestAppCon
 
     panel.update(window, |panel, _| {
         panel.fetch = shared_fetch(state_store);
-        panel.override_thread_fn = Arc::new(move |project, tid, rev, target_state, note| {
+        panel.override_thread_fn = Arc::new(move |project, tid, rev, change| {
+            let ThreadChange::Decision { state: target_state, note } = change else { panic!() };
+            let note = note.as_deref();
             let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
             recorded_sink.lock().unwrap().push((
                 project.to_owned(),

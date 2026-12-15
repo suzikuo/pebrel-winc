@@ -122,6 +122,13 @@ pub struct CreateThreadOutcome {
     pub protocol: Option<ThreadProtocol>,
 }
 
+/// One revision-checked human override for decisions and roster edits.
+#[derive(Clone, Debug)]
+pub enum ThreadChange {
+    Decision { state: String, note: Option<String> },
+    Members { participants: BTreeMap<String, String>, moderator: Option<String> },
+}
+
 /// Outcome of updating a member's model either live or in `team.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberModelUpdateOutcome {
@@ -390,20 +397,23 @@ impl HubClient {
         project_id: &str,
         thread_id: &str,
         revision: u64,
-        target_state: &str,
-        note: Option<&str>,
+        change: &ThreadChange,
     ) -> Result<ThreadProtocol, HubError> {
-        let target_state = target_state.trim();
-        if thread_id.trim().is_empty() || target_state.is_empty() {
+        let (payload, note) = match change {
+            ThreadChange::Decision { state, note } if !state.trim().is_empty() => (
+                serde_json::json!({ "revision": revision, "state": state.trim() }), note.as_deref(),
+            ),
+            ThreadChange::Members { participants, moderator } if !participants.is_empty() => (
+                serde_json::json!({ "revision": revision, "participants": participants, "moderator": moderator }), None,
+            ),
+            _ => return Err(HubError::Rejected { status: 400, message: "invalid thread change".into() }),
+        };
+        if thread_id.trim().is_empty() || thread_id == "general" {
             return Err(HubError::Rejected {
                 status: 400,
-                message: "thread id and target state are required".to_owned(),
+                message: "a discussion group is required".to_owned(),
             });
         }
-        let payload = serde_json::json!({
-            "revision": revision,
-            "state": target_state,
-        });
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!(

@@ -14,7 +14,7 @@ pub(super) fn selectable_chip(id: impl Into<SharedString>, selected: bool) -> Bu
     }
 }
 
-fn selectable_row(label: String, selected: bool, cx: &App) -> gpui::Div {
+pub(super) fn selectable_row(label: String, selected: bool, cx: &App) -> gpui::Div {
     let theme = cx.theme();
     h_flex()
         .w_full()

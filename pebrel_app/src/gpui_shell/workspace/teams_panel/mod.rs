@@ -16,8 +16,9 @@ use crate::i18n::Message;
 use crate::teams::{
     Approval, ApprovalConfig, ApprovalDecision, DisbandOptions, DisbandResult, HubClient,
     HubEndpoint, Job, Member, Message as TeamMessage, ProjectMatch, ProjectSummary, ReportFile,
-    ReportRun, RecoverySummary, Run, ScriptItem, ScriptsSummary, StartOptions,
-};use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
+    ReportRun, RecoverySummary, Run, ScriptItem, ScriptsSummary, StartOptions, ThreadChange,
+};
+use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
 use gpui_component::dialog::CancelDialog;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ mod actions;
 mod agent_stream;
 mod chat;
 mod chat_dialogs;
+mod chat_manage;
 mod command_center;
 mod create;
 mod dialog;
@@ -475,6 +477,7 @@ impl TeamsPanel {
                 self.data = snapshot;
                 fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
                 self.selected_thread_id = self.active_thread_id();
+                self.chat_recipient = Some(self.resolve_chat_recipient());
                 if last != self.last_chat_id() {
                     self.chat_scroll.scroll_to_bottom();
                 }
@@ -817,6 +820,10 @@ impl TeamsPanel {
                 menu
             }
         });
+        self.show_context_menu(menu, position, window, cx);
+    }
+
+    fn show_context_menu(&mut self, menu: Entity<PopupMenu>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         menu.focus_handle(cx).focus(window, cx);
         let subscription =
             cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _window, cx| {

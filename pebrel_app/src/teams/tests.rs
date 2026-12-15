@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
+    ThreadChange,
     ApprovalConfigUpdate, ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient,
     HubEndpoint, HubError, HttpResponse, NewTeamMember, READ_TIMEOUT, ProjectSummary, StartOptions,
     Transport, WRITE_TIMEOUT, board_tab_command_for, discover_hub, hub_tab_command_for,
@@ -1185,7 +1186,7 @@ fn human_override_submits_revision_and_surfaces_conflict_errors() {
         ok_json(r#"{"ok":true,"message":{"id":"m9"}}"#),
     ]);
     let updated = client
-        .human_override_thread("proj", "t1", 4, "approved", Some("确认采用方案 B"))
+        .human_override_thread("proj", "t1", 4, &ThreadChange::Decision { state: "approved".into(), note: Some("确认采用方案 B".into()) })
         .expect("override");
     assert_eq!(updated.state, "approved");
     assert!(updated.is_terminal());
@@ -1208,7 +1209,7 @@ fn human_override_submits_revision_and_surfaces_conflict_errors() {
         body: br#"{"ok":false,"error":"stale_protocol_revision"}"#.to_vec(),
     }));
     let err = client
-        .human_override_thread("proj", "t1", 3, "approved", Some("not sent"))
+        .human_override_thread("proj", "t1", 3, &ThreadChange::Decision { state: "approved".into(), note: Some("not sent".into()) })
         .expect_err("stale revision must fail");
     assert_eq!(
         err,

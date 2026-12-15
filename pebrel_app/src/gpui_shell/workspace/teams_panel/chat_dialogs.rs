@@ -272,6 +272,7 @@ impl TeamsPanel {
                         panel.in_conversation = true;
                         panel.chat_scroll.scroll_to_bottom();
                         panel.selected_thread_id = new_id;
+                        panel.chat_recipient = None;
                         panel.feedback_success(Message::WorkspaceTeamsChatThreadCreated, cx);
                         panel.start_fetch(cx);
                     },
@@ -331,7 +332,7 @@ impl TeamsPanel {
             .unwrap_or_else(|| "done".to_owned());
         let selected_outcome = Rc::new(RefCell::new(default_outcome));
         let thread_id = protocol.thread_id.clone();
-        let terminals = protocol.terminals.clone();
+        let terminals: Vec<_> = protocol.terminals.iter().filter(|s| *s != "aborted").cloned().collect();
         let owner = cx.entity().downgrade();
 
         let scroll = gpui::ScrollHandle::new();
@@ -471,11 +472,10 @@ impl TeamsPanel {
                                     let note_opt = (!note.is_empty()).then_some(note);
                                     if let Some(panel) = confirm_owner.upgrade() {
                                         panel.update(cx, |panel, cx| {
-                                            panel.submit_thread_decision(
+                                            panel.submit_thread_change(
                                                 confirm_thread.clone(),
                                                 confirm_revision,
-                                                target_state,
-                                                note_opt,
+                                                ThreadChange::Decision { state: target_state, note: note_opt },
                                                 window,
                                                 cx,
                                             );
@@ -488,12 +488,11 @@ impl TeamsPanel {
         });
     }
 
-    pub(super) fn submit_thread_decision(
+    pub(super) fn submit_thread_change(
         &mut self,
         thread_id: String,
         revision: u64,
-        target_state: String,
-        note: Option<String>,
+        change: ThreadChange,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -507,9 +506,9 @@ impl TeamsPanel {
         self.decide_dialog_error = None;
         let override_fn = self.override_thread_fn.clone();
         let generation = self.generation;
-        let tid = thread_id.clone();
+        let decision = matches!(&change, ThreadChange::Decision { state, .. } if state != "aborted");
         let task = cx.background_executor().spawn(async move {
-            (override_fn)(&project_id, &tid, revision, &target_state, note.as_deref())
+            (override_fn)(&project_id, &thread_id, revision, &change)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -525,10 +524,13 @@ impl TeamsPanel {
                         panel.decide_dialog_error = None;
                         panel.data.protocols.retain(|proto| proto.thread_id != updated.thread_id);
                         panel.data.protocols.push(updated);
-                        if let Some(input) = panel.chat_input.clone() {
+                        fetch::normalize_discussions(&mut panel.data.threads, &mut panel.data.protocols);
+                        panel.selected_thread_id = panel.active_thread_id();
+                        panel.chat_recipient = Some(panel.resolve_chat_recipient());
+                        if decision && let Some(input) = panel.chat_input.clone() {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
-                        panel.feedback_success(Message::WorkspaceTeamsChatDecideDone, cx);
+                        panel.feedback_success(if decision { Message::WorkspaceTeamsChatDecideDone } else { Message::CommonSaved }, cx);
                         panel.start_fetch(cx);
                         window.close_dialog(cx);
                     },
@@ -537,10 +539,10 @@ impl TeamsPanel {
                         // keep dialog open with an explicit localized error.
                         let formatted = format::format_hub_action_error(language, &raw);
                         panel.decide_dialog_error = Some(formatted.clone());
-                        let banner = language.format(
+                        let banner = if decision { language.format(
                             Message::WorkspaceTeamsChatDecideFailed,
                             &[("error", &formatted)],
-                        );
+                        ) } else { formatted };
                         panel.feedback_error(FeedbackSource::Chat, banner);
                         if raw.to_ascii_lowercase().contains("stale_protocol_revision") {
                             panel.start_fetch(cx);

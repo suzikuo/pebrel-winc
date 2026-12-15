@@ -71,9 +71,11 @@ export class TurnLedger {
   }
 
   start(memberId, threadId, pane, obligationIds) {
-    const session = pane?.agent?.session_id;
+    // A PTY reporting explicit null can still delimit an obligation by pane and
+    // monotonically increasing lifecycle sequence. Never treat it as a reusable session.
+    const session = pane?.agent?.session_id === null && obligationIds.length ? '' : pane?.agent?.session_id;
     const seq = pane?.state_change_seq;
-    if (!session || !Number.isSafeInteger(seq) || seq < 0) return null;
+    if (session == null || !Number.isSafeInteger(seq) || seq < 0) return null;
     return this.store.withTx((emit) => {
       if (this.active(memberId)) throw collaborationError("turn_already_active");
       const receipt = this.db.prepare(`INSERT INTO turns (thread_id, member_id, pane_id, session_id, start_seq, started_at)
@@ -95,7 +97,7 @@ export class TurnLedger {
         if (completeSnapshot) this.end(turn.member_id, turn.turn_epoch, "pane_closed");
         continue;
       }
-      const identity = pane.agent?.session_id;
+      const identity = pane.agent?.session_id === null ? '' : pane.agent?.session_id;
       const seq = pane.state_change_seq;
       const state = String(pane.task_state ?? "").toLowerCase();
       if ((identity && identity !== turn.session_id) || pane.exited === true || state === "exited") {
