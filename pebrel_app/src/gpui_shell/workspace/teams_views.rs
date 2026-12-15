@@ -842,13 +842,13 @@ impl TeamsPanel {
                         .child(badge_text),
                 )
             })
-            .when_some(pane_id.filter(|_| member.rpc && !offline), |row, pane| {
+            .when(member.rpc && !offline, |row| {
                 let selector = format!("teams-agent-stream-{stream_member}");
                 row.child(Button::new(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone()).small().label(language.text(Message::WorkspaceTeamsAgentStream))
                     .on_click(cx.listener(move |panel, _, window, cx| {
                         cx.stop_propagation();
-                        panel.open_agent_stream(stream_member.clone(), pane, window, cx);
+                        panel.open_agent_stream(stream_member.clone(), pane_id, window, cx);
                     })))
             })
             .child(
@@ -1278,24 +1278,6 @@ impl TeamsPanel {
             .on_click(cx.listener(move |panel, _, _, cx| panel.open_document(path.clone(), cx)))
             .into_any_element()
     }
-}
-
-/// Web console deep link that opens the watchers tab for one project.
-pub(super) fn watchers_deep_link(base: &str, project_id: &str) -> String {
-    format!(
-        "{}/#/p/{}?tab=watchers",
-        base.trim_end_matches('/'),
-        crate::teams::encode_path_segment(project_id)
-    )
-}
-
-/// Same deep link pinned to one script's log drawer.
-pub(super) fn script_logs_deep_link(base: &str, project_id: &str, script_id: &str) -> String {
-    format!(
-        "{}&script={}",
-        watchers_deep_link(base, project_id),
-        crate::teams::encode_path_segment(script_id)
-    )
 }
 
 /// Coordinator first, then active/pending, then idle, then offline/leave.

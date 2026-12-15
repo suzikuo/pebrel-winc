@@ -99,6 +99,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             body: "大家好，今天集中推进反馈改造。".to_owned(),
             status: "delivered".to_owned(),
             receipts_json: None,
+            reply_to: None,
             created_at: Some("2026-12-15T09:00:00.000Z".to_owned()),
         },
         TeamMessage {
@@ -110,6 +111,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             body: "[orch · job dev-1] 待签收".to_owned(),
             status: "delivered".to_owned(),
             receipts_json: None,
+            reply_to: None,
             created_at: Some("2026-12-15T09:01:00.000Z".to_owned()),
         },
         TeamMessage {
@@ -121,6 +123,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             body: "已完成原生群聊方案，请产研主管评审。".to_owned(),
             status: "delivered".to_owned(),
             receipts_json: None,
+            reply_to: None,
             created_at: Some("2026-12-15T09:05:00.000Z".to_owned()),
         },
     ];
@@ -134,6 +137,53 @@ fn shared_fetch(state: Arc<std::sync::Mutex<TeamsSnapshot>>) -> TeamsFetch {
         snapshot: Ok(state.lock().unwrap().clone()),
         matches: Vec::new(),
     })
+}
+
+#[gpui::test]
+fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.approvals = snapshot().approvals;
+    let message = data.recent_messages.iter_mut().find(|m| m.id == "msg-general-1").unwrap();
+    message.from_id = "human".into();
+    message.receipts_json = Some(r#"{"pm":"queued"}"#.into());
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-banner").is_some());
+    panel.update(window, |panel, cx| {
+        assert!(panel.processing_label().unwrap().contains("新消息已排队"));
+        panel.data.approvals.clear();
+        cx.notify();
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-banner").is_none());
+    open_member_menu(window, "teams-message-msg-general-1");
+    assert!(window.debug_bounds("teams-chat-copy").is_some());
+    click_control(window, "teams-chat-reply");
+    draw(window);
+    panel.read_with(window, |p, _| assert_eq!(p.reply.as_ref().unwrap().0, "msg-general-1"));
+    click_control(window, "teams-chat-input");
+    window.simulate_keystrokes("escape");
+    draw(window);
+    panel.read_with(window, |p, _| assert!(p.reply.is_none()));
+    window.simulate_input("@");
+    draw(window);
+    window.simulate_keystrokes("down");
+    draw(window);
+    window.simulate_keystrokes("enter");
+    draw(window);
+    window.simulate_input("@");
+    draw(window);
+    click_control(window, "teams-mention-pm");
+    draw(window);
+    panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@dev @pm "));
 }
 
 #[gpui::test]
@@ -330,9 +380,12 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     click_control(window, "teams-group-menu-open");
     draw(window);
     assert!(opened.get());
-    assert!(window.debug_bounds("teams-chat-target-qa").is_none());
-    click_control(window, "teams-chat-target-dev");
+    assert!(window.debug_bounds("teams-chat-targets").is_none());
+    click_control(window, "teams-chat-input");
+    window.simulate_input("@");
     draw(window);
+    assert!(window.debug_bounds("teams-mention-qa").is_none());
+    assert!(window.debug_bounds("teams-mention-dev").is_some());
     click_control(window, "teams-chat-manage");
     draw(window);
     click_control(window, "teams-group-member-dev");
@@ -341,9 +394,8 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     draw(window);
     click_control(window, "teams-group-save");
     draw(window);
-    assert!(window.debug_bounds("teams-chat-target-qa").is_some());
-    assert!(window.debug_bounds("teams-chat-target-dev").is_none());
-    assert!(window.debug_bounds("teams-chat-target-all-checked").is_some());
+    assert!(window.debug_bounds("teams-mention-qa").is_some());
+    assert!(window.debug_bounds("teams-mention-dev").is_none());
     click_control(window, "teams-chat-manage");
     draw(window);
     click_control(window, "teams-group-dissolve");

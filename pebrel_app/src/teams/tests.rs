@@ -871,6 +871,18 @@ fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
 }
 
 #[test]
+fn mentions_and_reply_share_one_thread_message() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.send_thread_message("p", "review", "all", "@pm @dev 同步", "chat", Some("m1")).unwrap();
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body["reply_to"], "m1");
+    assert_eq!(body["to_id"], "all");
+    assert_eq!(body["body"], "@pm @dev 同步");
+}
+
+#[test]
 fn chat_message_posts_human_interjection_to_general_thread() {
     let (client, recorded) = client_with(ok_json(r#"{"ok":true,"message":{"id":"m1"}}"#));
     client.send_chat_message("proj 1", "be", "  hello team  ").expect("send");

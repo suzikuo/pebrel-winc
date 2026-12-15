@@ -56,15 +56,7 @@ impl SettingsPane {
                                 })),
                         )
                         .when_some(self.skills.hub_url.clone(), |row, url| {
-                            let open = url.clone();
                             row.child(
-                                Button::new("skills-hub-console")
-                                    .ghost()
-                                    .small()
-                                    .label(language.text(Message::SettingsSkillsHubOpenConsole))
-                                    .on_click(move |_, _, cx| cx.open_url(&open)),
-                            )
-                            .child(
                                 div()
                                     .text_xs()
                                     .text_color(muted)

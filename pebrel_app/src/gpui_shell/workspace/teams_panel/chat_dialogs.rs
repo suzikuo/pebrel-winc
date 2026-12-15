@@ -272,7 +272,7 @@ impl TeamsPanel {
                         panel.in_conversation = true;
                         panel.chat_scroll.scroll_to_bottom();
                         panel.selected_thread_id = new_id;
-                        panel.chat_recipient = None;
+                        panel.reply = None;
                         panel.feedback_success(Message::WorkspaceTeamsChatThreadCreated, cx);
                         panel.start_fetch(cx);
                     },
@@ -526,7 +526,7 @@ impl TeamsPanel {
                         panel.data.protocols.push(updated);
                         fetch::normalize_discussions(&mut panel.data.threads, &mut panel.data.protocols);
                         panel.selected_thread_id = panel.active_thread_id();
-                        panel.chat_recipient = Some(panel.resolve_chat_recipient());
+                        panel.reply = None;
                         if decision && let Some(input) = panel.chat_input.clone() {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }

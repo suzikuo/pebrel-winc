@@ -119,10 +119,11 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = recorded.clone();
     panel.update(window, |panel, _| {
-        panel.send_message_fn = Arc::new(move |project_id, to_id, body| {
+        panel.send_thread_message_fn = Arc::new(move |project_id, thread_id, body, reply| {
+            assert!(reply.is_none());
             sink.lock().unwrap().push((
                 project_id.to_owned(),
-                to_id.to_owned(),
+                thread_id.to_owned(),
                 body.to_owned(),
             ));
             Ok(())
@@ -145,9 +146,9 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
 
     let input = window.debug_bounds("teams-chat-input").expect("chat input");
     window.simulate_click(input.center(), Modifiers::default());
-    window.simulate_input("请继续推进");
+    window.simulate_input("请继续推进 @");
     draw(window);
-    let target_m1 = window.debug_bounds("teams-chat-target-m1").expect("member target pill");
+    let target_m1 = window.debug_bounds("teams-mention-m1").expect("mention candidate");
     window.simulate_click(target_m1.center(), Modifiers::default());
     draw(window);
     panel.update(window, |panel, cx| {
@@ -166,14 +167,14 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     });
     draw(window);
 
-    assert!(window.debug_bounds("teams-chat-target-m1-checked").is_some());
+    assert!(window.debug_bounds("teams-mention-m1").is_none());
     click_control(window, "teams-chat-input");
     window.simulate_keystrokes("enter");
     window.run_until_parked();
     draw(window);
     assert_eq!(
         *recorded.lock().unwrap(),
-        vec![("proj".to_owned(), "m1".to_owned(), "请继续推进".to_owned())]
+        vec![("proj".to_owned(), "general".to_owned(), "请继续推进 @m1".to_owned())]
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2, "a sent chat refetches the snapshot");
     let draft = panel.read_with(window, |panel, cx| {
@@ -192,7 +193,7 @@ fn chat_failure_keeps_draft_and_shows_chat_banner(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| {
         panel.fetch = snapshot_fetch(snapshot());
-        panel.send_message_fn = Arc::new(|_, _, _| Err("hub rejected chat".to_owned()));
+        panel.send_thread_message_fn = Arc::new(|_, _, _, _| Err("hub rejected chat".to_owned()));
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);

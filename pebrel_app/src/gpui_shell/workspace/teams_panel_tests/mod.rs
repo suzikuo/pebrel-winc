@@ -53,6 +53,7 @@ fn message() -> TeamMessage {
         kind: "dispatch".to_owned(),
         body: "Assigned job job1".to_owned(),
         status: "delivered".to_owned(),
+        reply_to: None,
         receipts_json: None,
         created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
     }
@@ -1529,7 +1530,7 @@ fn skeleton_stacks_hero_approvals_segments_and_a_scrollable_body(cx: &mut TestAp
     assert!(window.debug_bounds("teams-panel-body").is_some());
     assert!(window.debug_bounds("teams-toolbar").is_some());
     assert!(window.debug_bounds("teams-more-menu").is_some());
-    assert!(window.debug_bounds("teams-open-console").is_some());
+    assert!(window.debug_bounds("teams-open-console").is_none());
 
     let segments = window.debug_bounds("teams-segments").unwrap();
     let body = window.debug_bounds("teams-panel-body").unwrap();
@@ -1802,6 +1803,7 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
                 "line one {index}\nline two {index}\nline three {index}\nline four {index}"
             ),
             status: "delivered".to_owned(),
+            reply_to: None,
             receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
         })
