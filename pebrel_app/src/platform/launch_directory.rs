@@ -55,6 +55,40 @@ pub(crate) fn prepare_wsl(options: &mut Options, configured: Option<&str>) {
     prepare_wsl_arguments(options, configured, literal);
 }
 
+/// Check the final option region, including restored and explicitly encoded --cd.
+/// A guest command may itself contain --cd and must keep its original arguments.
+pub(crate) fn verify_wsl_directory(options: &mut Options) {
+    if cfg!(windows) {
+        check_guest_directory(options, super::shell::default_wsl_distro, Path::is_dir);
+    }
+}
+
+fn check_guest_directory(
+    options: &mut Options,
+    default_distro: impl FnOnce() -> Option<String>,
+    is_dir: impl FnOnce(&Path) -> bool,
+) {
+    let Some(shell) = options.shell.as_ref() else { return };
+    let Some(launch) = crate::shell_detect::wsl_launch(shell.program(), shell.args()) else {
+        return;
+    };
+    let Some(directory) = launch.directory else { return };
+    let raw = directory.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(directory);
+    let Some(guest) = guest_path(Path::new(raw)) else { return };
+    if launch.spawn_distro(default_distro).is_some_and(|distro| {
+        let name = distro.trim_matches('"');
+        !name.is_empty() && !name.contains(['/', '\\'])
+            && is_dir(&crate::shell_detect::wsl_unc_path(name, guest))
+    }) {
+        return;
+    }
+    if let Some(args) = crate::shell_detect::wsl_literal_args_in_directory(
+        shell.program(), shell.args(), "~",
+    ) {
+        options.shell = Some(Shell::new(shell.program().to_owned(), args));
+    }
+}
+
 fn prepare_wsl_arguments(options: &mut Options, configured: Option<&str>, literal: bool) {
     let Some(shell) = options.shell.as_ref() else { return };
     let Some(launch) = crate::shell_detect::wsl_launch(shell.program(), shell.args()) else {
@@ -143,6 +177,25 @@ pub(crate) fn test_ambiguous_cli_directory(host: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_guest_directory_falls_back_without_changing_command_arguments() {
+        let mut launch = options(&["-d", "Ubuntu", "--cd=/root/django_erp", "--exec", "tool", "--cd", "/arg"], None);
+        check_guest_directory(&mut launch, || panic!("explicit distro"), |path| {
+            assert_eq!(path, Path::new(r"\\wsl.localhost\Ubuntu\root\django_erp"));
+            false
+        });
+        assert_eq!(launch.shell.unwrap().args(), &["--cd", "~", "-d", "Ubuntu", "--exec", "tool", "--cd", "/arg"]);
+    }
+
+    #[test]
+    fn check_default_guest_preserves_quoted_existing_directory() {
+        let mut launch = options(&["--cd", "\"/home/a b\""], None);
+        check_guest_directory(&mut launch, || Some("Default".into()), |path| {
+            path == Path::new(r"\\wsl.localhost\Default\home\a b")
+        });
+        assert_eq!(launch.shell.unwrap().args(), &["--cd", "\"/home/a b\""]);
+    }
 
     #[test]
     fn literal_argv_keeps_the_guest_directory_unquoted_until_native_encoding() {

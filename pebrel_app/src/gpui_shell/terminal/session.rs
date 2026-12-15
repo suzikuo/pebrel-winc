@@ -262,6 +262,7 @@ pub(super) fn local_options(
         }
         crate::platform::environment::prepare_local_pty(&mut options);
     }
+    crate::platform::launch_directory::verify_wsl_directory(&mut options);
     options.env.insert("PEBREL_NATIVE_RESULTS".into(), "1".into());
     // WSL tab 的命令边界（OSC 133;D/A）与 cwd（OSC 7）：来宾登录 shell 默认
     // 不发，Agent 生命周期、目录树与 Git 视图都会失去来宾侧事实。只对
