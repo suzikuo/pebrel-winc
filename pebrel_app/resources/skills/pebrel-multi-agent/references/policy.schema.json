@@ -45,7 +45,6 @@
       "properties": {
         "llm_cache_ms": {"$ref": "#/$defs/positiveInteger"},
         "unattended_timeout_sec": {"$ref": "#/$defs/positiveInteger"},
-        "conpty_timeout_ms": {"$ref": "#/$defs/positiveInteger"},
         "preauth_single_readonly": {"type": "boolean"},
         "preauth_worktree_build": {"type": "boolean"},
         "readonly_commands": {"$ref": "#/$defs/commandList"},
@@ -62,8 +61,7 @@
         "cache_ttl_by_cli": {"$ref": "#/$defs/cacheTtlMap"},
         "cache_ttl_by_model": {"$ref": "#/$defs/cacheTtlMap"},
         "cross_run": {"type": "boolean"},
-        "on_expiry": {"type": "boolean"},
-        "approver_turns": {"$ref": "#/$defs/positiveInteger"}
+        "on_expiry": {"type": "boolean"}
       }
     },
     "keepalive": {

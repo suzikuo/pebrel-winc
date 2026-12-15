@@ -1,17 +1,11 @@
 #!/usr/bin/env node
-// P16-4 attention fast path: Pebrel NDJSON event bridge + per-pane attention dispatcher.
-// Fully dependency-light (node builtins only) and decoupled from the daemon reconcile
-// lock: a slow reconcile (e.g. waiting on `/clear`) must never stall approval decisions.
+// Pebrel NDJSON pane lifecycle bridge.
 
 import readline from "node:readline";
-import crypto from "node:crypto";
-import { parseAttentionScreen } from "./attention-screen.mjs";
 
 export const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 5000, 10000];
 export const FALLBACK_POLL_CONNECTED_MS = 15_000;
 export const FALLBACK_POLL_DISCONNECTED_MS = 2_000;
-export const ATTENTION_DEBOUNCE_DEFAULT_MS = 80;
-export const HALF_FRAME_RETRY_DELAYS_MS = [150, 350];
 // P16-4a watchdog: a connected stream that stops advancing its revision this long
 // is treated as a fake connection (process alive, `ctl` silent).
 export const ATTENTION_STALE_DEFAULT_MS = 30_000;
@@ -79,7 +73,7 @@ export function panesFromSnapshot(msg) {
   return out;
 }
 
-function isNonApprovalState(state) {
+function isSettledState(state) {
   const s = String(state || "").toLowerCase();
   return s === "idle" || s === "finished";
 }
@@ -224,7 +218,7 @@ export class PebrelEventBridge {
     if (paneMap.size === 0 && !Array.isArray(result?.windows)) return;
 
     const firstSnapshot = !this._connected;
-    const stateChanged = this._nonApprovalChanged(paneMap);
+    const stateChanged = this._lifecycleChanged(paneMap);
     const jumped = this._revisionJumped;
     this._revisionJumped = false;
 
@@ -235,8 +229,6 @@ export class PebrelEventBridge {
     this._stopFallbackPoll();
     this._startConnectedPoll();
     this._armWatchdog();
-    // Any incoming frame ends a stale window; the daemon re-disables the legacy
-    // pane scan so both paths never `enter` the same screen twice.
     if (this._stale) this._setStale(false, revisionAdvanced ? "revision" : "event_frame");
     this._emitStatus({ connected: true, reconnectAttempt: 0, fallback_poll_ms: FALLBACK_POLL_CONNECTED_MS });
 
@@ -258,7 +250,7 @@ export class PebrelEventBridge {
     }
   }
 
-  _nonApprovalChanged(paneMap) {
+  _lifecycleChanged(paneMap) {
     let changed = false;
     for (const [paneId, pane] of paneMap) {
       const prev = this._priorPanes.get(paneId);
@@ -267,7 +259,7 @@ export class PebrelEventBridge {
       } else if (
         prev.exited !== pane.exited ||
         (prev.task_state !== pane.task_state &&
-          (isNonApprovalState(prev.task_state) || isNonApprovalState(pane.task_state)))
+          (isSettledState(prev.task_state) || isSettledState(pane.task_state)))
       ) {
         changed = true;
       }
@@ -460,7 +452,8 @@ export class PebrelEventBridge {
     }
     const child = this._child;
     this._child = null;
-    if (child) {
+    // Failed spawns have no PID. Signalling PID zero would terminate the process group on Unix.
+    if (child?.pid > 0) {
       try {
         child.kill?.("SIGTERM");
       } catch {}
@@ -471,290 +464,5 @@ export class PebrelEventBridge {
       }, 500);
       linger?.unref?.();
     }
-  }
-}
-
-function fingerprintReq(req) {
-  const raw = [
-    req?.member_id || req?.pane_id || "",
-    req?.kind || "command",
-    req?.tool_name || "",
-    String(req?.command || "").trim(),
-    String(req?.target_path || "").trim(),
-  ].join("|");
-  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
-}
-
-import { hasNativeHooks } from "../scripts/cli-catalog.mjs";
-
-export function unverifiedVerdict() {
-  return {
-    decision: "escalate", layer: "L2-auto-allow-unverified", rule: "auto_allow_unverified",
-    risk: "medium", hard_deny: false,
-    summary_zh: "未能确认窗格已退出等待状态，已停止自动按键。请查看窗格并手动处理。",
-  };
-}
-
-export class AttentionDispatcher {
-  constructor({
-    paneRead,
-    sendKey = async () => ({ ok: true }),
-    verifyLeftAttention = async () => ({ verified: true }),
-    readPaneSeq = async () => 0,
-    evaluate,
-    onVerdict,
-    onPaneLeftAttention = null,
-    getMembers = () => [],
-    debounceMs = Number(process.env.ORCH_ATTENTION_DEBOUNCE_MS) || ATTENTION_DEBOUNCE_DEFAULT_MS,
-    halfFrameRetries = 2,
-    currentMode = () => null,
-    setTimer = setTimeout,
-    clearTimer = clearTimeout,
-    nowFn = Date.now,
-  } = {}) {
-    if (typeof paneRead !== "function") throw new TypeError("AttentionDispatcher requires paneRead");
-    if (typeof evaluate !== "function") throw new TypeError("AttentionDispatcher requires evaluate");
-    if (typeof onVerdict !== "function") throw new TypeError("AttentionDispatcher requires onVerdict");
-    this.paneRead = paneRead;
-    this.sendKey = sendKey;
-    this.verifyLeftAttention = verifyLeftAttention;
-    this.readPaneSeq = readPaneSeq;
-    this.currentMode = currentMode;
-    this.evaluate = evaluate;
-    this.onVerdict = onVerdict;
-    this.onPaneLeftAttention = onPaneLeftAttention;
-    this.getMembers = getMembers;
-    this.debounceMs = Math.max(0, Number(debounceMs) || 0);
-    this.halfFrameRetries = Math.max(0, Math.floor(Number(halfFrameRetries) || 0));
-    this.setTimer = setTimer;
-    this.clearTimer = clearTimer;
-    this.nowFn = nowFn;
-    this._states = new Map();
-  }
-
-  _slot(paneId) {
-    let st = this._states.get(paneId);
-    if (!st) {
-      st = {
-        prevAttn: false,
-        lastProcessedSeq: -1,
-        inFlight: false,
-        rerunNeeded: false,
-        retryCount: 0,
-        unverifiedFp: null,
-        timer: null,
-        latestPane: null,
-        latestMember: null,
-      };
-      this._states.set(paneId, st);
-    }
-    return st;
-  }
-
-  _hookExempt(member, pane) {
-    return pane?.agent?.hook_seen === true && hasNativeHooks(member?.cli);
-  }
-
-  onPaneSnapshot(paneMap) {
-    const members = Array.isArray(this.getMembers()) ? this.getMembers() : [];
-    const seen = new Set();
-    for (const member of members) {
-      if (!member || member.pane_id == null) continue;
-      const paneId = Number(member.pane_id);
-      if (!Number.isInteger(paneId)) continue;
-      const pane = paneMap && typeof paneMap.get === "function" ? paneMap.get(paneId) : null;
-      const isAttn = Boolean(
-        pane && !pane.rpc_session && !pane.exited && ["attention", "waiting-input"].includes(String(pane.task_state || "").toLowerCase()),
-      );
-      const st = this._slot(paneId);
-      seen.add(paneId);
-      if (st.prevAttn && !isAttn) {
-        this._onFallingEdge(paneId, st, member, pane);
-      } else if (isAttn && (!st.prevAttn || Number(pane.state_change_seq) > st.lastProcessedSeq)) {
-        st.latestPane = pane;
-        st.latestMember = member;
-        if (!this._hookExempt(member, pane)) this._schedule(paneId, st);
-      }
-      st.prevAttn = isAttn;
-    }
-    for (const [paneId, st] of this._states) {
-      if (seen.has(paneId)) continue;
-      if (st.prevAttn) this._onFallingEdge(paneId, st, st.latestMember, null);
-      st.prevAttn = false;
-    }
-  }
-
-  _onFallingEdge(paneId, st, member, pane) {
-    this._cancelTimer(st);
-    st.retryCount = 0;
-    st.unverifiedFp = null;
-    st.latestPane = null;
-    st.lastProcessedSeq = -1;
-    if (typeof this.onPaneLeftAttention !== "function") return;
-    try {
-      const out = this.onPaneLeftAttention({ pane_id: paneId, member, pane });
-      if (out && typeof out.then === "function") out.catch((err) => stderrWrite(`onPaneLeftAttention failed: ${err?.message || err}`));
-    } catch (err) {
-      stderrWrite(`onPaneLeftAttention failed: ${err?.message || err}`);
-    }
-  }
-
-  _cancelTimer(st) {
-    if (st.timer) {
-      try {
-        this.clearTimer(st.timer);
-      } catch {}
-      st.timer = null;
-    }
-  }
-
-  _schedule(paneId, st) {
-    this._cancelTimer(st);
-    st.timer = this.setTimer(() => {
-      st.timer = null;
-      this._runPane(paneId, st).catch((err) => stderrWrite(`runPane failed: ${err?.message || err}`));
-    }, this.currentMode() === "auto-all" ? 0 : this.debounceMs);
-    st.timer?.unref?.();
-  }
-
-  async _runPane(paneId, st) {
-    if (st.inFlight) {
-      st.rerunNeeded = true;
-      return;
-    }
-    st.inFlight = true;
-    try {
-      do {
-        st.rerunNeeded = false;
-        await this._processOnce(paneId, st);
-      } while (st.rerunNeeded);
-    } finally {
-      st.inFlight = false;
-    }
-  }
-
-  _sleep(ms) {
-    return new Promise((resolve) => {
-      const t = this.setTimer(resolve, ms);
-      t?.unref?.();
-    });
-  }
-
-  async _readScreen(pane) {
-    const out = await this.paneRead(pane.pane_id, pane.window_id, 90);
-    if (typeof out === "string") return out;
-    return String(out?.result?.text || "");
-  }
-
-  _buildReq(member, pane, parsed) {
-    const kind = parsed?.kind || "command";
-    return {
-      pane_id: pane.pane_id,
-      window_id: pane.window_id ?? member?.window_id ?? null,
-      member_id: member?.id || null,
-      member_role: member?.role || "worker",
-      source: "screen",
-      kind,
-      tool_name: kind === "file-write" ? "Write" : "Bash",
-      command: parsed?.command || "",
-      target_path: parsed?.targetPath || "",
-      worktree: member?.worktree || null,
-      policy: member?.worktree ? "worktree" : "mailbox",
-      is_pm: Boolean(member?.is_pm),
-      truncated: parsed?.truncated === true,
-      screen_kind: parsed?.kind || "unknown",
-    };
-  }
-
-  async _processOnce(paneId, st) {
-    const pane = st.latestPane;
-    const member = st.latestMember;
-    if (!pane || !member) return;
-    const seq = Number(pane.state_change_seq) || 0;
-    if (st.prevAttn && seq <= st.lastProcessedSeq) return; // sequence unchanged: no re-read/re-eval
-
-    const started = this.nowFn();
-
-    let text = await this._readScreen(pane);
-    let parsed = parseAttentionScreen(text);
-    let retries = 0;
-    const current = () => st.prevAttn && Number(st.latestPane?.state_change_seq || 0) === seq;
-    while (this.currentMode() !== "auto-all" && (!parsed || parsed.kind === "unknown") && retries < this.halfFrameRetries) {
-      await this._sleep(HALF_FRAME_RETRY_DELAYS_MS[Math.min(retries, HALF_FRAME_RETRY_DELAYS_MS.length - 1)]);
-      retries += 1;
-      st.retryCount = retries;
-      text = await this._readScreen(pane);
-      parsed = parseAttentionScreen(text);
-      const latest = st.latestPane;
-      if (latest && Number(latest.state_change_seq) > seq) {
-        // A newer frame superseded this read; the coalesced run will pick it up.
-        return;
-      }
-    }
-    if (!current() || !text.trim() || !parsed || parsed.kind === "none") return;
-
-    const req = this._buildReq(member, pane, parsed);
-    const fp = fingerprintReq(req);
-    if (st.unverifiedFp === fp) {
-      st.lastProcessedSeq = seq;
-      return;
-    }
-    const verdict = await this.evaluate({ pane, screenText: text, parsed, req });
-    if (!current() || !verdict || typeof verdict !== "object") return;
-
-    if (verdict.decision === "allow") {
-
-      let verified = false;
-      let seqBefore = 0;
-      try {
-        seqBefore = Number(await this.readPaneSeq(pane.pane_id)) || 0;
-        if (!current() || (seqBefore && seqBefore !== seq)) return;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const sent = await this.sendKey(pane.pane_id, pane.window_id, "enter");
-          if (sent?.ok !== true) break;
-          const check = await this.verifyLeftAttention(pane.pane_id, pane.window_id, seqBefore, 3000);
-          verified = Boolean(check?.verified);
-          if (verified || attempt || !check?.still_attention || !seqBefore || !current()) break;
-          // A fingerprint omits the selected option and unknown screen text.
-          // Recheck the whole frame, live policy and sequence before a single retry.
-          const frame = await this._readScreen(pane);
-          const fresh = parseAttentionScreen(frame);
-          if (!fresh || frame !== text || fresh.truncated || fresh.kind === 'unknown') break;
-          const request = this._buildReq(member, pane, fresh);
-          if (fingerprintReq(request) !== fp) break;
-          const mode = this.currentMode();
-          const decision = await this.evaluate({ pane, screenText: frame, parsed: fresh, req: request });
-          if (decision?.decision !== 'allow' || decision.hard_deny || mode === 'manual'
-            || Number(await this.readPaneSeq(pane.pane_id)) !== seqBefore || mode !== this.currentMode() || !current()) break;
-        }
-      } catch (err) {
-        stderrWrite(`allow send/verify failed: ${err?.message || err}`);
-        verified = false;
-      }
-
-      // Latch unverified prompts until the request changes or attention falls.
-      if (!verified) {
-        if (!st.prevAttn) return;
-        st.unverifiedFp = fp;
-        st.lastProcessedSeq = seq;
-        const esc = unverifiedVerdict();
-        await this.onVerdict(esc, pane, { req, fp, seq, verified: false, latency_ms: this.nowFn() - started, member });
-        return;
-      }
-
-      st.unverifiedFp = null;
-      st.lastProcessedSeq = seq;
-      await this.onVerdict(verdict, pane, { req, fp, seq, verified, latency_ms: this.nowFn() - started, member });
-      return;
-    }
-
-    st.lastProcessedSeq = seq;
-    st.unverifiedFp = null;
-    await this.onVerdict(verdict, pane, { req, fp, seq, latency_ms: this.nowFn() - started, member });
-  }
-
-  stopAll() {
-    for (const st of this._states.values()) this._cancelTimer(st);
-    this._states.clear();
   }
 }

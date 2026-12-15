@@ -166,15 +166,6 @@ function wrapCliLaunch(cli, argv, platform = process.platform) {
   return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", `& ${quoted.join(" ")}`];
 }
 
-export function buildResidentGuardArgs({ cli, model, effort }) {
-  const entry = getCli(cli);
-  const args = [cli, entry?.flags?.model || "--model", model];
-  const effortFlag = entry?.flags?.effort || entry?.guard?.effort_flag;
-  if (effort && effortFlag) args.push(effortFlag, effort);
-  args.push(...(entry?.launch?.resident_args || []), ...workerGuardArgs(cli, "approver"));
-  return wrapCliLaunch(cli, args);
-}
-
 export function getFlag(rawCli, key, fallback = null) {
   const entry = getCli(rawCli);
   return entry?.flags?.[key] ?? fallback;
@@ -188,19 +179,6 @@ export function defaultModelFor(rawCli, purpose = "guard") {
   const items = modelEntries(rawCli);
   const hit = items.find((m) => (m.tags || []).includes(purpose));
   return hit?.id || items[0]?.id || "default";
-}
-
-export function defaultApproverModel(rawCli) {
-  const cli = normalizeCliName(rawCli);
-  return loadCatalog().defaults?.approver_model?.[cli] || defaultModelFor(cli, "guard");
-}
-
-export function defaultGuardSpec(rawCli = null) {
-  if (rawCli) {
-    const entry = getCli(rawCli);
-    if (entry?.guard?.default_spec) return entry.guard.default_spec;
-  }
-  return getDefaultCliValue("guard_spec");
 }
 
 export function platformKey() {

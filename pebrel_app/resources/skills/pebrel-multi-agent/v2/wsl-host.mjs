@@ -7,7 +7,6 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { prepareWorkerAgent, buildResidentGuardArgs } from "../scripts/cli-catalog.mjs";
 import { guestLoginArgv } from "./wsl-env.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, routeMountedProject } from "./project-mounts.mjs";
 
@@ -152,14 +151,7 @@ if (isMain(import.meta.url)) {
       const child = launchGuestCli([arg, ...args]);
       child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
       child.on("exit", (code) => { process.exitCode = code ?? 1; });
-    } else if (command === "launch-resident") {
-      const [model, effort, ...extraArgs] = args;
-      const profile = prepareWorkerAgent(arg, "approver");
-      if (profile && process.env.ORCH_GUEST_PROFILE_REPORT === "1") console.error(`ORCH_GUEST_PROFILE=${profile}`);
-      const child = launchGuestCli([...buildResidentGuardArgs({ cli: arg, model, effort }), ...extraArgs]);
-      child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
-      child.on("exit", (code) => { process.exitCode = code ?? 1; });
-    } else throw new Error("expected ensure, serve, launch, or launch-resident");
+    } else throw new Error("expected ensure, serve, or launch");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
