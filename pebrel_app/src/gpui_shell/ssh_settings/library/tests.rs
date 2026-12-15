@@ -5,12 +5,12 @@ fn pairing_design_ssh_auth_description_uses_metadata_not_a_saved_password_claim(
     let profiles = crate::ssh_profiles::SshProfiles::default();
     let mut profile = profiles.for_destination("example");
     let language = crate::display::UiLanguage::ZhCn;
-    assert_eq!(host_auth_label(&profile, language), "Automatic");
+    assert_eq!(host_auth_label(&profile, language), "自动认证");
     profile.auth = crate::ssh_profiles::SshAuthMode::Password;
-    assert_eq!(host_auth_label(&profile, language), "Password");
+    assert_eq!(host_auth_label(&profile, language), "密码");
     profile.auth = crate::ssh_profiles::SshAuthMode::PublicKey;
     profile.private_keys.push(std::path::PathBuf::from("private/location/id_ed25519"));
-    assert_eq!(host_auth_label(&profile, language), "Private key id_ed25519");
+    assert_eq!(host_auth_label(&profile, language), "私钥 id_ed25519");
 }
 
 #[cfg(feature = "gpui-test-support")]

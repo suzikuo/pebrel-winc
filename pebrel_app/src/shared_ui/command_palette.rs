@@ -1274,42 +1274,10 @@ impl CommandPalette {
 }
 
 pub(crate) fn localized_item_label(item: &PaletteItem, language: UiLanguage) -> &'static str {
-    use PaletteAction::*;
-    if matches!(item.action, CycleCompletionStyle) {
-        return language.text(crate::i18n::Message::SettingsCompletionCycle);
-    } else if language == super::UiLanguage::ZhCn {
-        return item.label;
-    }
-    match item.action {
-        NewTab => "New tab",
-        CopyCwd => "Copy path",
-        RevealCwd => "Reveal in file manager",
-        ToggleSidebar => "Show tab sidebar",
-        TogglePanelResize => "Drag to resize panels",
-        OpenDirectoryPicker => "New terminal in a frequent directory...",
-        OpenAiSessionPicker => "Open quickly...",
-        CloseTab => "Close tab",
-        NextTab => "Next tab",
-        PrevTab => "Previous tab",
-        NewWindow => "New window",
-        SplitRight => "Split right",
-        SplitDown => "Split down",
-        ToggleFilesPanel => "Files panel",
-        ToggleGitPanel => "Git panel",
-        OpenSettings => "Open settings",
-        OpenSettingsFile => "Open configuration file",
-        ToggleGhost => "Toggle ghost completion",
-        CycleCompletionStyle => "Cycle completion mode (inline / list / hybrid)",
-        PickBackgroundImage => "Choose background image...",
-        CycleBackground => "Cycle background color",
-        ResetAppearance => "Restore appearance defaults",
-        SelectTheme(theme) => theme.command_label(),
-        ExportWorkspace => "Export workspace...",
-        ImportWorkspace => "Open workspace...",
-        SyncPush => "Sync: push settings",
-        SyncPull => "Sync: pull settings",
-        LaunchProfile(_) | LaunchShell(_) | LaunchSsh(_) | SetDefaultShell(_)
-        | SetDefaultProfile(_) | NewAtDirectory(_) | ResumeAiSession(_) => item.label,
+    if matches!(item.action, PaletteAction::CycleCompletionStyle) {
+        language.text(crate::i18n::Message::SettingsCompletionCycle)
+    } else {
+        item.label
     }
 }
 

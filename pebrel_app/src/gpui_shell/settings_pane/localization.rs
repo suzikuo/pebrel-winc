@@ -1,7 +1,6 @@
 use gpui::SharedString;
 
-/// 固定下拉只在这里把稳定 value 映射为显示文案。创建和语言切换刷新共用
-/// 同一入口，避免 `SelectState` 留着构造时的旧语言。
+/// 将固定下拉选项的配置值映射为显示文案。
 pub(super) fn localized_select_labels(
     key: &str,
     values: &[&'static str],

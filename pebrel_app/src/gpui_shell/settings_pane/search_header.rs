@@ -258,21 +258,20 @@ mod tests {
 
     #[test]
     fn search_filters_navigation_without_an_extra_click() {
-        let en = crate::display::UiLanguage::ZhCn;
         let zh = crate::display::UiLanguage::ZhCn;
-        assert_eq!(matching_sections(" FONT ", en), vec![1]);
+        assert_eq!(matching_sections(" FONT ", zh), vec![1]);
         assert_eq!(matching_sections("字体", zh), vec![1]);
-        assert_eq!(matching_sections("quick terminal", en), vec![7]);
-        assert_eq!(matching_sections("clod backup", en), vec![9]);
-        assert_eq!(matching_sections("webdav", en), vec![9]);
+        assert_eq!(matching_sections("quick terminal", zh), vec![7]);
+        assert_eq!(matching_sections("clod backup", zh), vec![9]);
+        assert_eq!(matching_sections("webdav", zh), vec![9]);
         assert_eq!(matching_sections("123", zh), vec![9]);
         assert!(matching_sections("手机", zh).is_empty());
-        assert!(matching_sections("pairing", en).is_empty());
+        assert!(matching_sections("pairing", zh).is_empty());
         assert_eq!(matching_sections("插件", zh), vec![PLUGINS_SECTION]);
         assert_eq!(matching_sections("透度", zh).first(), Some(&1));
-        assert!(matching_sections("no such setting", en).is_empty());
-        assert_eq!(matching_sections("", en), visible_nav_sections().collect::<Vec<_>>());
-        assert_eq!(matching_sections("Agents", en), vec![10]);
+        assert!(matching_sections("no such setting", zh).is_empty());
+        assert_eq!(matching_sections("", zh), visible_nav_sections().collect::<Vec<_>>());
+        assert_eq!(matching_sections("Agents", zh), vec![10]);
     }
 
 
@@ -286,43 +285,11 @@ mod tests {
     }
 
     #[test]
-    fn localized_search_finds_settings_and_preserves_aliases() {
-        use crate::display::UiLanguage;
-        for (query, section) in [
-            ("フォント", 1),
-            ("不透明度", 1),
-            ("プロキシ", 5),
-            ("ショートカット", 7),
-            ("外観", 1),
-            // Japanese is typed without spaces, so compounds must be listed.
-            ("背景画像", 1),
-            ("ぼかし", 1),
-            ("表示言語", 1),
-            ("暗くする", 1),
-            ("起動ディレクトリ", 2),
-            ("踏み台", 4),
-            ("キーバインド", 7),
-        ] {
-            assert_eq!(
-                matching_sections(query, UiLanguage::ZhCn).first(),
-                Some(&section),
-                "{query}"
-            );
+    #[test]
+    fn language_picker_is_not_searchable() {
+        for query in ["语言", "language"] {
+            assert!(matching_sections(query, crate::display::UiLanguage::ZhCn).is_empty());
         }
-        for (query, language) in [
-            ("blur", UiLanguage::ZhCn),
-            ("language", UiLanguage::ZhCn),
-            ("模糊", UiLanguage::ZhCn),
-            ("语言", UiLanguage::ZhCn),
-        ] {
-            assert_eq!(matching_sections(query, language).first(), Some(&1), "{query}");
-        }
-        for language in &[UiLanguage::ZhCn] {
-            for query in ["FONT", "字体"] {
-                assert_eq!(matching_sections(query, *language).first(), Some(&1), "{query}");
-            }
-        }
-        assert!(matching_sections("存在しない設定", UiLanguage::ZhCn).is_empty());
     }
 
     #[test]

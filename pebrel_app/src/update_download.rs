@@ -650,14 +650,14 @@ mod tests {
 
     #[test]
     fn accepts_exact_fork_asset_contract() {
-        let url = "https://github.com/Kuddev/nebula/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
+        let url = "https://github.com/suzikuo/pebrel-winc/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let hash = "a".repeat(64);
         assert!(validate_windows_asset_contract(&asset(url, Some(hash.as_str()))).is_ok());
     }
 
     #[test]
     fn rejects_untrusted_url_or_missing_digest() {
-        let official = "https://github.com/Kuddev/nebula/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
+        let official = "https://github.com/suzikuo/pebrel-winc/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let untrusted = "https://example.invalid/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let hash = "a".repeat(64);
 

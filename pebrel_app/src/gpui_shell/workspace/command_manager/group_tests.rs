@@ -10,7 +10,7 @@ fn draw(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn command_search_tracks_language_without_replacing_the_query(cx: &mut TestAppContext) {
+fn command_search_keeps_query_and_selection_on_refresh(cx: &mut TestAppContext) {
     use crate::i18n::UiLanguage;
     use gpui::{Element as _, IntoElement as _, RenderOnce as _};
 
@@ -29,9 +29,7 @@ fn command_search_tracks_language_without_replacing_the_query(cx: &mut TestAppCo
     let original_id = input.entity_id();
     let original_cursor = input.read_with(&cx, |input, _| input.cursor_position());
     for (language, expected) in [
-        (UiLanguage::ZhCn, "Search saved commands…"),
         (UiLanguage::ZhCn, "搜索已保存命令…"),
-        (UiLanguage::ZhCn, "Search saved commands…"),
     ] {
         cx.update(|window, cx| {
             let mut settings =

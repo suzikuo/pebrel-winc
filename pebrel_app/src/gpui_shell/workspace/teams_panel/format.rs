@@ -603,7 +603,7 @@ pub(super) fn protocol_progress_line(
     if protocol.paused {
         return language.text(Message::WorkspaceTeamsChatStatusPaused).to_owned();
     }
-    let separator = if language.code().starts_with("zh") { "、" } else { ", " };
+    let separator = "、";
     let owners: Vec<String> = protocol
         .current
         .owners
@@ -657,19 +657,12 @@ pub(super) fn protocol_short_badge(
 }
 
 /// Human-friendly label for a protocol terminal outcome in the decision dialog.
-pub(super) fn terminal_action_label(language: UiLanguage, terminal: &str) -> String {
-    let is_zh = language.code().starts_with("zh");
+pub(super) fn terminal_action_label(terminal: &str) -> String {
     match terminal.trim().to_ascii_lowercase().as_str() {
-        "approved" => if is_zh { "定稿通过" } else { "Approve & finalize" }.to_owned(),
-        "done" => if is_zh { "定稿并结束讨论" } else { "Finalize & close" }.to_owned(),
-        "aborted" => if is_zh { "终止讨论" } else { "Abort discussion" }.to_owned(),
-        other => {
-            if is_zh {
-                format!("定稿（{other}）")
-            } else {
-                format!("Finalize ({other})")
-            }
-        }
+        "approved" => "定稿通过".to_owned(),
+        "done" => "定稿并结束讨论".to_owned(),
+        "aborted" => "终止讨论".to_owned(),
+        other => format!("定稿（{other}）"),
     }
 }
 
@@ -677,44 +670,23 @@ pub(super) fn terminal_action_label(language: UiLanguage, terminal: &str) -> Str
 /// exposing internal state-machine terminology.
 pub(super) fn format_hub_action_error(language: UiLanguage, raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
-    let is_zh = language.code().starts_with("zh");
     if lower.contains("stale_protocol_revision") {
         return language.text(Message::WorkspaceTeamsChatDecideStale).to_owned();
     }
     if lower.contains("protocol_forbidden") {
-        return if is_zh {
-            "当前无权执行该讨论操作（仅协调者/管理员可操作）"
-        } else {
-            "Not authorized to perform this discussion action"
-        }
-        .to_owned();
+        return "当前无权执行该讨论操作（仅协调者/管理员可操作）".to_owned();
     }
     if lower.contains("protocol_thread_not_found") {
-        return if is_zh {
-            "未找到对应的协议讨论群"
-        } else {
-            "Discussion thread not found"
-        }
-        .to_owned();
+        return "未找到对应的协议讨论群".to_owned();
     }
     if lower.contains("http 404") || lower.contains("http 405") || lower.contains("(http 404)") || lower.contains("(http 405)") {
         return language.text(Message::WorkspaceTeamsSettingsHubOutdated).to_owned();
     }
     if lower.contains("daemon_offline") || lower.contains("daemon_unreachable") || lower.contains("http 502") || lower.contains("http 503") {
-        return if is_zh {
-            "团队进程未启动或无响应，请先启动团队后再试"
-        } else {
-            "Team daemon is offline or unreachable; start the team and try again"
-        }
-        .to_owned();
+        return "团队进程未启动或无响应，请先启动团队后再试".to_owned();
     }
     if lower.contains("approval_update_unconfirmed") || lower.contains("http 504") {
-        return if is_zh {
-            "操作超时未确认，请检查团队状态后重试"
-        } else {
-            "Update timed out before confirmation; check team status and retry"
-        }
-        .to_owned();
+        return "操作超时未确认，请检查团队状态后重试".to_owned();
     }
     if lower.contains("protected_member") {
         return language.text(Message::WorkspaceTeamsSettingsModelLockedCoordinator).to_owned();
@@ -723,12 +695,7 @@ pub(super) fn format_hub_action_error(language: UiLanguage, raw: &str) -> String
         return language.text(Message::WorkspaceTeamsSettingsModelLockedSwitching).to_owned();
     }
     if lower.contains("invalid_approval_mode") || lower.contains("invalid_approval_policy") {
-        return if is_zh {
-            "参数无效，请检查审批模式或超时秒数"
-        } else {
-            "Invalid settings; check approval mode or timeout value"
-        }
-        .to_owned();
+        return "参数无效，请检查审批模式或超时秒数".to_owned();
     }
     raw.to_owned()
 }

@@ -367,7 +367,7 @@ impl TeamsPanel {
                     selectors::selectable_chip(SharedString::from(selector.clone()), is_selected)
                         .disabled(busy)
                         .debug_selector(move || selector.clone())
-                        .label(format::terminal_action_label(language, &value))
+                        .label(format::terminal_action_label(&value))
                         .on_click(move |_, window, _| {
                             *outcome_cell.borrow_mut() = value.clone();
                             window.refresh();

@@ -316,12 +316,12 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     cx.simulate_resize(gpui::size(px(1280.0), px(1600.0)));
     let origin = pane.read_with(cx, |pane, _| pane.active_section);
     for (query, section, row) in [
-        ("コマンドパレット", 7, Some("settings-keymap-row-1")),
-        ("N 番目のタブを選択", 7, Some("settings-keymap-readonly-N 番目のタブを選択")),
-        ("確認ダイアログ", 7, Some("settings-keymap-readonly-確認ダイアログ: 確定／キャンセル")),
-        ("フォント", 1, None),
-        ("プロキシ", 5, None),
-        ("ショートカット", 7, Some("settings-keymap-row-4")),
+        ("命令面板", 7, Some("settings-keymap-row-1")),
+        ("切换到第 N 个标签页", 7, Some("settings-keymap-readonly-切换到第 N 个标签页")),
+        ("确认对话框", 7, Some("settings-keymap-readonly-确认对话框：确定 / 取消")),
+        ("字体", 1, None),
+        ("代理", 5, None),
+        ("快捷键", 7, Some("settings-keymap-row-4")),
         ("", origin, None),
     ] {
         cx.update(|window, cx| {
@@ -338,7 +338,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
         assert_eq!(pane.read_with(cx, |pane, _| pane.active_section), section, "{query}");
         if let Some(row) = row {
             assert!(cx.debug_bounds(row).is_some(), "{query}: {row} must be rendered");
-            if query != "ショートカット" {
+            if query != "快捷键" {
                 assert!(cx.debug_bounds("settings-keymap-row-4").is_none());
             }
         }
@@ -348,7 +348,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     // same word also names an Interaction setting. Other settings still route.
     cx.update(|_, cx| pane.update(cx, |pane, _| pane.active_section = 7));
     for (query, section) in
-        [("コピー", 7), ("COPY", 7), ("复制", 7), ("プロキシ", 5), ("コピー", 7), ("", 7)]
+        [("复制", 7), ("COPY", 7), ("代理", 5), ("复制", 7), ("", 7)]
     {
         cx.update(|window, cx| {
             pane.update(cx, |pane, cx| {

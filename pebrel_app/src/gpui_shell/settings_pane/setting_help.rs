@@ -196,7 +196,7 @@ mod tests {
         for key in keys {
             for language in [UiLanguage::ZhCn] {
                 let description = help(key, language);
-                let limit = if language == UiLanguage::ZhCn { 32 } else { 100 };
+                let limit = 32;
                 assert!(description.summary.chars().count() <= limit, "long summary: {key}");
                 assert!(description.details.is_none_or(|details| !details.is_empty()));
             }

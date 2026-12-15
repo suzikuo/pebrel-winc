@@ -474,8 +474,6 @@ fn link_hover_uses_current_language_and_platform(cx: &mut TestAppContext) {
     let modifier = if link_modifiers().platform { "Command" } else { "Ctrl" };
     for (language, suffix) in [
         (UiLanguage::ZhCn, "+左键跳转"),
-        (UiLanguage::ZhCn, "+left click to open"),
-        (UiLanguage::ZhCn, "+왼쪽 클릭으로 열기"),
     ] {
         window.update(|_, cx| cx.global_mut::<Settings>().ui_language = language);
         window.simulate_mouse_move(position, None, Modifiers::default());
