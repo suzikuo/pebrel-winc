@@ -261,7 +261,7 @@
     "search": {
       "terms": {
         "application": "application app update version github support",
-        "appearance": "appearance sidebar tab gap spacing theme custom template font opacity background blur language shader wgsl glsl terminal effects video gif cursor motion zoom ctrl wheel",
+        "appearance": "appearance sidebar tab gap spacing theme custom template font opacity background wallpaper image blur language video gif smooth cursor motion zoom ctrl wheel",
         "profiles": "profiles shell terminal completion command history startup environment refresh notifications toast duration output views ai",
         "providers": "providers provider ai api prediction prompt suggestions",
         "ssh": "ssh host remote connection",
