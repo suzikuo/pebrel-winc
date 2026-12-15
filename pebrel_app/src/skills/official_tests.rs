@@ -246,6 +246,15 @@ fn historical_retirement_hashes_match_the_real_manifests() {
 
 #[test]
 fn real_2_8_9_and_p87_2_8_10_markers_upgrade_in_temporary_installs() {
+    let current: serde_json::Value = serde_json::from_str(MANIFEST_JSON).expect("manifest");
+    let current_version = current["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .find(|skill| skill["name"] == "pebrel-multi-agent")
+        .expect("current multi-agent skill")["version"]
+        .as_str()
+        .expect("current multi-agent version");
     for (raw, expected_version) in [
         (include_str!("testdata/official-manifest-2.8.9.json"), "2.8.9"),
         (include_str!("testdata/official-manifest-p87-2.8.10.json"), "2.8.10"),
@@ -279,7 +288,7 @@ fn real_2_8_9_and_p87_2_8_10_markers_upgrade_in_temporary_installs() {
             &fs::read(target.join(".pebrel-managed")).expect("updated marker"),
         )
         .expect("updated marker JSON");
-        assert_eq!(installed["version"], "2.8.13");
+        assert_eq!(installed["version"], current_version);
     }
 }
 
