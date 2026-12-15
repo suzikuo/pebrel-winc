@@ -290,16 +290,11 @@ function approvalModeOf(team) {
 export function approvalLaunchArgs(team, busDir) {
   if (busDir) {
     const { mode, approval: policy } = effectiveOrchConfig(loadOrchConfig(busDir));
-    return { mode, policy, args: ["--approver-tab", mode === "smart" ? resolveApproverSpec(team) : "off"] };
+    return { mode, policy, args: [] };
   }
   const mode = approvalModeOf(team);
   const policy = normalizeApprovalPolicy(team?.approval_policy);
-  const args = [];
-  if (mode === "smart") {
-    args.push("--approval-mode", "smart", "--approver-tab", resolveApproverSpec(team));
-  } else {
-    args.push("--approval-mode", mode, "--approver-tab", "off");
-  }
+  const args = ["--approval-mode", mode];
   if (policy.escalation_timeout_sec !== undefined) {
     args.push("--escalation-timeout-sec", String(policy.escalation_timeout_sec));
   }
@@ -802,18 +797,6 @@ function maxIso(values) {
   return best;
 }
 
-// Decide the long-lived approver tab spec (`cli:model:effort`).
-export function resolveApproverSpec(team) {
-  const guard = team && typeof team.llm_guard === "string" ? team.llm_guard.trim() : "";
-  if (guard) return guard;
-  const members = Array.isArray(team?.members) ? team.members : [];
-  const approver = members.find((m) => m && (m.is_approver === true || m.id === "approver"));
-  if (approver) {
-    return `${approver.cli}:${approver.model || "default"}:${approver.effort || "low"}`;
-  }
-  return getDefaultCliValue("resident_guard_spec");
-}
-
 // ---------------- Hub ----------------
 
 export async function startHub({
@@ -1170,7 +1153,7 @@ export async function startHub({
 
   function handleProjectEvent(project, ev, eventName = "message") {
     const kind = String(ev.kind || eventName || "message");
-    if (kind === "approval.conpty_changed" || kind === "approval.mode_changed") {
+    if (kind === "approval.mode_changed") {
       summaryCache.delete(project.id);
       scheduleProjectsPush();
     }
@@ -2058,14 +2041,13 @@ export async function startHub({
       members_total: members.length,
       members_active: members.filter((m) => String(m.state || "").toLowerCase() === "running").length,
       members_online: members.filter(
-        (m) => m?.pane_id != null && String(m.state || "").toLowerCase() !== "offline",
+        (m) => (m?.pane_id != null || m?.rpc) && String(m.state || "").toLowerCase() !== "offline",
       ).length,
       jobs: counts,
       pending_approvals: pending.length,
       approval_mode: approval.mode,
       approval_escalation: approval.escalation,
       approval_engine: approval.approval_engine,
-      conpty: approval.conpty,
       last_activity_at: lastActivity,
       watcher_alerts: watcherAlerts,
       alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
@@ -2101,7 +2083,6 @@ export async function startHub({
       pending_approvals: 0,
       approval_mode: "auto-safe",
       approval_engine: { state: "unavailable", mode: "auto-safe" },
-      conpty: offlineApprovalConfig(p.bus || path.join(p.root, ".agent-bus"), true).conpty,
       approval_escalation: { unattended_mode: false, timeout_sec: 0, timeout_action: "deny" },
       last_activity_at: null,
     }))));
@@ -2466,13 +2447,7 @@ export async function startHub({
 
   async function spawnMemberTab(project, m, group) {
     if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m.transport)) {
-      const cwd = projectWorkRoot(project) || project.root;
-      const launched = await runPaneCli(["tab", "new", "--cwd", cwd, "--group", group], 12_000);
-      const action = launched?.result?.action;
-      const snapshot = launched?.result?.snapshot;
-      if (!launched?.ok || action?.pane_id == null) return { id: m.id, pane_id: null, error: "rpc_pane_create_failed" };
-      return { id: m.id, pane_id: action.pane_id, window_id: action.window_id,
-        pebrel_process_id: snapshot?.process_id, pebrel_generation: snapshot?.instance_generation };
+      return { id: m.id, pane_id: null, window_id: null, adapter_host: true };
     }
     if (isWslProject(project)) {
       if (hasWslDaemonSpawnEndpoint(daemonMetaFor(project)?.url)) {
@@ -2484,7 +2459,8 @@ export async function startHub({
           });
           return {
             id: m.id,
-            pane_id: Number(data.pane_id),
+            pane_id: data.pane_id == null ? null : Number(data.pane_id),
+            adapter_host: data.pane_id == null && Boolean(data.member),
             window_id: data.window_id != null ? Number(data.window_id) : null,
             member: data.member ?? null,
             worktree: data.member?.worktree ?? null,
@@ -2548,6 +2524,7 @@ export async function startHub({
         model: m.model || "default",
         mode: m.mode ?? null,
         effort: m.effort ?? null,
+        adapter_host: item.adapter_host === true,
         pane_id: item.pane_id,
         window_id: item.window_id,
         pebrel_process_id: item.pebrel_process_id,
@@ -2562,7 +2539,7 @@ export async function startHub({
         state: item.pane_id != null ? (item.current_job_id ? "running" : "idle") : undefined,
         is_coordinator: isCoordinator == null ? Boolean(m.is_coordinator) : Boolean(isCoordinator),
       };
-      const data = await daemonFetch(project, "/members", { method: "POST", body, timeout: 3000 });
+      const data = await daemonFetch(project, "/members", { method: "POST", body, timeout: item.adapter_host ? 90000 : 3000 });
       return data?.member || null;
     } catch (err) {
       item.status = err.status;
@@ -2620,6 +2597,7 @@ export async function startHub({
 
     async function launchSeat(member, isCoordinator = false) {
       const registered = existingById.get(member.id);
+      if (registered?.rpc && memberRecordIsOnline(registered)) return { item: registered, bound: true, spawned: false };
       const registeredPane = locateSeatPane(registered);
       if (registeredPane && memberRecordIsOnline(registered)) {
         pending.delete(registered.pane_id);
@@ -2659,10 +2637,10 @@ export async function startHub({
           };
         } else {
           item = await spawnMemberTab(project, member, group);
-          spawned = item.pane_id != null;
+          spawned = item.pane_id != null || item.adapter_host === true;
         }
       }
-      const saved = item.pane_id != null && await bindMember(project, member, item, { isCoordinator });
+      const saved = item.member || ((item.pane_id != null || item.adapter_host) && await bindMember(project, member, item, { isCoordinator }));
       if (saved) pending.delete(item.pane_id);
       else if (item.pane_id != null && item.status !== 409) pending.set(item.pane_id, { ...item, is_coordinator: isCoordinator });
       rememberTeamPanes(project.id, pending);
@@ -2727,7 +2705,7 @@ export async function startHub({
   const memberRestartsInFlight = new Map(); // projectId -> Set(memberId)
 
   function memberRecordIsOnline(rec) {
-    if (!rec || rec.pane_id == null) return false;
+    if (!rec || (rec.pane_id == null && !rec.rpc)) return false;
     return String(rec.state || "").toLowerCase() !== "offline";
   }
 
@@ -2769,28 +2747,7 @@ export async function startHub({
     inflight.add(memberId);
     try {
       if (isApproverId(teamMember, memberId)) {
-        // The daemon owns the approver ConPTY tab; proxy the restart there.
-        let data;
-        try {
-          data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/restart`, {
-            method: "POST",
-            timeout: 30_000,
-          });
-        } catch (err) {
-          return {
-            status: 502,
-            body: {
-              ok: false,
-              error: "restart_failed",
-              detail: String(err?.message || err).slice(0, 300),
-            },
-          };
-        }
-        const saved = data?.member || null;
-        return {
-          status: 200,
-          body: { ok: true, restarted: true, skipped: false, member: saved, pane_id: saved?.pane_id ?? null },
-        };
+        return { status: 409, body: { ok: false, error: "approval_engine_has_no_pane" } };
       }
 
       if (daemonMember) await setResidentLifecycle(project, { member_id: memberId });
@@ -2826,13 +2783,14 @@ export async function startHub({
       }
       const group = String(project.group || team?.group || project.name || path.basename(project.root) || "").trim();
       const item = await spawnMemberTab(project, target, group);
-      if (item.pane_id == null) {
+      if (item.pane_id == null && !item.adapter_host) {
         return {
           status: 502,
           body: { ok: false, error: "restart_failed", detail: String(item.error || "spawn_failed").slice(0, 300) },
         };
       }
-      const saved = await bindMember(project, target, item);
+      const saved = item.member || await bindMember(project, target, item);
+      if (!saved && item.adapter_host) return { status: 502, body: { ok: false, error: item.error || 'adapter_start_failed' } };
       const member = saved || { ...target, pane_id: item.pane_id, window_id: item.window_id, state: "idle" };
       return {
         status: 200,
@@ -4991,13 +4949,11 @@ export async function startHub({
           return sendJson(res, result.status, result.body);
         }
 
-        // ---- approval engine settings and its independent ConPTY lifecycle ----
-        if (rest === "approval/config" || rest === "approval/conpty") {
-          const lifecycleOnly = rest === "approval/conpty";
+        if (rest === "approval/config") {
           const meta = daemonMetaFor(project);
           const configured = Boolean(meta?.url && meta?.token);
           const offline = () => offlineApprovalConfig(project.bus || path.join(project.root, ".agent-bus"), configured || Boolean(findDaemonEntry(project.id)));
-          if (method === "GET" && !lifecycleOnly) {
+          if (method === "GET") {
             if (!project.bus && !configured) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
             if (configured) {
               try {
@@ -5014,7 +4970,7 @@ export async function startHub({
             return sendJson(res, 400, { ok: false, error: "invalid_request" });
           }
 
-          const { request, mode, policy, error, errors } = approvalUpdate(body, lifecycleOnly);
+          const { request, mode, policy, error, errors } = approvalUpdate(body);
           if (error) return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
           if (configured) {
             try {
@@ -5032,7 +4988,7 @@ export async function startHub({
               if (live?.ok) return sendJson(res, 504, { ok: false, error: "approval_update_unconfirmed" });
             }
           }
-          if (lifecycleOnly || (!mode && !policy)) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
+          if (!mode && !policy) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
           if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
           try {
             persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);

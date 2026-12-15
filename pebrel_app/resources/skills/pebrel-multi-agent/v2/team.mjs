@@ -9,7 +9,6 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
 import { ensureGitExclude } from "../scripts/git-exclude.mjs";
-import { parseAttentionScreen } from "./attention-screen.mjs";
 import {
   buildMemberArgs,
   getCli,
@@ -20,7 +19,6 @@ import {
   prepareWorkerAgent,
   listCliModelsFromCatalog,
   refreshCliModels,
-  defaultApproverModel,
 } from "../scripts/cli-catalog.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 import { OrchStore } from "./db.mjs";
@@ -56,7 +54,7 @@ Usage:
   node v2/team.mjs resolve --root <project_dir> --role <id-or-role> [--fallback-index <n>] [--add-dir <dir>] [--prompt "<text>"]
   node v2/team.mjs spawn --root <project_dir> --role <id-or-role> [--slug <slug>] [--cwd <dir>]
                       [--add-dir <dir>] [--prompt "<text>"] [--window <id>] [--fallback-index <n>]
-                      [--ready-timeout <sec>] [--no-focus-back] [--no-auto-trust]
+                      [--ready-timeout <sec>] [--no-focus-back]
   node v2/team.mjs cleanup --root <project_dir> --task <task-id> [--delete-branches] [--keep-worktrees]
   node v2/team.mjs models --cli <pi|qodercli|agy> [--search <keyword>] [--refresh]`;
 
@@ -183,27 +181,6 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
     launch_strategy: canManagedStart ? "managed" : "direct-tab",
     argv,
   };
-}
-
-export function resolveApproverSpec(team) {
-  if (!team) return null;
-  const members = Array.isArray(team.members) ? team.members : [];
-  const approver = members.find(
-    (m) =>
-      Boolean(m.is_approver) ||
-      String(m.id || "").toLowerCase() === "approver" ||
-      String(m.role || "").trim() === "审批员",
-  );
-  if (approver && approver.cli) {
-    const cli = normalizeCliName(approver.cli);
-    const model =
-      approver.model && String(approver.model).toLowerCase() !== "default"
-        ? String(approver.model).trim()
-        : defaultApproverModel(cli);
-    const effort = approver.effort ? `:${String(approver.effort).trim()}` : "";
-    return `${cli}:${model}${effort}`;
-  }
-  return team.llm_guard || null;
 }
 
 export function listCliModels(rawCli, search = "", opts = {}) {
@@ -519,18 +496,18 @@ async function spawnTeamWorker(root, args) {
     return a;
   };
 
-  let created = runPebrelJson(buildTabArgs(true), 12000);
-  if ((!created?.ok || !created.result?.action?.pane_id) && targetGroup && /--group|unknown field/i.test(String(created?.error || ""))) {
+  let created = adapterHost ? null : runPebrelJson(buildTabArgs(true), 12000);
+  if (!adapterHost && !created?.result?.action?.pane_id && targetGroup && /--group|unknown field/i.test(String(created?.error || ""))) {
     created = runPebrelJson(buildTabArgs(false), 12000);
   }
-  if (!created?.ok || !created.result?.action?.pane_id) {
+  if (!adapterHost && (!created?.ok || !created.result?.action?.pane_id)) {
     return { ok: false, error: created?.error || "pebrel tab new failed", resolved };
   }
 
-  const windowId = created.result.action.window_id;
-  const paneId = created.result.action.pane_id;
-  const { process_id: pebrelProcessId, instance_generation: pebrelGeneration } = created.result.snapshot || {};
-  const tabIndex = findTabIndexForPane(created.result.snapshot, windowId, paneId);
+  const windowId = created?.result.action.window_id ?? null;
+  const paneId = created?.result.action.pane_id ?? null;
+  const { process_id: pebrelProcessId, instance_generation: pebrelGeneration } = created?.result.snapshot || {};
+  const tabIndex = adapterHost ? null : findTabIndexForPane(created.result.snapshot, windowId, paneId);
   const slug = args.slug ? String(args.slug).trim() : "";
   const tabLabel = slug ? `${slug}/${resolved.role}` : `agent/${resolved.role}`;
 
@@ -539,7 +516,7 @@ async function spawnTeamWorker(root, args) {
   }
 
   let focusedBack = false;
-  if (!args["no-focus-back"] && callerPane && String(callerPane) !== String(paneId)) {
+  if (!adapterHost && !args["no-focus-back"] && callerPane && String(callerPane) !== String(paneId)) {
     const fRes = runPebrelJson(["ctl", "focus", "--pane", String(callerPane), "--window", String(windowId)], 5000);
     focusedBack = Boolean(fRes?.ok);
   }
@@ -547,7 +524,6 @@ async function spawnTeamWorker(root, args) {
   const readyTimeoutMs = Math.max(3, Number(args["ready-timeout"] ?? (initialPrompt ? 12 : 25))) * 1000;
   const deadline = Date.now() + readyTimeoutMs;
   let ready = false;
-  let trustedFolder = false;
   let lastState = null;
 
   while (!adapterHost && Date.now() < deadline) {
@@ -559,36 +535,6 @@ async function spawnTeamWorker(root, args) {
     if (!readRes?.ok) continue;
     const text = readRes.result?.text || "";
     lastState = readRes.result?.task_state || null;
-
-    if (!args["no-auto-trust"]) {
-      const parsed = parseAttentionScreen(text);
-      const allowedTrustKeys = new Set([
-        normalizePathKey(targetCwd),
-        normalizePathKey(busDir),
-        ...addDirs.map((d) => normalizePathKey(d)),
-      ]);
-      const targets =
-        Array.isArray(parsed.targetPaths) && parsed.targetPaths.length > 0
-          ? parsed.targetPaths
-          : parsed.targetPath
-            ? [parsed.targetPath]
-            : [];
-      if (
-        parsed.kind === "folder-trust" &&
-        targets.length > 0 &&
-        targets.every((p) => allowedTrustKeys.has(normalizePathKey(p)))
-      ) {
-        const sent = runPebrelJson(
-          ["ctl", "send-key", "--pane", String(paneId), "--window", String(windowId), "--key", "enter"],
-          5000,
-        );
-        if (sent?.ok) {
-          trustedFolder = true;
-          sleepSync(1400);
-          continue;
-        }
-      }
-    }
 
     if (initialPrompt) {
       // With native initial prompt (-i / positional), once trust is clear and agent is running or showing UI, dispatch is already live
@@ -624,11 +570,9 @@ async function spawnTeamWorker(root, args) {
       resolved.cli,
       "--model",
       resolved.model || "default",
-      "--pane",
-      String(paneId),
-      "--window",
-      String(windowId),
     ];
+    if (adapterHost) regArgs.push('--adapter-host');
+    else regArgs.push('--pane', String(paneId), '--window', String(windowId));
     if (pebrelGeneration) regArgs.push("--pebrel-generation", pebrelGeneration, "--pebrel-process-id", String(pebrelProcessId));
     if (resolved.mode) regArgs.push("--mode", resolved.mode);
     if (resolved.effort) regArgs.push("--effort", resolved.effort);
@@ -639,7 +583,7 @@ async function spawnTeamWorker(root, args) {
     } else if (normalizePathKey(targetCwd) !== normalizePathKey(root)) {
       regArgs.push("--worktree", targetCwd);
     }
-    const rr = spawnSync(process.execPath, regArgs, { encoding: "utf8", windowsHide: true, timeout: 6000 });
+    const rr = spawnSync(process.execPath, regArgs, { encoding: "utf8", windowsHide: true, timeout: adapterHost ? 90000 : 6000 });
     v2Registered = rr.status === 0;
     if (v2Registered && wtInfo.repo_root) {
       // member-add predates repo_root; record it so Pre-Job Sync can resolve git.
@@ -665,7 +609,6 @@ async function spawnTeamWorker(root, args) {
     cargo_target_dir: wtInfo.cargo_target_dir,
     worktree_degraded: wtInfo.degraded,
     focused_back: focusedBack,
-    trusted_folder: trustedFolder,
     dispatched: Boolean(initialPrompt),
     adapter_host: adapterHost,
     ready: adapterHost ? v2Registered : ready,
@@ -691,7 +634,7 @@ function cleanupTaskTeam(root, args) {
   const coordPane = manifest.coordinator?.pane_id != null ? Number(manifest.coordinator.pane_id) : null;
   const slug = taskId.replace(/^\d{8}-(?:\d+-)?/, "").slice(0, 16);
 
-  // 1. Collect ONLY team-owned panes (workers + approver + matching board), never self/coordinator
+  // 1. Collect ONLY team-owned panes (workers + matching board), never self/coordinator
   const targetPanes = new Map();
   const addPane = (pid, winId) => {
     const n = Number(pid);
@@ -700,15 +643,14 @@ function cleanupTaskTeam(root, args) {
     if (!targetPanes.has(n)) targetPanes.set(n, winId != null ? Number(winId) : null);
   };
   for (const w of manifest.workers || []) addPane(w.pane_id, w.window_id);
-  if (manifest.approver) addPane(manifest.approver.pane_id, manifest.approver.window_id);
 
-  // Also locate matching board/approver panes from live pane list
+  // Also locate matching board panes from live pane list
   const paneList = runPebrelJson(["pane", "list"], 8000);
   if (paneList?.ok) {
     for (const p of paneList.result?.panes || []) {
       const title = String(p.title || "");
       if (
-        (slug && (title === `agent-board:${slug}` || title === `agent-approver:${slug}`)) ||
+        (slug && title === `agent-board:${slug}`) ||
         title === `agent-board:${taskId}`
       ) {
         addPane(p.pane_id, p.window_id);

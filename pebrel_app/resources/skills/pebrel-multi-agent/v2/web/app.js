@@ -3456,15 +3456,6 @@ function onDaemonEvent(ev) {
     scheduleSnapshotRefresh();
     refreshApprovalsSoon();
     if (kind === "approval.mode_changed") scheduleApprovalConfigRefresh();
-    if (kind === "approval.conpty_changed") {
-      const d = state.detail;
-      if (d && ev.payload?.conpty) {
-        d.approvalConfig = { ...(d.approvalConfig || {}), conpty: ev.payload.conpty };
-        patchApprovalModeBar(d);
-        patchMembers(d);
-      }
-      scheduleApprovalConfigRefresh();
-    }
     scheduleAllowlistRefresh();
     return;
   }
@@ -4508,26 +4499,12 @@ async function switchApprovalMode(el) {
     toast("daemon 离线，模式将在启动后生效；请到「团队配置」保存", "warn");
     return;
   }
-  let paneAction = null;
-  if (current === "smart" && mode !== "smart") {
-    const choice = await choiceDialog({
-      title: "离开智能审批模式",
-      desc: `切换到「${APPROVAL_MODE_TEXT[mode] || mode}」后，审批员窗格不再承担判定工作。请选择窗格处置方式：`,
-      choices: [
-        { label: "关闭审批员窗格", value: "close", kind: "primary", autofocus: true },
-        { label: "保留窗格待命", value: "park", kind: "ghost" },
-        { label: "取消", value: "cancel", kind: "ghost" },
-      ],
-    });
-    if (!choice || choice === "cancel") return;
-    paneAction = choice;
-  }
   d.approvalSwitching = true;
   el.disabled = true;
   try {
     const res = await api(`/api/projects/${encodePathPart(d.id)}/approval/config`, {
       method: "PUT",
-      body: { mode, ...(paneAction ? { approver_pane_action: paneAction } : {}) },
+      body: { mode },
     });
     d.approvalConfig = { ...(d.approvalConfig || {}), ...res };
     d.approvalConfigError = "";
@@ -4541,16 +4518,7 @@ async function switchApprovalMode(el) {
     if (res.daemon_offline === true) {
       toast(`已保存「${label}」，daemon 离线，启动后生效`, "warn");
     } else {
-      const action = res.approver_pane_result?.action;
-      const paneText =
-        action === "close"
-          ? "审批员窗格已关闭"
-          : action === "park"
-          ? "审批员窗格已保留待命"
-          : action === "kept"
-          ? "审批员窗格保持不变"
-          : "";
-      toast(`已切换到「${label}」${paneText ? ` · ${paneText}` : ""}`, "ok");
+      toast(`已切换到「${label}」`, "ok");
     }
     refreshProjectsState();
     scheduleSnapshotRefresh();
@@ -4566,66 +4534,6 @@ async function switchApprovalMode(el) {
     d.approvalSwitching = false;
     patchApprovalModeBar(d);
   }
-}
-
-const CONPTY_ERROR_TEXT = {
-  approver_conpty_mode_unsupported: "当前审批模式不需要兜底窗格；请先切换到智能审批",
-  approver_runtime_unavailable: "Runtime 不可用，无法操作 ConPTY 窗格",
-  approver_conpty_open_unsupported: "当前 Runtime 不支持开启 ConPTY 窗格",
-  approver_conpty_close_unsupported: "当前 Runtime 不支持关闭 ConPTY 窗格",
-  approver_conpty_open_failed: "兜底窗格开启失败，可重试",
-  approver_conpty_close_failed: "兜底窗格关闭失败，绑定已保留，可重试",
-  approver_state_write_failed: "审批状态写入失败，请重试",
-  approval_update_unconfirmed: "审批操作结果未确认，请稍后刷新确认",
-  daemon_offline: "daemon 离线，启动团队后可操作",
-  invalid_approver_conpty_enabled: "无效的 ConPTY 开关参数",
-};
-
-async function toggleApprovalConpty(el) {
-  const d = state.detail;
-  if (!d || el?.disabled || d.approvalConptyBusy) return;
-  const enabled = el.dataset.enabled === "true";
-  if (d.approvalConfig?.daemon_offline === true) {
-    toast("daemon 离线，启动团队后可操作兜底窗格", "warn");
-    return;
-  }
-  d.approvalConptyBusy = true;
-  el.disabled = true;
-  try {
-    const res = await api(`/api/projects/${encodePathPart(d.id)}/approval/conpty`, {
-      method: "PUT",
-      body: { enabled },
-    });
-    d.approvalConfig = { ...(d.approvalConfig || {}), ...res };
-    d.approvalConfigError = "";
-    patchApprovalModeBar(d);
-    const stateText = CONPTY_STATE_META_TEXT(res?.conpty?.state) || "";
-    toast(enabled ? `已请求开启审批兜底窗格${stateText ? ` · ${stateText}` : ""}` : `已请求关闭审批兜底窗格${stateText ? ` · ${stateText}` : ""}`, "ok");
-    scheduleApprovalConfigRefresh();
-    scheduleSnapshotRefresh();
-    refreshProjectsState();
-  } catch (err) {
-    const code = String(err?.code || err?.data?.error || "");
-    const reason = CONPTY_ERROR_TEXT[code] || errMessage(err);
-    toast(`ConPTY ${enabled ? "开启" : "关闭"}失败：${reason}`, code === "daemon_offline" ? "warn" : "error");
-    scheduleApprovalConfigRefresh();
-  } finally {
-    d.approvalConptyBusy = false;
-    patchApprovalModeBar(d);
-  }
-}
-
-function CONPTY_STATE_META_TEXT(state) {
-  return (
-    {
-      open: "窗口已开启",
-      opening: "正在开启",
-      closing: "正在关闭",
-      closed: "窗口已关闭",
-      failed: "操作失败",
-      unavailable: "不可用",
-    }[state] || ""
-  );
 }
 
 async function focusPane(paneRaw, windowId = null) {
@@ -5222,9 +5130,6 @@ async function onDocumentClick(e) {
       break;
     case "approval-mode":
       await switchApprovalMode(el);
-      break;
-    case "approval-conpty":
-      await toggleApprovalConpty(el);
       break;
     case "refresh-approval-config":
       await loadDetailApprovalConfig(state.detail, { silent: false });

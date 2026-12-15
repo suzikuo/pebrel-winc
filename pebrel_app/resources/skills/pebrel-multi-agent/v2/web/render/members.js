@@ -155,7 +155,7 @@ export function renderMemberMenu(member, projectId, opts = {}) {
   const projectOffline = opts.offline === true;
   const items = [];
   if (isApprover(member)) {
-    return `<div class="menu-note muted small">审批员由内置审批引擎承担，请在「审批模式」栏查看运行状态与 ConPTY 兜底窗格。</div>`;
+    return `<div class="menu-note muted small">审批员由内置审批引擎承担，请在「审批模式」栏查看运行状态。</div>`;
   }
   if (pane != null) {
     items.push(

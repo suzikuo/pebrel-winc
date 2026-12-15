@@ -4398,18 +4398,6 @@ button.dep:focus-visible {
   color: var(--accent);
 }
 
-.conpty-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding-top: 2px;
-}
-
-.conpty-control .btn {
-  height: 26px;
-}
-
 .offline-degraded {
   display: block;
 }

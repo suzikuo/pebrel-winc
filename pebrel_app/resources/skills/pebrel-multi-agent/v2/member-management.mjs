@@ -42,6 +42,7 @@ export function createMemberManagement({ store, readTeam, writeTeam, approverId,
     const collision = store.listMembers().some((owner) => owner.id !== id && owner.pane_id === actual.pane_id &&
       (!owner.pebrel_generation || (owner.pebrel_generation === actual.pebrel_generation && owner.pebrel_process_id === actual.pebrel_process_id)));
     if (collision) throw memberError(409, "pane_already_bound");
+    if (store.headless.has(id)) throw memberError(409, 'agent_session_active');
     const { pane_id, window_id, pebrel_process_id, pebrel_generation } = actual;
     const member = store.upsertMember({
       ...(existing ? {} : seed), id, pane_id, window_id, pebrel_process_id, pebrel_generation,
@@ -51,12 +52,6 @@ export function createMemberManagement({ store, readTeam, writeTeam, approverId,
     explicitBindings.set(id, member);
     revision += 1;
     onChange();
-    // An RPC failure is reported alongside the binding that already committed.
-    if (rpcSessions?.wantsRpc(id)) {
-      try { await rpcSessions.start(member, member.worktree || root, { previous: existing }); } catch (error) {
-        return { member, warning: error.code || "rpc_session_start_failed" };
-      }
-    }
     return { member };
   }
 
@@ -65,10 +60,8 @@ export function createMemberManagement({ store, readTeam, writeTeam, approverId,
     const seed = rosterMember(team, id);
     if (!existing && !seed) throw memberError(404, "member_not_found");
     const knownRpc = rpcSessions?.wantsRpc(id);
+    if (knownRpc) await rpcSessions.close(id, { knownRpc });
     if (seed) writeTeam(dismissFromRoster(team, id));
-    if (knownRpc) {
-      try { await rpcSessions.close(id, { knownRpc }); } catch {}
-    }
     const pane_closed = await closeMemberPane(existing, { force: true });
     const warning = pane_closed === false ? "pane_close_failed" : undefined;
     explicitBindings.delete(id);

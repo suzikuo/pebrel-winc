@@ -66,7 +66,7 @@ export function renderOfflineBanner(d) {
 
 const APPROVAL_MODE_META = [
   ["auto-safe", "自动安全", "非红线命令自动放行（推荐）"],
-  ["smart", "智能审批", "审批员窗格判定，无法判定时转人工"],
+  ["smart", "智能审批", "由审批引擎判定，无法判定时转人工"],
   ["manual", "手动审批", "所有审批请求都需人工处理"],
 ];
 const APPROVAL_MODE_LABEL = Object.fromEntries(APPROVAL_MODE_META.map(([key, label]) => [key, label]));
@@ -76,54 +76,6 @@ const ENGINE_STATE_META = {
   not_started: ["引擎未启动", "warn"],
   unavailable: ["引擎不可用", "warn"],
 };
-const CONPTY_STATE_META = {
-  open: ["兜底窗格已开启", "ok"],
-  opening: ["兜底窗格开启中…", "pending"],
-  closing: ["兜底窗格关闭中…", "pending"],
-  closed: ["兜底窗格未开启", ""],
-  failed: ["兜底窗格操作失败", "warn"],
-  unavailable: ["ConPTY 不可用", "warn"],
-};
-
-function renderConptyControl(cfg, locked) {
-  if (!cfg) return "";
-  const conpty = cfg.conpty || {};
-  const mode = String(cfg.mode || cfg.approval_mode || "");
-  const state = String(conpty.state || "unavailable");
-  const hasPaneState = conpty.pane_id != null || ["open", "opening", "closing", "failed"].includes(state);
-  // The fallback pane only matters in smart mode or while a pane already exists.
-  if (mode !== "smart" && !hasPaneState) return "";
-  const [stateText, stateKind] = CONPTY_STATE_META[state] || [state, ""];
-  const busy = state === "opening" || state === "closing";
-  const enabled = state !== "open";
-  const capabilityOk = enabled ? conpty.can_open !== false : conpty.can_close !== false;
-  const disabled = locked || busy || !capabilityOk || conpty.runtime_available === false;
-  const label = busy
-    ? state === "opening"
-      ? "正在开启…"
-      : "正在关闭…"
-    : enabled
-    ? "开启兜底窗格"
-    : "关闭兜底窗格";
-  const reason = conpty.error
-    ? String(conpty.error)
-    : conpty.runtime_available === false
-    ? "当前 Runtime 不支持 ConPTY 操作"
-    : capabilityOk
-    ? ""
-    : "当前状态下不可操作";
-  return `<div class="conpty-control">
-      <span class="mode-chip ${stateKind}">${esc(stateText)}${
-        conpty.pane_id != null ? ` · Pane #${fmtNum(conpty.pane_id)}` : ""
-      }</span>
-      ${conpty.required === true ? `<span class="mode-chip">智能审批需要兜底窗格</span>` : ""}
-      <button type="button" class="btn btn-sm btn-ghost" data-action="approval-conpty" data-enabled="${enabled}"
-        title="${esc(reason || (enabled ? "为智能审批开启 ConPTY 兜底窗格" : "关闭 ConPTY 兜底窗格并清理旧绑定"))}"${disabled ? " disabled" : ""}>
-        ${esc(label)}</button>
-      ${reason ? `<span class="mode-note warn">${icon("alert")}${esc(reason)}</span>` : ""}
-    </div>`;
-}
-
 export function renderApprovalModeBar(d) {
   const cfg = d?.approvalConfig;
   const loading = Boolean(d?.approvalConfigLoading && !cfg);
@@ -164,7 +116,6 @@ export function renderApprovalModeBar(d) {
         ${mode ? `<span class="muted small">当前：${esc(APPROVAL_MODE_LABEL[mode] || mode)}</span>` : ""}
         ${chips.join("")}
       </div>
-      ${renderConptyControl(cfg, Boolean(locked))}
       ${note}
     </section>`;
 }

@@ -376,7 +376,7 @@ test("a hot PM and lead keep their sessions across Threads; two PM seats are bot
   assert.equal(f.sends.filter((send) => send.text === "/new").length, 0, JSON.stringify(f.sends));
   assert.equal(store.getMessage(pm.id).status, "delivered");
   assert.equal(store.getMessage(acting.id).status, "delivered");
-  assert.equal(store.getMessage(lead.id).status, "queued");
+  assert.equal(store.getMessage(lead.id).status, "delivered");
   assert.ok(store.listInbox("lead").some((item) => item.id === lead.id));
 });
 

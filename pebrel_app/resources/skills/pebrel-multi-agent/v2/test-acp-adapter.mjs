@@ -388,10 +388,10 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
   await delay(10);
 
   const events = session.snapshot().events;
-  assert.equal(events.filter((e) => e.kind === "tool_execution_start").length, 1);
-  assert.equal(events.filter((e) => e.kind === "tool_execution_end").length, 1);
+  assert.equal(events.filter((e) => e.kind === "tool_call" && e.phase === "start").length, 1);
+  assert.equal(events.filter((e) => e.kind === "tool_call" && e.phase === "end").length, 1);
   assert.equal(events.filter((e) => e.kind === "text_delta").map((e) => e.text).join(""), "Hello ACP");
-  assert.equal(events.some((e) => e.kind === "turn_end" && e.truncated === false), true);
+  assert.equal(events.some((e) => e.kind === "turn" && e.phase === "end" && e.truncated === false), true);
   assert.equal(session.pane.task_state, "finished");
 
   // Resume drains queued prompt.
@@ -522,7 +522,7 @@ test("AgentRuntimeHost runs ACP and Pi sessions, supports client reattachment an
   assert.equal(piStart.session.pane.agent.kind, "pi");
 });
 
-test("orch-daemon evaluates ACP session/request_permission for allow, redline deny, and manual ask->decide", async (t) => {
+for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follows auto-safe, manual, auto-all and redlines`, async (t) => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "orch-acp-daemon-"));
   const bus = path.join(root, ".agent-bus");
   const hostDir = path.join(root, "host");
@@ -543,6 +543,7 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
       approval_mode: "auto-safe",
       approval_policy: { unattended: true },
       members: [
+        { id: 'chair', role: 'chair', cli: 'agy', is_coordinator: true },
         { id: "lead", role: "CEO", cli: "agy", is_coordinator: true },
         { id: "dev-opus", role: "dev", cli: "agy", model: "gemini-4-hydrogen-high" },
       ],
@@ -586,19 +587,39 @@ test("orch-daemon evaluates ACP session/request_permission for allow, redline de
     await fs.promises.rm(root, { recursive: true, force: true });
   });
 
-  const dev = daemon.store.upsertMember({
-    id: "dev-opus",
-    role: "dev",
-    cli: "agy",
-    model: "gemini-4-hydrogen-high",
-    pane_id: 12,
-    window_id: 1,
-    worktree: root,
-    pebrel_generation: "gen-1",
-    pebrel_process_id: 900,
-  }, { verifiedPane: true });
-  const started = await daemon.rpcSessions.start(dev, root);
+  const headers = { Authorization: `Bearer ${daemon.meta.token}`, 'Content-Type': 'application/json' };
+  const bound = await fetch(`${daemon.meta.url}/members`, { method: 'POST', headers,
+    body: JSON.stringify({ id: actor, role: actor === 'lead' ? 'CEO' : 'dev', cli: 'agy', is_coordinator: actor !== 'dev-opus',
+      worktree: root, pane_id: null, window_id: null, adapter_host: true }) });
+  const { member: dev } = await bound.json();
+  assert.equal(dev.pane_id, null);
+  assert.equal(dev.state, 'idle');
+  const started = (await daemon.rpcSessions.command(actor, 'snapshot')).session;
   assert.ok(started);
+
+  if (actor === 'dev-opus') {
+    daemon.store.enqueueJob({ id: 'null-pane', run_id: 'run', title: 'headless', role: 'dev' });
+    await daemon.reconcile();
+    assert.equal(daemon.store.getJob('null-pane').assigned_to, actor);
+    const request = acpChildren[0].records.find(r => r.method === 'session/prompt');
+    assert.ok(request);
+    for (const sessionUpdate of ['agent_message_chunk', 'agent_thought_chunk']) {
+      acpChildren[0].sendNotification('session/update', { sessionId: started.pane.agent.session_id,
+        update: { sessionUpdate, content: { type: 'text', text: 'in memory' } } });
+    }
+    acpChildren[0].sendResult(request.id, { stopReason: 'end_turn', usage: {
+      inputTokens: 31, outputTokens: 12, cachedReadTokens: 4, cachedWriteTokens: 0 } });
+    await delay(20);
+    await daemon.reconcile();
+    const { session } = await (await fetch(`${daemon.meta.url}/agent-sessions/${actor}?since=0`, { headers })).json();
+    assert.ok(session.events.some(e => e.kind === 'thinking_delta'));
+    assert.ok(session.events.some(e => e.kind === 'text_delta'));
+    assert.equal(session.events.at(-1).usage.input_tokens, 31);
+    const turn = daemon.store.db.prepare('SELECT * FROM turns WHERE member_id = ? ORDER BY turn_epoch LIMIT 1').get(actor);
+    assert.equal(turn.pane_id, null);
+    assert.deepEqual([turn.input_tokens, turn.output_tokens, turn.cache_read_tokens, turn.cache_write_tokens], [31, 12, 4, 0]);
+    assert.ok(!JSON.stringify(turn).includes('in memory'));
+  }
 
   const waitReply = async (permId) => {
     for (let i = 0; i < 40; i++) {
@@ -772,7 +793,7 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
     };
   };
 
-  // Switch to agy (ACP) -> launches blank tab + ACP session inside AgentRuntimeHost.
+  // ACP starts without creating a terminal.
   const acpCandidate = await launchMemberAgent({
     member: { id: "dev-opus", cli: "pi", worktree: root },
     target: { cli: "agy", model: "gemini-4-hydrogen-high", mode: "accept-edits" },
@@ -791,6 +812,7 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
     recordCandidate: () => {},
     poll: () => delay(10),
   });
+  assert.equal(acpCandidate.pane_id, null);
   assert.equal(acpCandidate.rpc_candidate, true);
   assert.equal(acpCandidate.agent.kind, "agy");
 
@@ -896,8 +918,8 @@ test("live agy acp --stdio smoke via AgentRuntimeHost", { skip: !process.env.PEB
   assert.equal(approved, true, "expected agy acp to emit structured session/request_permission");
   const text = session.events.filter((e) => e.kind === "text_delta").map((e) => e.text).join("");
   assert.match(text, /LIVE_ACP_SMOKE_OK/);
-  assert.ok(session.events.some((e) => e.kind === "tool_execution_start"));
-  assert.ok(session.events.some((e) => e.kind === "turn_end"));
+  assert.ok(session.events.some((e) => e.kind === "tool_call" && e.phase === "start"));
+  assert.ok(session.events.some((e) => e.kind === "turn" && e.phase === "end"));
 
   const reset = await client.command("new_session", { member: { id: "dev-opus" }, id: started.session.id });
   assert.equal(reset.ok, true);
