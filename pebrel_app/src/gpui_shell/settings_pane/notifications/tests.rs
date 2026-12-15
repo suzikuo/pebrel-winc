@@ -8,7 +8,6 @@ fn duration_control_is_searchable_keyboard_accessible_and_keeps_the_delivery_swi
     cx.update(|cx| {
         gpui_component::init(cx);
         let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::ZhCn;
         settings.ai_toasts = false;
         cx.set_global(settings);
     });

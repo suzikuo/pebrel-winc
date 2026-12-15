@@ -1,7 +1,6 @@
 use super::*;
 use crate::display::command_palette::PaletteAction;
 use crate::gpui_shell::config::Settings;
-use crate::i18n::UiLanguage;
 use gpui::{BorrowAppContext as _, TestAppContext};
 
 #[gpui::test]
@@ -11,8 +10,7 @@ fn command_palette_labels_follow_the_active_language(cx: &mut TestAppContext) {
         super::super::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         let runtime = pebrel_settings::RuntimeSettings::from_raw(&Default::default());
-        let mut settings = Settings::load_with_runtime(pebrel_settings::ThemeName::Nord, runtime);
-        settings.ui_language = UiLanguage::ZhCn;
+        let settings = Settings::load_with_runtime(pebrel_settings::ThemeName::Nord, runtime);
         cx.set_global(settings);
     });
     let mut workspace = None;

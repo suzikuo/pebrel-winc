@@ -287,7 +287,6 @@ impl SettingsPane {
         );
         self.runtime = runtime.clone();
         let settings = crate::gpui_shell::config::Settings::load_with_runtime(theme, runtime);
-        gpui_component::set_locale("zh-CN");
         cx.set_global(settings);
         if updates.iter().any(|(key, _)| matches!(*key, "ssh_proxy_mode" | "ssh_proxy_url")) {
             self.invalidate_proxy_test();

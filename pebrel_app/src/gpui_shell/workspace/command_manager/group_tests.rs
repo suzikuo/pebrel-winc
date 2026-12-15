@@ -11,7 +11,6 @@ fn draw(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn command_search_keeps_query_and_selection_on_refresh(cx: &mut TestAppContext) {
-    use crate::i18n::UiLanguage;
     use gpui::{Element as _, IntoElement as _, RenderOnce as _};
 
     let directory = tempfile::tempdir().unwrap();
@@ -28,13 +27,11 @@ fn command_search_keeps_query_and_selection_on_refresh(cx: &mut TestAppContext) 
     });
     let original_id = input.entity_id();
     let original_cursor = input.read_with(&cx, |input, _| input.cursor_position());
-    for (language, expected) in [
-        (UiLanguage::ZhCn, "搜索已保存命令…"),
-    ] {
+    {
+        let expected = "搜索已保存命令…";
         cx.update(|window, cx| {
-            let mut settings =
+            let settings =
                 crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
-            settings.ui_language = language;
             cx.set_global(settings);
             workspace.update(cx, |_, cx| cx.notify());
             window.refresh();

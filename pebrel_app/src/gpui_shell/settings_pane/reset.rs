@@ -57,7 +57,6 @@ impl SettingsPane {
         let ssh_undo_seq = self.ssh_undo_seq.wrapping_add(1);
         let backup_seq = self.backup_seq.wrapping_add(1);
         let (_, settings) = crate::gpui_shell::config::Settings::load_current_snapshot(cx);
-        gpui_component::set_locale("zh-CN");
         cx.set_global(settings);
         *self = Self::new(window, cx);
         self.active_section = active_section;

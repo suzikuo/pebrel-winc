@@ -867,12 +867,11 @@ mod tests {
     #[gpui::test]
     fn localized_copy_search_preserves_aliases_and_custom_keys(cx: &mut gpui::TestAppContext) {
         use super::*;
-        use crate::display::{UiLanguage, keymap};
+        use crate::display::keymap;
 
         cx.update(|cx| {
             gpui_component::init(cx);
-            let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-            settings.ui_language = UiLanguage::ZhCn;
+            let settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
             cx.set_global(settings);
         });
         let mut pane = None;

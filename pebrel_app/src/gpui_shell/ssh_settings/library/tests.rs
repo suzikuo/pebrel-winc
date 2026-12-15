@@ -189,8 +189,7 @@ fn native_ssh_copy_context_menu_preview() {
             } else {
                 pebrel_settings::ThemeName::Nord
             };
-            let mut settings = crate::gpui_shell::config::Settings::load(theme);
-            settings.ui_language = crate::display::UiLanguage::ZhCn;
+            let settings = crate::gpui_shell::config::Settings::load(theme);
             cx.set_global(settings);
             crate::gpui_shell::theme::apply_chrome_theme(cx);
 

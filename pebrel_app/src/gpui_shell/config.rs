@@ -28,8 +28,6 @@ pub(crate) const fn effective_cursor_blink(configured: Option<bool>) -> bool {
 
 /// 应用启动时装载一次的全局设置。
 pub struct Settings {
-    /// 已解析的界面语言。GPUI 组件只读这个内存全局，渲染路径不得重复读盘。
-    pub ui_language: UiLanguage,
     pub panel_resize: bool,
     pub font_family: String,
     pub font_cjk: Option<[gpui::Font; 4]>,
@@ -112,10 +110,9 @@ pub struct Settings {
 
 impl Global for Settings {}
 
-/// GPUI 壳唯一的界面语言入口。应用初始化会先注册 [`Settings`]；测试或极早期
-/// 回调若尚未注册则回退英文，不能为取语言把磁盘 I/O 带进渲染路径。
-pub(crate) fn ui_language(cx: &App) -> UiLanguage {
-    cx.try_global::<Settings>().map(|settings| settings.ui_language).unwrap_or(UiLanguage::ZhCn)
+/// 初始化前后始终使用简体中文，无需读取设置或系统区域。
+pub(crate) fn ui_language(_: &App) -> UiLanguage {
+    UiLanguage::ZhCn
 }
 
 pub(crate) fn panel_resize(cx: &App) -> bool {
@@ -263,7 +260,6 @@ impl Settings {
         );
 
         Settings {
-            ui_language,
             panel_resize: runtime.panel_resize,
             font_bold_family: secondary(&raw.font.bold),
             font_italic_family: secondary(&raw.font.italic),
@@ -964,8 +960,7 @@ mod tests {
             ] {
                 let mut runtime = RuntimeSettings::from_raw(&RawSettings::default());
                 runtime.panel_resize = panel_resize;
-                let mut settings = Settings::load_with_runtime(theme, runtime);
-                settings.ui_language = language;
+                let settings = Settings::load_with_runtime(theme, runtime);
                 cx.set_global(settings);
                 assert_eq!(super::ui_language(cx), language);
                 assert_eq!(super::panel_resize(cx), panel_resize);

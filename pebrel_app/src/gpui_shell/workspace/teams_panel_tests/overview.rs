@@ -446,6 +446,12 @@ fn overview_shows_compact_status_bar_merged_progress_and_four_state_stations(cx:
     assert!(window.debug_bounds("teams-member-leave1").is_some());
 }
 
+#[test]
+fn chat_keeps_markdown_structure_when_filtering_internal_fields() {
+    let body = "## 标题\n\n**加粗** *强调* `代码` [文档](https://example.org)\n\n- 项目\n  1. 子项\n\n```rust\n    let values = [];\n```\n\n|列|\n|---|\n|值|";
+    assert_eq!(format::sanitize_message_body(body, UiLanguage::ZhCn), body);
+}
+
 #[gpui::test]
 fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);

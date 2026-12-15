@@ -38,11 +38,8 @@ fn backup_errors_and_password_help_keep_their_full_layout(cx: &mut gpui::TestApp
         });
         gpui_component::Root::new(view, window, cx)
     });
-    for language in [crate::display::UiLanguage::ZhCn] {
+    {
         for width in [800.0, 1280.0] {
-            cx.update(|_, cx| {
-                cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language = language;
-            });
             cx.simulate_resize(gpui::size(px(width), px(1000.0)));
             draw(cx);
             let panel = cx.debug_bounds("backup-dashboard").unwrap();
@@ -238,21 +235,11 @@ fn issue_354_storage_menu_accepts_mouse_and_keyboard_inside_drawer(cx: &mut gpui
 
 #[gpui::test]
 fn backup_form_columns_and_password_group_follow_prototype(cx: &mut gpui::TestAppContext) {
-    check_backup_form_layout(cx, crate::display::UiLanguage::ZhCn);
-}
-
-#[gpui::test]
-fn backup_form_columns_and_password_group_in_chinese(cx: &mut gpui::TestAppContext) {
-    check_backup_form_layout(cx, crate::display::UiLanguage::ZhCn);
-}
-
-fn check_backup_form_layout(cx: &mut gpui::TestAppContext, language: crate::display::UiLanguage) {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
         cx.set_global(crate::gpui_shell::config::Settings::load(ThemeName::Nord));
     });
-    cx.update(|cx| cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language = language);
     let mut pane = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| SettingsPane::new(window, cx));
@@ -368,10 +355,7 @@ fn backup_provider_rows_contain_titles_and_wrapped_hints(cx: &mut gpui::TestAppC
     let pane = pane.unwrap();
     for mode in [gpui_component::ThemeMode::Light, gpui_component::ThemeMode::Dark] {
         cx.update(|window, cx| gpui_component::Theme::change(mode, Some(window), cx));
-        for language in [crate::display::UiLanguage::ZhCn] {
-            cx.update(|_, cx| {
-                cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language = language;
-            });
+        {
             for width in [600.0, 800.0, 1280.0] {
                 cx.simulate_resize(gpui::size(px(width), px(1400.0)));
                 draw(cx);
@@ -418,7 +402,7 @@ fn backup_provider_rows_contain_titles_and_wrapped_hints(cx: &mut gpui::TestAppC
                     let hint = cx.debug_bounds(hint_selector).unwrap();
                     assert!(
                         title.top() >= row.top() + px(8.0),
-                        "title escapes row at {language:?}/{width}: {title:?}, {row:?}"
+                        "title escapes row at {width}: {title:?}, {row:?}"
                     );
                     assert!(
                         title.bottom() < hint.top(),
@@ -426,7 +410,7 @@ fn backup_provider_rows_contain_titles_and_wrapped_hints(cx: &mut gpui::TestAppC
                     );
                     assert!(
                         hint.bottom() <= row.bottom() - px(8.0),
-                        "hint escapes row at {language:?}/{width}: {hint:?}, {row:?}"
+                        "hint escapes row at {width}: {hint:?}, {row:?}"
                     );
                     assert!(
                         hint.left() >= row.left() && hint.right() <= row.right(),
@@ -441,7 +425,7 @@ fn backup_provider_rows_contain_titles_and_wrapped_hints(cx: &mut gpui::TestAppC
                 if width == 600.0 {
                     assert!(
                         wrapped,
-                        "narrow layout must exercise wrapped provider descriptions: {language:?}"
+                        "narrow layout must exercise wrapped provider descriptions"
                     );
                 }
                 // Both the top and bottom padding belong to the full provider hit target.

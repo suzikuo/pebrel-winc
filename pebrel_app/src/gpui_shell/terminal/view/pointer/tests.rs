@@ -468,14 +468,11 @@ fn mouse_reporting_still_receives_ordinary_and_non_link_clicks(cx: &mut TestAppC
 
 #[gpui::test]
 fn link_hover_uses_current_language_and_platform(cx: &mut TestAppContext) {
-    use crate::i18n::UiLanguage;
     let (view, mut window, _) = link_fixture(cx, b"https://example.com");
     let position = cell(&view, &window, 1);
     let modifier = if link_modifiers().platform { "Command" } else { "Ctrl" };
-    for (language, suffix) in [
-        (UiLanguage::ZhCn, "+左键跳转"),
-    ] {
-        window.update(|_, cx| cx.global_mut::<Settings>().ui_language = language);
+    {
+        let suffix = "+左键跳转";
         window.simulate_mouse_move(position, None, Modifiers::default());
         let preview =
             view.read_with(&window, |view, _| view.link_hover.as_ref().unwrap().preview.clone());

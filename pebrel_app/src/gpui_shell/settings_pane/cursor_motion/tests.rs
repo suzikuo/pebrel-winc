@@ -27,7 +27,6 @@ fn cursor_motion_control_is_searchable_keyboard_accessible_and_available(cx: &mu
     cx.update(|cx| {
         gpui_component::init(cx);
         let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::ZhCn;
         settings.ai_toasts = false;
         cx.set_global(settings);
     });

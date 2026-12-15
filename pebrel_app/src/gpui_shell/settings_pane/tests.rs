@@ -302,8 +302,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
-        let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::ZhCn;
+        let settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
         cx.set_global(settings);
     });
     let mut pane = None;
