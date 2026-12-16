@@ -16,12 +16,12 @@ pub(super) struct CreateTeamPanel {
 
 impl TeamsPanel {
     pub(super) fn create_team_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
-        let language = crate::gpui_shell::config::ui_language(cx);
+        let label = if id == "teams-create-empty" { "在当前目录快速建队" } else { "快速建队" };
         Button::new(id)
             .small()
             .ghost()
             .icon(IconName::Plus)
-            .label(language.text(Message::WorkspaceTeamsCreateTitle))
+            .label(label)
             .debug_selector(move || id.to_owned())
             .disabled(!self.online || self.endpoint.is_none() || self.create_team.is_some())
             .on_click(cx.listener(|panel, _, window, cx| panel.open_create_team(window, cx)))
@@ -59,22 +59,17 @@ impl TeamsPanel {
 
     fn show_created_team(&mut self, result: &InitProjectResult, cx: &mut Context<Self>) {
         let project = &result.project;
-        self.matches.retain(|matched| matched.project_id != project.id);
-        self.matches.push(ProjectMatch {
-            project_id: project.id.clone(),
-            name: project.name.clone(),
-            root: project.root.clone(),
-            matched_root: Some(project.root.clone()),
-        });
+        self.data.all_projects.retain(|p| p.id != project.id);
+        self.data.all_projects.push(project.clone());
+        self.data.sort_projects();
         self.segment = Segment::Overview;
         self.resolve_pending = false;
-        if self.selected_project.as_deref() == Some(&project.id) {
-            self.start_fetch(cx);
-        } else {
-            self.switch_project(project.id.clone(), cx);
-        }
+        self.show_project(project.id.clone(), cx);
         match &result.start {
-            Some(start) if start.ok => self.feedback_success(Message::WorkspaceTeamsStarted, cx),
+            Some(start) if start.ok => {
+                self.enter_team_chat();
+                self.feedback_success(Message::WorkspaceTeamsStarted, cx);
+            },
             Some(start) => {
                 let language = crate::gpui_shell::config::ui_language(cx);
                 let detail = language.format(

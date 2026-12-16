@@ -180,10 +180,11 @@ fn capsule_fetch(
             .project_id
             .clone()
             .or_else(|| matches.first().map(|matched| matched.project_id.clone()));
-        let snapshot = target
+        let mut snapshot = target
             .and_then(|id| matches.iter().find(|matched| matched.project_id == id))
             .map(|matched| project_snapshot(&matched.project_id, &matched.root))
             .unwrap_or_default();
+        snapshot.all_projects = matches.iter().map(|m| project(&m.project_id, &m.root)).collect();
         calls.lock().unwrap().push(query);
         TeamsFetchResult {
             endpoint: Some(endpoint()),
@@ -275,6 +276,13 @@ impl Render for PanelRoot {
 }
 
 fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTestContext) {
+    let (panel, window) = open_default(cx);
+    // Management fixtures exercise the overview. Launch tests use the product default.
+    panel.update(window, |panel, _| panel.segment = Segment::Overview);
+    (panel, window)
+}
+
+fn open_default(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
@@ -1439,7 +1447,7 @@ fn team_json_menu_opens_the_bus_path_and_disables_without_one(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestAppContext) {
+fn double_match_lists_both_teams_with_the_longest_prefix_selected(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let matches = vec![
@@ -1452,10 +1460,12 @@ fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestA
     });
     draw(window);
 
-    assert!(window.debug_bounds("teams-project-capsules").is_some());
-    assert!(window.debug_bounds("teams-project-capsule-narrow").is_some());
-    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
-    assert!(window.debug_bounds("teams-multi-repo-hint").is_some());
+    click_control(window, "teams-switch");
+    draw(window);
+    assert!(window.debug_bounds("teams-project-list").is_some());
+    assert!(window.debug_bounds("teams-project-narrow").is_some());
+    assert!(window.debug_bounds("teams-project-wide").is_some());
+    assert!(window.debug_bounds("teams-create-empty").is_some());
     let (selected, shown) = panel.read_with(window, |panel, _| {
         let shown = panel.data.project.as_ref().map(|project| project.id.clone());
         (panel.selected_project.clone(), shown)
@@ -1469,7 +1479,7 @@ fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestA
 }
 
 #[gpui::test]
-fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut TestAppContext) {
+fn choosing_another_team_fetches_that_snapshot_without_resolving(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let matches = vec![
@@ -1483,7 +1493,9 @@ fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut Tes
     draw(window);
     assert_eq!(calls.lock().unwrap().len(), 1, "opening the picker fetches once");
 
-    let wide = window.debug_bounds("teams-project-capsule-wide").expect("second capsule");
+    click_control(window, "teams-switch");
+    draw(window);
+    let wide = window.debug_bounds("teams-project-wide").expect("second team");
     window.simulate_click(wide.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
@@ -1496,7 +1508,7 @@ fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut Tes
     let shown =
         panel.read_with(window, |panel, _| panel.data.project.as_ref().map(|p| p.id.clone()));
     assert_eq!(shown.as_deref(), Some("wide"));
-    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
+    assert!(window.debug_bounds("teams-view-messages").is_some());
     assert!(window.debug_bounds("teams-control-error").is_none());
 }
 
@@ -1651,6 +1663,8 @@ fn success_feedback_auto_dismisses_and_can_be_closed(cx: &mut TestAppContext) {
         "success notices fade out instead of stacking above the body"
     );
 
+    click_control(window, "teams-chat-back");
+    draw(window);
     let start = window.debug_bounds("teams-start-team").unwrap();
     window.simulate_click(start.center(), Modifiers::default());
     window.run_until_parked();

@@ -1,4 +1,4 @@
-//! Teams side panel: the team bound to the active pane cwd, its pending
+//! Teams side panel: the chosen team or the active pane's match, its pending
 //! approvals and members.
 //!
 //! The panel owns its polling loop and runs while either Teams surface is visible. Network calls always execute on the background executor; GPUI
@@ -6,7 +6,7 @@
 //! snapshot. Pane navigation is emitted as [`FocusPaneRequested`] and handled by
 //! the workspace, which owns the private pane focus path.
 //!
-//! Layout skeleton: fixed chrome (status bar, repo capsules, hero card, pinned
+//! Layout skeleton: fixed chrome (status bar, team picker, hero card, pinned
 //! approvals, segment row) followed by a scrollable body. The chrome lives in
 //! [`header`]; the four body views live in `teams_views`.
 
@@ -79,7 +79,6 @@ pub(in crate::gpui_shell::workspace) type TeamsDisband =
     Arc<dyn Fn(&HubEndpoint, &str, DisbandOptions) -> Result<DisbandResult, String> + Send + Sync>;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
-const START_COMMAND: &str = "orch hub start";
 const HUB_START_GRACE: Duration = Duration::from_millis(700);
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
@@ -148,8 +147,8 @@ pub(super) struct TeamsPanel {
     pub(super) member_menu: Option<MemberContextMenu>,
     pub(super) feedback: Option<Feedback>,
     feedback_seq: u64,
-    pub(super) copied: bool,
-    copy_reset: Option<Task<()>>,
+    project_picker_open: bool,
+    project_pinned: bool,
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
     pub(super) active_pane_id: Option<i64>,
@@ -157,9 +156,9 @@ pub(super) struct TeamsPanel {
     pub(super) active_group: Option<String>,
     /// Set while the cwd changed; the next fetch resolves it once.
     pub(super) resolve_pending: bool,
-    /// Repos the active cwd resolves to; more than one renders the capsule row.
+    /// Repos resolved from the active cwd.
     pub(super) matches: Vec<ProjectMatch>,
-    /// Project the panel currently shows or is fetching (capsule selection).
+    /// Project the panel currently shows or is fetching.
     pub(super) selected_project: Option<String>,
     /// Project id whose start/stop request is in flight (re-entry guard).
     pub(super) controlling: Option<String>,
@@ -279,8 +278,8 @@ impl TeamsPanel {
             member_menu: None,
             feedback: None,
             feedback_seq: 0,
-            copied: false,
-            copy_reset: None,
+            project_picker_open: false,
+            project_pinned: false,
             active_pane_id: None,
             pane_choices: None,
             active_group: None,
@@ -293,7 +292,7 @@ impl TeamsPanel {
             disband_cancel_focus: None,
             hub_starting: false,
             history_expanded: false,
-            segment: Segment::Overview,
+            segment: Segment::Messages,
             approvals_expanded: false,
             expanded_job: None,
             report_run_toggled: std::collections::HashSet::new(),
@@ -377,9 +376,10 @@ impl TeamsPanel {
             if context_changed {
                 self.cwd = cwd;
                 self.resolve_pending = true;
-                // Capsules and an explicit pick belong to the previous context.
                 self.matches.clear();
-                self.selected_project = None;
+                if !self.project_pinned {
+                    self.selected_project = None;
+                }
             }
             if !self.active {
                 self.active = true;
@@ -398,6 +398,7 @@ impl TeamsPanel {
             self.loading = false;
             self.member_menu = None;
             self.create_team = None;
+            self.project_picker_open = false;
             if let Some(center) = &mut self.command_center { center.fetching = false; }
         }
     }
@@ -476,6 +477,7 @@ impl TeamsPanel {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
                 let last = self.last_chat_id();
                 self.data = snapshot;
+                self.data.sort_projects();
                 fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
                 if self.selected_thread_id != self.active_thread_id() {
                     self.selected_thread_id = self.active_thread_id();
@@ -507,8 +509,14 @@ impl TeamsPanel {
                         });
                     }
                 }
-                self.selected_project =
-                    self.data.project.as_ref().map(|project| project.id.clone());
+                // An offline response has no registry and cannot revoke a manual selection.
+                if self.online || !self.project_pinned {
+                    self.selected_project = self.data.project.as_ref().map(|p| p.id.clone());
+                    if self.selected_project.is_none() {
+                        self.project_pinned = false;
+                        self.project_picker_open = false;
+                    }
+                }
                 // Reports and expanded details belong to one project; drop them
                 // when the bound team changes so no stale report is shown.
                 if self.data.project.as_ref().map(|project| project.id.clone()) != previous {
@@ -987,25 +995,30 @@ impl TeamsPanel {
         if self.controlling.is_some() || self.hub_starting {
             return;
         }
-        let project_id = match self.data.project.as_ref() {
-            Some(project) => project.id.clone(),
-            None => return,
-        };
+        let Some(project) = self.data.project.as_ref() else { return };
+        let project_id = project.id.clone();
         let Some(endpoint) = self.endpoint.clone() else {
-            self.feedback_error(FeedbackSource::Control, "hub endpoint unknown".to_owned());
+            self.feedback_error(FeedbackSource::Control, "团队服务未连接".to_owned());
             cx.notify();
             return;
         };
-        // The coordinator is bound to the terminal the user is looking at. Without
-        // one the hub would guess (or spawn a fresh Tab): stop here and say so
-        // instead of reporting a start that did not bind the lead.
-        let Some(coordinator_pane_id) = self.active_pane_id else {
+        // A global pick can belong to a different folder or runtime. Never
+        // bind that team's coordinator to the unrelated foreground terminal.
+        let separate = self.project_pinned
+            && (self.active_pane_id.is_none()
+                || self.cwd.as_deref().and_then(|cwd| fetch::match_project_roots(cwd, project)).is_none());
+        if !separate && self.active_pane_id.is_none() {
             let detail = crate::gpui_shell::config::ui_language(cx)
                 .text(Message::WorkspaceTeamsBindNoPane)
                 .to_owned();
             self.feedback_error(FeedbackSource::Control, detail);
             cx.notify();
             return;
+        }
+        let options = StartOptions {
+            coordinator_pane_id: self.active_pane_id.filter(|_| !separate),
+            group: if separate { project.group.clone() } else { self.active_group.clone() },
+            spawn_coordinator: separate,
         };
         self.controlling = Some(project_id.clone());
         self.control_starting = true;
@@ -1015,11 +1028,6 @@ impl TeamsPanel {
             self.feedback = None;
         }
         let start = self.start_fn.clone();
-        let options = StartOptions {
-            coordinator_pane_id: Some(coordinator_pane_id),
-            group: self.active_group.clone(),
-            spawn_coordinator: false,
-        };
         let generation = self.generation;
         let lookup = project_id.clone();
         let task = cx
@@ -1031,11 +1039,12 @@ impl TeamsPanel {
                 if panel.controlling.as_deref() == Some(lookup.as_str()) {
                     panel.controlling = None;
                 }
-                if panel.generation != generation {
+                if panel.generation != generation || panel.selected_project.as_ref() != Some(&lookup) {
                     return;
                 }
                 match result {
                     Ok(()) => {
+                        panel.enter_team_chat();
                         panel.feedback_success(Message::WorkspaceTeamsStarted, cx);
                         panel.start_fetch(cx);
                     },
@@ -1184,6 +1193,8 @@ impl TeamsPanel {
     fn after_disband(&mut self, project_id: &str) {
         self.matches.retain(|matched| matched.project_id != project_id);
         self.selected_project = None;
+        self.project_pinned = false;
+        self.project_picker_open = false;
         self.data = TeamsSnapshot::default();
         self.reports.clear();
         self.reports_error = None;
@@ -1449,22 +1460,43 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    /// Switch to another repo matched by the current cwd. Only that project's
-    /// snapshot is fetched (no second resolve); the previous project's data is
-    /// dropped first so it never leaks into the new view while loading.
+    fn enter_team_chat(&mut self) {
+        self.segment = Segment::Messages;
+        self.in_conversation = true;
+        self.project_picker_open = false;
+    }
+
     fn switch_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if self.selected_project.as_deref() == Some(project_id.as_str()) {
+        let project = self.data.all_projects.iter().find(|p| p.id == project_id);
+        if project.is_none() && !self.matches.iter().any(|m| m.project_id == project_id) {
             return;
         }
-        if !self.matches.iter().any(|matched| matched.project_id == project_id) {
-            return;
+        let running = project.is_some_and(|p| p.state == "running");
+        if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
+            self.project_picker_open = false;
+            self.project_pinned = true;
+            self.selected_project = Some(project_id);
+        } else {
+            self.show_project(project_id, cx);
         }
-        self.show_project(project_id, cx);
+        if running {
+            self.enter_team_chat();
+        } else {
+            self.segment = Segment::Overview;
+        }
+        cx.notify();
     }
 
     fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.project_picker_open = false;
+        self.project_pinned = true;
+        let all_projects = std::mem::take(&mut self.data.all_projects);
+        self.data = TeamsSnapshot {
+            project: all_projects.iter().find(|p| p.id == project_id).cloned(),
+            all_projects,
+            ..TeamsSnapshot::default()
+        };
         self.selected_project = Some(project_id);
-        self.data = TeamsSnapshot::default();
         self.reports.clear();
         self.reports_error = None;
         self.reports_loading = false;
@@ -1732,19 +1764,6 @@ impl TeamsPanel {
             return None;
         }
         Some(Path::new(&project.bus).join("team.json"))
-    }
-
-    fn copy_start_command(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(START_COMMAND.to_owned()));
-        self.copied = true;
-        self.copy_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(1500)).await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
     }
 
     fn job_title(&self, member: &Member) -> Option<&str> {

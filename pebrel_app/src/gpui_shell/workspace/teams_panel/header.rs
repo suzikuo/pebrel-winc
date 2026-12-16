@@ -1,10 +1,8 @@
-//! Fixed chrome of the Teams panel: status bar, repo capsules, hero card with
+//! Fixed chrome of the Teams panel: status bar, team picker, hero card with
 //! its overflow menu, the single feedback banner, the cross-tab pending
 //! approval strip and the four-way segment row.
 //!
-//! The chrome never scrolls; only the body below the segment row does. Every
-//! legacy `debug_selector` of the old layout is kept so existing UI tests keep
-//! matching after the restructure.
+//! The team picker and each segment own their scrollable body.
 
 use super::*;
 use crate::gpui_shell::theme::{card_divider_color, settings_panel_bg};
@@ -16,6 +14,12 @@ impl TeamsPanel {
     /// Hub connection status and refresh.
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        let has_team = self.online && self.data.project.is_some();
+        let can_switch = has_team
+            && !self.data.all_projects.is_empty()
+            && self.command_center.is_none()
+            && self.create_team.is_none()
+            && self.report_preview.is_none();
         let theme = cx.theme();
         h_flex()
             .items_center()
@@ -43,7 +47,22 @@ impl TeamsPanel {
                         language.text(Message::MobileOffline).to_owned()
                     }),
             )
-            .child(self.create_team_button("teams-create-header", cx))
+            .when(can_switch, |row| {
+                row.child(Button::new("teams-switch")
+                    .small()
+                    .ghost()
+                    .selected(self.project_picker_open)
+                    .disabled(self.disbanding.is_some() || self.controlling.is_some())
+                    .label(if self.project_picker_open { "返回团队" } else { "切换团队 ▾" })
+                    .debug_selector(|| "teams-switch".into())
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.project_picker_open = !panel.project_picker_open;
+                        cx.notify();
+                    })))
+            })
+            .when(has_team && !self.project_picker_open, |row| {
+                row.child(self.create_team_button("teams-create-header", cx))
+            })
             .child(
                 Button::new("teams-refresh")
                     .xsmall()
@@ -56,63 +75,66 @@ impl TeamsPanel {
             )
     }
 
-    /// Capsule row shown only when one cwd matches several repos. The current
-    /// project stays highlighted; clicking another capsule swaps the snapshot
-    /// without re-running resolve.
-    pub(super) fn render_project_capsules(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        if self.matches.len() < 2 {
-            return None;
-        }
-        let language = crate::gpui_shell::config::ui_language(cx);
+    fn render_project_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let muted = cx.theme().muted_foreground;
-        let mut row = h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .debug_selector(|| "teams-project-capsules".to_owned());
-        for matched in &self.matches {
-            let label = if matched.name.is_empty() {
-                matched.project_id.clone()
-            } else {
-                matched.name.clone()
-            };
-            let project_id = matched.project_id.clone();
-            let selected = self.selected_project.as_deref() == Some(project_id.as_str());
-            let debug = format!("teams-project-capsule-{}", project_id);
-            row = row.child(
-                Button::new(SharedString::from(debug.clone()))
-                    .small()
-                    .ghost()
-                    .selected(selected)
-                    .debug_selector(move || debug)
-                    .label(label)
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.switch_project(project_id.clone(), cx)
-                    })),
+        let success = cx.theme().success;
+        let hover = cx.theme().secondary;
+        let pressed = cx.theme().primary.opacity(0.15);
+        let mut list = v_flex().w_full().gap_2().px_2();
+        for project in &self.data.all_projects {
+            let id = project.id.clone();
+            let running = project.state == "running";
+            let name = if project.name.is_empty() { id.clone() } else { project.name.clone() };
+            let debug = format!("teams-project-{}", id);
+            let selected = self.selected_project.as_ref() == Some(&id);
+            let action = Button::new(SharedString::from(debug.clone()))
+                .small()
+                .primary()
+                .label(if running { "进入" } else { "▶ 启动" })
+                .debug_selector(move || debug)
+                .disabled(self.controlling.is_some() || self.disbanding.is_some() || self.hub_starting)
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    move |panel, _, _, cx| {
+                        panel.switch_project(id.clone(), cx);
+                        if !running && panel.data.project.as_ref()
+                            .is_some_and(|p| p.id == id && p.state != "running")
+                        {
+                            panel.start_team(cx);
+                        }
+                    }
+                }));
+            list = list.child(
+                h_flex().w_full().items_center().gap_2().py_1()
+                    .child(div().flex_shrink_0().w(px(7.)).h(px(7.)).rounded_full()
+                        .bg(if running { success } else { muted }))
+                    .child(v_flex().flex_1().min_w_0()
+                        .id(SharedString::from(format!("team-name-{id}")))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .active(move |style| style.bg(pressed))
+                        .on_click(cx.listener(move |panel, _, _, cx| panel.switch_project(id.clone(), cx)))
+                        .child(div().truncate().child(if selected {
+                            format!("{name} · 当前")
+                        } else {
+                            name
+                        }))
+                        .child(div().truncate().text_xs().text_color(muted).child(project.root.clone())))
+                    .child(div().flex_shrink_0().text_xs().text_color(muted)
+                        .child(format!("{}/{}", project.members_online, project.members_total)))
+                    .child(action),
             );
         }
-        Some(
-            v_flex()
-                .gap_1()
-                .child(row)
-                .child(
-                    div()
-                        .px_2()
-                        .debug_selector(|| "teams-multi-repo-hint".to_owned())
-                        .text_xs()
-                        .text_color(muted)
-                        .child(language.text(Message::WorkspaceTeamsMultiRepoHint)),
-                )
-                .into_any_element(),
-        )
+        v_flex().flex_1().min_h_0().gap_2()
+            .debug_selector(|| "teams-project-list".into())
+            .child(div().px_2().child("全部团队"))
+            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
+            .child(div().px_2().pb_2().child(self.create_team_button("teams-create-empty", cx)))
+            .into_any_element()
     }
 
-    /// The band under the repo capsules: team name, group, state, a health line
-    /// (members, run, daemon) and the start/stop + overflow actions.
+    /// Team name, group, state, health and start/stop actions.
     pub(super) fn render_hero_card(
         &self,
         project: &ProjectSummary,
@@ -166,12 +188,6 @@ impl TeamsPanel {
                 health
             );
         }
-        let daemon = match project.daemon.as_ref() {
-            Some(info) if info.online => language.text(Message::WorkspaceTeamsDaemonOnline),
-            Some(_) => language.text(Message::WorkspaceTeamsDaemonOffline),
-            None => language.text(Message::WorkspaceTeamsDaemonUnknown),
-        };
-        health = format!("{health} · {daemon}");
 
         v_flex()
             .mx_2()
@@ -885,7 +901,7 @@ impl Render for TeamsPanel {
                 .children(self.render_feedback_banner(cx))
                 .child(self.render_agent_stream(cx)).into_any_element();
         }
-        if self.wide_chat || self.segment == Segment::Messages {
+        if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
             self.ensure_chat_input(_window, cx);
         }
         if self.wide_chat || (self.segment == Segment::Messages && self.in_conversation) {
@@ -914,7 +930,6 @@ impl Render for TeamsPanel {
         // `cx`, so copy the few colors this body needs first.
         let muted = cx.theme().muted_foreground;
         let secondary = cx.theme().secondary;
-        let capsules = self.render_project_capsules(cx);
         let feedback = self.render_feedback_banner(cx);
         let status = self.render_status_bar(cx);
         let mut root = v_flex()
@@ -954,18 +969,14 @@ impl Render for TeamsPanel {
         }
 
         if !self.online {
-            let hub_label = if self.hub_starting {
-                Message::WorkspaceTeamsHubStarting
-            } else {
-                Message::WorkspaceTeamsStartHub
-            };
+            let hub_label = if self.hub_starting { "正在启动团队服务…" } else { "▶ 启动团队服务" };
             return root
                 .child(
                     div()
                         .px_2()
                         .debug_selector(|| "teams-empty".to_owned())
                         .text_color(muted)
-                        .child(language.text(Message::WorkspaceTeamsEmptyHint)),
+                        .child("团队服务未连接"),
                 )
                 .child(
                     h_flex()
@@ -976,31 +987,16 @@ impl Render for TeamsPanel {
                             Button::new("teams-start-hub")
                                 .small()
                                 .debug_selector(|| "teams-start-hub".to_owned())
-                                .label(language.text(hub_label))
+                                .label(hub_label)
                                 .disabled(self.hub_starting)
                                 .on_click(cx.listener(|panel, _, _, cx| panel.start_hub(cx))),
-                        )
-                        .child(
-                            Button::new("teams-copy-start")
-                                .small()
-                                .ghost()
-                                .debug_selector(|| "teams-copy-start".to_owned())
-                                .label(if self.copied {
-                                    language.text(Message::MobileCopied)
-                                } else {
-                                    language.text(Message::WorkspaceTeamsCopyCommand)
-                                })
-                                .on_click(
-                                    cx.listener(|panel, _, _, cx| panel.copy_start_command(cx)),
-                                ),
                         ),
                 )
                 .into_any_element();
         }
 
-        // Several repos above one cwd: let the user pick which team to inspect.
-        if let Some(capsules) = capsules {
-            root = root.child(capsules);
+        if !self.data.all_projects.is_empty() && (self.project_picker_open || self.data.project.is_none()) {
+            return root.child(self.render_project_list(cx)).into_any_element();
         }
 
         // No registered project above this cwd: say so instead of guessing.

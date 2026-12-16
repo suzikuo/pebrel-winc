@@ -13,10 +13,10 @@ use crate::teams::{
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
 
-/// Snapshot returned by one hub poll. `project` is the single team bound to the
-/// active pane cwd; `None` means the cwd has no registered project.
+/// One registry poll plus details for the explicit selection or pane match.
 #[derive(Clone, Default)]
 pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
+    pub all_projects: Vec<ProjectSummary>,
     pub project: Option<ProjectSummary>,
     pub approvals: Vec<Approval>,
     pub members: Vec<Member>,
@@ -42,12 +42,21 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub degradation: Vec<String>,
 }
 
+impl TeamsSnapshot {
+    pub(super) fn sort_projects(&mut self) {
+        self.all_projects.sort_by(|a, b| {
+            (a.state != "running", &a.name, &a.id)
+                .cmp(&(b.state != "running", &b.name, &b.id))
+        });
+    }
+}
+
 /// One background poll result. `snapshot` keeps the last good data on error.
 pub(in crate::gpui_shell::workspace) struct TeamsFetchResult {
     pub endpoint: Option<HubEndpoint>,
     pub online: bool,
     pub snapshot: Result<TeamsSnapshot, String>,
-    /// Every repo matched by the last resolve (multi-repo capsules). Empty on
+    /// Every repo matched by the last resolve. Empty on
     /// the offline/unresolved path.
     pub matches: Vec<ProjectMatch>,
 }
@@ -65,7 +74,7 @@ impl Default for TeamsFetchResult {
 
 /// One poll request. `resolve` asks the default fetch to map the cwd to a
 /// project once (after a cwd change); `project_id` pins the snapshot to a
-/// capsule the user picked without re-resolving.
+/// team the user picked without re-resolving.
 #[derive(Clone, Debug, Default)]
 pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cwd: Option<PathBuf>,
@@ -316,6 +325,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             .and_then(|project| client.approval_config(&project.id).ok())
             .unwrap_or_default();
         Ok(TeamsSnapshot {
+            all_projects: projects,
             project,
             approvals,
             members,
