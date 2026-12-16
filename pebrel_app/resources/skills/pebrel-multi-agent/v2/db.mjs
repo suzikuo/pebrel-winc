@@ -1000,14 +1000,14 @@ export class OrchStore {
       .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 
-  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }, senderContext) {
+  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }, senderContext, recipients) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
     if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) throw new Error('invalid_attachments');
     if (attachments.length && !String(body ?? '').trim()) body = '[附件]';
     if (!body || !String(body).trim()) throw new Error("message body is required");
     const ts = this._nowIso();
     return this.withTx((emit) => this._insertMessage(emit, {
-      msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
+      msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts, recipients,
     }, senderContext)).result;
   }
 
@@ -1030,7 +1030,7 @@ export class OrchStore {
     }).result;
   }
 
-  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }, senderContext) {
+  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts, recipients }, senderContext) {
     if (!this.getThread(thread_id)) {
       this.db
         .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
@@ -1038,8 +1038,7 @@ export class OrchStore {
     } else {
       this.db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(ts, thread_id);
     }
-    let recipients;
-    if (to_id === 'all' && ['human', 'user'].includes(from_id) && ['chat', 'reply'].includes(kind)) {
+    if (!recipients && to_id === 'all' && ['human', 'user'].includes(from_id) && ['chat', 'reply'].includes(kind)) {
       const group = this.groupRoster();
       const { roster, eligible, target } = this.groupRoute(thread_id, group);
       const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));

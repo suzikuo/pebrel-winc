@@ -32,6 +32,8 @@ import { normalizePathForMatch, parseWslUncPath, pathSignature, wslPathKey } fro
 import { dismissFromRoster, dismissedRosterIds, localOverview, memberProtection, readRoster } from "./local-overview.mjs";
 import { samePaneBinding, snapshotPaneInfo } from "./runtime-pane-binding.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, mountedJson, routeMountedProject } from "./project-mounts.mjs";
+import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
+import { durableRegistry, ephemeralTeams } from './ephemeral-teams.mjs';
 import { WslHosts } from "./wsl-host-client.mjs";
 import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
@@ -81,27 +83,6 @@ export function nowIso() {
 function clampPollMs(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function parseCliArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (!a.startsWith("--")) continue;
-    const eq = a.indexOf("=");
-    if (eq > 0) {
-      out[a.slice(2, eq)] = a.slice(eq + 1);
-    } else {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        out[a.slice(2)] = next;
-        i += 1;
-      } else {
-        out[a.slice(2)] = true;
-      }
-    }
-  }
-  return out;
 }
 
 function sendJson(res, status, obj, headers = {}) {
@@ -834,7 +815,7 @@ export async function startHub({
   saveRegistry();
 
   function saveRegistry() {
-    writeJsonAtomic(registryFile, registry, 0o600);
+    writeJsonAtomic(registryFile, durableRegistry(registry), 0o600);
   }
 
   function pairingAddresses() {
@@ -1630,10 +1611,11 @@ export async function startHub({
     const [project] = registry.projects.splice(idx, 1);
     // Tombstone so auto-discovery never silently re-adds a manually removed project.
     const key = normPath(project.root);
-    if (!registry.ignored_roots.some((p) => normPath(p) === key)) {
+    if (!project.ephemeral && !registry.ignored_roots.some((p) => normPath(p) === key)) {
       registry.ignored_roots.push(key);
     }
     registry.daemons = registry.daemons.filter((d) => d.project_id !== id);
+    summaryCache.delete(id);
     dropUpstream(id);
     saveRegistry();
     scheduleProjectsPush();
@@ -1958,6 +1940,11 @@ export async function startHub({
   // ---- summaries ----
   const summaryCache = new Map(); // projectId -> { at, value }
 
+  const ephemeral = ephemeralTeams({ registry, mounts, mount: mountLocalProject, writeJson: writeJsonAtomic,
+    summary: buildSummary, forget: removeProject, invalidate(id) {
+      summaryCache.delete(id);
+      scheduleProjectsPush();
+    } });
   async function buildSummary(project, { force = false } = {}) {
     if (!force) {
       const c = summaryCache.get(project.id);
@@ -1992,6 +1979,7 @@ export async function startHub({
 
     const watcherAlerts = Number(snap?.recovery_summary?.circuit_open_count || 0) + Number(snap?.scripts_summary?.circuit_open || 0);
     const summary = {
+      ...(project.ephemeral && { ephemeral: true }),
       id: project.id,
       project_id: project.id,
       project_name: project.name,
@@ -2044,6 +2032,7 @@ export async function startHub({
 
   async function listSummaries() {
     return Promise.all(registry.projects.map((p) => buildSummary(p).catch(() => ({
+      ...(p.ephemeral && { ephemeral: true }),
       id: p.id,
       name: p.name,
       project_id: p.id,
@@ -2227,7 +2216,7 @@ export async function startHub({
       const context = await mounts.mount(project.id, {
         bus: project.bus,
         root: projectWorkRoot(project) || project.root,
-        runtimeHostDir: path.join(registryDir, "pi-runtime"),
+        runtimeHostDir: project.ephemeral ? null : path.join(registryDir, "pi-runtime"),
         origin: `http://${loopbackHost}:${hubMeta.port}`,
         options: { group: project.group, ...projectOptions },
       });
@@ -2351,18 +2340,6 @@ export async function startHub({
 
   function teamScriptPath() {
     return resolveTeamSpawnScriptPath();
-  }
-
-  function lastJsonObject(text) {
-    const s = String(text || "");
-    const end = s.lastIndexOf("}");
-    if (end < 0) return null;
-    for (let start = s.indexOf("{"); start >= 0 && start < end; start = s.indexOf("{", start + 1)) {
-      try {
-        return JSON.parse(s.slice(start, end + 1));
-      } catch {}
-    }
-    return null;
   }
 
   function wslTeamScript() {
@@ -3531,6 +3508,7 @@ export async function startHub({
       return { status: 200, payload: { ok: true, project_id: id, disbanded: false, already: true, steps: {} } };
     }
 
+    if (project.ephemeral) return { status: 200, payload: await ephemeral.request('DELETE', id) };
     const closePanes = body.close_panes !== false;
     const archiveTeam = body.archive_team !== false;
     const force = body.force === true;
@@ -4130,6 +4108,15 @@ export async function startHub({
         if (!local && !isAuthed(req)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
       }
 
+      const temporary = pathname.match(/^\/api\/ephemeral-teams(?:\/([^/]+)(\/panes)?)?\/?$/);
+      if (temporary) {
+        try {
+          const body = method === 'POST' ? await readJsonBody(req) : null;
+          return sendJson(res, 200, await ephemeral.request(method, temporary[1], temporary[2], body));
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.message });
+        }
+      }
       // ---- on-demand project discovery (follows the active pane cwd) ----
       if (method === "POST" && pathname === "/api/projects/resolve") {
         let body;
@@ -4215,7 +4202,7 @@ export async function startHub({
         const publicUrl = clear ? null : normalizePairBaseUrl(value);
         if (!clear && !publicUrl) return sendJson(res, 400, { ok: false, error: "invalid_public_url" });
         const next = { ...registry, public_url: publicUrl };
-        writeJsonAtomic(registryFile, next, 0o600);
+        writeJsonAtomic(registryFile, durableRegistry(next), 0o600);
         registry.public_url = publicUrl;
         return sendJson(res, 200, { ok: true, ...pairingAddresses() });
       }
@@ -4415,6 +4402,10 @@ export async function startHub({
       if (projectMatch) {
         const rest = projectMatch[2] || "";
         const project = findProject(decodeURIComponent(projectMatch[1]));
+        if (project?.ephemeral && (rest.startsWith('panes/') || (method !== 'GET' &&
+            !/^(?:messages(?:\/.*)?|threads\/[^/]+\/messages|focus\/[^/]+|disband)\/?$/.test(rest)))) {
+          return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
+        }
         if (!project) {
           // Disband is idempotent: a repeat call reports already:true instead of 404.
           if (method === "POST" && /^disband\/?$/.test(rest)) {
@@ -5112,6 +5103,7 @@ export async function startHub({
       try { wslWatcher.close(); } catch {}
     }
     if (approvalsTimer) clearTimeout(approvalsTimer);
+    await ephemeral.stop();
     if (projectsTimer) clearTimeout(projectsTimer);
     for (const id of [...upstreams.keys()]) dropUpstream(id);
     for (const c of sseClients) {

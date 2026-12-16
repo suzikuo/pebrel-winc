@@ -72,6 +72,8 @@ import {
 import { resolveTargetRepo, syncWorktreeToBase, reclaimWorktree } from "./worktree.mjs";
 import { MergeWorker, recoverStaleMergeItems } from "./merge-worker.mjs";
 import { RecoveryEngine, planResidentRestart, validateRecoveryPolicy } from "./recovery-engine.mjs";
+import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
+import { ephemeralChat, ephemeralWake, updateEphemeralPanes } from './ephemeral-chat.mjs';
 import { createKeepaliveTick } from "./keepalive.mjs";
 import { ScriptSupervisor } from "./script-runner.mjs";
 import { TEMPLATES as SCRIPT_TEMPLATES } from "./script-templates.mjs";
@@ -238,18 +240,6 @@ async function hubPost(hubUrl, hubToken, apiPath, body, timeoutMs = 3000) {
 }
 
 // ---------------- Wave2: WSL beacon + reports helpers ----------------
-
-function lastJsonObject(text) {
-  const s = String(text || "");
-  const end = s.lastIndexOf("}");
-  if (end < 0) return null;
-  for (let start = s.indexOf("{"); start >= 0 && start < end; start = s.indexOf("{", start + 1)) {
-    try {
-      return JSON.parse(s.slice(start, end + 1));
-    } catch {}
-  }
-  return null;
-}
 
 function writeFileAtomicMode(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
@@ -496,7 +486,10 @@ export async function startDaemon({
   }
 
   const dbPath = path.join(v2Dir, "state.sqlite");
+  const ephemeral = config.team?.ephemeral === true;
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
+  const sendEphemeral = ephemeral && ephemeralChat(store, config.team.max_rounds);
+  if (ephemeral) store.ensureThread({ id: 'general', title: config.team.team_name, created_by: 'human' });
   const paneOwnership = mount?.paneOwnership;
   const unmountPanes = paneOwnership?.attach(store, mount.id);
   const rpcSessions = agentSessions ?? (mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null);
@@ -666,7 +659,7 @@ export async function startDaemon({
 
   // Limited-window cache keepalive: per-member counters, reset on inactivity/message wake.
   const keepalive = {
-    enabled: startupConfig.keepalive.enabled,
+    enabled: !ephemeral && startupConfig.keepalive.enabled,
     intervalMs: startupConfig.keepalive.interval_ms,
     maxCount: startupConfig.keepalive.max_count,
     counts: new Map(),
@@ -1672,6 +1665,7 @@ export async function startDaemon({
     return result?.ok ? result.result?.screen?.rows?.map((row) => row.map(([text]) => text).join("")).join("\n") ?? null : null;
   }
   async function observeQuotaPanes(panes, instance) {
+    if (ephemeral) return;
     const members = store.listMembers().filter(member => member.pane_id != null || store.headless.has(member.id));
     await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id ?? member.id), instance)));
   }
@@ -1863,7 +1857,7 @@ export async function startDaemon({
   let engine = null;
   {
     engine = new RecoveryEngine({
-      policy: startupConfig.recovery,
+      policy: ephemeral ? { ...startupConfig.recovery, enabled: false } : startupConfig.recovery,
       readPane: async (paneId, windowId, lines) => {
         const r = await readPane(paneId, windowId, lines);
         return r?.result?.text || "";
@@ -2071,7 +2065,7 @@ export async function startDaemon({
   // Fallback signal source: 5s tick over the last daemon pane snapshot. When the
   // P16 bridge is down/stale we refresh the snapshot ourselves so recovery stays live.
   async function recoveryTick() {
-    if (!enablePebrel) return;
+    if (!enablePebrel || ephemeral) return;
     const stat = attention.bridge?.status;
     if (!stat || !stat.connected || stat.stale) {
       try {
@@ -2968,6 +2962,7 @@ export async function startDaemon({
         "cannot_target_remote_pane", "input_in_progress"].includes(result.error.code));
   }
   function isWakeIdle(member, pane) {
+    if (ephemeral && (!pane?.agent || pane.rpc_session)) return false;
     return enablePebrel
       ? settled(pane)
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
@@ -3213,7 +3208,7 @@ export async function startDaemon({
         const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
         const contextReset = needsThreadIsolation({ pmSeat, session, ttlReset, mode: context.mode,
           thread: prospectiveThread, previous, explicit, finished: expectedPane?.task_state === 'finished' });
-        const resetRequired = !protectedSeat && !restoredContext && (contextReset || ttlReset);
+        const resetRequired = !ephemeral && !protectedSeat && !restoredContext && (contextReset || ttlReset);
         const inFlightReset = contextResets.get(toId);
         const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
         const resetPending = resetOnSamePane && inFlightReset.session === session;
@@ -3268,7 +3263,7 @@ export async function startDaemon({
         if (!threadId || !stillBound() || stopping) continue;
         const work = items.filter((item) => item.thread_id === threadId);
         if (!work.length) continue;
-        if (enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
+        if (!ephemeral && enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
           const screen = await liveScreen(expectedPane).catch(() => null);
           if (!stillBound() || stopping) continue;
           memberQuota.rememberTurn(target, expectedPane, screen);
@@ -3287,7 +3282,7 @@ export async function startDaemon({
           continue;
         }
         if (epoch && expectedPane?.rpc_session && target.pane_id == null) ledger.trackWake(epoch, work);
-        const prompt = formatWake(work, { epoch, context: context.mode,
+        const prompt = ephemeral ? ephemeralWake(absBus, toId, threadId, work) : formatWake(work, { epoch, context: context.mode,
           snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "" });
         const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
         const rejected = !sent?.ok && (sent?.error?.uncertain === false || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
@@ -3343,6 +3338,9 @@ export async function startDaemon({
       return sendJson(res, 401, { ok: false, error: "unauthorized" });
     }
 
+    if (ephemeral && req.method !== 'GET' && !(req.method === 'POST' && /^\/(?:messages(?:\/.*)?|threads\/[^/]+\/messages)$/.test(pathname))) {
+      return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
+    }
     const scopedMember = req.headers["x-orch-member"];
     const sessionKey = req.headers["x-orch-member-session"];
     const requireCurrentMember = (id) => {
@@ -3793,7 +3791,7 @@ export async function startDaemon({
         body.from_id ??= body.from ?? 'human';
         if (body.from_id === 'human') body.to_id ??= 'all';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
-        const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
+        const message = ephemeral ? sendEphemeral(body) : body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
           thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message });
@@ -4837,6 +4835,7 @@ export async function startDaemon({
     sseClients.clear();
     if (server) await new Promise((r) => server.close(r));
     if (reconciling || reconcileQueued) await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
+    if (ephemeral) for (const member of store.listMembers()) store.removeMember(member.id);
     unmountPanes?.();
     store.close();
     if (mount && readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
@@ -4862,6 +4861,11 @@ export async function startDaemon({
   return {
     server,
     handleRequest,
+    updateEphemeralPanes: ephemeral && (body => updateEphemeralPanes(store, readTeamJson(), body, listPanes, team => {
+      writeFileAtomicMode(path.join(absBus, 'team.json'), JSON.stringify(team, null, 2) + '\n');
+      contextRoster = team.members;
+      memberManagement.changed();
+    })),
     store,
     approver,
     meta,
@@ -4887,27 +4891,6 @@ export async function startDaemon({
       completeJob: completeJobWithPreflight,
     },
   };
-}
-
-function parseCliArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (!a.startsWith("--")) continue;
-    const eq = a.indexOf("=");
-    if (eq > 0) {
-      out[a.slice(2, eq)] = a.slice(eq + 1);
-    } else {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        out[a.slice(2)] = next;
-        i += 1;
-      } else {
-        out[a.slice(2)] = true;
-      }
-    }
-  }
-  return out;
 }
 
 function approvalError(code, detail = null) {
