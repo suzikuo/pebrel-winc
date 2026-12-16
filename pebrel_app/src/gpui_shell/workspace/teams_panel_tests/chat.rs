@@ -232,6 +232,38 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn chat_only_badges_special_message_kinds(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.recent_messages = [("plain", "chat"), ("answer", " RePlY "), ("choice", "decision")]
+        .into_iter()
+        .map(|(id, kind)| TeamMessage {
+            id: id.into(),
+            thread_id: "general".into(),
+            from_id: "pm".into(),
+            to_id: "human".into(),
+            kind: kind.into(),
+            body: "已确认".into(),
+            ..Default::default()
+        })
+        .collect();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    assert!(window.debug_bounds("teams-message-plain").is_some());
+    assert!(window.debug_bounds("teams-message-kind-plain").is_none());
+    assert!(window.debug_bounds("teams-message-answer").is_some());
+    assert!(window.debug_bounds("teams-message-kind-answer").is_none());
+    assert!(window.debug_bounds("teams-message-kind-choice").is_some());
+}
+
+#[gpui::test]
 fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = chat_snapshot();
@@ -242,7 +274,7 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
             body: "hi".into(), status: "seen".into(), ..base.clone()
         },
         TeamMessage {
-            id: "reply".into(), to_id: "human".into(), reply_to: Some("short".into()),
+            id: "reply".into(), kind: "reply".into(), to_id: "human".into(), reply_to: Some("short".into()),
             body: format!("**进展**\n\n- {}\n\n```rust\nlet ready = true;\n```", base.body.repeat(5)),
             attachments: vec!["report.md".into()], ..base.clone()
         },
@@ -297,6 +329,7 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
         bounds("teams-message-target-short");
         bounds("teams-message-target-line");
         bounds("teams-message-receipt-short");
+        assert!(window.debug_bounds("teams-message-kind-reply").is_none());
         assert!(window.debug_bounds("teams-message-target-reply").is_none());
         assert!(window.debug_bounds("teams-message-target-ack").is_none());
     }
@@ -442,7 +475,7 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     });
     click_control(window, "teams-chat-thread-general");
     draw(window);
-    assert!(window.debug_bounds("teams-chat-protocol-status").is_some());
+    assert!(window.debug_bounds("teams-chat-protocol-status").is_none());
     assert!(window.debug_bounds("teams-chat-open-tab").is_some());
     assert!(
         window.debug_bounds("teams-message-mine").unwrap().origin.x
@@ -478,6 +511,8 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     window.run_until_parked();
     draw(window);
     assert!(window.debug_bounds("teams-message-msg-arch-1").is_some());
+    assert!(window.debug_bounds("teams-chat-protocol-status").is_some());
+    assert!(window.debug_bounds("teams-message-kind-msg-arch-1").is_some());
     assert!(window.debug_bounds("teams-message-target-msg-arch-1").is_some());
     panel.update(window, |panel, cx| {
         panel.data.members.push(Member { id: "outside".into(), state: "running".into(), ..Default::default() });

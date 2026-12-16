@@ -495,34 +495,36 @@ impl TeamsPanel {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenChatTabRequested))),
                 )
             });
-        let status_text =
-            format::protocol_progress_line(language, active_protocol.as_ref(), &self.data.members);
-        let status_dot = match active_protocol.as_ref() {
-            Some(proto) if proto.state == "aborted" => theme.muted_foreground,
-            Some(proto) if proto.is_terminal() => theme.success,
-            Some(proto) if proto.paused => theme.warning,
-            Some(_) => theme.primary,
-            None => theme.success,
-        };
-
-        let status_bar = h_flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.secondary)
-            .debug_selector(|| "teams-chat-protocol-status".to_owned())
-            .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(status_dot))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(status_text),
-            );
+        let status_bar = active_protocol.as_ref().map(|proto| {
+            let status_dot = if proto.state == "aborted" {
+                theme.muted_foreground
+            } else if proto.is_terminal() {
+                theme.success
+            } else if proto.paused {
+                theme.warning
+            } else {
+                theme.primary
+            };
+            let status_text = format::protocol_progress_line(language, Some(proto), &self.data.members);
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .debug_selector(|| "teams-chat-protocol-status".to_owned())
+                .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(status_dot))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(status_text),
+                )
+        });
 
         let mut feed = v_flex().w_full().gap_3().pr_3().pb_2();
         if messages.is_empty() {
@@ -578,7 +580,7 @@ impl TeamsPanel {
             .when_some(self.data.project.as_ref().and_then(|p| self.pending_approvals(p).into_iter().next()), |column, approval| {
                 column.child(self.approval_banner(&approval, cx))
             })
-            .child(status_bar)
+            .children(status_bar)
             .child(stream)
             .when_some(self.processing_label(), |view, label| {
                 view.child(div().w_full().flex_shrink_0().truncate().text_xs()
@@ -602,7 +604,7 @@ impl TeamsPanel {
         let target_tag = (!matches!(to_trimmed, "" | "all" | "human" | "user"))
             .then(|| format!("@{}", self.data.members.iter().find(|m| m.id == to_trimmed).map(format::member_name).unwrap_or_else(|| participant_label(language, &self.data.members, to_trimmed))));
         let kind_lower = message.kind.trim().to_ascii_lowercase();
-        let show_kind = !kind_lower.is_empty() && kind_lower != "chat";
+        let show_kind = !matches!(kind_lower.as_str(), "" | "chat" | "reply");
         let kind_label = message_kind_label(language, &message.kind);
         let kind_color = if kind_lower == "decision" || kind_lower == "override" {
             theme.primary
@@ -622,9 +624,9 @@ impl TeamsPanel {
         let mut card = v_flex()
             .id(SharedString::from(format!("teams-message-row-{}", message.id)))
             .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
+            .px_3()
+            .py_2()
+            .rounded_lg()
             .max_w(gpui::relative(0.78))
             .when(!compact, |card| card.flex_1())
             .min_w_0()
@@ -643,7 +645,7 @@ impl TeamsPanel {
                 card.child(div().text_xs().truncate().text_color(theme.muted_foreground).child(line))
             })
             .border_1()
-            .border_color(if own { theme.primary } else { theme.border })
+            .border_color(if own { theme.primary.opacity(0.28) } else { theme.border.opacity(0.45) })
             .debug_selector({
                 let id = message.id.clone();
                 move || format!("teams-message-{}", id)
@@ -664,11 +666,9 @@ impl TeamsPanel {
                     )
                     .when_some(target_tag, |row, tag| {
                         let id = message.id.clone();
-                        row.child(div().text_xs().px_1().rounded_md().border_1()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .bg(if own { theme.primary_foreground } else { theme.primary })
-                            .border_color(fg)
-                            .text_color(if own { theme.primary } else { theme.primary_foreground })
+                        row.child(div().text_xs().px_1().rounded_full()
+                            .bg(theme.primary.opacity(0.14))
+                            .text_color(theme.primary)
                             .debug_selector(move || format!("teams-message-target-{id}"))
                             .child(tag))
                     })
@@ -692,13 +692,13 @@ impl TeamsPanel {
                     .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
                         let limit = message.sender_ctx_limit.filter(|n| *n > 0)
                             .or_else(|| member.and_then(|m| m.context_limit_tokens));
-                        let (label, color) = agent_stream::context_badge(tokens, limit, theme);
+                        let (label, _) = agent_stream::context_badge(tokens, limit, theme);
                         let id = message.id.clone();
-                        row.child(div().text_size(px(10.)).text_color(color.opacity(0.8))
+                        row.child(div().text_size(px(10.)).text_color(theme.muted_foreground)
                             .debug_selector(move || format!("teams-message-ctx-{id}"))
                             .child(label))
                     })
-                    .child(div().flex_shrink_0().text_xs().text_color(fg)
+                    .child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground)
                         .debug_selector({
                             let id = message.id.clone();
                             move || format!("teams-message-time-{id}")
