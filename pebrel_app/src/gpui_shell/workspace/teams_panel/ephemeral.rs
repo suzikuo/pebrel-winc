@@ -160,18 +160,16 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
         let selected = Rc::new(RefCell::new(Vec::<i64>::new()));
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let panes = owner
-                .upgrade()
-                .map(|entity| entity.read(cx).available_panes(cx))
-                .unwrap_or_default();
-            selected.borrow_mut().retain(|id| panes.iter().any(|(pane, _)| pane == id));
+        // Dialog rendering runs inside NebulaWorkspace::render. Recheck on submit only.
+        let panes = self.available_panes(cx);
+        window.open_dialog(cx, move |dialog, window, _| {
             let mut list = v_flex().gap_1().child(if panes.is_empty() {
                 "请先在当前窗口打开终端窗格"
             } else {
                 "选择已启动 Agent 的窗格。解散后保留原窗格。"
             });
-            for (id, title) in panes {
+            for (id, title) in &panes {
+                let id = *id;
                 let checked = selected.borrow().contains(&id);
                 let selected = selected.clone();
                 let key = format!("teams-ephemeral-pane-{id}");

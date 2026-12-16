@@ -628,12 +628,13 @@ Body",
     assert_eq!(cx.debug_bounds("workspace-details-slot").unwrap().size.width, width);
 }
 
-#[gpui::test]
-fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
-    use super::super::teams_panel::{OpenChatTabRequested, TeamsFetchResult, TeamsSnapshot};
-    let (workspace, mut cx) = open(Default::default(), cx);
+fn open_fixture_team(
+    workspace: &Entity<NebulaWorkspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<super::super::teams_panel::TeamsPanel> {
+    use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
     cx.simulate_resize(gpui::size(px(1200.), px(900.)));
-    let panel = cx.update(|window, cx| {
+    cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
             let panel = view.ensure_teams_panel(window, cx);
             panel.update(cx, |panel, _| {
@@ -653,7 +654,51 @@ fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
             view.select_teams_section(cx);
             panel
         })
+    })
+}
+
+#[gpui::test]
+fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppContext) {
+    use gpui_component::WindowExt;
+    let (workspace, mut cx) = open(Default::default(), cx);
+    workspace.update(&mut cx, |view, _| view.details_panel.last_terminal_pane = Some(1));
+    let panel = open_fixture_team(&workspace, &mut cx);
+    panel.update(&mut cx, |panel, _| {
+        // Exercise the real workspace read. A live PTY would wake GPUI's
+        // deterministic test scheduler from its reader thread.
+        let choices = panel.pane_choices.take().unwrap();
+        panel.pane_choices = Some(Box::new(move |cx| {
+            let mut panes = choices(cx);
+            panes.push(("1".into(), "fixture".into()));
+            panes
+        }));
     });
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    click(&mut cx, "teams-ephemeral");
+    click(&mut cx, "teams-ephemeral-pane-1");
+    cx.update(|window, cx| window.close_dialog(cx));
+    click(&mut cx, "teams-segment-overview");
+    for action in ["teams-add-member", "teams-adopt-pane"] {
+        click(&mut cx, action);
+        assert!(cx.debug_bounds("teams-member-dialog").is_some(), "{action}");
+        click(&mut cx, "teams-member-pane-picker");
+        click(&mut cx, "teams-member-pane-picker-option-1");
+        cx.update(|window, cx| window.close_dialog(cx));
+    }
+}
+
+#[gpui::test]
+fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
+    use super::super::teams_panel::OpenChatTabRequested;
+    let (workspace, mut cx) = open(Default::default(), cx);
+    let panel = open_fixture_team(&workspace, &mut cx);
     for id in [
         "teams-segment-messages",
         "teams-chat-thread-general",

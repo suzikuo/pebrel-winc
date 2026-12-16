@@ -464,6 +464,11 @@ impl TeamsPanel {
 
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
+        // The pane provider reads NebulaWorkspace, which renders this dialog.
+        let mut panes = self.pane_choices.as_ref().map(|list| list(cx));
+        if !adopt && let Some(choices) = &mut panes {
+            choices.insert(0, (String::new(), language.text(Message::WorkspaceTeamsRosterOnly).to_owned()));
+        }
         window.open_dialog(cx, move |dialog, window, cx| {
             let muted = cx.theme().muted_foreground;
             let danger = cx.theme().danger;
@@ -477,16 +482,12 @@ impl TeamsPanel {
             let catalog = panel.and_then(|panel| panel.cli_catalog.as_deref()).unwrap_or_default();
             let cli_choices = selectors::clis(catalog);
             let cli_empty = !cli_choices.iter().any(|(id, _)| id.eq_ignore_ascii_case(cli.trim()));
-            let mut panes = panel.and_then(|panel| panel.pane_choices.as_ref()).map(|list| list(cx));
             let pane = pane_input.read(cx).value();
             let pane_parsed = parse_member_pane(&pane);
             let invalid_selection = (adopt && pane.is_empty())
                 || (!pane.is_empty() && panes.as_ref().is_some_and(|choices| {
                     !choices.iter().any(|(id, _)| id.as_str() == &*pane)
                 }));
-            if !adopt && let Some(choices) = &mut panes {
-                choices.insert(0, (String::new(), language.text(Message::WorkspaceTeamsRosterOnly).to_owned()));
-            }
             let duplicate = !id.is_empty()
                 && existing_ids.iter().any(|existing| existing == &id);
             let form_error = if !id.is_empty() && !valid_member_id(&id) {
@@ -563,7 +564,7 @@ impl TeamsPanel {
                     "teams-member-pane-input",
                     "teams-member-pane",
                     panes.is_none().then_some(&pane_input),
-                    panes.map(|choices| selectors::picker("teams-member-pane-picker".into(),
+                    panes.clone().map(|choices| selectors::picker("teams-member-pane-picker".into(),
                         &pane_input, choices, None, false, cx)),
                     muted,
                 ))
