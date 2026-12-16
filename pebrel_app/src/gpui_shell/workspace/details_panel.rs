@@ -262,7 +262,7 @@ impl NebulaWorkspace {
         panel
     }
 
-    fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)) {
             self.activate_tab(index, window, cx);
         } else {
