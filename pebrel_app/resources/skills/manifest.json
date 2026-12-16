@@ -124,8 +124,8 @@
           "len": 31779
         },
         "v2/headless-guard.mjs": {
-          "sha256": "68a78365cfa1002487939be922c73cb5f811d28411b2b5fe9811fed11e598b5f",
-          "len": 5340
+          "sha256": "8dda8dd7285f2198119a06425ec5f51fd0e4a5ce2051f10e468688e4bbe3588e",
+          "len": 5409
         },
         "v2/keepalive.mjs": {
           "sha256": "8ef7eeca19957d507360af48e8a128ae4e8a4424f4d99422bb110f1c9401c1bb",
@@ -248,8 +248,8 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "76adae2ceb334aeb0c8e395a24fe26dd38af6bc12647650bb4e300152a78b6fa",
-          "len": 14715
+          "sha256": "6dfe08032a12515ea9a0288770e63c42a9e1fd4638e93dc3006eee6bd8ab8dc3",
+          "len": 14943
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",

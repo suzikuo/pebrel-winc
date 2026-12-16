@@ -5,6 +5,11 @@ export function codeError(code, status = 409) {
   return Object.assign(new Error(code), { code, status });
 }
 
+export function contextTokens(usage) {
+  const counts = [usage?.input_tokens, usage?.cache_read_tokens, usage?.cache_write_tokens].filter(Number.isFinite);
+  return counts.length ? counts.reduce((sum, count) => sum + count) : null;
+}
+
 const REQUIRED_ADAPTER_METHODS = [
   "start",
   "send",
@@ -84,7 +89,7 @@ export class BaseAgentSession extends EventEmitter {
         this.#history.push([]);
       } else {
         this.#activeTools = 0;
-        this.#lastInput = data.usage?.input_tokens ?? null;
+        this.#lastInput = contextTokens(data.usage);
         this.#usage = data.usage ?? null;
         data.usage = this.#usage;
       }

@@ -45,11 +45,13 @@ test('Pi tracks live tool, permission, text and token state across maintenance',
   client.push('tool_execution_end', { toolCallId: 'one' });
   assert.equal(agent.pane.active_tool_count, 0);
   for (const type of ['thinking_delta', 'text_delta']) client.push('message_update', { assistantMessageEvent: { type, delta: type } });
-  client.push('message_end', { message: { role: 'assistant', usage: { input: 42 } } });
+  client.push('message_end', { message: { role: 'assistant', usage: {
+    input: 3023, cacheRead: 172352, cacheWrite: 0, output: 42,
+  } } });
   client.push('agent_settled', {});
   assert.ok(agent.pane.last_activity_at >= start);
   assert.equal(agent.turnText, 'text_delta');
-  assert.equal(agent.pane.last_input_tokens, 42);
+  assert.equal(agent.pane.last_input_tokens, 175375);
   await agent.control('compact');
   assert.deepEqual(client.calls.at(-1), ['compact']);
   await agent.control('new_session');
@@ -132,6 +134,7 @@ test('Pi replays exactly forty complete turns with six event kinds and summed na
   assert.equal(events[0].turn_id, `${agent.id}:3`);
   assert.equal(events.filter(e => e.type === 'turn' && e.data.phase === 'end').length, 40);
   assert.deepEqual(new Set(events.map(e => e.type)), new Set(['turn', 'session_state', 'tool_call', 'permission', 'thinking_delta', 'text_delta']));
+  assert.equal(agent.pane.last_input_tokens, 12);
   assert.deepEqual(events.find(e => e.type === 'turn' && e.data.phase === 'end').data.usage,
     { input_tokens: 10, output_tokens: 4, cache_read_tokens: 0, cache_write_tokens: 2 });
   assert.ok(events.every(e => e.member_id === 'dev' && e.turn_id && Number.isInteger(e.seq)));

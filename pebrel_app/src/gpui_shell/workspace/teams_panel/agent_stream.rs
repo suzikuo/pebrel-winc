@@ -98,7 +98,11 @@ impl Transcript {
                     self.state = "idle".into();
                 }
                 kind = "end".into();
-                self.tokens = data["usage"]["input_tokens"].as_u64().or(self.tokens);
+                self.tokens = ["input_tokens", "cache_read_tokens", "cache_write_tokens"]
+                    .into_iter()
+                    .filter_map(|key| data["usage"][key].as_u64())
+                    .reduce(u64::saturating_add)
+                    .or(self.tokens);
                 let usage = usage_line(&data["usage"]);
                 let status =
                     if event.truncated == Some(true) { "输出已截断" } else { field("status") };
@@ -197,6 +201,22 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
     assert_eq!(transcript.blocks[3].text, "├ ✓ read  lib.rs");
     assert_eq!(transcript.blocks[4].key, "a");
     assert_eq!(transcript.blocks[5].text, "输入 10 · 输出 3");
+}
+
+#[test]
+fn context_counts_cache_reads_and_writes_once_per_turn() {
+    let mut transcript = Transcript::default();
+    for (seq, usage, expected) in [
+        (1, serde_json::json!({"input_tokens":3023,"cache_read_tokens":172352,"cache_write_tokens":0,"output_tokens":42}), 175375),
+        (2, serde_json::json!({"cache_read_tokens":511999,"cache_write_tokens":2}), 512001),
+        (3, serde_json::json!({"output_tokens":4}), 512001),
+    ] {
+        let event: RpcEvent = serde_json::from_value(serde_json::json!({
+            "seq":seq,"type":"turn","data":{"phase":"end","usage":usage}
+        })).unwrap();
+        transcript.apply(StreamPage { seq, events: vec![event], ..Default::default() });
+        assert_eq!(transcript.tokens, Some(expected));
+    }
 }
 
 #[test]

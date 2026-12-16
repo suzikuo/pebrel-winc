@@ -1,3 +1,5 @@
+import { contextTokens } from './provider-adapter.mjs';
+
 function positive(name, fallback) {
   const value = Number(process.env[name]);
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
@@ -16,7 +18,10 @@ export function headlessGuard({ store, ledger, sessions, start, now }) {
   const pending = new Map();
   const observed = new Map();
   const audit = (target, action, decision, detail) => store.recordAudit({ actor: 'daemon:headless', target, action, decision, detail });
-  const view = pane => ({ last_input_tokens: pane?.last_input_tokens ?? pane?.turn_usage?.input_tokens ?? null, context_limit_tokens: limit });
+  const view = pane => ({
+    last_input_tokens: contextTokens(pane?.turn_usage) ?? pane?.last_input_tokens ?? null,
+    context_limit_tokens: limit,
+  });
 
   async function reset(id, pane, automatic = false) {
     const member = store.getMember(id);

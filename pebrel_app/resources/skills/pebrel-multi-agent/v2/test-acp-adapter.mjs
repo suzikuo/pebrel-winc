@@ -660,6 +660,7 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
     const next = await stream(page.events.at(-1).seq);
     assert.deepEqual([...page.events, ...next.events], session.events);
     assert.deepEqual((await stream(next.seq)).events, []);
+    assert.equal(session.pane.last_input_tokens, 35);
     assert.equal(session.events.at(-1).data.usage.input_tokens, 31);
     const turn = daemon.store.db.prepare('SELECT * FROM turns WHERE member_id = ? ORDER BY turn_epoch LIMIT 1').get(actor);
     assert.equal(turn.pane_id, null);
