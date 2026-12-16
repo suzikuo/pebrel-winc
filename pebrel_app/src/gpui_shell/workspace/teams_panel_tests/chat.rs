@@ -262,7 +262,9 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
         let short = bounds("teams-message-short");
         let avatar = bounds("teams-avatar-reply");
         let time = bounds("teams-message-time-reply");
-        eprintln!("viewport={width} stream={stream:?} reply={reply:?} line={line:?} short={short:?} avatar={avatar:?} time={time:?}");
+        crate::gpui_shell::try_write_stderr(format_args!(
+            "viewport={width} stream={stream:?} reply={reply:?} line={line:?} short={short:?} avatar={avatar:?} time={time:?}"
+        ));
         assert!(stream.size.width > px(width * 0.65) && stream.right() <= px(width));
         assert_eq!(avatar.size.width, px(26.));
         assert!(avatar.left() >= stream.left() && avatar.right() < reply.left());
