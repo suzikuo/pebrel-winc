@@ -300,8 +300,8 @@
           "len": 4521
         },
         "v2/wsl-host.mjs": {
-          "sha256": "0b072b6b90a0f1db1c402c40ac1c02e5aa5eae6a6dd93e733af5d5ad3aeb4768",
-          "len": 6698
+          "sha256": "02807b5fa29c9c36447ff57f27139cb0ef519d9789a1246479005b53985d4ba1",
+          "len": 8333
         }
       }
     }

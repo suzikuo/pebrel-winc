@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import path from "node:path";
 import os from "node:os";
 import { createServer } from "node:http";
@@ -273,6 +275,54 @@ test("shared claims prevent collisions across independent runtime hosts", async 
   assert.throws(() => contexts[1].store.upsertMember({ id: "two", pane_id: 8 }), { code: "pane_already_bound" });
   contexts[0].store.stopMember("one");
   assert.equal(contexts[1].store.upsertMember({ id: "two", pane_id: 8 }).pane_id, 8);
+});
+
+test("WSL ensure reuses matching hosts and replaces stale code once under contention", { skip: process.platform !== "linux" }, async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "orch-host-upgrade-"));
+  const key = "0123456789abcdef";
+  const metadata = path.join(home, ".cache", "pebrel-orch", "hosts", key, "host.json");
+  const skill = path.join(home, "skill");
+  const script = path.join(skill, "v2", "wsl-host.mjs");
+  t.after(async () => {
+    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    if (record) {
+      const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").catch(() => "");
+      if (args.split("\0").includes(metadata)) process.kill(record.pid, "SIGTERM");
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  await cp(new URL("../", import.meta.url), skill, { recursive: true });
+  const ensure = async () => {
+    const { stdout } = await promisify(execFile)(process.execPath, [script, "ensure", key, path.join(home, "claims")], {
+      env: { ...process.env, HOME: home, ORCH_HUB_DISCOVERY: "0" }, timeout: 9000,
+    });
+    return JSON.parse(stdout.trim().split("ORCH_WSL_HOST=").at(-1));
+  };
+  const health = host => fetch(`${host.url}/host`, {
+    headers: { Authorization: `Bearer ${host.token}` }, signal: AbortSignal.timeout(1000),
+  }).then(res => res.json());
+  const first = await ensure();
+  assert.match(first.fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal((await health(first)).version, first.version);
+  assert.deepEqual(await ensure(), first);
+  await appendFile(path.join(skill, "v2", "orch-daemon.mjs"), "\n// upgraded routes\n");
+  const [second, concurrent] = await Promise.all([ensure(), ensure()]);
+  assert.deepEqual(second, concurrent);
+  assert.notEqual(second.pid, first.pid);
+  assert.notEqual(second.fingerprint, first.fingerprint);
+  assert.equal((await health(second)).fingerprint, second.fingerprint);
+  await assert.rejects(health(first));
+  await writeFile(metadata, JSON.stringify({ ...second, version: "old" }));
+  const third = await ensure();
+  assert.notEqual(third.pid, second.pid);
+  assert.equal(third.version, first.version);
+  const { version, fingerprint, ...legacy } = third;
+  await writeFile(metadata, JSON.stringify(legacy));
+  const upgraded = await ensure();
+  assert.notEqual(upgraded.pid, third.pid);
+  assert.equal(upgraded.version, version);
+  assert.equal(upgraded.fingerprint, fingerprint);
+  assert.deepEqual(await ensure(), upgraded);
 });
 
 test("one guest Host mounts two Linux SQLite databases and survives client reattachment", { skip: process.platform !== "linux" }, async (t) => {
