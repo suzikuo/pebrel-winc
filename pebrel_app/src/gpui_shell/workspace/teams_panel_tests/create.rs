@@ -60,8 +60,14 @@ fn serve_wizard() -> (HubEndpoint, mpsc::Receiver<serde_json::Value>, std::threa
             } else {
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                tx.send(serde_json::from_slice(&bytes).unwrap()).unwrap();
-                CREATED
+                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let start = request["start_now"] == true;
+                tx.send(request).unwrap();
+                if start {
+                    r#"{"ok":true,"project":{"id":"new-team","root":"F:/work/orch"},"team_initialized":true,"start":{"ok":true}}"#
+                } else {
+                    CREATED
+                }
             };
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         }
@@ -117,14 +123,16 @@ fn create_team_actions_use_the_catalog_and_select_the_created_project(cx: &mut T
         assert_eq!(request["coordinator_pane_id"].as_i64(), start.then_some(42));
         assert_eq!(request["members"], serde_json::json!([]));
         panel.update(window, |panel, _| {
-            assert_eq!(panel.selected_project.as_deref(), Some("new-team"))
+            assert_eq!(panel.selected_project.as_deref(), Some("new-team"));
+            assert_eq!(panel.segment == Segment::Messages, start);
+            assert_eq!(panel.in_conversation, start);
         });
     }
     service.join().unwrap();
 }
 
 #[gpui::test]
-fn offline_hub_offers_start_hub_and_the_copy_hint(cx: &mut TestAppContext) {
+fn offline_panel_offers_service_start_without_copying_commands(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(AtomicUsize::new(0));
     panel.update(window, |panel, _| panel.fetch = offline_fetch(calls.clone()));
@@ -133,7 +141,7 @@ fn offline_hub_offers_start_hub_and_the_copy_hint(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-panel-content").is_some());
     assert!(window.debug_bounds("teams-empty").is_some());
     assert!(window.debug_bounds("teams-start-hub").is_some());
-    assert!(window.debug_bounds("teams-copy-start").is_some());
+    assert!(window.debug_bounds("teams-copy-start").is_none());
     assert!(window.debug_bounds("teams-members-empty").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

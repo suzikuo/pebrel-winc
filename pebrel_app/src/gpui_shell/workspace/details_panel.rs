@@ -182,6 +182,7 @@ impl NebulaWorkspace {
         let workspace = cx.entity().downgrade();
         let panel = cx.new(|cx| {
             let mut panel = super::teams_panel::TeamsPanel::new(cx);
+            panel.set_ephemeral_window(self.runtime_window_id);
             panel.pane_choices = Some(Box::new(move |cx| {
                 workspace
                     .upgrade()
@@ -262,7 +263,7 @@ impl NebulaWorkspace {
         panel
     }
 
-    fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)) {
             self.activate_tab(index, window, cx);
         } else {

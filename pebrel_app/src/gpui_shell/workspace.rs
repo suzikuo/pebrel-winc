@@ -232,6 +232,10 @@ impl WorkspaceTab {
         matches!(self, Self::Settings { .. })
     }
 
+    fn supports_tab_group(&self) -> bool {
+        matches!(self, Self::Terminal { .. } | Self::Chat)
+    }
+
     fn is_terminal(&self) -> bool {
         matches!(self, Self::Terminal { .. })
     }
@@ -781,7 +785,11 @@ impl NebulaWorkspace {
     fn insert_new_tab(&mut self, tab: WorkspaceTab) {
         let position = pebrel_settings::RuntimeSettings::load().new_tab_position;
         let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        self.insert_tab_at(at, tab, TabMeta::default());
+        let mut meta = TabMeta::default();
+        if tab.supports_tab_group() {
+            meta.group_id = self.tab_group_at(self.active);
+        }
+        self.insert_tab_at(at, tab, meta);
         self.active = at;
         self.reveal_active_tab();
     }

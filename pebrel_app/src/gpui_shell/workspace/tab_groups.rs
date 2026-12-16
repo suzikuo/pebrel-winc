@@ -230,7 +230,7 @@ impl NebulaWorkspace {
         if self.tabs_section_collapsed
             || self.tabs_fold_frozen
             || self.tab_groups.profile.groups.is_empty()
-            || !self.tabs.get(source).is_some_and(WorkspaceTab::is_terminal)
+            || !self.tabs.get(source).is_some_and(WorkspaceTab::supports_tab_group)
         {
             return None;
         }
@@ -257,7 +257,7 @@ impl NebulaWorkspace {
         cx: &mut Context<Self>,
     ) {
         let SidebarGroupDrop(group) = destination;
-        if !self.tabs.get(source).is_some_and(WorkspaceTab::is_terminal)
+        if !self.tabs.get(source).is_some_and(WorkspaceTab::supports_tab_group)
             || self.tab_groups.resolve(group) != group
         {
             return;
@@ -433,6 +433,9 @@ impl NebulaWorkspace {
     }
 
     fn set_tab_group(&mut self, ix: usize, id: Option<u64>, cx: &mut Context<Self>) {
+        if !self.tabs.get(ix).is_some_and(WorkspaceTab::supports_tab_group) {
+            return;
+        }
         let Some(meta) = self.tab_meta.get_mut(ix) else { return };
         meta.group_id = id;
         self.reveal_active_tab();
@@ -451,7 +454,7 @@ impl NebulaWorkspace {
     ) -> PopupMenu {
         let groups = self.tab_groups.profile.groups.clone();
         if groups.is_empty()
-            || !self.tabs[ix].is_terminal()
+            || !self.tabs[ix].supports_tab_group()
             || self.tabs_position != pebrel_settings::TabsPositionName::Sidebar
         {
             return menu;
@@ -964,6 +967,72 @@ mod tests {
         });
         assert!(cx.debug_bounds("sidebar-tab-1").is_some());
         assert!(cx.debug_bounds("sidebar-tab-0").is_none());
+
+        check_chat_group_lifecycle(&workspace, cx);
+    }
+
+    #[cfg(feature = "gpui-test-support")]
+    fn check_chat_group_lifecycle(
+        workspace: &Entity<NebulaWorkspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let chat = cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                assert!(view.tabs[view.active].is_terminal());
+                view.open_chat_tab(window, cx);
+                let chat = view.active;
+                assert!(matches!(view.tabs[chat], WorkspaceTab::Chat));
+                assert_eq!(view.tab_group_at(chat), Some(2));
+                assert!(view.cross_window_drag_payload(chat, cx).is_none());
+                let other = view.tabs.iter().position(|tab| tab.is_terminal()).unwrap();
+                view.activate_tab(other, window, cx);
+                assert_eq!(view.tab_group_at(other), Some(1));
+                view.open_chat_tab(window, cx);
+                assert_eq!(view.active, chat);
+                assert_eq!(view.tabs.len(), 4);
+                assert_eq!(view.tab_group_at(chat), Some(2));
+                view.activate_tab(other, window, cx);
+                chat
+            })
+        });
+        let selector = ["sidebar-tab-0", "sidebar-tab-1", "sidebar-tab-2", "sidebar-tab-3"][chat];
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        for visible in [false, true] {
+            let header = cx.debug_bounds("sidebar-tab-group-1").unwrap().center();
+            cx.simulate_click(header, Default::default());
+            draw(cx);
+            assert_eq!(cx.debug_bounds(selector).is_some(), visible);
+        }
+        let start = cx.debug_bounds(selector).unwrap().center();
+        let target = cx.debug_bounds("sidebar-tab-group-0").unwrap().center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(target, Some(MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(target, MouseButton::Left, Default::default());
+        cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| {
+                let chat =
+                    view.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)).unwrap();
+                assert_eq!(view.tab_group_at(chat), Some(1));
+                assert_eq!(view.sidebar_drag_peers(chat).collect::<Vec<_>>(), [0, chat]);
+                view.set_tab_group(chat, None, cx);
+                assert_eq!(view.tab_group_at(chat), None);
+                view.set_tab_group(chat, Some(2), cx);
+                assert_eq!(view.tab_group_at(chat), Some(2));
+                assert!(view.apply_tab_group_edit(GroupEdit::Delete(2), "", window, cx));
+                assert_eq!(view.tab_group_at(chat), None);
+                assert!(view.sidebar_rows().contains(&SidebarRow::Tab(chat, None)));
+                view.close_tab(chat, window, cx);
+                assert_eq!(view.tabs.len(), 3);
+                assert!(view.tabs.iter().all(WorkspaceTab::is_terminal));
+            });
+        });
     }
 
     #[test]

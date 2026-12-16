@@ -4,6 +4,92 @@ use super::*;
 use crate::i18n::UiLanguage;
 use crate::teams::{ApprovalConfig, ApprovalEscalation, Member, Message as TeamMessage, Run};
 
+fn global_teams() -> TeamsFetch {
+    let mut stopped = project("a", "/other/a");
+    stopped.state = "stopped".into();
+    stopped.group = Some("other".into());
+    let mut first = project("z", "/other/z");
+    first.name = "Bravo".into();
+    let mut second = project("b", "/other/b");
+    second.name = "Charlie".into();
+    let projects = vec![stopped, second, first];
+    Arc::new(move |query| TeamsFetchResult {
+        endpoint: Some(endpoint()),
+        online: true,
+        snapshot: Ok(TeamsSnapshot {
+            project: projects.iter().find(|p| Some(&p.id) == query.project_id.as_ref()).cloned(),
+            all_projects: projects.clone(),
+            ..Default::default()
+        }),
+        matches: vec![],
+    })
+}
+
+#[gpui::test]
+fn global_picker_orders_by_activity_then_name_and_keeps_the_choice(cx: &mut TestAppContext) {
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.segment, Segment::Messages);
+        panel.fetch = global_teams();
+        panel.set_active(true, Some("/unrelated".into()), cx);
+    });
+    draw(window);
+    let first = window.debug_bounds("teams-project-z").unwrap().origin.y;
+    let second = window.debug_bounds("teams-project-b").unwrap().origin.y;
+    let stopped = window.debug_bounds("teams-project-a").unwrap().origin.y;
+    assert!(first < second && second < stopped);
+    assert!(window.debug_bounds("teams-create-empty").is_some());
+    click_control(window, "teams-project-z");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-back").is_some());
+    panel.update(window, |panel, cx| {
+        panel.set_context(Some(17), None);
+        panel.set_active(true, Some("/elsewhere".into()), cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("z"));
+        assert_eq!(panel.data.project.as_ref().unwrap().id, "z");
+        assert!(panel.in_conversation);
+    });
+}
+
+#[gpui::test]
+fn global_start_is_scoped_to_the_target_and_only_enters_chat_on_success(cx: &mut TestAppContext) {
+    let (panel, window) = open_default(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let starts = calls.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = global_teams();
+        panel.start_fn = Arc::new(move |_, id, options| {
+            assert_eq!(id, "a");
+            assert_eq!(options.coordinator_pane_id, None);
+            assert_eq!(options.group.as_deref(), Some("other"));
+            assert!(options.spawn_coordinator);
+            if starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("启动失败".into())
+            } else {
+                Ok(())
+            }
+        });
+        panel.set_context(Some(17), Some("unrelated".into()));
+        panel.set_active(true, Some("/unrelated".into()), cx);
+    });
+    draw(window);
+    click_control(window, "teams-project-a");
+    draw(window);
+    assert!(window.debug_bounds("teams-control-error").is_some());
+    assert!(window.debug_bounds("teams-chat-back").is_none());
+    click_control(window, "teams-start-team");
+    draw(window);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(window.debug_bounds("teams-chat-back").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("a"));
+        assert_eq!(panel.segment, Segment::Messages);
+    });
+}
+
 #[test]
 fn counts_delivery_and_backlog_independently() {
     let runs = [
