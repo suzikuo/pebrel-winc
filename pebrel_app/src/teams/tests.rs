@@ -45,6 +45,29 @@ impl Transport for MockTransport {
     }
 }
 
+#[test]
+fn routing_and_context_fields_are_optional_and_reset_checks_identity() {
+    let old: super::ThreadInfo = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.default_target_id, None);
+    let thread: super::ThreadInfo = serde_json::from_str(r#"{"default_target_id":"dev"}"#).unwrap();
+    assert_eq!(thread.default_target_id.as_deref(), Some("dev"));
+    let json = r#"{"last_input_tokens":28000,"context_limit_tokens":64000}"#;
+    let member: super::Member = serde_json::from_str(json).unwrap();
+    let page: super::StreamPage = serde_json::from_str(json).unwrap();
+    assert_eq!((page.last_input_tokens, page.context_limit_tokens), (Some(28000), Some(64000)));
+    assert_eq!((member.last_input_tokens, member.context_limit_tokens), (Some(28000), Some(64000)));
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"member_id":"dev"}"#),
+        ok_json(r#"{"ok":true,"member_id":"pm"}"#),
+        Ok(HttpResponse { status: 409, body: br#"{"error":"member_busy"}"#.to_vec() }),
+    ]);
+    client.reset_session("p", "dev").unwrap();
+    assert_eq!(calls.requests()[0], ("POST".into(),
+        "http://127.0.0.1:4318/api/projects/p/members/dev/reset-session".into(), Some(b"{}".to_vec())));
+    assert!(matches!(client.reset_session("p", "dev"), Err(HubError::Decode(_))));
+    assert!(matches!(client.reset_session("p", "dev"), Err(HubError::Rejected { status: 409, .. })));
+}
+
 fn ok_json(body: &str) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec() })
 }

@@ -27,6 +27,10 @@ pub struct ThreadInfo {
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub unread_count: u64,
+    #[serde(default)]
+    pub default_target_id: Option<String>,
+    #[serde(default)]
+    pub members: Vec<String>,
 }
 
 /// Protocol state projection returned by `/snapshot` (`protocols[]`),

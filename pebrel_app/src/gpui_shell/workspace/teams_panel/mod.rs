@@ -200,6 +200,7 @@ pub(super) struct TeamsPanel {
     pub(super) bind_current_member_fn: TeamsBindCurrentMember,
     pub(super) stop_member_fn: TeamsStopMember,
     /// Direct chat composer input, created when the Messages segment opens.
+    chat_placeholder: String,
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
     pub(super) reply: Option<(String, String)>,
     pub(super) mention_index: usize,
@@ -312,6 +313,7 @@ impl TeamsPanel {
             bind_member_fn: Arc::new(default_bind_member),
             bind_current_member_fn: Arc::new(default_bind_member_current),
             stop_member_fn: Arc::new(default_stop_member),
+            chat_placeholder: String::new(),
             chat_input: None,
             reply: None,
             mention_index: 0,

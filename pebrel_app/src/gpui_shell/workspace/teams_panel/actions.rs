@@ -79,11 +79,15 @@ fn member_field(
 
 impl TeamsPanel {
     pub(super) fn ensure_chat_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_input.is_some() {
+        let placeholder = self.chat_placeholder();
+        if let Some(input) = &self.chat_input {
+            if self.chat_placeholder != placeholder {
+                self.chat_placeholder = placeholder.clone();
+                input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            }
             return;
         }
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let placeholder = language.text(Message::WorkspaceTeamsChatPlaceholder);
+        self.chat_placeholder = placeholder.clone();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&input, window, |panel, _, event: &InputEvent, window, cx| {
@@ -104,9 +108,13 @@ impl TeamsPanel {
     pub(super) fn chat_targets(&self) -> impl Iterator<Item = &Member> {
         let id = self.active_thread_id();
         let protocol = self.protocol_for_thread(&id);
+        let thread = self.data.threads.iter().find(|t| t.id == id);
         self.data.members.iter().filter(move |m| {
             !m.id.trim().is_empty() && !m.is_approver && m.id != "approver"
-                && (id == "general" || protocol.is_some_and(|p| p.participants.contains_key(&m.id)))
+                && (id == "general" || protocol.map_or_else(
+                    || thread.is_some_and(|t| t.members.contains(&m.id)),
+                    |p| p.participants.contains_key(&m.id),
+                ))
         })
     }
 

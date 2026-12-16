@@ -6,6 +6,17 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     let (panel, window) = open(cx);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    window.update(|_, cx| {
+        let theme = cx.theme();
+        use agent_stream::context_badge;
+        assert_eq!(context_badge(28_000, None, theme), ("CTX 28K".into(), theme.muted_foreground));
+        assert_eq!(context_badge(409_600, None, theme).1, theme.warning);
+        assert_eq!(context_badge(512_000, None, theme).1, theme.warning);
+        assert_eq!(context_badge(520_000, None, theme), ("CTX 520K".into(), theme.danger));
+        assert_eq!(context_badge(28_000, Some(32_000), theme).1, theme.warning);
+    });
+    let resets = Arc::new(AtomicUsize::new(0));
+    let count = resets.clone();
     let server = std::thread::spawn(move || {
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
@@ -22,7 +33,11 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
                 }
             }
             let send = request.starts_with("POST /api/projects/proj/messages ");
-            let response = if send {
+            let response = if request.starts_with("POST /api/projects/proj/members/m1/reset-session ") {
+                reader.read_exact(&mut vec![0; len]).unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                r#"{"ok":true,"member_id":"m1","context_id":"new"}"#
+            } else if send {
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
                 let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -50,6 +65,17 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     click_control(window, "teams-agent-stream-m1");
     wait(window, |window| window.debug_bounds("teams-approval-banner").is_some());
     assert!(window.debug_bounds("teams-agent-pause").is_none());
+    click_control(window, "teams-agent-reset");
+    draw(window);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    panel.update(window, |panel, cx| {
+        panel.data.members[0].state = "idle".into();
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-agent-reset");
+    wait(window, |window| window.debug_bounds("teams-agent-reset-done").is_some());
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
     click_control(window, "teams-agent-injection");
     window.simulate_input("hello");
     draw(window);

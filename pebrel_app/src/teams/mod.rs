@@ -284,6 +284,20 @@ impl HubClient {
         Ok(page)
     }
 
+    pub fn reset_session(&self, project: &str, member: &str) -> Result<(), HubError> {
+        let path = format!("/api/projects/{}/members/{}/reset-session",
+            encode_path_segment(project), encode_path_segment(member));
+        let response = self.execute_with_rejection("POST", &self.url(&path), Some(b"{}"))?;
+        #[derive(serde::Deserialize)]
+        struct Reset { ok: bool, member_id: String }
+        let reset: Reset = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if !reset.ok || reset.member_id != member {
+            return Err(HubError::Decode("未确认该成员的会话已重置".into()));
+        }
+        Ok(())
+    }
+
     pub fn probe(&self) -> bool {
         match self.transport.execute("GET", &self.url("/api/health"), None) {
             Ok(response) => response.status == 200,
@@ -1429,6 +1443,10 @@ pub fn valid_member_id(id: &str) -> bool {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Member {
     #[serde(default)]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_limit_tokens: Option<u64>,
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub role: String,
@@ -1512,6 +1530,8 @@ pub struct ApprovalEngine {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct StreamPage {
+    pub last_input_tokens: Option<u64>,
+    pub context_limit_tokens: Option<u64>,
     pub member_id: String,
     pub seq: u64,
     pub events: Vec<RpcEvent>,
