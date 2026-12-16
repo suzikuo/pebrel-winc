@@ -220,6 +220,8 @@ pub(super) struct TeamsPanel {
     pub(super) wide_chat: bool,
     pub(super) in_conversation: bool,
     pub(super) chat_scroll: gpui::ScrollHandle,
+    pub(super) pending_chat_bottom: bool,
+    rendered_chat_tail: Option<String>,
     /// New discussion group creation in flight.
     pub(super) creating_thread: bool,
     /// Protocol human_override request in flight.
@@ -331,6 +333,8 @@ impl TeamsPanel {
             wide_chat: false,
             in_conversation: false,
             chat_scroll: gpui::ScrollHandle::new(),
+            pending_chat_bottom: true,
+            rendered_chat_tail: None,
             creating_thread: false,
             overriding_thread: false,
             decide_dialog_error: None,
@@ -383,6 +387,7 @@ impl TeamsPanel {
             }
             if !self.active {
                 self.active = true;
+                self.pending_chat_bottom = true;
                 self.start_polling(cx);
                 self.start_fetch(cx);
             } else if context_changed {
@@ -474,16 +479,13 @@ impl TeamsPanel {
         match outcome.snapshot {
             Ok(snapshot) => {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
-                let last = self.last_chat_id();
                 self.data = snapshot;
                 fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
                 if self.selected_thread_id != self.active_thread_id() {
                     self.selected_thread_id = self.active_thread_id();
+                    self.pending_chat_bottom = true;
                     self.chat_files.clear();
                     self.reply = None;
-                }
-                if last != self.last_chat_id() {
-                    self.chat_scroll.scroll_to_bottom();
                 }
                 if self
                     .feedback
@@ -527,6 +529,7 @@ impl TeamsPanel {
                     self.reply = None;
                     self.agent_stream = None;
                     self.selected_thread_id = "general".to_owned();
+                    self.pending_chat_bottom = true;
                     self.decide_dialog_error = None;
                     self.offline_members_expanded = false;
                     self.settings_feedback = None;

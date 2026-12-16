@@ -889,9 +889,10 @@ impl Render for TeamsPanel {
             self.ensure_chat_input(_window, cx);
         }
         if self.wide_chat || (self.segment == Segment::Messages && self.in_conversation) {
+            let chat = self.render_group_chat_view(cx);
             return v_flex().size_full().p_2().gap_2().text_sm()
                 .children(self.render_feedback_banner(cx))
-                .child(self.render_group_chat_view(cx))
+                .child(chat)
                 .children(self.render_member_menu()).into_any_element();
         }
         // A hub-proxied report takes over the body until it is closed; the

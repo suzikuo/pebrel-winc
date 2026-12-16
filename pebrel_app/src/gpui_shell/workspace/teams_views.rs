@@ -32,7 +32,7 @@ impl Segment {
 }
 
 impl TeamsPanel {
-    pub(super) fn render_active_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_active_view(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.segment {
             Segment::Overview => self.render_overview(cx),
             Segment::Jobs => self.render_jobs_view(cx),

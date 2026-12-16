@@ -248,7 +248,7 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
         },
         TeamMessage {
             id: "line".into(), from_id: "user".into(), to_id: "pm".into(),
-            body: base.body.repeat(6), ..base.clone()
+            body: format!("[文档](https://example.org) {}", "GPUI 折行测试 mixed text ".repeat(22)), ..base.clone()
         },
         TeamMessage { id: "ack".into(), to_id: "user".into(), body: "收到".into(), ..base },
     ];
@@ -289,14 +289,77 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
             assert!(bubble.left() >= stream.left() && bubble.right() <= stream.right());
             assert!(bubble.size.width > stream.size.width * 0.7 && bubble.size.width <= stream.size.width * 0.8);
             assert!(body.size.width > bubble.size.width * 0.85 && body.right() <= bubble.right());
+            assert!(body.bottom() <= bubble.bottom());
         }
-        bounds("teams-message-ack");
+        let paragraph = bounds("teams-message-full-line");
+        assert!(paragraph.size.height > px(48.));
+        assert!(bounds("teams-message-ack").top() >= line.bottom());
         bounds("teams-message-target-short");
         bounds("teams-message-target-line");
         bounds("teams-message-receipt-short");
         assert!(window.debug_bounds("teams-message-target-reply").is_none());
         assert!(window.debug_bounds("teams-message-target-ack").is_none());
     }
+}
+
+#[gpui::test]
+fn chat_follows_late_history_and_new_messages_until_scrolled_up(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    let message = |index| TeamMessage {
+        id: format!("history-{index}"),
+        from_id: "pm".into(),
+        thread_id: "general".into(),
+        body: format!("第 {index} 条消息 {}", "连续的长段落，英文 mixed text。".repeat(8)),
+        ..Default::default()
+    };
+    data.recent_messages = (20..40).map(message).collect();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data.clone());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    let scroll = panel.update(window, |panel, _| panel.chat_scroll.clone());
+    let initial = scroll.max_offset().y;
+    assert!(initial > px(120.));
+    assert_eq!(scroll.offset().y, -initial);
+
+    let poll = |window: &mut VisualTestContext, data: &TeamsSnapshot| {
+        panel.update(window, |panel, cx| {
+            panel.apply(TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(data.clone()),
+                matches: Vec::new(),
+            });
+            cx.notify();
+        });
+        draw(window);
+    };
+    data.active_thread_id = Some("general".into());
+    data.thread_messages = (0..40).map(message).collect();
+    poll(window, &data);
+    assert!(scroll.max_offset().y > initial);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+
+    let near = gpui::point(px(0.), -scroll.max_offset().y + px(12.));
+    scroll.set_offset(near);
+    poll(window, &data);
+    assert_eq!(scroll.offset(), near);
+    data.thread_messages.push(message(40));
+    poll(window, &data);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+
+    let history = gpui::point(px(0.), -scroll.max_offset().y + px(120.));
+    scroll.set_offset(history);
+    poll(window, &data);
+    data.thread_messages.push(message(41));
+    poll(window, &data);
+    assert_eq!(scroll.offset(), history);
 }
 
 #[gpui::test]

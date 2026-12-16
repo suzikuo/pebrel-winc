@@ -195,15 +195,10 @@ impl TeamsPanel {
                             panel.data.protocols.retain(|p| p.thread_id != proto.thread_id);
                             panel.data.protocols.push(proto);
                         }
-                        panel.in_conversation = true;
-                        panel.chat_scroll.scroll_to_bottom();
-                        panel.chat_files.clear();
+                        panel.select_thread(new_id, cx);
                         panel.ensure_chat_input(window, cx);
                         if let Some(input) = &panel.chat_input { input.update(cx, |state, cx| state.focus(window, cx)); }
-                        panel.selected_thread_id = new_id;
-                        panel.reply = None;
                         panel.feedback_success(Message::WorkspaceTeamsChatThreadCreated, cx);
-                        panel.start_fetch(cx);
                     },
                     Err(detail) => {
                         let formatted = format::format_hub_action_error(language, &detail);
@@ -491,7 +486,11 @@ impl TeamsPanel {
                             current.default_target_id = thread.default_target_id;
                         }
                         fetch::normalize_discussions(&mut panel.data.threads, &mut panel.data.protocols);
-                        panel.selected_thread_id = panel.active_thread_id();
+                        let active = panel.active_thread_id();
+                        if panel.selected_thread_id != active {
+                            panel.pending_chat_bottom = true;
+                            panel.selected_thread_id = active;
+                        }
                         if decision && let Some(input) = panel.chat_input.clone() {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }

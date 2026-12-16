@@ -290,7 +290,7 @@ impl NebulaWorkspace {
                 panel.update(cx, |panel, cx| {
                     if panel.wide_chat != wide {
                         panel.wide_chat = wide;
-                        panel.chat_scroll.scroll_to_bottom();
+                        panel.pending_chat_bottom = true;
                         cx.notify();
                     }
                     if wide && !panel.active {

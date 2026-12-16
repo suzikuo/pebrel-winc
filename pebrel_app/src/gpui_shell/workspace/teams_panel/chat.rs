@@ -235,7 +235,7 @@ impl TeamsPanel {
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
         self.in_conversation = true;
-        self.chat_scroll.scroll_to_bottom();
+        self.pending_chat_bottom = true;
         cx.notify();
         if self.selected_thread_id == thread_id {
             return;
@@ -287,11 +287,21 @@ impl TeamsPanel {
         }
     }
 
-    pub(super) fn last_chat_id(&self) -> Option<String> {
-        self.messages(&self.selected_thread_id).next_back().map(|m| m.id.clone())
+    fn prepare_chat_scroll(&mut self, latest: Option<String>) {
+        let gap = self.chat_scroll.max_offset().y + self.chat_scroll.offset().y;
+        // GPUI consumes this request after measuring the tracked div. Re-arm while
+        // pinned so a later full history with the same final ID also stays pinned.
+        // Only a new visible message gets the one-line near-bottom allowance.
+        if std::mem::take(&mut self.pending_chat_bottom)
+            || gap <= px(0.)
+            || (latest.is_some() && latest != self.rendered_chat_tail && gap <= px(24.))
+        {
+            self.chat_scroll.scroll_to_bottom();
+        }
+        self.rendered_chat_tail = latest;
     }
 
-    pub(super) fn render_group_chat_view(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+    pub(super) fn render_group_chat_view(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let content = if self.wide_chat {
             h_flex()
                 .size_full()
@@ -424,7 +434,7 @@ impl TeamsPanel {
         (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
-    fn render_conversation(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+    fn render_conversation(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let active_id = self.active_thread_id();
@@ -443,6 +453,7 @@ impl TeamsPanel {
             .take(CHAT_STREAM_LIMIT)
             .collect();
         messages.reverse();
+        let latest = messages.last().map(|message| message.id.clone());
         let manage_id = active_id.clone();
         let bar = h_flex()
             .gap_1()
@@ -530,6 +541,7 @@ impl TeamsPanel {
             }
         }
 
+        self.prepare_chat_scroll(latest);
         let stream = div()
             .relative()
             .flex_1()
@@ -604,10 +616,9 @@ impl TeamsPanel {
         let avatar = from.chars().next().unwrap_or('?').to_string();
         let fg = theme.foreground;
         let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
-        // Markdown fills its parent and cannot reliably size an auto-width bubble.
-        // Give blocks the available row space. For a single line, let the body
-        // contribute a preferred width in display columns alongside the header.
-        let multiline = body.trim().contains('\n');
+        // Only tiny plain replies can use the header's intrinsic width. Never
+        // give Markdown a preferred width larger than its padded content box.
+        let compact = body.chars().take(5).count() <= 4 && body.chars().all(char::is_alphanumeric);
         let mut card = v_flex()
             .id(SharedString::from(format!("teams-message-row-{}", message.id)))
             .gap_1()
@@ -615,9 +626,8 @@ impl TeamsPanel {
             .py_1()
             .rounded_md()
             .max_w(gpui::relative(0.78))
-            .when(multiline, |card| card.flex_grow_1())
+            .when(!compact, |card| card.flex_1())
             .min_w_0()
-            .flex_shrink_0()
             .bg(bubble)
             .on_mouse_down(MouseButton::Right, cx.listener({
                 let message = message.clone();
@@ -700,11 +710,7 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
         let links = chat_files::bare_paths(&body);
         card = card.child(
-            div().min_w_0().text_sm().text_color(fg)
-                .when(!multiline, |content| {
-                    let columns = unicode_width::UnicodeWidthStr::width(body.trim());
-                    content.w(gpui::rems(columns as f32 * 0.5 + 1.)).max_w(gpui::relative(1.))
-                })
+            div().w_full().min_w_0().flex_shrink_0().text_sm().text_color(fg)
                 .id(SharedString::from(format!("chat-body-{id}")))
                 .debug_selector(move || format!("teams-message-full-{id}"))
                 .child(gpui_component::text::TextView::markdown(

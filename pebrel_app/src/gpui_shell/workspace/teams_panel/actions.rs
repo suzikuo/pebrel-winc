@@ -175,6 +175,7 @@ impl TeamsPanel {
                         if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
+                        panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
                         panel.start_fetch(cx);
                     }
