@@ -553,7 +553,7 @@ impl TeamsPanel {
         let theme = cx.theme();
         let from = participant_label(language, &self.data.members, &message.from_id);
         let to_trimmed = message.to_id.trim();
-        let target_tag = (!to_trimmed.is_empty() && to_trimmed != "all")
+        let target_tag = (!matches!(to_trimmed, "" | "all" | "human" | "user"))
             .then(|| format!("@{}", self.data.members.iter().find(|m| m.id == to_trimmed).map(format::member_name).unwrap_or_else(|| participant_label(language, &self.data.members, to_trimmed))));
         let kind_lower = message.kind.trim().to_ascii_lowercase();
         let show_kind = !kind_lower.is_empty() && kind_lower != "chat";
@@ -570,6 +570,10 @@ impl TeamsPanel {
         let avatar = from.chars().next().unwrap_or('?').to_string();
         let fg = theme.foreground;
         let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
+        // Markdown fills its parent and cannot reliably size an auto-width bubble.
+        // Give blocks the available row space. For a single line, let the body
+        // contribute a preferred width in display columns alongside the header.
+        let multiline = body.trim().contains('\n');
         let mut card = v_flex()
             .id(SharedString::from(format!("teams-message-row-{}", message.id)))
             .gap_1()
@@ -577,6 +581,7 @@ impl TeamsPanel {
             .py_1()
             .rounded_md()
             .max_w(gpui::relative(0.78))
+            .when(multiline, |card| card.flex_grow_1())
             .min_w_0()
             .flex_shrink_0()
             .bg(bubble)
@@ -640,7 +645,12 @@ impl TeamsPanel {
                         )
                     })
                     .child(div().flex_1())
-                    .child(div().flex_shrink_0().text_xs().text_color(fg).child(time)),
+                    .child(div().flex_shrink_0().text_xs().text_color(fg)
+                        .debug_selector({
+                            let id = message.id.clone();
+                            move || format!("teams-message-time-{id}")
+                        })
+                        .child(time)),
             );
 
         let id = message.id.clone();
@@ -648,11 +658,15 @@ impl TeamsPanel {
         let links = chat_files::bare_paths(&body);
         card = card.child(
             div().min_w_0().text_sm().text_color(fg)
+                .when(!multiline, |content| {
+                    let columns = unicode_width::UnicodeWidthStr::width(body.trim());
+                    content.w(gpui::rems(columns as f32 * 0.5 + 1.)).max_w(gpui::relative(1.))
+                })
                 .id(SharedString::from(format!("chat-body-{id}")))
                 .debug_selector(move || format!("teams-message-full-{id}"))
                 .child(gpui_component::text::TextView::markdown(
                     SharedString::from(format!("chat-markdown-{}", message.id)), body,
-                ).selectable(true).min_w_0().on_link_click(move |url, _, _, cx| {
+                ).selectable(true).w_full().min_w_0().on_link_click(move |url, _, _, cx| {
                     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { cx.open_url(url); }
                     else if let Some(panel) = owner.upgrade() { panel.update(cx, |panel, cx| panel.open_chat_path(url, cx)); }
                 })),

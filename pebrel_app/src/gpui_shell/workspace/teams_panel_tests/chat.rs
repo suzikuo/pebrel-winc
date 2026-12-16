@@ -219,6 +219,72 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    let base = data.recent_messages.iter().find(|m| m.id == "msg-general-1").unwrap().clone();
+    data.recent_messages = vec![
+        TeamMessage {
+            id: "short".into(), from_id: "human".into(), to_id: "lead".into(),
+            body: "hi".into(), status: "seen".into(), ..base.clone()
+        },
+        TeamMessage {
+            id: "reply".into(), to_id: "human".into(), reply_to: Some("short".into()),
+            body: format!("**进展**\n\n- {}\n\n```rust\nlet ready = true;\n```", base.body.repeat(5)),
+            attachments: vec!["report.md".into()], ..base.clone()
+        },
+        TeamMessage {
+            id: "line".into(), from_id: "user".into(), to_id: "pm".into(),
+            body: base.body.repeat(6), ..base.clone()
+        },
+        TeamMessage { id: "ack".into(), to_id: "user".into(), body: "收到".into(), ..base },
+    ];
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    for (width, wide) in [(1200., true), (360., false)] {
+        window.simulate_resize(size(px(width), px(1200.)));
+        panel.update(window, |panel, cx| {
+            panel.wide_chat = wide;
+            cx.notify();
+        });
+        draw(window);
+        assert_eq!(window.debug_bounds("teams-chat-wide").is_some(), wide);
+        let mut bounds = |id: &'static str| window.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        let stream = bounds("teams-chat-stream");
+        let reply = bounds("teams-message-reply");
+        let line = bounds("teams-message-line");
+        let short = bounds("teams-message-short");
+        let avatar = bounds("teams-avatar-reply");
+        let time = bounds("teams-message-time-reply");
+        eprintln!("viewport={width} stream={stream:?} reply={reply:?} line={line:?} short={short:?} avatar={avatar:?} time={time:?}");
+        assert!(stream.size.width > px(width * 0.65) && stream.right() <= px(width));
+        assert_eq!(avatar.size.width, px(26.));
+        assert!(avatar.left() >= stream.left() && avatar.right() < reply.left());
+        assert!(time.size.width > px(20.) && time.right() <= reply.right());
+        assert!(short.size.width < stream.size.width * 0.6);
+        assert_eq!(short.right(), line.right());
+        assert!(short.right() <= stream.right() && short.left() > reply.left());
+        for (bubble, body) in [(reply, bounds("teams-message-full-reply")), (line, bounds("teams-message-full-line"))] {
+            assert!(bubble.left() >= stream.left() && bubble.right() <= stream.right());
+            assert!(bubble.size.width > stream.size.width * 0.7 && bubble.size.width <= stream.size.width * 0.8);
+            assert!(body.size.width > bubble.size.width * 0.85 && body.right() <= bubble.right());
+        }
+        bounds("teams-message-ack");
+        bounds("teams-message-target-short");
+        bounds("teams-message-target-line");
+        bounds("teams-message-receipt-short");
+        assert!(window.debug_bounds("teams-message-target-reply").is_none());
+        assert!(window.debug_bounds("teams-message-target-ack").is_none());
+    }
+}
+
+#[gpui::test]
 fn member_reply_uses_id_while_picker_includes_role(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let data = chat_snapshot();
