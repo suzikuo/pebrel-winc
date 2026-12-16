@@ -267,6 +267,8 @@ export class ProtocolEngine {
       if (participants !== undefined || moderator !== undefined) {
         const chosen = moderator === undefined ? row.moderator : moderator;
         const roster = this.participants(participants ?? JSON.parse(row.participants_json), chosen, JSON.parse(row.definition_json), false);
+        this.db.prepare(`UPDATE threads SET pinned_target_id = NULL WHERE id = ?
+          AND pinned_target_id NOT IN (SELECT key FROM json_each(?))`).run(threadId, JSON.stringify(roster));
         this.db.prepare("UPDATE thread_protocols SET participants_json = ?, moderator = ? WHERE thread_id = ?")
           .run(JSON.stringify(roster), chosen, threadId);
       }

@@ -174,6 +174,7 @@ export function loadOrchConfig(busDir) {
   return {
     errors,
     team,
+    contextLimitTokens: policy.context_limit_tokens ?? DEFAULT_POLICY.context_limit_tokens,
     sources: { defaults: DEFAULT_POLICY_PATH, policy: policyPath, team: teamPath },
     approval,
     approvalMode,

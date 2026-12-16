@@ -271,6 +271,7 @@
         "items": [
           {
             "id": "gemini-4-hydrogen-low",
+            "context_limit_tokens": 1000000,
             "label": "Gemini 4 Hydrogen (Low)",
             "tags": [
               "guard",
@@ -495,6 +496,7 @@
       }
     },
     "claude": {
+      "context_limit_tokens": 200000,
       "launch": {"managed_kind": "claude", "permission_passthrough": true},
       "acp": {"command": "claude-agent-acp", "args": [], "transport": "stdio", "protocol_version": 1},
       "flags": {"model": "--model", "mode": "--permission-mode", "add_dir": "--add-dir"},
@@ -508,6 +510,7 @@
       "tui": {"clear": null, "exit": null}
     },
     "codex": {
+      "context_limit_tokens": 400000,
       "launch": {"managed_kind": "codex"},
       "acp": {"command": "codex-acp", "args": [], "transport": "stdio", "protocol_version": 1},
       "tui": {"clear": null}
@@ -518,6 +521,7 @@
       "tui": {"clear": null}
     },
     "gemini": {
+      "context_limit_tokens": 1000000,
       "aliases": ["gemini-cli"],
       "acp": {"args": ["--acp"], "transport": "stdio", "protocol_version": 1, "add_dir_flag": "--include-directories"},
       "flags": {"model": "--model", "mode": "--approval-mode", "add_dir": "--include-directories"},
@@ -589,6 +593,7 @@
           },
           {
             "id": "magpie/muyuan/gpt-6.2-sol",
+            "context_limit_tokens": 1000000,
             "provider": "magpie",
             "model": "muyuan/gpt-6.2-sol",
             "context": "256K",

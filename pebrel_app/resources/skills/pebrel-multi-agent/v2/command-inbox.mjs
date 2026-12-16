@@ -43,7 +43,9 @@ export function readInboxPage(db, { member, unread, limit, beforeTime, beforeId,
     filters.push("EXISTS (SELECT 1 FROM messages WHERE created_at >= ?)");
     args.push(recentSince);
   }
-  return db.prepare(`SELECT id, thread_id, from_id, to_id, kind, body, status, created_at, acked_at, reply_to
+  const hasContext = db.prepare('PRAGMA table_info(messages)').all().some(column => column.name === 'sender_ctx_limit');
+  const context = hasContext ? 'sender_ctx_tokens, sender_ctx_limit' : 'NULL AS sender_ctx_tokens, NULL AS sender_ctx_limit';
+  return db.prepare(`SELECT id, thread_id, from_id, to_id, kind, body, status, created_at, acked_at, reply_to, ${context}
     FROM messages WHERE ${filters.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...args, limit + 1);
 }
 

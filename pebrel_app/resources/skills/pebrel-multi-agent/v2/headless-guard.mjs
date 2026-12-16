@@ -1,14 +1,24 @@
-import { contextTokens } from './provider-adapter.mjs';
+import { getCli } from '../scripts/cli-catalog.mjs';
+import { contextTokens, reportedLimit } from './provider-adapter.mjs';
 
 function positive(name, fallback) {
   const value = Number(process.env[name]);
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-export const contextLimit = () => positive('ORCH_CTX_LIMIT_TOKENS', 512000);
+export function contextLimit(member = {}, pane, policyLimit) {
+  const runtime = reportedLimit(pane) ?? reportedLimit(pane?.turn_usage);
+  const configured = member.context_limit_tokens;
+  if (runtime) return runtime;
+  if (Number.isSafeInteger(configured) && configured > 0) return configured;
+  const cli = getCli(member.cli);
+  const model = member.model && cli?.models?.items?.find(item =>
+    [item.id, item.full, item.model, ...(item.aliases ?? [])].includes(member.model));
+  return [model?.context_limit_tokens, cli?.context_limit_tokens, Number(process.env.ORCH_CONTEXT_LIMIT_TOKENS),
+    Number(process.env.ORCH_CTX_LIMIT_TOKENS), policyLimit].find(n => Number.isSafeInteger(n) && n > 0) ?? 512000;
+}
 
-export function headlessGuard({ store, ledger, sessions, start, now }) {
-  const limit = contextLimit();
+export function headlessGuard({ store, ledger, sessions, start, now, policyLimit }) {
   const silent = positive('ORCH_HEADLESS_SILENT_MS', 180000);
   const tool = positive('ORCH_HEADLESS_TOOL_TIMEOUT_MS', 900000);
   const grace = positive('ORCH_HEADLESS_CANCEL_GRACE_MS', 5000);
@@ -18,19 +28,19 @@ export function headlessGuard({ store, ledger, sessions, start, now }) {
   const pending = new Map();
   const observed = new Map();
   const audit = (target, action, decision, detail) => store.recordAudit({ actor: 'daemon:headless', target, action, decision, detail });
-  const view = pane => ({
+  const view = (pane, member) => ({
     last_input_tokens: contextTokens(pane?.turn_usage) ?? pane?.last_input_tokens ?? null,
-    context_limit_tokens: limit,
+    context_limit_tokens: contextLimit(member, pane, policyLimit),
   });
 
-  async function reset(id, pane, automatic = false) {
+  async function reset(id, pane, limit = null) {
     const member = store.getMember(id);
     if (!member || member.pane_id != null || !pane?.rpc_session) return { ok: false, error: 'agent_session_unavailable' };
     if (maintenance.has(id) || member.state === 'running' || member.current_job_id || ledger.active(id) ||
         pane.task_state === 'running' || pane.waiting_permission || pane.rpc_paused) return { ok: false, error: 'member_busy' };
     maintenance.add(id);
     try {
-      let action = automatic && pane.can_compact ? 'compact' : 'new_session';
+      let action = limit && pane.can_compact ? 'compact' : 'new_session';
       const expected = { id: pane.rpc_session, expected_seq: pane.state_change_seq };
       let reply = await sessions.command(id, action, expected);
       if (action === 'compact' && ['compact_unavailable', 'PI_RPC_COMMAND'].includes(reply.error) &&
@@ -38,17 +48,17 @@ export function headlessGuard({ store, ledger, sessions, start, now }) {
         action = 'new_session';
         reply = await sessions.command(id, action, expected);
       }
-      audit(id, 'context_maintenance', reply.ok ? action : 'failed', reply.error ?? `limit=${limit}`);
+      audit(id, 'context_maintenance', reply.ok ? action : 'failed', reply.error ?? (limit ? `limit=${limit}` : 'manual'));
       if (!reply.ok) return { ok: false, error: reply.error === 'agent_busy' ? 'member_busy' : reply.error };
       pending.delete(id);
       const current = reply.session.pane;
       Object.assign(pane, current);
-      observed.set(id, `${pane.rpc_session}:${current.state_change_seq}`);
+      observed.set(id, `${pane.rpc_session}:${current.state_change_seq}:${limit}`);
       return { ok: true, member_id: id, context_id: current.agent.session_id };
     } finally { maintenance.delete(id); }
   }
 
-  async function tick(id, pane) {
+  async function tick(id, pane, seed) {
     if (restarting.has(id)) {
       if (now() < restarting.get(id)) return;
       const member = store.getMember(id);
@@ -69,13 +79,16 @@ export function headlessGuard({ store, ledger, sessions, start, now }) {
     if (attempt && attempt.key !== key) cancelling.delete(id);
     if (pane.waiting_permission || pane.rpc_waiting_input || pane.rpc_pending_permissions?.length || pane.rpc_paused) return;
     if (pane.task_state !== 'running') {
-      if (observed.get(id) !== key) {
-        observed.set(id, key);
-        if (view(pane).last_input_tokens >= limit) pending.set(id, pane.agent.session_id);
+      const ctx = view(pane, seed);
+      const keyWithLimit = `${key}:${ctx.context_limit_tokens}`;
+      if (observed.get(id) !== keyWithLimit) {
+        observed.set(id, keyWithLimit);
+        if (ctx.last_input_tokens >= ctx.context_limit_tokens) pending.set(id, pane.agent.session_id);
+        else pending.delete(id);
       }
       if (pending.has(id) && pending.get(id) !== pane.agent.session_id) pending.delete(id);
       if (pending.has(id)) {
-        const result = await reset(id, pane, true);
+        const result = await reset(id, pane, ctx.context_limit_tokens);
         // Retry a failed provider operation on the next completed turn, not every 250 ms.
         if (!result.ok && result.error !== 'member_busy') pending.delete(id);
       }

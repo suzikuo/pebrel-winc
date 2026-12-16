@@ -541,7 +541,14 @@ export class OrchStore {
     this.db = new DatabaseSync(dbPath);
     this.db.exec(SCHEMA_SQL);
     // Safe idempotent migrations for existing V2 SQLite DBs
-    if (!this.db.prepare("PRAGMA table_info(messages)").all().some(c => c.name === 'receipts_json')) {
+    const messageCols = new Set(this.db.prepare('PRAGMA table_info(messages)').all().map(c => c.name));
+    for (const name of ['sender_ctx_tokens', 'sender_ctx_limit']) {
+      if (!messageCols.has(name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} INTEGER`);
+    }
+    if (!this.db.prepare('PRAGMA table_info(threads)').all().some(c => c.name === 'pinned_target_id')) {
+      this.db.exec('ALTER TABLE threads ADD COLUMN pinned_target_id TEXT');
+    }
+    if (!messageCols.has('receipts_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN receipts_json TEXT');
     }
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
@@ -962,14 +969,25 @@ export class OrchStore {
   }
 
   groupRoute(threadId, { members, online } = this.groupRoster()) {
-    const group = this.db.prepare(`SELECT participants_json, moderator FROM thread_protocols
-      WHERE thread_id = ? AND state NOT IN ('aborted','archived')`).get(threadId);
+    const group = this.db.prepare(`SELECT t.pinned_target_id, p.participants_json, p.moderator FROM threads t
+      LEFT JOIN thread_protocols p ON p.thread_id = t.id AND p.state NOT IN ('aborted','archived') WHERE t.id = ?`).get(threadId);
     const roster = threadId === 'general' ? members.map(m => m.id) : Object.keys(JSON.parse(group?.participants_json ?? '{}'));
     const eligible = roster.filter(id => online.has(id));
-    const last = this.db.prepare(`SELECT from_id FROM messages WHERE thread_id = ? AND from_id <> 'human'
-      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(threadId);
-    const target = [last?.from_id, group?.moderator, 'lead', 'pm'].find(id => eligible.includes(id)) ?? eligible[0] ?? null;
+    const last = this.db.prepare(`SELECT from_id FROM messages WHERE thread_id = ?
+      AND from_id IN (SELECT value FROM json_each(?)) AND from_id NOT IN ('human','user','system')
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(threadId, JSON.stringify(eligible));
+    const target = [group?.pinned_target_id, last?.from_id, group?.moderator, 'lead', 'pm'].find(id => eligible.includes(id)) ?? eligible[0] ?? null;
     return { roster, eligible, target };
+  }
+
+  updateThread(id, title, pin) {
+    return this.withTx(emit => {
+      this.db.prepare('UPDATE threads SET title = ?, pinned_target_id = ?, updated_at = ? WHERE id = ?')
+        .run(title, pin, this._nowIso(), id);
+      const thread = { ...this.getThread(id), default_target_id: this.groupRoute(id).target };
+      emit('thread.updated', 'thread', id, thread);
+      return thread;
+    }).result;
   }
 
   listThreads(limit = 50) {
@@ -1027,15 +1045,16 @@ export class OrchStore {
       const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
       recipients = roster.filter(id => mentions.has(id) && id !== 'approver');
       if (mentions.has('all') || mentions.has('全员')) recipients = eligible;
-      else if (from_id === 'human' && target && !group.members.some(m => mentions.has(m.id))) to_id = target;
-      else if (!recipients.length && from_id === 'user') recipients = eligible;
+      else if (target && !group.members.some(m => mentions.has(m.id))) to_id = target;
     }
+    const ctx = ['human', 'user', 'system'].includes(from_id) ? null : this.senderContext?.(from_id);
     this.db
       .prepare(
-        `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
+        `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at,
+          sender_ctx_tokens, sender_ctx_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
       )
-      .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
+      .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts,
+        ctx?.last_input_tokens ?? null, ctx?.context_limit_tokens ?? null);
     if (to_id === 'all' && recipients) {
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
         .run(JSON.stringify(Object.fromEntries(recipients.map(id => [id, 'queued']))), msgId);

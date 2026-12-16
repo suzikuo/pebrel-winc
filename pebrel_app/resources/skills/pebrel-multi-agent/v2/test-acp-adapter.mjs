@@ -357,6 +357,7 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
     options: REAL_PERMISSION_OPTIONS,
   });
   await delay(10);
+  assert.equal(session.pane.context_limit_tokens, 1000);
   assert.equal(session.pane.rpc_waiting_input, true);
   assert.equal(session.snapshot().pending_permissions.length, 1);
   await assert.rejects(session.send_turn("blocked", session.contextId), { code: "agent_paused" });

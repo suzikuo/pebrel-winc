@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { guestLoginArgv, isWsl } from '../v2/wsl-env.mjs';
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "./is-main.mjs";
@@ -329,11 +330,12 @@ export function refreshCliModels(rawCli, { write = true } = {}) {
   const cmd = entry.models_cmd;
   if (!Array.isArray(cmd) || !cmd.length) return { ok: false, cli, error: "models_cmd missing" };
 
-  const r = spawnSync(cmd[0], cmd.slice(1), {
+  const [command, ...args] = isWsl() ? guestLoginArgv(cmd) : cmd;
+  const r = spawnSync(command, args, {
     encoding: "utf8",
     windowsHide: true,
     timeout: 30000,
-    shell: Boolean(entry.windows?.use_shell_for_spawn),
+    shell: process.platform === 'win32' && Boolean(entry.windows?.use_shell_for_spawn),
   });
   const text = `${r.stdout || ""}\n${r.stderr || ""}`;
   if (r.error || r.status !== 0) {

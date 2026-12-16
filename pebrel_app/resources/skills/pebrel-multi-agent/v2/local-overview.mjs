@@ -96,8 +96,12 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
   if (view === "snapshot" || view === "members") {
     const { team, error } = roster ?? readRoster(project.bus);
     if (error) degradation.push(error);
+    let policyLimit;
+    try {
+      policyLimit = JSON.parse(fs.readFileSync(path.join(project.bus, 'policy.json'), 'utf8').replace(/^\uFEFF/, '')).context_limit_tokens;
+    } catch { /* Optional project policy. */ }
     snapshot.members = (team?.members || []).filter((member) => typeof member?.id === "string").map((member) => ({
-      ...channelInfo(member.cli, member), last_input_tokens: null, context_limit_tokens: contextLimit(),
+      ...channelInfo(member.cli, member), last_input_tokens: null, context_limit_tokens: contextLimit(member, null, policyLimit),
       id: member.id, role: member.role, cli: member.cli, model: member.model ?? "default", mode: member.mode ?? null,
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,

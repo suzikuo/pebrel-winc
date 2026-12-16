@@ -517,7 +517,8 @@ export async function startDaemon({
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
-  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn });
+  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn, policyLimit: config.contextLimitTokens });
+  let contextRoster = Array.isArray(config.team?.members) ? config.team.members : [];
   const reviewRoute = () => route("review");
   // PM seat identity is independent of collaboration_routes.review: that route is a
   // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
@@ -689,7 +690,9 @@ export async function startDaemon({
   // ---- Approval mode / unattended policy (precedence: hot > CLI > env > team.json > default) ----
   function readTeamJson() {
     try {
-      return JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
+      const team = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
+      contextRoster = Array.isArray(team?.members) ? team.members : [];
+      return team;
     } catch {
       return null;
     }
@@ -1623,6 +1626,11 @@ export async function startDaemon({
   // ---------------- P26: native recovery engine + companion scripts ----------------
   // Wiring only; all logic lives in recovery-engine.mjs / script-runner.mjs (P26-2/P26-3).
   let latestPaneById = new Map();
+  store.senderContext = id => {
+    const member = store.getMember(id);
+    const seed = contextRoster.find(entry => entry?.id === id);
+    if (member || seed) return guard.view(latestPaneById.get(member?.pane_id ?? id), seed ?? member);
+  };
   let latestRuntimeInstance = {};
   function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
   function ensureRosterMember(id, seed = memberSeed(id)) {
@@ -1632,7 +1640,7 @@ export async function startDaemon({
       is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
   }
   function memberView(member, seed = memberSeed(member.id)) {
-    return { ...memberQuota.view(member), ...guard.view(latestPaneById.get(member.id)), ...channelInfo(member.cli || seed?.cli, seed ?? member),
+    return { ...memberQuota.view(member), ...guard.view(latestPaneById.get(member.pane_id ?? member.id), seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
       on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id) };
   }
   function protectedMember(member) {
@@ -3050,7 +3058,7 @@ export async function startDaemon({
             const session = paneById.get(m.id);
             const state = !session || session.exited ? 'offline' : session.task_state === 'running' || m.current_job_id ? 'running' : 'idle';
             if (state !== m.state) m.state = store.upsertMember({ id: m.id, state }).state;
-            await guard.tick(m.id, session);
+            await guard.tick(m.id, session, team?.members?.find(entry => entry.id === m.id) ?? m);
             continue;
           }
           const pane = paneById.get(m.pane_id ?? m.id);
@@ -3406,7 +3414,7 @@ export async function startDaemon({
         const result = await rpcSessions?.command(member_id, 'snapshot', options);
         if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
         const { last_seq: seq, events } = result.session;
-        return sendJson(res, 200, { ok: true, member_id, seq, events, ...guard.view(result.session.pane) });
+        return sendJson(res, 200, { ok: true, member_id, seq, events, ...guard.view(result.session.pane, memberSeed(member_id) ?? store.getMember(member_id) ?? undefined) });
       }
       const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
       if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
@@ -3648,6 +3656,27 @@ export async function startDaemon({
         return sendJson(res, 200, { ok: true, thread: store.ensureThread(body) });
       }
       const groupMatch = pathname.match(/^\/threads\/([^/]+)(?:\/(members)(?:\/([^/]+))?)?$/);
+      if (groupMatch && !groupMatch[2] && req.method === 'PATCH') {
+        const id = decodeURIComponent(groupMatch[1]);
+        const body = await readJsonBody(req);
+        const thread = store.getThread(id);
+        if (!thread && id !== 'general') return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+        if (body?.title === undefined && body?.pinned_target_id === undefined) {
+          return sendJson(res, 400, { ok: false, error: 'empty_thread_patch' });
+        }
+        if (body.title !== undefined && (id === 'general' || typeof body.title !== 'string' || !body.title.trim())) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_title' });
+        }
+        let pin = thread?.pinned_target_id ?? null;
+        if (body.pinned_target_id !== undefined) {
+          pin = body.pinned_target_id === '' ? null : body.pinned_target_id;
+          if (pin !== null && (typeof pin !== 'string' || !ensureRosterMember(pin) || !store.groupRoute(id).roster.includes(pin))) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+          }
+        }
+        const current = thread ?? store.ensureThread({ id, title: '团队协作频道', created_by: 'human' });
+        return sendJson(res, 200, { ok: true, thread: store.updateThread(id, body.title?.trim() ?? current.title, pin) });
+      }
       if (groupMatch && (req.method === 'DELETE' || (req.method === 'POST' && groupMatch[2]))) {
         const id = decodeURIComponent(groupMatch[1]);
         const row = protocol.get(id);
@@ -3698,7 +3727,7 @@ export async function startDaemon({
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
         const id = decodeURIComponent(thrMsgMatch[1]);
-        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id), default_target_id: store.groupRoute(id).target });
+        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id), pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
       }
       const inboxMatch = pathname.match(/^\/inbox\/([^/]+)$/);
       if (req.method === "GET" && inboxMatch) {
@@ -4546,7 +4575,10 @@ export async function startDaemon({
           } else {
             return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: `unknown tool: ${tn}` }) }], isError: true } });
           }
-          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(resultObj, null, 2) }], isError: resultObj?.ok === false } });
+          // CTX snapshots are for the native client only, never part of model input.
+          const text = JSON.stringify(resultObj, (key, value) =>
+            key === 'sender_ctx_tokens' || key === 'sender_ctx_limit' ? undefined : value, 2);
+          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: resultObj?.ok === false } });
         }
         return sendJson(res, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
       }

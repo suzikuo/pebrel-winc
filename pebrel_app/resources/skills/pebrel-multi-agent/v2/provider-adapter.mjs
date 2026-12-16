@@ -5,6 +5,15 @@ export function codeError(code, status = 409) {
   return Object.assign(new Error(code), { code, status });
 }
 
+export function reportedLimit(value) {
+  for (const source of [value, value?.model, value?.usage, value?._meta]) {
+    for (const key of ['contextWindow', 'context_window', 'maxContextTokens', 'context_limit_tokens']) {
+      const limit = source?.[key];
+      if (Number.isSafeInteger(limit) && limit > 0) return limit;
+    }
+  }
+}
+
 export function contextTokens(usage) {
   const counts = [usage?.input_tokens, usage?.cache_read_tokens, usage?.cache_write_tokens].filter(Number.isFinite);
   return counts.length ? counts.reduce((sum, count) => sum + count) : null;
@@ -216,6 +225,7 @@ export class BaseAgentSession extends EventEmitter {
       ...this.target,
       session_started_at: this.#startedAt,
       can_compact: typeof this.#adapter.compact === 'function' && this.#adapter.canCompact !== false,
+      context_limit_tokens: st.context_limit_tokens,
       last_input_tokens: this.#lastInput,
       last_activity_at: this.#lastActivity,
       active_tool_count: this.#activeTools,

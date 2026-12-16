@@ -173,7 +173,8 @@ export class Collaboration {
     const threadId = input.thread_id || original?.thread_id || active || 'general';
     if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
     const mentions = Array.from(String(input.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]);
-    this.checkThread(threadId, actor, ...[input.to, ...mentions].filter(id => !['human', 'all', '全员'].includes(id)));
+    const known = mentions.length ? new Set(this.store.listMembers().map(member => member.id)) : null;
+    this.checkThread(threadId, actor, ...[input.to, ...mentions.filter(id => known.has(id))].filter(id => !['human', 'all', '全员'].includes(id)));
     const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
       kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments });
     const wake = this.ledger.wakes.get(turn?.turn_epoch);

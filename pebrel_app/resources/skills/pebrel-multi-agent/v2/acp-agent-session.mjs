@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AcpClient } from "./acp-client.mjs";
-import { BaseAgentSession, codeError } from "./provider-adapter.mjs";
+import { BaseAgentSession, codeError, reportedLimit } from "./provider-adapter.mjs";
 import { providerQuota } from "./member-quota-signals.mjs";
 
 const EDIT_TOOL_RE = /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|create_file|delete_file|write|edit|apply_patch|str_replace_editor|notebook_edit)$/i;
@@ -111,6 +111,7 @@ export class AcpProviderAdapter {
   #cwd;
   #mcpServers;
   #protocolVersion;
+  #limit;
   #model;
   #mode;
   #effort;
@@ -196,6 +197,7 @@ export class AcpProviderAdapter {
 
   status() {
     return {
+      context_limit_tokens: this.#limit,
       state: this.#state,
       contextId: this.#contextId,
       pid: this.#client.pid ?? null,
@@ -232,9 +234,16 @@ export class AcpProviderAdapter {
     if (modeId && modeId !== created?.modes?.currentModeId) {
       await this.#client.setMode({ sessionId, modeId }).catch(() => {});
     }
+    this.#limit = reportedLimit(created);
     const modelId = resolveModelId(created?.models?.availableModels, this.#model);
     if (modelId && modelId !== created?.models?.currentModelId) {
-      await this.#client.setModel({ sessionId, modelId }).catch(() => {});
+      await this.#client.setModel({ sessionId, modelId }).then(reply => {
+        const selected = created.models.availableModels.find(m => (m.modelId ?? m.id) === modelId);
+        this.#limit = reportedLimit(reply) ?? reportedLimit(selected) ?? this.#limit;
+      }).catch(() => {});
+    } else if (created?.models?.currentModelId) {
+      const current = created.models.availableModels?.find(m => (m.modelId ?? m.id) === created.models.currentModelId);
+      this.#limit ??= reportedLimit(current);
     }
     if (this.#effort && Array.isArray(created?.configOptions)) {
       const opt = created.configOptions.find(
@@ -271,6 +280,7 @@ export class AcpProviderAdapter {
         this.#activeTools.clear();
         const truncated = stopReason === "max_tokens" || stopReason === "length";
         const aborted = stopReason === "cancelled";
+        this.#limit = reportedLimit(res) ?? this.#limit;
         const native = res?.usage;
         const usage = native ? { input_tokens: native.inputTokens, output_tokens: native.outputTokens,
           cache_read_tokens: native.cachedReadTokens, cache_write_tokens: native.cachedWriteTokens } : null;
@@ -356,6 +366,9 @@ export class AcpProviderAdapter {
     const u = params.update;
     if (!u || typeof u !== "object") return;
     const kind = u.sessionUpdate;
+    if (kind === 'usage_update') {
+      this.#limit = reportedLimit(u) ?? reportedLimit({ contextWindow: u.size }) ?? this.#limit;
+    }
     if (kind === 'available_commands_update') {
       this.#canCompact = Boolean(u.availableCommands?.some(command => command.name === 'compact'));
       return;

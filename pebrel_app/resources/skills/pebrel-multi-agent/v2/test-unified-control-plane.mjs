@@ -155,6 +155,14 @@ test('mounted Hub persists channels and manages chat members and attachments', a
   const chat = await request('threads', { title: 'test', members: ['lead'] });
   assert.deepEqual(chat.started_members, ['lead'], JSON.stringify(chat));
   const thread = `threads/${chat.thread.id}`;
+  const renamed = await request(thread, { title: '  项目组 ', pinned_target_id: 'lead' }, 'PATCH');
+  assert.equal(renamed.thread.title, '项目组');
+  assert.equal(renamed.thread.pinned_target_id, 'lead');
+  assert.ok(Object.hasOwn(renamed.thread, 'default_target_id'));
+  for (const patch of [{ title: ' ' }, { pinned_target_id: 'other' }, { pinned_target_id: 'unknown' }]) {
+    const result = await fetch(`${base}/${thread}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    assert.equal(result.status, 400);
+  }
   const add = await request(`${thread}/members`, { members: ['other'] });
   assert.deepEqual(add.started_members, ['other'], JSON.stringify(add));
   assert.deepEqual(opened, ['lead', 'other']);
@@ -164,6 +172,8 @@ test('mounted Hub persists channels and manages chat members and attachments', a
   await request(`${thread}/messages`, { body: 'hello', attachments: files });
   assert.deepEqual((await request(`${thread}/messages`)).messages.at(-1).attachments, files);
   const summary = (await request('threads')).threads.find(entry => entry.id === chat.thread.id);
+  assert.equal(summary.title, '项目组');
+  assert.equal(summary.pinned_target_id, 'lead');
   assert.equal(summary.last_message_preview, 'hello');
   assert.ok(summary.last_activity_at && summary.unread_count === 0);
   const removed = await request(`${thread}/members`, { members: ['other'], stop_members: ['other', 'lead'] }, 'DELETE');

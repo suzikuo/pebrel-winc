@@ -23,7 +23,10 @@ class FakePi extends EventEmitter {
   async respondToExtensionUI(id, reply) { this.calls.push([id, reply]); }
   async steer(text) { this.calls.push(["steer", text]); }
   async followUp(text) { this.calls.push(["follow_up", text]); }
-  async request(input) { this.calls.push([input.type]); return { data: {} }; }
+  async request(input) {
+    this.calls.push([input.type]);
+    return { data: input.type === 'get_state' ? { model: { contextWindow: 200000 } } : {} };
+  }
   close() { this.exit({ code: 17 }); return this.closed; }
 }
 
@@ -34,6 +37,7 @@ test('Pi tracks live tool, permission, text and token state across maintenance',
   const agent = new PiAgentSession({ target, client });
   await agent.ready();
   await agent.send_turn('hello');
+  assert.equal(agent.pane.context_limit_tokens, 200000);
   const start = agent.pane.last_activity_at;
   client.push('tool_execution_start', { toolCallId: 'one' });
   assert.equal(agent.pane.active_tool_count, 1);
@@ -46,11 +50,12 @@ test('Pi tracks live tool, permission, text and token state across maintenance',
   assert.equal(agent.pane.active_tool_count, 0);
   for (const type of ['thinking_delta', 'text_delta']) client.push('message_update', { assistantMessageEvent: { type, delta: type } });
   client.push('message_end', { message: { role: 'assistant', usage: {
-    input: 3023, cacheRead: 172352, cacheWrite: 0, output: 42,
+    context_window: 256000, input: 3023, cacheRead: 172352, cacheWrite: 0, output: 42,
   } } });
   client.push('agent_settled', {});
   assert.ok(agent.pane.last_activity_at >= start);
   assert.equal(agent.turnText, 'text_delta');
+  assert.equal(agent.pane.context_limit_tokens, 256000);
   assert.equal(agent.pane.last_input_tokens, 175375);
   await agent.control('compact');
   assert.deepEqual(client.calls.at(-1), ['compact']);

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PiRpcClient } from "./pi-rpc-client.mjs";
-import { BaseAgentSession, codeError } from "./provider-adapter.mjs";
+import { BaseAgentSession, codeError, reportedLimit } from "./provider-adapter.mjs";
 import { providerQuota } from "./member-quota-signals.mjs";
 
 export class PiProviderAdapter {
@@ -8,6 +8,7 @@ export class PiProviderAdapter {
   #listeners = new Set();
   #state = "idle";
   #stopReason = null;
+  #limit;
   #usage = {};
   #quota = null;
   #exit = undefined;
@@ -44,6 +45,7 @@ export class PiProviderAdapter {
 
   status() {
     return {
+      context_limit_tokens: this.#limit,
       state: this.#state,
       pid: this.#client.pid,
       exit: this.#exit,
@@ -54,7 +56,8 @@ export class PiProviderAdapter {
   }
 
   async start() {
-    await this.#client.request({ type: "get_state" });
+    const reply = await this.#client.request({ type: "get_state" });
+    this.#limit = reportedLimit(reply?.data ?? reply);
   }
 
   send(text) {
@@ -126,6 +129,7 @@ export class PiProviderAdapter {
         const n = event.message.usage?.[key];
         if (Number.isSafeInteger(n) && n >= 0) this.#usage[field] = (this.#usage[field] ?? 0) + n;
       }
+      this.#limit = reportedLimit(event.message) ?? this.#limit;
       const cost = event.message.usage?.cost?.total;
       if (Number.isFinite(cost) && cost >= 0) this.#usage.cost_usd = (this.#usage.cost_usd ?? 0) + cost;
       this.#stopReason = event.message.stopReason ?? null;

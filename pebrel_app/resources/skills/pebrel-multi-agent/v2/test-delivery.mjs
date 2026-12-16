@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from 'node:util';
+import { contextLimit } from './headless-guard.mjs';
+import { localOverview } from './local-overview.mjs';
+import { CLI_LOGIN_SCRIPT } from './wsl-env.mjs';
 import { OrchStore } from './db.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { TURN_SCHEMA } from './turn-ledger.mjs';
@@ -46,9 +49,9 @@ async function fixture(t, options = {}) {
       controls.paneState(paneId, "finished");
       await daemon.reconcile();
     },
-    async http(api, body) {
+    async http(api, body, method = body === undefined ? 'GET' : 'POST') {
       const res = await fetch(`${daemon.meta.url}${api}`, {
-        method: body === undefined ? "GET" : "POST",
+        method,
         headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
@@ -653,6 +656,18 @@ test('group default follows last speaker, moderator, lead, pm, first online and 
   const send = body => threadMessage(store, 'all', 'group', body, 'human');
   assert.deepEqual(Object.keys(JSON.parse(send('@全员').receipts_json)).sort(), [...ids].sort());
   assert.deepEqual(JSON.parse(send('@pm').receipts_json), { pm: 'queued' });
+  const patch = pinned_target_id => f.http('/threads/group', { pinned_target_id }, 'PATCH');
+  assert.equal((await patch('qa')).thread.default_target_id, 'qa');
+  assert.equal(send('继续').to_id, 'qa');
+  assert.deepEqual(JSON.parse(send('@pm').receipts_json), { pm: 'queued' });
+  store.upsertMember({ id: 'qa', state: 'offline' });
+  assert.equal(send('继续').to_id, 'dev');
+  store.upsertMember({ id: 'qa', state: 'idle' });
+  assert.equal((await patch('')).thread.pinned_target_id, null);
+  await patch('qa');
+  assert.equal((await patch(null)).thread.default_target_id, 'dev');
+  store.ensureThread({ id: 'general' });
+  assert.equal((await f.http('/threads/general', { title: 'no' }, 'PATCH')).error, 'invalid_title');
   for (const id of ids.reverse()) {
     assert.equal(store.listThreads().find(row => row.id === 'group').default_target_id, id);
     assert.equal(send('继续').to_id, id);
@@ -660,6 +675,83 @@ test('group default follows last speaker, moderator, lead, pm, first online and 
     store.upsertMember({ id, state: 'offline' });
   }
   assert.deepEqual(JSON.parse(send('离线').receipts_json), {});
+});
+
+test('legacy message and thread rows survive idempotent CTX and pin migration', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-chat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'test.db');
+  const initial = new OrchStore(file);
+  const message = initial.sendMessage({ from_id: 'human', to_id: 'lead', body: 'legacy' });
+  initial.db.exec(`ALTER TABLE messages DROP COLUMN sender_ctx_tokens;
+    ALTER TABLE messages DROP COLUMN sender_ctx_limit;
+    ALTER TABLE threads DROP COLUMN pinned_target_id`);
+  initial.close();
+  for (let i = 0; i < 2; i++) {
+    const store = new OrchStore(file);
+    try {
+      assert.equal(store.getThread('general').pinned_target_id, null);
+      const saved = store.getMessage(message.id);
+      assert.equal(saved.body, 'legacy');
+      assert.equal(saved.sender_ctx_tokens, null);
+      assert.equal(saved.sender_ctx_limit, null);
+    } finally { store.close(); }
+  }
+});
+
+test('context priority and offline overview', t => {
+  const key = 'ORCH_CONTEXT_LIMIT_TOKENS';
+  const saved = process.env[key];
+  t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  process.env[key] = '42000';
+  const member = { id: 'lead', cli: 'pi', model: 'magpie/muyuan/gpt-6.2-sol', context_limit_tokens: 12345 };
+  assert.equal(contextLimit(member, { maxContextTokens: 128000 }), 128000);
+  assert.equal(contextLimit(member, { contextWindow: 0 }), 12345);
+  assert.equal(contextLimit({ ...member, context_limit_tokens: -1 }), 1000000);
+  assert.equal(contextLimit({ cli: 'claude' }), 200000);
+  assert.equal(contextLimit({}, null, 55555), 42000);
+  delete process.env[key];
+  assert.equal(contextLimit({}, null, 55555), 55555);
+  assert.equal(contextLimit(), 512000);
+  const roster = { team: { members: [member] } };
+  assert.equal(localOverview({}, { view: 'members', roster }).members[0].context_limit_tokens, 12345);
+});
+
+test('noninteractive login discovers user CLI bins', async t => {
+  const bins = ['.local/bin', '.npm-global/bin', '.bun/bin', '.nvm/versions/node/v24/bin'];
+  if (process.platform === 'win32') {
+    for (const bin of bins) assert.ok(CLI_LOGIN_SCRIPT.includes(bin.replace('v24', '*')));
+    return;
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cli home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const bin of bins) fs.mkdirSync(path.join(home, bin), { recursive: true });
+  const { stdout } = await promisify(execFile)('/bin/bash', ['-c', CLI_LOGIN_SCRIPT, 'orch', '/usr/bin/printenv', 'PATH'],
+    { env: { HOME: home, PATH: '/usr/bin' } });
+  for (const bin of bins) assert.ok(stdout.trim().split(':').includes(path.join(home, bin)));
+});
+
+test('daemon snapshots CTX at send and applies the same limit to maintenance', async t => {
+  const { f, pane, reconcile, calls } = await headlessFixture(t);
+  fs.writeFileSync(path.join(f.root, '.agent-bus', 'team.json'), JSON.stringify({
+    members: [{ id: 'lead', cli: 'agy', context_limit_tokens: 64000 }],
+  }));
+  assert.equal((await f.http('/members')).members[0].context_limit_tokens, 64000);
+  pane.context_limit_tokens = 32000;
+  pane.last_input_tokens = 31999;
+  await reconcile();
+  assert.equal((await f.http('/members')).members[0].context_limit_tokens, 32000);
+  assert.equal((await f.http('/members/lead/stream')).context_limit_tokens, 32000);
+  for (const from_id of ['lead', 'human', 'system', 'user']) {
+    const { message } = await f.http('/messages', { from_id, to_id: 'human', body: 'test', sender_ctx_limit: 1 });
+    assert.equal(message.sender_ctx_limit, from_id === 'lead' ? 32000 : null);
+    assert.equal(message.sender_ctx_tokens, from_id === 'lead' ? 31999 : null);
+  }
+  pane.last_input_tokens++;
+  pane.state_change_seq++;
+  await reconcile();
+  assert.ok(calls.includes('new_session'));
+  assert.equal((await f.http('/threads/general/messages')).messages[0].sender_ctx_tokens, 31999);
 });
 
 async function headlessFixture(t) {
@@ -704,13 +796,20 @@ test('headless chat validates team_send in the active group and bridges only uns
     pane.task_state = 'finished'; pane.state_change_seq += 2; pane.turn_text = text;
     await reconcile(); await reconcile();
   };
+  pane.turn_usage = { input_tokens: 10, cache_read_tokens: 20, cache_write_tokens: 3 };
+  pane.context_limit_tokens = 128000;
   await finish('  自动回复  ');
   const replies = () => store.listThreadMessages('group').filter(m => m.to_id === 'human');
   assert.deepEqual(replies().map(m => m.body), ['自动回复']);
+  assert.equal(replies()[0].sender_ctx_tokens, 33);
+  assert.equal(replies()[0].sender_ctx_limit, 128000);
   assert.equal(replies()[0].kind, 'reply');
   threadMessage(store, 'lead', 'group', 'again', 'human');
   await reconcile();
-  assert.ok((await send('human')).ok);
+  const sent = await send('human', '@符号 @decorator');
+  assert.ok(sent.ok);
+  assert.equal(Object.hasOwn(sent.message, 'sender_ctx_tokens'), false);
+  assert.equal(replies()[1].sender_ctx_tokens, 33);
   assert.equal(store.listInbox('qa').length, 0);
   assert.ok((await send('all')).ok);
   await finish('duplicate');
