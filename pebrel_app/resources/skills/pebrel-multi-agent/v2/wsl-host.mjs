@@ -13,7 +13,10 @@ import { guestLoginArgv } from "./wsl-env.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, routeMountedProject } from "./project-mounts.mjs";
 
 const hash = createHash("sha256").update(hostIdentity.fingerprint);
-for (const file of ["wsl-host", "wsl-env", "project-mounts", "project-agent-sessions", "orch-daemon", "db"]) {
+for (const file of [
+  "wsl-host", "wsl-env", "project-mounts", "project-agent-sessions",
+  "orch-daemon", "collaboration", "db", "headless-guard",
+]) {
   hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), "utf8").replace(/\r\n/g, "\n"));
 }
 const identity = { version: hostIdentity.version, fingerprint: hash.digest("hex") };
@@ -147,7 +150,10 @@ async function ensureHost(key, claimsDir) {
       try {
         const existing = await readHost(metadata);
         if (existing?.current) return existing.record;
-        if (existing) await retireHost(existing.record.pid, metadata);
+        if (existing) {
+          await retireHost(existing.record.pid, metadata);
+          fs.rmSync(metadata, { force: true });
+        }
         const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "serve", metadata, claimsDir], {
           detached: true, stdio: "ignore",
         });

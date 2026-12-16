@@ -323,6 +323,15 @@ test("WSL ensure reuses matching hosts and replaces stale code once under conten
   assert.equal(upgraded.version, version);
   assert.equal(upgraded.fingerprint, fingerprint);
   assert.deepEqual(await ensure(), upgraded);
+
+  let previous = upgraded;
+  for (const file of ["collaboration.mjs", "headless-guard.mjs"]) {
+    await appendFile(path.join(skill, "v2", file), "\n// same-version update\n");
+    const next = await ensure();
+    assert.notEqual(next.fingerprint, previous.fingerprint, file);
+    assert.notEqual(next.pid, previous.pid, file);
+    previous = next;
+  }
 });
 
 test("one guest Host mounts two Linux SQLite databases and survives client reattachment", { skip: process.platform !== "linux" }, async (t) => {
