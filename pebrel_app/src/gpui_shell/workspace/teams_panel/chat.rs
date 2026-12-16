@@ -232,6 +232,28 @@ impl TeamsPanel {
             .filter(move |m| m.thread_id == id || (id == "general" && m.thread_id.is_empty()))
     }
 
+    pub(super) fn chat_placeholder(&self) -> String {
+        let id = self.active_thread_id();
+        let thread = self.data.threads.iter().find(|t| t.id == id);
+        let target = thread.and_then(|t| t.default_target_id.as_deref());
+        let last = self.messages(&id).rev().find(|m| m.from_id != "human")
+            .map(|m| m.from_id.as_str());
+        let moderator = self.protocol_for_thread(&id).and_then(|p| p.moderator.as_deref());
+        let roster = thread.filter(|_| id != "general").map(|t| t.members.as_slice()).unwrap_or_default();
+        let online = || self.chat_targets().filter(|m| {
+            m.state != "offline" && !m.on_leave
+                && (m.pane_id.is_some() || format::member_channel(m) != "terminal")
+        });
+        let member = target.and_then(|id| self.data.members.iter().find(|m| m.id == id))
+            .or_else(|| [last, moderator, Some("lead"), Some("pm")].into_iter().flatten()
+                .find_map(|id| online().find(|m| m.id == id)))
+            .or_else(|| online().min_by_key(|m| roster.iter().position(|id| id == &m.id).unwrap_or(usize::MAX)));
+        match member {
+            Some(m) => format!("发给 {}（输入 @ 切换对象或 @全员）", format::member_name(m)),
+            None => "输入消息…（输入 @ 指定成员或 @全员）".into(),
+        }
+    }
+
     pub(super) fn last_chat_id(&self) -> Option<String> {
         self.messages(&self.selected_thread_id).next_back().map(|m| m.id.clone())
     }

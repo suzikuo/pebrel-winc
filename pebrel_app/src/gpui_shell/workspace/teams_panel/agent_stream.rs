@@ -8,6 +8,8 @@ use std::collections::{HashSet, VecDeque};
 struct Transcript {
     seq: u64,
     state: String,
+    tokens: Option<u64>,
+    limit: Option<u64>,
     blocks: VecDeque<Block>,
 }
 
@@ -36,11 +38,25 @@ fn usage_line(usage: &serde_json::Value) -> String {
     .join(" · ")
 }
 
+pub(super) fn context_badge(tokens: u64, limit: Option<u64>, theme: &gpui_component::Theme) -> (String, gpui::Hsla) {
+    let limit = limit.filter(|n| *n > 0).unwrap_or(512_000);
+    let color = if tokens > limit {
+        theme.danger
+    } else if tokens >= limit - limit / 5 {
+        theme.warning
+    } else {
+        theme.muted_foreground
+    };
+    (format!("CTX {}K", tokens.saturating_add(500) / 1000), color)
+}
+
 impl Transcript {
     fn apply(&mut self, page: StreamPage) {
         if page.seq < self.seq {
             *self = Self::default();
         }
+        self.limit = page.context_limit_tokens.or(self.limit);
+        self.tokens = page.last_input_tokens.or(self.tokens);
         for event in page.events {
             if event.seq > self.seq {
                 self.seq = event.seq;
@@ -65,12 +81,24 @@ impl Transcript {
         let mut kind = event.kind;
         let text = match kind.as_str() {
             "session_state" => {
-                self.state = field("state").to_owned();
+                if field("state") == "context_changed" {
+                    self.tokens = Some(0);
+                    self.state = "idle".into();
+                } else {
+                    self.state = field("state").to_owned();
+                }
                 return;
             },
-            "turn" if field("phase") == "start" => String::new(),
+            "turn" if field("phase") == "start" => {
+                self.state = "running".into();
+                String::new()
+            },
             "turn" | "turn_end" => {
+                if self.state == "running" {
+                    self.state = "idle".into();
+                }
                 kind = "end".into();
+                self.tokens = data["usage"]["input_tokens"].as_u64().or(self.tokens);
                 let usage = usage_line(&data["usage"]);
                 let status =
                     if event.truncated == Some(true) { "输出已截断" } else { field("status") };
@@ -160,7 +188,8 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
     let mut transcript = Transcript::default();
     transcript.apply(page.clone());
     transcript.apply(page);
-    assert_eq!(transcript.state, "running");
+    assert_eq!(transcript.tokens, Some(10));
+    assert_eq!(transcript.state, "idle");
     assert_eq!(transcript.blocks.len(), 6);
     assert_eq!(transcript.blocks[1].text, "想");
     assert_eq!(transcript.blocks[2].text, "你好");
@@ -168,6 +197,23 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
     assert_eq!(transcript.blocks[3].text, "├ ✓ read  lib.rs");
     assert_eq!(transcript.blocks[4].key, "a");
     assert_eq!(transcript.blocks[5].text, "输入 10 · 输出 3");
+}
+
+#[test]
+fn context_follows_turn_and_reset_even_when_history_is_replayed() {
+    let mut transcript = Transcript::default();
+    for (seq, event, expected, state) in [
+        (1, serde_json::json!({"type":"turn","data":{"phase":"start"}}), None, "running"),
+        (2, serde_json::json!({"type":"turn_end","data":{"usage":{"input_tokens":28000}}}), Some(28000), "idle"),
+        (3, serde_json::json!({"type":"session_state","data":{"state":"context_changed"}}), Some(0), "idle"),
+    ] {
+        let mut event: RpcEvent = serde_json::from_value(event).unwrap();
+        event.seq = seq;
+        let page = StreamPage { seq, events: vec![event], ..Default::default() };
+        transcript.apply(page.clone());
+        transcript.apply(page);
+        assert_eq!((transcript.tokens, transcript.state.as_str()), (expected, state));
+    }
 }
 
 enum Update {
@@ -187,8 +233,16 @@ pub(super) struct AgentStream {
     error: Option<String>,
     send_error: Option<String>,
     busy: bool,
+    resets: u64,
     _poll: Task<()>,
     write: Option<Task<()>>,
+}
+
+impl AgentStream {
+    fn running(&self, members: &[Member]) -> bool {
+        self.transcript.state == "running"
+            || members.iter().any(|m| m.id == self.member && m.state == "running")
+    }
 }
 
 impl TeamsPanel {
@@ -219,10 +273,12 @@ impl TeamsPanel {
         let executor = cx.background_executor().clone();
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(Some((endpoint, since, active))) = this.update(cx, |panel, _| {
+                let Ok(Some((endpoint, since, resets, active))) = this.update(cx, |panel, _| {
+                    let stream = panel.agent_stream.as_ref()?;
                     Some((
                         panel.endpoint.clone()?,
-                        panel.agent_stream.as_ref()?.transcript.seq,
+                        stream.transcript.seq,
+                        stream.resets,
                         panel.active,
                     ))
                 }) else {
@@ -251,7 +307,7 @@ impl TeamsPanel {
                         {
                             return false;
                         }
-                        if !stream.busy {
+                        if !stream.busy && stream.resets == resets {
                             stream.error = match outcome {
                                 Ok(Update::Session(mut session))
                                     if session.pane.pane_id == pane
@@ -272,6 +328,8 @@ impl TeamsPanel {
                                 Ok(Update::Events(page)) => {
                                     if page.events.is_empty()
                                         && since == page.seq
+                                        && page.last_input_tokens.is_none_or(|n| Some(n) == stream.transcript.tokens)
+                                        && page.context_limit_tokens.is_none_or(|n| Some(n) == stream.transcript.limit)
                                         && stream.error.is_none()
                                         && stream.session.is_some()
                                     {
@@ -317,6 +375,7 @@ impl TeamsPanel {
             error: None,
             send_error: None,
             busy: false,
+            resets: 0,
             _poll: poll,
             write: None,
         });
@@ -333,6 +392,7 @@ impl TeamsPanel {
         let Some(stream) = self.agent_stream.as_mut() else { return };
         let Some(session) = &stream.session else { return };
         if stream.busy
+            || (action == "reset" && (stream.pane.is_some() || stream.running(&self.data.members)))
             || stream.error.is_some()
             || !self.online
             || (action == "inject" && !session.paused)
@@ -351,6 +411,9 @@ impl TeamsPanel {
         let client = HubClient::new(endpoint);
         let submitted = text.clone();
         let call = cx.background_executor().spawn(async move {
+            if action == "reset" {
+                return client.reset_session(&project, &member).map(|_| None);
+            }
             if action == "send" {
                 return client.send_chat_message(&project, &member, &text).map(|_| None);
             }
@@ -366,6 +429,10 @@ impl TeamsPanel {
                 let Some(session) = &mut stream.session else { return };
                 stream.busy = false;
                 match outcome {
+                    Ok(None) if action == "reset" => {
+                        stream.resets += 1;
+                        stream.transcript.tokens = Some(0);
+                    },
                     Ok(next) => {
                         if let Some(next) = next {
                             session.paused = next.paused;
@@ -376,6 +443,19 @@ impl TeamsPanel {
                         {
                             input.update(cx, |state, cx| state.set_value("", window, cx));
                         }
+                    },
+                    Err(error) if action == "reset" => {
+                        use crate::teams::HubError;
+                        stream.send_error = Some(match error {
+                            HubError::Rejected { message, .. } if message == "member_busy" =>
+                                "成员忙碌，请稍后重置".into(),
+                            HubError::Rejected { message, .. } if message == "agent_session_unavailable" =>
+                                "会话不可用，请检查成员是否在线".into(),
+                            HubError::Unavailable(_) => "重置失败，无法连接团队服务".into(),
+                            HubError::Decode(_) => "重置失败，无法确认会话状态".into(),
+                            HubError::Rejected { status, .. } | HubError::Http(status) =>
+                                format!("重置失败，服务返回 HTTP {status}"),
+                        });
                     },
                     Err(error) => stream.send_error = Some(error.to_string()),
                 }
@@ -491,11 +571,11 @@ impl TeamsPanel {
                 _ => {},
             }
         }
-        let info = self
-            .data
-            .members
-            .iter()
-            .find(|m| m.id == view.member)
+        let member = self.data.members.iter().find(|m| m.id == view.member);
+        let tokens = view.transcript.tokens.or_else(|| member.and_then(|m| m.last_input_tokens));
+        let limit = view.transcript.limit.or_else(|| member.and_then(|m| m.context_limit_tokens));
+        let running = view.running(&self.data.members);
+        let info = member
             .map(|m| {
                 let model = if m.model.is_empty() { &m.cli } else { &m.model };
                 format!(
@@ -566,7 +646,23 @@ impl TeamsPanel {
                             })
                             .child(if state == Some("running") { "◐" } else { "●" }),
                     )
-                    .child(div().flex_1().truncate().child(info))
+                    .child(div().flex_1().min_w_0().truncate().child(info))
+                    .when(view.pane.is_none(), |row| {
+                        let (label, color) = tokens.map(|n| context_badge(n, limit, theme))
+                            .unwrap_or_else(|| ("CTX —".into(), theme.muted_foreground));
+                        let reset = view.resets > 0 && tokens == Some(0);
+                        row.child(div().flex_shrink_0().text_color(color).child(label)
+                            .when(reset, |badge| badge.debug_selector(|| "teams-agent-reset-done".to_owned())))
+                            .child(Button::new("teams-agent-reset")
+                                .debug_selector(|| "teams-agent-reset".to_owned())
+                                .small().ghost()
+                                .label(if running { "运行中" } else if reset { "已重置" } else { "重置会话" })
+                                .tooltip(if running { "成员运行中，请稍后重置" } else { "重置会话" })
+                                .disabled(!enabled || running)
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.control_agent_stream("reset", window, cx)
+                                })))
+                    })
                     .when(view.pane.is_some(), |column| {
                         column.child(
                             Button::new("teams-agent-pause")

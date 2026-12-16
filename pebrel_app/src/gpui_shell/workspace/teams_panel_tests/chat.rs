@@ -7,6 +7,35 @@ use crate::teams::{
     CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol,
 };
 
+#[gpui::test]
+fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| {
+        panel.data = chat_snapshot();
+        panel.selected_thread_id = "review-arch".into();
+        let ids = ["dev", "pm", "lead", "mod", "qa", "ops"];
+        panel.data.members = ids.iter().map(|id| member(id, "idle", false, Some(7))).collect();
+        panel.data.members[2].role = "CEO".into();
+        panel.data.protocols[0].participants = ids.iter().map(|id| (id.to_string(), "member".into())).collect();
+        panel.data.protocols[0].moderator = Some("mod".into());
+        panel.data.threads[1].members = ids.iter().rev().map(|id| id.to_string()).collect();
+        panel.data.threads[1].default_target_id = Some("lead".into());
+        panel.data.thread_messages.clear();
+        panel.data.recent_messages = ["dev", "qa", "human"].into_iter().map(|from| TeamMessage {
+            thread_id: "review-arch".into(), from_id: from.into(), ..message()
+        }).collect();
+        panel.data.recent_messages.push(message());
+        assert_eq!(panel.chat_placeholder(), "发给 CEO · lead（输入 @ 切换对象或 @全员）");
+        panel.data.threads[1].default_target_id = None;
+        for i in [4, 3, 2, 1, 5, 0] {
+            let name = format::member_name(&panel.data.members[i]);
+            assert_eq!(panel.chat_placeholder(), format!("发给 {name}（输入 @ 切换对象或 @全员）"));
+            panel.data.members[i].state = "offline".into();
+        }
+        assert_eq!(panel.chat_placeholder(), "输入消息…（输入 @ 指定成员或 @全员）");
+    });
+}
+
 fn chat_snapshot() -> TeamsSnapshot {
     let mut data = snapshot();
     data.approvals.clear();
