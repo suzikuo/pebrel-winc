@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::teams::{
-    CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadPreset, ThreadProtocol,
+    CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol,
 };
 
 fn chat_snapshot() -> TeamsSnapshot {
@@ -92,6 +92,7 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-general-1".to_owned(),
+            attachments: vec![],
             thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "all".to_owned(),
@@ -104,6 +105,7 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-orch-noise".to_owned(),
+            attachments: vec![],
             thread_id: "general".to_owned(),
             from_id: "scheduler".to_owned(),
             to_id: "dev".to_owned(),
@@ -116,6 +118,7 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-arch-1".to_owned(),
+            attachments: vec![],
             thread_id: "review-arch".to_owned(),
             from_id: "dev".to_owned(),
             to_id: "pm".to_owned(),
@@ -187,6 +190,29 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn member_reply_uses_id_while_picker_includes_role(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let data = chat_snapshot();
+    assert_eq!(format::member_name(&data.members[0]), "产研主管 · pm");
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    open_member_menu(window, "teams-message-msg-general-1");
+    click_control(window, "teams-chat-reply");
+    draw(window);
+    panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm "));
+    click_control(window, "teams-avatar-msg-general-1");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-output").is_some());
+}
+
+#[gpui::test]
 fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
@@ -200,7 +226,6 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
             created_sink.lock().unwrap().push((
                 project.to_owned(),
                 req.title.clone(),
-                req.preset,
                 req.participant_ids.clone(),
             ));
             let thread = ThreadInfo {
@@ -307,12 +332,8 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     window.simulate_click(title_input.center(), Modifiers::default());
     window.simulate_input("UI 细节脑暴");
     draw(window);
-    let brainstorm =
-        window.debug_bounds("teams-new-thread-preset-brainstorm").expect("brainstorm preset");
-    window.simulate_click(brainstorm.center(), Modifiers::default());
-    draw(window);
-    assert!(window.debug_bounds("teams-new-thread-preset-brainstorm-checked").is_some());
-    for expected in [false, true] {
+    assert!(window.debug_bounds("teams-new-thread-preset-brainstorm").is_none());
+    for expected in [true, false, true] {
         click_control(window, "teams-new-thread-member-dev");
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -327,7 +348,7 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         let created = created.lock().unwrap();
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].1, "UI 细节脑暴");
-        assert_eq!(created[0].2, ThreadPreset::Brainstorm);
+        assert_eq!(created[0].2, ["dev"]);
     }
     assert!(window.debug_bounds("teams-new-thread-dialog").is_none());
     click_control(window, "teams-chat-back");
@@ -352,6 +373,7 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
             assert_eq!(id, p.thread_id);
             assert_eq!(revision, p.revision);
             match change {
+                ThreadChange::Invite { .. } => panic!("protocol group should retain role mapping"),
                 ThreadChange::Members { participants, .. } => p.participants = participants.clone(),
                 ThreadChange::Decision { state, .. } => p.state = state.clone(),
             }

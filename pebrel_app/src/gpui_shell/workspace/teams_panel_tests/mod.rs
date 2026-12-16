@@ -47,6 +47,7 @@ fn job(id: &str, title: &str, state: &str) -> Job {
 fn message() -> TeamMessage {
     TeamMessage {
         id: "msg1".to_owned(),
+        attachments: vec![],
         thread_id: "general".to_owned(),
         from_id: "pm".to_owned(),
         to_id: "fe".to_owned(),
@@ -1332,7 +1333,7 @@ fn reports_segment_fetches_on_open_and_opens_the_local_path(cx: &mut TestAppCont
 
     let runs = vec![ReportRun {
         run_id: "run1".to_owned(),
-        reports: vec![report_file("fe.md", "/bus/runs/run1/fe.md")],
+        reports: vec![report_file("report.md", "/bus/runs/run1/report.md")],
     }];
     let next_calls = Arc::new(AtomicUsize::new(0));
     panel.update(window, |panel, _| {
@@ -1345,7 +1346,7 @@ fn reports_segment_fetches_on_open_and_opens_the_local_path(cx: &mut TestAppCont
     let open = window.debug_bounds("teams-report-open-0-0").unwrap();
     window.simulate_click(open.center(), Modifiers::default());
     window.run_until_parked();
-    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/fe.md")]);
+    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/report.md")]);
 }
 
 #[gpui::test]
@@ -1794,6 +1795,7 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
     data.approvals.clear();
     data.recent_messages = (0..55)
         .map(|index| TeamMessage {
+            attachments: vec![],
             id: format!("msg-{index:02}"),
             thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
@@ -1841,11 +1843,11 @@ fn reports_fold_by_run_and_open_from_the_whole_row(cx: &mut TestAppContext) {
     let runs = vec![
         ReportRun {
             run_id: "run2".to_owned(),
-            reports: vec![report_file("latest.md", "/bus/runs/run2/latest.md")],
+            reports: vec![report_file("report-final.md", "/bus/runs/run2/report-final.md")],
         },
         ReportRun {
             run_id: "run1".to_owned(),
-            reports: vec![report_file("old.md", "/bus/runs/run1/old.md")],
+            reports: vec![report_file("summary.md", "/bus/runs/run1/summary.md")],
         },
     ];
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
@@ -1876,7 +1878,7 @@ fn reports_fold_by_run_and_open_from_the_whole_row(cx: &mut TestAppContext) {
     let old = window.debug_bounds("teams-report-1-0").unwrap();
     window.simulate_click(old.center(), Modifiers::default());
     window.run_until_parked();
-    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/old.md")]);
+    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/summary.md")]);
 }
 
 
@@ -1902,7 +1904,7 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
             vec![ReportRun {
                 run_id: "run-with-a-long-identifier".to_owned(),
                 reports: vec![report_file(
-                    "a-very-long-report-file-name-that-needs-truncation-in-a-narrow-drawer.md",
+                    "report-final-a-very-long-report-file-name-that-needs-truncation-in-a-narrow-drawer.md",
                     "/bus/runs/report.md",
                 )],
             }],

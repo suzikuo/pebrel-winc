@@ -166,8 +166,9 @@ impl Transport for UreqTransport {
             ("GET", _) => agent.get(url).call(),
             ("POST", Some(payload)) => {
                 let req = agent.post(url).header("content-type", "application/json");
-                if url.ends_with("/api/projects/init") {
-                    // Creation may start several seats, each with its own spawn deadline.
+                if url.ends_with("/api/projects/init") || url.ends_with("/threads")
+                    || (url.contains("/threads/") && url.ends_with("/members")) || url.ends_with("/channel") {
+                    // Creation, invitations and channel switches can wait on seat startup.
                     req.config().timeout_recv_response(Some(Duration::from_secs(600))).build().send(payload)
                 } else {
                     req.send(payload)
@@ -357,7 +358,7 @@ impl HubClient {
         to_id: &str,
         body: &str,
     ) -> Result<(), HubError> {
-        self.send_thread_message(project_id, "general", to_id, body, "chat", None)
+        self.send_thread_message(project_id, "general", to_id, body, "chat", None, &[])
     }
 
     /// Append a member to the project roster and optionally bind it to a pane.
@@ -543,6 +544,13 @@ impl HubClient {
     }
 
     /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
+    pub fn set_member_channel(&self, project: &str, member: &str, channel: &str, restart: bool) -> Result<(), HubError> {
+        let url = self.url(&format!("/api/projects/{}/members/{}/channel", encode_path_segment(project), encode_path_segment(member)));
+        let body = serde_json::json!({"channel": channel, "restart": restart}).to_string();
+        self.execute_with_rejection("POST", &url, Some(body.as_bytes()))?;
+        Ok(())
+    }
+
     pub fn restart_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
         let url = self.url(&format!(
             "/api/projects/{}/members/{}/restart",
@@ -1441,6 +1449,10 @@ pub struct Member {
     #[serde(default)]
     pub rpc: bool,
     #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub supported_channels: Vec<String>,
+    #[serde(default)]
     pub cli: String,
     #[serde(default)]
     pub model: String,
@@ -1600,6 +1612,8 @@ pub struct Message {
     pub status: String,
     #[serde(default)]
     pub receipts_json: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
     #[serde(default)]
     pub reply_to: Option<String>,
     #[serde(default)]

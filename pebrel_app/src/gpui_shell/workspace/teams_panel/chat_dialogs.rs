@@ -1,7 +1,7 @@
 //! Discussion creation and protocol decisions.
 use super::*;
-use crate::teams::{CreateThreadRequest, ThreadPreset, ThreadProtocol};
-use std::cell::{Cell, RefCell};
+use crate::teams::{CreateThreadRequest, ThreadProtocol};
+use std::cell::RefCell;
 
 impl TeamsPanel {
     pub(super) fn open_new_thread_dialog(
@@ -14,17 +14,14 @@ impl TeamsPanel {
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         let title = language.text(Message::WorkspaceTeamsChatNewThreadTitle).to_owned();
-        let topic_label = language.text(Message::WorkspaceTeamsChatThreadTopic).to_owned();
-        let topic_placeholder =
-            language.text(Message::WorkspaceTeamsChatThreadTopicPlaceholder).to_owned();
-        let type_label = language.text(Message::WorkspaceTeamsChatThreadType).to_owned();
+        let topic_label = "群名";
+        let topic_placeholder = "输入群名，回车开聊";
         let members_label = language.text(Message::WorkspaceTeamsChatThreadMembers).to_owned();
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label =
             language.text(Message::WorkspaceTeamsChatThreadCreateConfirm).to_owned();
 
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder(topic_placeholder));
-        let preset_cell = Rc::new(Cell::new(ThreadPreset::PairChat));
         let candidates: Vec<Member> = self
             .data
             .members
@@ -34,20 +31,16 @@ impl TeamsPanel {
             })
             .cloned()
             .collect();
-        let mut initial_selected: Vec<String> = Vec::new();
-        if let Some(coord) = candidates.iter().find(|member| member.is_coordinator) {
-            initial_selected.push(coord.id.clone());
-        }
-        for member in &candidates {
-            if initial_selected.len() >= 2 {
-                break;
-            }
-            if !initial_selected.contains(&member.id) {
-                initial_selected.push(member.id.clone());
-            }
-        }
-        let selected_cell = Rc::new(RefCell::new(initial_selected));
+        let selected_cell = Rc::new(RefCell::new(Vec::<String>::new()));
         let owner = cx.entity().downgrade();
+        let selection = selected_cell.clone();
+        let generation = self.generation;
+        cx.subscribe_in(&title_input, window, move |panel, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) && panel.generation == generation {
+                panel.submit_group(input.read(cx).value().trim().to_owned(), selection.borrow().clone(), window, cx);
+            }
+        }).detach();
+        let focus = title_input.clone();
 
         let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -56,65 +49,22 @@ impl TeamsPanel {
             let muted = theme.muted_foreground;
             let danger = theme.danger;
             let topic = title_input.read(cx).value().trim().to_owned();
-            let preset = preset_cell.get();
             let selected = selected_cell.borrow().clone();
-            let min_required = preset.min_participants();
             let validation_error = if topic.is_empty() {
-                Some(language.text(Message::WorkspaceTeamsChatThreadNeedTitle).to_owned())
-            } else if selected.len() < min_required {
-                Some(
-                    language
-                        .text(if min_required >= 2 {
-                            Message::WorkspaceTeamsChatThreadNeedTwo
-                        } else {
-                            Message::WorkspaceTeamsChatThreadNeedOne
-                        })
-                        .to_owned(),
-                )
+                Some("请输入群名".to_owned())
+            } else if selected.is_empty() {
+                Some(language.text(Message::WorkspaceTeamsChatThreadNeedOne).to_owned())
             } else {
                 None
             };
             let can_submit = validation_error.is_none();
 
-            let mut preset_row = h_flex().items_center().gap_1().flex_wrap();
-            for (kind, selector, msg) in [
-                (
-                    ThreadPreset::PairChat,
-                    "teams-new-thread-preset-pair-chat",
-                    Message::WorkspaceTeamsChatPresetPairChat,
-                ),
-                (
-                    ThreadPreset::ReviewPair,
-                    "teams-new-thread-preset-review-pair",
-                    Message::WorkspaceTeamsChatPresetReviewPair,
-                ),
-                (
-                    ThreadPreset::Brainstorm,
-                    "teams-new-thread-preset-brainstorm",
-                    Message::WorkspaceTeamsChatPresetBrainstorm,
-                ),
-            ] {
-                let preset_state = preset_cell.clone();
-                preset_row = preset_row.child(
-                    selectors::selectable_chip(selector, preset == kind)
-                        .debug_selector(move || selector.to_owned())
-                        .label(language.text(msg))
-                        .on_click(move |_, window, _| {
-                            preset_state.set(kind);
-                            window.refresh();
-                        }),
-                );
-            }
 
             let mut members_row = h_flex().items_center().gap_1().flex_wrap();
             for member in &candidates {
                 let id = member.id.clone();
                 let checked = selected.contains(&id);
-                let label = if member.role.trim().is_empty() {
-                    id.clone()
-                } else {
-                    format!("{} ({})", member.role.trim(), id)
-                };
+                let label = format::invite_label(member);
                 let selector = format!("teams-new-thread-member-{}", id);
                 let selected_state = selected_cell.clone();
                 members_row = members_row.child(
@@ -135,7 +85,6 @@ impl TeamsPanel {
 
             let confirm_owner = owner.clone();
             let confirm_title = title_input.clone();
-            let confirm_preset = preset_cell.clone();
             let confirm_selected = selected_cell.clone();
 
             let mut form = v_flex()
@@ -146,7 +95,7 @@ impl TeamsPanel {
                     v_flex()
                         .w_full()
                         .gap_1()
-                        .child(div().text_xs().text_color(muted).child(topic_label.clone()))
+                        .child(div().text_xs().text_color(muted).child(topic_label))
                         .child(
                             div()
                                 .debug_selector(|| "teams-new-thread-title".to_owned())
@@ -157,13 +106,6 @@ impl TeamsPanel {
                                         .accessibility_id("teams-new-thread-title-input"),
                                 ),
                         ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child(type_label.clone()))
-                        .child(preset_row),
                 )
                 .child(
                     v_flex()
@@ -204,39 +146,23 @@ impl TeamsPanel {
                                 .label(confirm_label.clone())
                                 .on_click(move |_, window, cx| {
                                     let topic = confirm_title.read(cx).value().trim().to_owned();
-                                    let preset = confirm_preset.get();
-                                    let participant_ids = confirm_selected.borrow().clone();
-                                    if topic.is_empty()
-                                        || participant_ids.len() < preset.min_participants()
-                                    {
-                                        return;
-                                    }
-                                    let req = CreateThreadRequest {
-                                        title: topic,
-                                        preset,
-                                        participant_ids,
-                                    };
                                     if let Some(panel) = confirm_owner.upgrade() {
                                         panel.update(cx, |panel, cx| {
-                                            panel.create_discussion_thread(req, cx);
+                                            if panel.generation == generation { panel.submit_group(topic, confirm_selected.borrow().clone(), window, cx); }
                                         });
                                     }
-                                    window.close_dialog(cx);
                                 }),
                         ),
                 )
                 .on_ok(|_, _, _| false)
         });
+        focus.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    pub(super) fn create_discussion_thread(
-        &mut self,
-        request: CreateThreadRequest,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.creating_thread {
-            return;
-        }
+    fn submit_group(&mut self, title: String, participant_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating_thread || title.is_empty() || participant_ids.is_empty() { return; }
+        let request = CreateThreadRequest { title, participant_ids };
+        window.close_dialog(cx);
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
             return;
         };
@@ -250,9 +176,9 @@ impl TeamsPanel {
         let task = cx
             .background_executor()
             .spawn(async move { (create_fn)(&project_id, request, roster) });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
+            let _ = this.update_in(cx, |panel, window, cx| {
                 panel.creating_thread = false;
                 if panel.generation != generation {
                     cx.notify();
@@ -271,6 +197,9 @@ impl TeamsPanel {
                         }
                         panel.in_conversation = true;
                         panel.chat_scroll.scroll_to_bottom();
+                        panel.chat_files.clear();
+                        panel.ensure_chat_input(window, cx);
+                        if let Some(input) = &panel.chat_input { input.update(cx, |state, cx| state.focus(window, cx)); }
                         panel.selected_thread_id = new_id;
                         panel.reply = None;
                         panel.feedback_success(Message::WorkspaceTeamsChatThreadCreated, cx);
@@ -476,6 +405,7 @@ impl TeamsPanel {
                                                 confirm_thread.clone(),
                                                 confirm_revision,
                                                 ThreadChange::Decision { state: target_state, note: note_opt },
+                                                vec![],
                                                 window,
                                                 cx,
                                             );
@@ -493,6 +423,7 @@ impl TeamsPanel {
         thread_id: String,
         revision: u64,
         change: ThreadChange,
+        stop_members: Vec<String>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -507,8 +438,19 @@ impl TeamsPanel {
         let override_fn = self.override_thread_fn.clone();
         let generation = self.generation;
         let decision = matches!(&change, ThreadChange::Decision { state, .. } if state != "aborted");
+        // Older role-based groups only expose human_override, which does not start seats.
+        let start_ids: Vec<_> = if let ThreadChange::Members { participants, .. } = &change {
+            let old = self.protocol_for_thread(&thread_id);
+            self.data.members.iter().filter(|m| (m.on_leave || m.state == "offline") && participants.contains_key(&m.id) && old.is_none_or(|p| !p.participants.contains_key(&m.id))).map(|m| m.id.clone()).collect()
+        } else { vec![] };
+        let start = self.restart_member_fn.clone();
+        let stop = self.stop_member_fn.clone();
         let task = cx.background_executor().spawn(async move {
-            (override_fn)(&project_id, &thread_id, revision, &change)
+            (override_fn)(&project_id, &thread_id, revision, &change).map(|updated| {
+                let mut failed = start_ids.into_iter().filter(|id| start(&project_id, id).is_err()).map(|id| format!("{id} 上线")).collect::<Vec<_>>();
+                failed.extend(stop_members.into_iter().filter(|id| stop(&project_id, id).is_err()).map(|id| format!("{id} 下线")));
+                (updated, failed)
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -520,7 +462,7 @@ impl TeamsPanel {
                 }
                 let language = crate::gpui_shell::config::ui_language(cx);
                 match result {
-                    Ok(updated) => {
+                    Ok((updated, failed)) => {
                         panel.decide_dialog_error = None;
                         panel.data.protocols.retain(|proto| proto.thread_id != updated.thread_id);
                         panel.data.protocols.push(updated);
@@ -530,7 +472,11 @@ impl TeamsPanel {
                         if decision && let Some(input) = panel.chat_input.clone() {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
-                        panel.feedback_success(if decision { Message::WorkspaceTeamsChatDecideDone } else { Message::CommonSaved }, cx);
+                        if failed.is_empty() {
+                            panel.feedback_success(if decision { Message::WorkspaceTeamsChatDecideDone } else { Message::CommonSaved }, cx);
+                        } else {
+                            panel.feedback_warn(format!("群聊已更新，以下操作失败：{}", failed.join("、")), cx);
+                        }
                         panel.start_fetch(cx);
                         window.close_dialog(cx);
                     },
@@ -544,9 +490,7 @@ impl TeamsPanel {
                             &[("error", &formatted)],
                         ) } else { formatted };
                         panel.feedback_error(FeedbackSource::Chat, banner);
-                        if raw.to_ascii_lowercase().contains("stale_protocol_revision") {
-                            panel.start_fetch(cx);
-                        }
+                        panel.start_fetch(cx);
                     },
                 }
                 cx.notify();

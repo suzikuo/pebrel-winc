@@ -387,6 +387,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let feedback = self.feedback.as_ref()?;
+        if matches!(feedback.notice, Some(Message::WorkspaceTeamsChatSent)) { return None; }
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let (icon, color) = match feedback.kind {
@@ -876,9 +877,12 @@ impl TeamsPanel {
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        if self.local_preview.is_some() && self.report_preview.is_some() && self.wide_chat {
+            return v_flex().size_full().child(self.render_report_preview(cx)).into_any_element();
+        }
         if self.agent_stream.is_some() {
             return v_flex().id("teams-panel").size_full().gap_2().text_sm()
-                .child(self.render_status_bar(cx)).children(self.render_feedback_banner(cx))
+                .children(self.render_feedback_banner(cx))
                 .child(self.render_agent_stream(cx)).into_any_element();
         }
         if self.wide_chat || self.segment == Segment::Messages {

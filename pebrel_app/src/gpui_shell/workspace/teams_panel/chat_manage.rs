@@ -95,6 +95,7 @@ impl TeamsPanel {
         let mut initial: Vec<_> = protocol.participants.keys().cloned().collect();
         initial.sort_by_key(|id| protocol.participants[id] != "first");
         let selected = Rc::new(RefCell::new(initial));
+        let stop_removed = Rc::new(Cell::new(false));
         let confirming = Rc::new(Cell::new(dissolve));
         let owner = cx.entity().downgrade();
         let project = self.data.project.as_ref().map(|p| p.id.clone());
@@ -123,16 +124,11 @@ impl TeamsPanel {
             } else {
                 body = body
                     .child(name.clone())
-                    .child(if protocol.state.is_empty() { status.clone() } else {
-                        format!("{} · {} · {}", protocol.protocol, protocol.state, status)
-                    });
+                    .child(status.clone());
                 for member in &roster {
                     let mid = member.id.clone();
                     let checked = general || ids.contains(&mid);
-                    let mut label = format!("{} · {}", mid, member.role);
-                    if let Some(role) = protocol.participants.get(&mid) {
-                        label.push_str(&format!(" · {role}"));
-                    }
+                    let label = if checked && protocol.participants.contains_key(&mid) { format::member_name(member) } else { format::invite_label(member) };
                     let selector = format!("teams-group-member-{mid}");
                     let selection = selected.clone();
                     body = body.child(
@@ -140,7 +136,9 @@ impl TeamsPanel {
                             .id(SharedString::from(selector.clone()))
                             .debug_selector(move || selector.clone())
                             .when(editable && !disabled, |row| {
+                                let stop = stop_removed.clone();
                                 row.cursor_pointer().on_click(move |_, window, _| {
+                                    stop.set(false);
                                     let mut ids = selection.borrow_mut();
                                     if ids.contains(&mid) {
                                         ids.retain(|id| id != &mid);
@@ -160,6 +158,7 @@ impl TeamsPanel {
                     }));
                 }
                 if !general {
+                    let reset = stop_removed.clone();
                     let confirming = confirming.clone();
                     footer = footer.child(
                         Button::new("group-dissolve")
@@ -168,11 +167,19 @@ impl TeamsPanel {
                             .debug_selector(|| "teams-group-dissolve".into())
                             .label(language.text(Message::WorkspaceTeamsChatDissolve))
                             .on_click(move |_, window, _| {
+                                reset.set(false);
                                 confirming.set(true);
                                 window.refresh();
                             }),
                     );
                 }
+            }
+            let removed: Vec<_> = protocol.participants.keys().filter(|mid| confirm || !ids.contains(mid)).cloned().collect();
+            if !removed.is_empty() {
+                let stop = stop_removed.clone();
+                body = body.child(selectors::selectable_chip("teams-group-stop-removed", stop.get())
+                    .label(format!("同时下线 {}", removed.join("、"))).disabled(disabled)
+                    .on_click(move |_, window, _| { stop.set(!stop.get()); window.refresh(); }));
             }
             if let Some(error) = panel.and_then(|p| p.decide_dialog_error.clone()) {
                 body = body.child(div().text_color(cx.theme().danger).child(error));
@@ -204,7 +211,9 @@ impl TeamsPanel {
                         .label(language.text(Message::CommonSave))
                 };
                 let roster = roster.clone();
+                let added: Vec<_> = ids.iter().filter(|id| !protocol.participants.contains_key(*id)).cloned().collect();
                 let moderator = protocol.moderator.clone();
+                let stop = stop_removed.clone();
                 footer = footer.child(button.on_click(move |_, window, cx| {
                     let change = if confirm {
                         ThreadChange::Decision { state: "aborted".into(), note: None }
@@ -216,18 +225,17 @@ impl TeamsPanel {
                         };
                         let moderator = moderator.clone().filter(|m| ids.contains(m)).or(fallback);
                         ThreadChange::Members { participants, moderator }
+                    } else if !added.is_empty() {
+                        ThreadChange::Invite { members: added.clone(), remove: removed.clone() }
                     } else {
                         ThreadChange::Members {
-                            participants: ids
-                                .iter()
-                                .map(|id| (id.clone(), "participant".into()))
-                                .collect(),
-                            moderator: None,
+                            participants: ids.iter().map(|id| (id.clone(), "member".into())).collect(),
+                            moderator: moderator.clone().filter(|id| ids.contains(id)),
                         }
                     };
                     if let Some(panel) = owner.upgrade() {
                         panel.update(cx, |panel, cx| {
-                            panel.submit_thread_change(id.clone(), revision, change, window, cx)
+                            panel.submit_thread_change(id.clone(), revision, change, if stop.get() { removed.clone() } else { vec![] }, window, cx)
                         });
                     }
                 }));

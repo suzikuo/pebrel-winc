@@ -873,10 +873,11 @@ fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
 #[test]
 fn mentions_and_reply_share_one_thread_message() {
     let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
-    client.send_thread_message("p", "review", "all", "@pm @dev 同步", "chat", Some("m1")).unwrap();
+    client.send_thread_message("p", "review", "all", "@pm @dev 同步", "chat", Some("m1"), &["图.png".into()]).unwrap();
     let requests = recorded.requests();
     assert_eq!(requests.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body["attachments"], serde_json::json!(["图.png"]));
     assert_eq!(body["reply_to"], "m1");
     assert_eq!(body["to_id"], "all");
     assert_eq!(body["body"], "@pm @dev 同步");
@@ -1103,6 +1104,24 @@ fn hub_tab_runs_the_skill_script_in_the_foreground_without_a_console_launcher() 
 }
 
 #[test]
+fn channel_and_im_fields_support_old_and_new_snapshots() {
+    let member: super::Member = serde_json::from_str(r#"{"id":"lead","is_coordinator":true,"channel":"acp","supported_channels":["acp","pty"]}"#).unwrap();
+    assert_eq!(member.channel.as_deref(), Some("acp"));
+    assert_eq!(member.supported_channels, ["acp", "pty"]);
+    let thread: super::ThreadInfo = serde_json::from_str(r#"{"unread_count":2,"last_message_preview":"你好","last_activity_at":"today"}"#).unwrap();
+    assert_eq!(thread.unread_count, 2);
+    assert_eq!(thread.last_message_preview.as_deref(), Some("你好"));
+    assert_eq!(serde_json::from_str::<super::ThreadInfo>("{}").unwrap().unread_count, 0);
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.set_member_channel("proj 1", "lead", "acp", true).unwrap();
+    let calls = recorded.requests();
+    assert_eq!(calls[0].0, "POST");
+    assert!(calls[0].1.ends_with("/projects/proj%201/members/lead/channel"));
+    let body: serde_json::Value = serde_json::from_slice(calls[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"channel":"acp", "restart":true}));
+}
+
+#[test]
 fn thread_create_builds_protocol_participants_and_validates_inputs() {
     let roster = vec![
         super::Member {
@@ -1158,7 +1177,6 @@ fn thread_create_builds_protocol_participants_and_validates_inputs() {
             "proj",
             &super::CreateThreadRequest {
                 title: "架构评审".to_owned(),
-                preset: super::ThreadPreset::ReviewPair,
                 participant_ids: vec!["dev".to_owned(), "qa".to_owned()],
             },
             &roster,
@@ -1172,15 +1190,15 @@ fn thread_create_builds_protocol_participants_and_validates_inputs() {
     assert!(requests[0].1.ends_with("/api/projects/proj/threads"));
     let payload: serde_json::Value =
         serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
-    assert_eq!(payload["protocol"], "review-pair");
-    assert_eq!(payload["participants"], serde_json::json!({"dev": "impl", "qa": "review"}));
+    assert!(payload.get("protocol").is_none());
+    assert_eq!(payload["auto_start"], true);
+    assert_eq!(payload["members"], serde_json::json!(["dev", "qa"]));
 
     assert!(matches!(
         client.create_thread(
             "proj",
             &super::CreateThreadRequest {
                 title: "   ".to_owned(),
-                preset: super::ThreadPreset::Brainstorm,
                 participant_ids: vec!["dev".to_owned()],
             },
             &roster,
@@ -1207,6 +1225,13 @@ fn human_override_edits_roster_and_guards_general() {
     assert!(requests[0].1.ends_with("/threads/chat/human_override"));
     let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
     assert_eq!(payload, serde_json::json!({"revision":4,"participants":{"qa":"participant"},"moderator":"qa"}));
+    let (client, recorded) = client_with(ok_json(r#"{"protocol":{"thread_id":"chat","revision":6}}"#));
+    let invite = ThreadChange::Invite { members: vec!["dev".into()], remove: vec![] };
+    client.human_override_thread("proj", "chat", 5, &invite).unwrap();
+    let calls = recorded.requests();
+    assert!(calls[0].1.ends_with("/threads/chat/members"));
+    let body: serde_json::Value = serde_json::from_slice(calls[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"revision":5,"members":["dev"],"auto_start":true}));
 }
 
 #[test]

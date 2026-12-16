@@ -119,7 +119,8 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = recorded.clone();
     panel.update(window, |panel, _| {
-        panel.send_thread_message_fn = Arc::new(move |project_id, thread_id, body, reply| {
+        panel.send_thread_message_fn = Arc::new(move |project_id, thread_id, body, reply, files| {
+            assert!(files.is_empty());
             assert!(reply.is_none());
             sink.lock().unwrap().push((
                 project_id.to_owned(),
@@ -181,7 +182,8 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
         panel.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
     });
     assert_eq!(draft.as_deref(), Some(""));
-    assert!(window.debug_bounds("teams-control-notice").is_some());
+    assert!(window.debug_bounds("teams-control-notice").is_none());
+    assert!(window.debug_bounds("teams-chat-toast").is_some());
     assert_eq!(
         panel.read_with(window, |panel, _| panel.feedback.as_ref().map(|feedback| feedback.kind)),
         Some(FeedbackKind::Success)
@@ -193,7 +195,7 @@ fn chat_failure_keeps_draft_and_shows_chat_banner(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| {
         panel.fetch = snapshot_fetch(snapshot());
-        panel.send_thread_message_fn = Arc::new(|_, _, _, _| Err("hub rejected chat".to_owned()));
+        panel.send_thread_message_fn = Arc::new(|_, _, _, _, _| Err("hub rejected chat".to_owned()));
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
@@ -450,8 +452,8 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     click_control(window, "teams-model-toggle");
     draw(window);
     assert!(window.debug_bounds("teams-dialog-scroll").unwrap().size.height <= px(560.));
-    // Coordinator is locked with an explanation; worker can switch model.
-    assert!(window.debug_bounds("teams-settings-model-locked-lead").is_some());
+    assert!(window.debug_bounds("teams-settings-model-locked-lead").is_none());
+    assert!(window.debug_bounds("teams-channel-lead-pty").is_some());
     assert!(window.debug_bounds("teams-settings-model-picker-m1").is_some());
     let model_input = window.debug_bounds("teams-settings-model-input-m1").expect("m1 model input");
     window.simulate_click(model_input.center(), Modifiers::default());
