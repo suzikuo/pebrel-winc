@@ -151,6 +151,17 @@ function message(store, to_id = "dev", body = "Please check the build") {
   return store.sendMessage({ from_id: "lead", to_id, body });
 }
 
+test('thread history returns the newest hundred in chronological insertion order', async t => {
+  const { store } = (await fixture(t)).daemon;
+  const stamp = store.db.prepare('UPDATE messages SET created_at = ? WHERE id = ?');
+  for (let i = 0; i < 105; i++) {
+    const msg = message(store, 'dev', String(i));
+    stamp.run(i < 53 ? '2026-12-16T00:00:00Z' : '2026-12-16T00:00:01Z', msg.id);
+  }
+  const rows = store.listThreadMessages('general', 100);
+  assert.deepEqual(rows.map(row => row.body), Array.from({ length: 100 }, (_, i) => String(i + 5)));
+});
+
 function job(store, id, fields = {}) {
   return store.enqueueJob({ id, run_id: "run", title: id, role: "dev", ...fields });
 }

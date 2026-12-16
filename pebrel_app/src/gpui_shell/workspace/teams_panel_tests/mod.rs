@@ -1255,6 +1255,40 @@ fn history_zone_is_collapsed_until_the_toggle_is_clicked(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn wide_chat_switches_projects_until_terminal_moves_outside_root(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = capsule_fetch(vec![
+            matched("a", "A", "F:/work/a"),
+            matched("b", "B", "F:/work/b"),
+        ], calls.clone());
+        panel.set_active(true, Some("F:/work/a".into()), cx);
+    });
+    draw(window);
+    click_control(window, "teams-switch");
+    draw(window);
+    click_control(window, "teams-project-b");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-wide").is_some());
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.selected_project.as_deref(), Some("b"));
+        panel.set_active(true, Some("F:/work/a".into()), cx);
+        panel.refresh(cx);
+    });
+    draw(window);
+    assert_eq!(calls.lock().unwrap().last().unwrap().project_id.as_deref(), Some("b"));
+    panel.update(window, |panel, cx| panel.set_active(true, Some("/mnt/f/work/b/src".into()), cx));
+    draw(window);
+    assert_eq!(calls.lock().unwrap().last().unwrap().project_id.as_deref(), Some("b"));
+    panel.update(window, |panel, cx| panel.set_active(true, Some("F:/work/a/src".into()), cx));
+    draw(window);
+    assert!(calls.lock().unwrap().last().unwrap().project_id.is_none());
+    assert_eq!(panel.read_with(window, |p, _| p.selected_project.clone()).as_deref(), Some("a"));
+}
+
+#[gpui::test]
 fn cwd_changes_resolve_the_hub_project_only_once(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let resolves = Arc::new(AtomicUsize::new(0));

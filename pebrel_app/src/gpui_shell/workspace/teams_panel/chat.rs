@@ -85,7 +85,33 @@ fn mention_prefix(text: &str, cursor: usize) -> Option<&str> {
     Some(prefix)
 }
 
+#[derive(Default, PartialEq)]
+pub(super) struct DraftState {
+    has_text: bool,
+    candidates: Vec<String>,
+    mentioned: Vec<String>,
+}
+
 impl TeamsPanel {
+    pub(super) fn reset_chat_input(&mut self) {
+        self.chat_input = None;
+        self.chat_draft = DraftState::default();
+        self.mention_index = 0;
+    }
+
+    pub(super) fn draft_state(&self, cx: &Context<Self>) -> DraftState {
+        let Some(input) = &self.chat_input else { return DraftState::default() };
+        let text = input.read(cx).value();
+        let mut draft = DraftState { has_text: !text.trim().is_empty(), ..Default::default() };
+        if text.contains('@') {
+            draft.candidates = self.mentions(cx);
+            draft.mentioned = self.chat_targets()
+                .filter(|member| text.split_whitespace().any(|word| word.strip_prefix('@') == Some(member.id.as_str())))
+                .map(|member| member.id.clone()).collect();
+        }
+        draft
+    }
+
     pub(super) fn mentions(&self, cx: &Context<Self>) -> Vec<String> {
         let Some(input) = &self.chat_input else { return vec![] };
         let state = input.read(cx);
@@ -302,6 +328,8 @@ impl TeamsPanel {
     }
 
     pub(super) fn render_group_chat_view(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+        // Polling and thread changes can alter available targets without editing the draft.
+        self.chat_draft = self.draft_state(cx);
         let content = if self.wide_chat {
             h_flex()
                 .size_full()
@@ -776,16 +804,11 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let candidates = self.mentions(cx);
+        let candidates = self.chat_draft.candidates.clone();
         let sending = self.chat_sending;
         let offline = self.data.daemon_offline || self.data.approval_config.daemon_offline;
-        let draft = self
-            .chat_input
-            .as_ref()
-            .map(|input| input.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
-        let can_send =
-            self.data.project.is_some() && !sending && !offline && (!draft.is_empty() || !self.chat_files.is_empty()) && self.online;
+        let can_send = self.data.project.is_some() && !sending && !offline
+            && (self.chat_draft.has_text || !self.chat_files.is_empty()) && self.online;
         let can_decide_protocol = active_protocol
             .filter(|proto| !proto.is_terminal() && proto.terminals.iter().any(|s| s != "aborted"))
             .cloned();
@@ -849,7 +872,7 @@ impl TeamsPanel {
                     cx.notify();
                 })))));
         if !self.chat_files.is_empty() { composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx)); }
-        for member in self.chat_targets().filter(|m| draft.split_whitespace().any(|word| word.strip_prefix('@') == Some(m.id.as_str()))) {
+        for member in self.chat_targets().filter(|m| self.chat_draft.mentioned.contains(&m.id)) {
             composer = composer.child(div().text_xs().text_color(muted).child(format!("@{}", format::member_name(member))));
         }
         if !candidates.is_empty() {

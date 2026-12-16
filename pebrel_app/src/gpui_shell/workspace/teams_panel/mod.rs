@@ -150,6 +150,7 @@ pub(super) struct TeamsPanel {
     feedback_seq: u64,
     project_picker_open: bool,
     project_pinned: bool,
+    group_changed: bool,
     ephemeral: ephemeral::Ephemeral,
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
@@ -202,6 +203,7 @@ pub(super) struct TeamsPanel {
     pub(super) stop_member_fn: TeamsStopMember,
     /// Direct chat composer input, created when the Messages segment opens.
     chat_placeholder: String,
+    chat_draft: chat::DraftState,
     pub(super) chat_height: f32,
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
     pub(super) reply: Option<(String, String)>,
@@ -284,6 +286,7 @@ impl TeamsPanel {
             feedback_seq: 0,
             project_picker_open: false,
             project_pinned: false,
+            group_changed: false,
             ephemeral: Default::default(),
             active_pane_id: None,
             pane_choices: None,
@@ -320,6 +323,7 @@ impl TeamsPanel {
             bind_current_member_fn: Arc::new(default_bind_member_current),
             stop_member_fn: Arc::new(default_stop_member),
             chat_placeholder: String::new(),
+            chat_draft: Default::default(),
             chat_height: 72.,
             chat_input: None,
             reply: None,
@@ -367,6 +371,7 @@ impl TeamsPanel {
         if self.active_pane_id != pane_id || self.active_group != group {
             self.resolve_pending = true;
         }
+        self.group_changed |= self.active_group != group;
         self.active_pane_id = pane_id;
         self.active_group = group;
     }
@@ -379,8 +384,13 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         if active {
-            let context_changed = cwd != self.cwd || (self.resolve_pending && self.command_center.is_none());
+            let moved = std::mem::take(&mut self.group_changed) || cwd != self.cwd;
+            let context_changed = moved || (self.resolve_pending && self.command_center.is_none());
             if context_changed {
+                if moved && self.project_pinned && let Some(path) = cwd.as_deref() {
+                    self.project_pinned = self.data.project.as_ref()
+                        .is_some_and(|project| fetch::match_project_roots(path, project).is_some());
+                }
                 self.cwd = cwd;
                 self.resolve_pending = true;
                 self.matches.clear();
@@ -539,7 +549,7 @@ impl TeamsPanel {
                     self.preview_media = None;
                     self.report_preview = None;
                     self.report_task = None;
-                    self.chat_input = None;
+                    self.reset_chat_input();
                     self.reply = None;
                     self.agent_stream = None;
                     self.selected_thread_id = "general".to_owned();
@@ -1518,7 +1528,7 @@ impl TeamsPanel {
         self.report_preview = None;
         self.preview_media = None;
         self.report_task = None;
-        self.chat_input = None;
+        self.reset_chat_input();
         self.reply = None;
         self.agent_stream = None;
         self.selected_thread_id = "general".to_owned();

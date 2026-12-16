@@ -147,7 +147,20 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
 
     let input = window.debug_bounds("teams-chat-input").expect("chat input");
     window.simulate_click(input.center(), Modifiers::default());
-    window.simulate_input("请继续推进 @");
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let count = notifications.clone();
+    let _watch = window.update(|_, cx| cx.observe(&panel, move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    window.simulate_input("请");
+    window.run_until_parked();
+    assert!(notifications.swap(0, Ordering::SeqCst) > 0);
+    for text in ["继续", "推进", " "] {
+        window.simulate_input(text);
+        window.run_until_parked();
+    }
+    assert_eq!(notifications.load(Ordering::SeqCst), 0);
+    window.simulate_input("@");
     draw(window);
     let target_m1 = window.debug_bounds("teams-mention-m1").expect("mention candidate");
     window.simulate_click(target_m1.center(), Modifiers::default());

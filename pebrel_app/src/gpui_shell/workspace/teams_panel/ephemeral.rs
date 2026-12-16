@@ -325,7 +325,7 @@ impl TeamsPanel {
                         panel.data.all_projects = projects;
                         panel.project_picker_open = true;
                         panel.in_conversation = false;
-                        panel.chat_input = None;
+                        panel.reset_chat_input();
                         panel.reply = None;
                         panel.chat_files.clear();
                         panel.selected_thread_id = "general".into();

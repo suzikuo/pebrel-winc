@@ -695,6 +695,28 @@ fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn chat_uses_last_terminal_while_drawer_is_closed(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open(Default::default(), cx);
+    let panel = open_fixture_team(&workspace, &mut cx);
+    cx.run_until_parked();
+    cx.update(|window, cx| workspace.update(cx, |view, cx| {
+        view.side_panel.open = false;
+        for (pane, path) in [(1, "F:/work/a"), (2, "F:/work/b")] {
+            let terminal = (pane, Some(path.into()), Some(path.to_owned()));
+            view.sync_teams_context(false, Some(terminal), window, cx);
+            assert!(!panel.read(cx).active);
+        }
+        view.open_chat_tab(window, cx);
+    }));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    panel.read_with(&cx, |panel, _| {
+        assert!(panel.wide_chat && panel.active);
+        assert_eq!(panel.cwd.as_deref(), Some(std::path::Path::new("F:/work/b")));
+    });
+}
+
+#[gpui::test]
 fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
     use super::super::teams_panel::OpenChatTabRequested;
     let (workspace, mut cx) = open(Default::default(), cx);

@@ -38,6 +38,8 @@ pub(super) struct DetailsPanelState {
     /// Last terminal pane the user had focused. The Teams drawer keeps polling
     /// while Settings is open, and starting a team must still bind the
     /// coordinator to that terminal instead of guessing or spawning a Tab.
+    last_terminal_cwd: Option<std::path::PathBuf>,
+    last_terminal_group: Option<String>,
     pub(super) last_terminal_pane: Option<i64>,
 }
 
@@ -57,6 +59,8 @@ impl Default for DetailsPanelState {
             teams_tab_subscription: None,
             teams_board_subscription: None,
             teams_document_subscription: None,
+            last_terminal_cwd: None,
+            last_terminal_group: None,
             last_terminal_pane: None,
         }
     }
@@ -147,7 +151,10 @@ impl NebulaWorkspace {
             return;
         }
         if let Some(panel) = &self.details_panel.teams {
-            panel.update(cx, |panel, cx| panel.set_active(false, None, cx));
+            panel.update(cx, |panel, cx| {
+                panel.wide_chat = false;
+                panel.set_active(false, None, cx);
+            });
         }
     }
 
@@ -285,44 +292,40 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let terminal = self.active_pane_id().map(|pane| {
+            (pane, self.active_teams_cwd(cx), self.active_tab_group_name())
+        });
+        self.sync_teams_context(open, terminal, window, cx);
+    }
+
+    pub(super) fn sync_teams_context(
+        &mut self,
+        open: bool,
+        terminal: Option<(i64, Option<std::path::PathBuf>, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((pane, cwd, group)) = terminal {
+            // Keep all three together even when Files/Git or no drawer is visible.
+            self.details_panel.last_terminal_cwd = cwd;
+            self.details_panel.last_terminal_group = group;
+            self.details_panel.last_terminal_pane = Some(pane);
+        }
         let wide = self.chat_in_main();
-        if let Some(panel) = &self.details_panel.teams {
-            if wide != panel.read(cx).wide_chat || (wide && !panel.read(cx).active) {
-                panel.update(cx, |panel, cx| {
-                    if panel.wide_chat != wide {
-                        panel.wide_chat = wide;
-                        panel.pending_chat_bottom = true;
-                        cx.notify();
-                    }
-                    if wide && !panel.active {
-                        panel.set_active(true, panel.cwd.clone(), cx);
-                    }
-                });
-            }
-        }
-        if wide {
-            return;
-        }
-        let active = open && self.details_panel.teams_open;
-        if !active {
+        if !wide && (!open || !self.details_panel.teams_open) {
             self.deactivate_teams_panel(cx);
             return;
         }
-        // Teams 跟随时不能沿用 `active_local_cwd`：它在 9P 不可达时直接
-        // `None`，右侧栏就失明了。`active_teams_cwd` 纯字符串拼 UNC，见其文档。
-        let cwd = self.active_teams_cwd(cx);
-        let active_pane = self.active_pane_id();
-        if active_pane.is_some() {
-            self.details_panel.last_terminal_pane = active_pane;
-        }
-        // Settings can be open while the Teams drawer stays visible; fall back
-        // to the last focused terminal so start/bind keep working.
-        let pane_id = active_pane.or(self.details_panel.last_terminal_pane);
-        let group = self.active_tab_group_name();
         let panel = self.ensure_teams_panel(window, cx);
         panel.update(cx, |panel, cx| {
-            panel.set_context(pane_id, group);
-            panel.set_active(true, cwd, cx);
+            if panel.wide_chat != wide {
+                panel.wide_chat = wide;
+                panel.pending_chat_bottom = true;
+                cx.notify();
+            }
+            let details = &self.details_panel;
+            panel.set_context(details.last_terminal_pane, details.last_terminal_group.clone());
+            panel.set_active(true, details.last_terminal_cwd.clone(), cx);
         });
     }
 

@@ -92,10 +92,17 @@ impl TeamsPanel {
             .multi_line(true)
             .submit_on_enter(true)
             .placeholder(placeholder));
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        cx.subscribe_in(&input, window, |panel, _, event: &InputEvent, window, cx| {
+        cx.subscribe_in(&input, window, |panel, source, event: &InputEvent, window, cx| {
+            if panel.chat_input.as_ref() != Some(source) {
+                return;
+            }
             if matches!(event, InputEvent::Change) {
-                panel.mention_index = 0;
+                let next = panel.draft_state(cx);
+                if panel.chat_draft != next || panel.mention_index != 0 {
+                    panel.chat_draft = next;
+                    panel.mention_index = 0;
+                    cx.notify();
+                }
             } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let candidates = panel.mentions(cx);
                 if let Some(id) = candidates.get(panel.mention_index) {
@@ -174,6 +181,8 @@ impl TeamsPanel {
                         if panel.reply == reply { panel.reply = None; }
                         if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
+                            panel.chat_draft = Default::default();
+                            panel.mention_index = 0;
                         }
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);

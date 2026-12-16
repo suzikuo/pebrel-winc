@@ -26,7 +26,7 @@ fn global_teams() -> TeamsFetch {
 }
 
 #[gpui::test]
-fn global_picker_orders_by_activity_then_name_and_keeps_the_choice(cx: &mut TestAppContext) {
+fn global_picker_orders_by_activity_then_name_and_keeps_choice_until_cwd_changes(cx: &mut TestAppContext) {
     let (panel, window) = open_default(cx);
     panel.update(window, |panel, cx| {
         assert_eq!(panel.segment, Segment::Messages);
@@ -44,13 +44,19 @@ fn global_picker_orders_by_activity_then_name_and_keeps_the_choice(cx: &mut Test
     assert!(window.debug_bounds("teams-chat-back").is_some());
     panel.update(window, |panel, cx| {
         panel.set_context(Some(17), None);
-        panel.set_active(true, Some("/elsewhere".into()), cx);
+        panel.set_active(true, Some("/unrelated".into()), cx);
     });
     draw(window);
     panel.read_with(window, |panel, _| {
         assert_eq!(panel.selected_project.as_deref(), Some("z"));
         assert_eq!(panel.data.project.as_ref().unwrap().id, "z");
         assert!(panel.in_conversation);
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, Some("/elsewhere".into()), cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.project_pinned);
+        assert!(panel.selected_project.is_none());
     });
 }
 

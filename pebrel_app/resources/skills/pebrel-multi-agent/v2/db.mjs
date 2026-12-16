@@ -1122,8 +1122,9 @@ export class OrchStore {
 
   listThreadMessages(threadId, limit = 100) {
     return this.db
-      .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ?")
+      .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
       .all(String(threadId), limit)
+      .reverse()
       .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
   }
 

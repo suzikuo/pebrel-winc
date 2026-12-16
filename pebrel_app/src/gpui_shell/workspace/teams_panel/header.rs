@@ -912,6 +912,7 @@ impl Render for TeamsPanel {
             && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation)) {
             let chat = self.render_group_chat_view(cx);
             return v_flex().size_full().p_2().gap_2().text_sm()
+                .when(self.wide_chat, |view| view.child(self.render_status_bar(cx)))
                 .child(self.ephemeral_bar(cx))
                 .children(self.render_feedback_banner(cx))
                 .child(chat)
