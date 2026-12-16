@@ -387,47 +387,22 @@ pub(crate) fn calculate(
     }
     nebula_debug_log(format!("suggest_begin cwd={:?} line={:?}", input.cwd, line));
 
-    // Popup style computes a multi-candidate list instead of the single
-    // ghost remainder; the two are mutually exclusive per pane.
+    // 远程目录只查缓存，未命中时保留后台请求，先展示命令或历史。
+    let paths = crate::completion::paths::complete(
+        input,
+        syntax,
+        sources.directories,
+        sources.style,
+        None,
+        cancelled,
+    );
+    result = semantic_candidates(line, sources.style, paths.candidates);
+    result.pending_remote_dir = paths.pending;
+    if cancelled() || result.suggestion_edit.is_some() {
+        return result;
+    }
     if sources.style == CompletionStyle::Popup {
-        suggest_collect(sources, input, syntax, &mut result, cancelled);
-        return result;
-    }
-
-    // Resolve local filesystem matches before consulting command history. A
-    // real path must remain the default even when a previous command extends
-    // the same input. Keep the result for the fallback below to avoid a second
-    // directory scan when there is no match.
-    let local_paths = input.env.is_this_machine().then(|| {
-        crate::completion::paths::complete(
-            input,
-            syntax,
-            sources.directories,
-            sources.style,
-            None,
-            cancelled,
-        )
-    });
-    if let Some(paths) = local_paths.as_ref() {
-        let mut local = semantic_candidates(line, sources.style, paths.candidates.clone());
-        local.pending_remote_dir.clone_from(&paths.pending);
-        if !local.suggestion.is_empty() || !local.completion_items.is_empty() {
-            return local;
-        }
-    }
-
-    if cancelled() {
-        return result;
-    }
-
-    // History is the fallback when no local path can be accepted.
-    if let Some(rem) = sources.history.hint(&input.env.history_scope(), line, cancelled) {
-        result.suggestion = rem;
-        nebula_debug_log(format!("suggest_result kind=history rem={:?}", result.suggestion));
-        return result;
-    }
-
-    if cancelled() {
+        suggest_collect(sources, input, &mut result, cancelled);
         return result;
     }
 
@@ -450,18 +425,12 @@ pub(crate) fn calculate(
         }
     }
 
-    let paths = local_paths.unwrap_or_else(|| {
-        crate::completion::paths::complete(
-            input,
-            syntax,
-            sources.directories,
-            sources.style,
-            None,
-            cancelled,
-        )
-    });
-    result = semantic_candidates(line, sources.style, paths.candidates);
-    result.pending_remote_dir = paths.pending;
+    if !cancelled() {
+        if let Some(rem) = sources.history.hint(&input.env.history_scope(), line, cancelled) {
+            result.suggestion = rem;
+            nebula_debug_log(format!("suggest_result kind=history rem={:?}", result.suggestion));
+        }
+    }
     result
 }
 
@@ -570,13 +539,10 @@ pub(crate) fn semantic_candidates_at(
     result
 }
 
-/// Fill `result.completion_items` for popup style. Local paths lead the list
-/// so the default Tab acceptance agrees with the inline ghost; history and
-/// PATH commands remain available as later choices.
+/// 同一编辑只保留最先出现的来源，依次为路径、命令、整行历史。
 fn suggest_collect(
     sources: &SuggestSources<'_>,
     input: &Input<'_>,
-    syntax: ShellSyntax,
     result: &mut Candidates,
     cancelled: &dyn Fn() -> bool,
 ) {
@@ -603,43 +569,8 @@ fn suggest_collect(
         }
     };
 
-    // Local paths enter before the shared popup cap, so many PATH commands
-    // cannot crowd out a real file that the user can accept from this input.
-    let paths_first = input.env.is_this_machine();
-    if paths_first {
-        let paths = crate::completion::paths::complete(
-            input,
-            syntax,
-            sources.directories,
-            sources.style,
-            None,
-            cancelled,
-        );
-        result.pending_remote_dir = paths.pending;
-        for item in
-            semantic_candidates(line, CompletionStyle::Popup, paths.candidates).completion_items
-        {
-            push(&mut items, item);
-        }
-    }
-
-    // Whole-line history matches, newest first, remain explicitly selectable.
-    for full in sources.history.search(&input.env.history_scope(), line, cancelled) {
-        let (replace_chars, insert) = popup_edit(line, &full);
-        push(
-            &mut items,
-            NebulaCompletionItem {
-                replace_chars,
-                replace_after_chars: 0,
-                label: elide_left(&full, LABEL_MAX),
-                insert,
-                kind: NebulaCompletionKind::History,
-            },
-        );
-    }
-
-    if cancelled() {
-        return;
+    for item in std::mem::take(&mut result.completion_items) {
+        push(&mut items, item);
     }
 
     // PATH executables while the first token is being typed. 本机用 shell 继承
@@ -672,21 +603,21 @@ fn suggest_collect(
         }
     }
 
-    if !paths_first {
-        let paths = crate::completion::paths::complete(
-            input,
-            syntax,
-            sources.directories,
-            sources.style,
-            None,
-            cancelled,
+    if cancelled() {
+        return;
+    }
+    for full in sources.history.search(&input.env.history_scope(), line, cancelled) {
+        let (replace_chars, insert) = popup_edit(line, &full);
+        push(
+            &mut items,
+            NebulaCompletionItem {
+                replace_chars,
+                replace_after_chars: 0,
+                label: elide_left(&full, LABEL_MAX),
+                insert,
+                kind: NebulaCompletionKind::History,
+            },
         );
-        result.pending_remote_dir = paths.pending;
-        for item in
-            semantic_candidates(line, CompletionStyle::Popup, paths.candidates).completion_items
-        {
-            push(&mut items, item);
-        }
     }
 
     nebula_debug_log(format!("suggest_result kind=popup line={:?} items={}", line, items.len()));
@@ -903,8 +834,78 @@ mod tests {
                 .iter()
                 .filter(|item| item.kind == NebulaCompletionKind::History)
                 .count(),
-            8
+            7
         );
+    }
+
+    #[test]
+    fn paths_then_commands_then_history_across_environments() {
+        let directory = tempfile::tempdir().unwrap();
+        for env in [
+            SuggestEnv::Local,
+            SuggestEnv::Wsl { distro: "completion-order".into() },
+            SuggestEnv::Ssh { destination: "completion-order.invalid".into() },
+        ] {
+            let cwd = if env.is_this_machine() {
+                directory.path().to_str().unwrap()
+            } else {
+                "/completion-order"
+            };
+            let mut fixture = Fixture::new();
+            *fixture.commands.lock().unwrap() = vec!["git".into()];
+            for line in ["git", "gist.txt", "git status", "cat gist.txt"] {
+                fixture.history.record(&env.history_scope(), line, cwd);
+            }
+            let query = |style, line| {
+                calculate(
+                    &fixture.sources(style),
+                    &Input { cwd, env: &env, line },
+                    ShellSyntax::Posix,
+                    &|| false,
+                )
+            };
+            for style in [CompletionStyle::Popup, CompletionStyle::Inline, CompletionStyle::Hybrid]
+            {
+                for (line, expected) in [("gi", "t"), ("cat gi", "st.txt")] {
+                    let result = query(style, line);
+                    assert_eq!(
+                        result.pending_remote_dir.as_deref(),
+                        (!env.is_this_machine()).then_some(cwd)
+                    );
+                    if style == CompletionStyle::Popup {
+                        assert_eq!(result.completion_items[0].insert, expected);
+                    } else {
+                        assert_eq!(result.suggestion, expected);
+                    }
+                }
+            }
+            if env.is_this_machine() {
+                std::fs::write(directory.path().join("gist.txt"), b"").unwrap();
+            } else {
+                crate::remote_dirs::finish_fetch(
+                    &env,
+                    cwd,
+                    Some(vec![crate::remote_dirs::RemoteEntry {
+                        name: "gist.txt".into(),
+                        is_dir: false,
+                    }]),
+                );
+            }
+            for style in [CompletionStyle::Inline, CompletionStyle::Hybrid] {
+                let result = query(style, "gi");
+                assert!(result.pending_remote_dir.is_none());
+                assert_eq!(result.suggestion, "st.txt");
+            }
+            let items = query(CompletionStyle::Popup, "gi").completion_items;
+            assert_eq!(items[0].kind, NebulaCompletionKind::File);
+            assert_eq!(items[1].kind, NebulaCompletionKind::Command);
+            assert_eq!(items[1].insert, "t");
+            assert_eq!(items.iter().filter(|item| item.insert == "t").count(), 1);
+            assert_eq!(items.iter().filter(|item| item.insert == "st.txt").count(), 1);
+            let last = items.last().unwrap();
+            assert_eq!(last.kind, NebulaCompletionKind::History);
+            assert_eq!(last.insert, "t status");
+        }
     }
 
     #[test]
