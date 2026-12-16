@@ -37,7 +37,7 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
 
@@ -431,6 +431,9 @@ export function validateTeam(team) {
       if (!isNullableInt(m[key])) {
         errors.push({ path: `${at}.${key}`, message: "must be null or an integer >= 0" });
       }
+    }
+    if (m.channel !== undefined && !channelInfo(m.cli).supported_channels.includes(m.channel)) {
+      errors.push({ path: `${at}.channel`, message: 'unsupported_channel' });
     }
     for (const key of ["is_coordinator", "is_approver"]) {
       if (m[key] !== undefined && typeof m[key] !== "boolean") {
@@ -2426,7 +2429,7 @@ export async function startHub({
   }
 
   async function spawnMemberTab(project, m, group) {
-    if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m.transport)) {
+    if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m)) {
       return { id: m.id, pane_id: null, window_id: null, adapter_host: true };
     }
     if (isWslProject(project)) {
@@ -2587,7 +2590,8 @@ export async function startHub({
       const retained = pendingById.get(member.id);
       const retainedPane = retained?.pane_id === registered?.pane_id ? registeredPane : locateSeatPane(retained);
       if (retained && !retainedPane) pending.delete(retained.pane_id);
-      const pane = retainedPane || registeredPane;
+      const headless = project.control_plane === 'mounted' && usesAdapterHost(member.cli, member);
+      const pane = headless ? null : retainedPane || registeredPane;
       const candidate = retainedPane ? retained : registered;
       if (pane && isCoordinator && !spawnCoordinator && !coordinatorCwdMatches(pane, project, team, existingMembers)) {
         return { item: { id: member.id, pane_id: null, skipped: "coordinator_pane_cwd_mismatch" }, bound: false, spawned: false };
@@ -2597,7 +2601,7 @@ export async function startHub({
       if (pane) {
         item = { ...candidate, ...pane, id: member.id, error: undefined, current_job_id: registered?.current_job_id };
       } else {
-        if (isCoordinator && !spawnCoordinator) {
+        if (isCoordinator && !spawnCoordinator && !headless) {
           if (!allowImplicitCoordinator && coordinatorPaneId == null) {
             const item = { id: member.id, pane_id: null, window_id: null, skipped: "coordinator_not_requested" };
             return { item, bound: false, spawned: false };
@@ -2842,7 +2846,7 @@ export async function startHub({
     return { closed: false, error: String(r?.error || "pane_close_failed").slice(0, 200) };
   }
 
-  async function stopMember(project, memberId) {
+  async function stopMember(project, memberId, switching = false) {
     const team = readJsonSafe(path.join(project.bus, "team.json"), null);
     const teamMembers = Array.isArray(team?.members) ? team.members : [];
     const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
@@ -2855,7 +2859,7 @@ export async function startHub({
       return { status: 404, body: { ok: false, error: "member_not_found" } };
     }
     const live = daemonMember || teamMember;
-    if (live?.is_coordinator === true || memberId === "lead") {
+    if (!switching && !live?.rpc && (live?.is_coordinator === true || memberId === 'lead')) {
       return { status: 409, body: { ok: false, error: "coordinator_protected" } };
     }
     if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
@@ -2878,7 +2882,7 @@ export async function startHub({
       let data;
       try {
         data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/stop`, {
-          method: "POST",
+          method: 'POST', body: { switch_channel: switching },
           timeout: 10_000,
         });
       } catch (err) {
@@ -4768,6 +4772,52 @@ export async function startHub({
         }
 
         // ---- bind one member to an existing pane (must run before the proxy whitelist) ----
+        const channelRoute = method === 'PATCH' ? rest.match(/^members\/([^/]+)$/) :
+          method === 'POST' && rest.match(/^members\/([^/]+)\/channel$/);
+        if (channelRoute) {
+          const id = decodeURIComponent(channelRoute[1]);
+          const body = await readJsonBody(req).catch(() => null);
+          try {
+            const result = await mutateMember(project, id, async () => {
+              const seed = readTeamFile(project.bus).team?.members?.find(m => m.id === id);
+              if (!seed) return { status: 404, body: { ok: false, error: 'member_not_found' } };
+              if (!channelInfo(seed.cli).supported_channels.includes(body?.channel)) {
+                return { status: 400, body: { ok: false, error: 'unsupported_channel' } };
+              }
+              const live = (await daemonFetch(project, '/members')).members.find(m => m.id === id);
+              const restart = body.restart === true && memberRecordIsOnline(live);
+              if (restart) {
+                const stopped = await stopMember(project, id, true);
+                if (!stopped.body.ok) return stopped;
+              }
+              const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}/channel`, { method: 'POST', body });
+              if (!restart) return { status: 200, body: saved };
+              const started = await restartMember(project, id);
+              if (started.body.ok) started.body.member = { ...started.body.member, ...channelInfo(seed.cli, body) };
+              return started;
+            });
+            return sendJson(res, result.status, result.body);
+          } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+        }
+        const groupMutation = method === 'POST' && (rest === 'threads' || /^threads\/[^/]+\/members$/.test(rest));
+        const groupRemoval = method === 'DELETE' && /^threads\/[^/]+(?:\/members(?:\/[^/]+)?)?$/.test(rest);
+        if (groupMutation || groupRemoval) {
+          const body = await readJsonBody(req).catch(() => null);
+          if (!body) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+          try {
+            const data = await daemonFetch(project, `/${rest}`, { method, body });
+            const ids = groupRemoval ? data.removed_members?.filter(id => Array.isArray(body.stop_members) && body.stop_members.includes(id))
+              : body.auto_start !== false && Array.isArray(body.members) ? body.members : [];
+            const changed = [];
+            for (const id of new Set(ids)) {
+              const result = await mutateMember(project, id, () => groupRemoval ? stopMember(project, id) : restartMember(project, id));
+              if (result.body.ok && (groupRemoval ? result.body.stopped !== false : result.body.restarted)) changed.push(id);
+              if (!result.body.ok) (data.member_errors ??= []).push({ id, error: result.body.error });
+            }
+            data[groupRemoval ? 'stopped_members' : 'started_members'] = changed;
+            return sendJson(res, 200, data);
+          } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+        }
         const memberBindMatch = rest.match(/^members\/([^/]+)\/bind$/);
         if (method === "POST" && memberBindMatch) {
           const memberId = decodeURIComponent(memberBindMatch[1]);

@@ -512,6 +512,10 @@ test("AgentRuntimeHost runs ACP and Pi sessions, supports client reattachment an
   assert.equal(permReply.ok, true, JSON.stringify(permReply));
   assert.deepEqual(children[0].records.at(-1).result, { outcome: { outcome: "selected", optionId: "deny" } });
 
+  const finished = reattached.command('wait_turn_finished', { since: 0 });
+  children[0].sendResult(children[0].records.find(r => r.method === 'session/prompt').id, { stopReason: 'end_turn' });
+  assert.equal((await finished).revision, 1);
+
   // Also verify Pi works on the same host.
   const piStart = await client.command("start", {
     member: { id: "pi-worker", cli: "pi" },

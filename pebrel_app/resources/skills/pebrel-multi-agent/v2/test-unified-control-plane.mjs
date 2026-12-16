@@ -5,6 +5,7 @@ import os from "node:os";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { startAgentRuntimeHost } from './agent-runtime-host.mjs';
 import { startHub } from "./orch-hub.mjs";
 import { ProjectMounts } from "./project-mounts.mjs";
 import { startWslHost } from "./wsl-host.mjs";
@@ -115,6 +116,53 @@ test("unified HTTP, SSE and project databases isolate data and degraded mounts",
   assert.equal(members.members[0].id, "alpha-only");
   assert.equal(await send(url("alpha", "unmount")).then((res) => res.status), 200);
   assert.equal(await fetch(url("beta", "members")).then((res) => res.status), 200);
+});
+
+test('mounted Hub persists channels and manages chat members and attachments', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orch-chat-'));
+  const registryPath = path.join(dir, 'registry.json');
+  const hostDir = path.join(dir, 'pi-runtime');
+  await mkdir(hostDir);
+  let hub;
+  const opened = [];
+  const host = await startAgentRuntimeHost({ dir: hostDir, createSession: ({ target }) => ({
+    target, id: target.member_id, ready: async () => { opened.push(target.member_id); }, close: async () => {},
+    snapshot: () => ({ id: target.member_id, target, pane: { ...target, task_state: 'idle', agent: { session_id: 'ctx' } } }),
+  }) });
+  t.after(async () => { await hub?.stop(); await host.stop(); await rm(dir, { recursive: true, force: true, maxRetries: 6 }); });
+  await writeFile(path.join(hostDir, 'host.json'), JSON.stringify(host.meta));
+  const p = await project(dir, 'alpha', JSON.stringify({ members: roster.map(m => ({ ...m, rpc: true })) }));
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p] }));
+  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false } });
+  const base = `${hub.meta.url}/api/projects/alpha`;
+  const request = async (route, body, method = body ? 'POST' : 'GET') => {
+    const res = await fetch(`${base}/${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await res.json();
+    assert.ok(res.ok, JSON.stringify(data));
+    return data;
+  };
+  await request('mount', {});
+  assert.equal((await send(`${base}/members/lead/channel`, { channel: 'acp' })).status, 400);
+  const updated = await request('members/lead', { channel: 'rpc', restart: true }, 'PATCH');
+  assert.equal(updated.restarted, false);
+  assert.deepEqual(updated.member.supported_channels, ['rpc', 'pty']);
+  const chat = await request('threads', { title: 'test', members: ['lead'] });
+  assert.deepEqual(chat.started_members, ['lead'], JSON.stringify(chat));
+  const thread = `threads/${chat.thread.id}`;
+  const add = await request(`${thread}/members`, { members: ['other'] });
+  assert.deepEqual(add.started_members, ['other'], JSON.stringify(add));
+  assert.deepEqual(opened, ['lead', 'other']);
+  const restart = await request('members/lead/channel', { channel: 'rpc', restart: true });
+  assert.equal(restart.restarted, true);
+  const files = ['C:/临时/a b.png'];
+  await request(`${thread}/messages`, { body: 'hello', attachments: files });
+  assert.deepEqual((await request(`${thread}/messages`)).messages.at(-1).attachments, files);
+  const summary = (await request('threads')).threads.find(entry => entry.id === chat.thread.id);
+  assert.equal(summary.last_message_preview, 'hello');
+  assert.ok(summary.last_activity_at && summary.unread_count === 0);
+  const removed = await request(`${thread}/members`, { members: ['other'], stop_members: ['other', 'lead'] }, 'DELETE');
+  assert.deepEqual(removed.stopped_members, ['other']);
+  assert.deepEqual((await request(thread, { stop_members: ['lead'] }, 'DELETE')).stopped_members, ['lead']);
 });
 
 test('Hub forwards member stream cursors and keeps each project scoped', async t => {

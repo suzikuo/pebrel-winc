@@ -271,15 +271,18 @@ export class BaseAgentSession extends EventEmitter {
     }
   }
 
-  control(action, { text, id, permission_id, confirmed, decision, optionId, method, approval_id, command, status } = {}) {
+  control(action, { text, id, permission_id, confirmed, decision, optionId, method, expected_seq, approval_id, command, status } = {}) {
     return this.#serialize(async () => {
       if (action === "pause" || action === "resume") {
         this.paused = action === "pause";
         this.#publish(action);
         await this.#drainHeld();
-      } else if (action === "inject") {
+      } else if (action === 'inject' || action === 'deliver_running') {
         if (typeof text !== "string" || !text.trim() || text.length > 16384) throw codeError("invalid_injection");
-        if (!this.paused) throw codeError("pause_required");
+        if (action === 'deliver_running') {
+          if (expected_seq != null && expected_seq !== this.#stateSequence) throw codeError('stale_agent_session');
+          if (this.paused || this.state !== 'running' || !this.#adapter.steer || !this.#adapter.followUp) throw codeError('agent_busy');
+        } else if (!this.paused) throw codeError('pause_required');
         if (this.state === "running" && typeof this.#adapter.steer === "function" && typeof this.#adapter.followUp === "function") {
           if (method === "follow_up") await this.#adapter.followUp(text);
           else await this.#adapter.steer(text);

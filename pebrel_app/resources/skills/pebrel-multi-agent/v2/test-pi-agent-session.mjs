@@ -32,6 +32,8 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   const client = new FakePi();
   const agent = new PiAgentSession({ target, client });
   await agent.send_turn("scheduled", agent.contextId);
+  await agent.control('deliver_running', { text: 'customer', method: 'steer' });
+  await agent.control('deliver_running', { text: 'peer', method: 'follow_up' });
   await agent.control("pause");
   await assert.rejects(agent.send_turn("next", agent.contextId), { code: "agent_paused" });
   await agent.control("inject", { text: "intervene" });
@@ -45,7 +47,7 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   assert.equal(agent.snapshot().queued, 1);
   await agent.control("resume");
   assert.equal(agent.snapshot().queued, 0);
-  assert.deepEqual(client.calls, [["prompt", "scheduled"], ["steer", "intervene"], ["follow_up", "follow"], ["prompt", "after resume"]]);
+  assert.deepEqual(client.calls, [["prompt", "scheduled"], ['steer', 'customer'], ['follow_up', 'peer'], ["steer", "intervene"], ["follow_up", "follow"], ["prompt", "after resume"]]);
   const turn = agent.snapshot().events.find((event) => event.type === "turn" && event.data.phase === "end");
   assert.equal(turn.data.stop_reason, "length");
   assert.equal(turn.data.truncated, true);

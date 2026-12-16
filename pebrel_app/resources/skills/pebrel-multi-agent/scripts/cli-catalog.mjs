@@ -70,10 +70,16 @@ export function hasAcp(rawCli) {
 
 // Adapter selection is shared by Hub launch, daemon recovery and CLI switches.
 // Pi RPC remains opt-in. An explicit PTY selection wins over catalog defaults.
-export function usesAdapterHost(cli, transport) {
-  const requested = String(transport ?? "").trim().toLowerCase();
-  if (requested && !["rpc", "acp"].includes(requested)) return false;
-  return normalizeCliName(cli) === "pi" ? Boolean(requested) : hasAcp(cli);
+export function channelInfo(cli, seed = {}) {
+  const pi = normalizeCliName(cli) === 'pi';
+  const supported_channels = pi ? ['rpc', 'pty'] : hasAcp(cli) ? ['acp', 'pty'] : ['pty'];
+  const requested = seed.channel ?? seed.transport ?? (seed.rpc === true ? 'rpc' : null);
+  const channel = supported_channels.includes(requested) ? requested : pi ? 'pty' : supported_channels[0];
+  return { channel, supported_channels };
+}
+
+export function usesAdapterHost(cli, seed) {
+  return channelInfo(cli, seed).channel !== 'pty';
 }
 
 export function isTuiReady(rawCli, text) {

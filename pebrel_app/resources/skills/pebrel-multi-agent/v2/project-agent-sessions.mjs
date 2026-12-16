@@ -15,7 +15,22 @@ export class ProjectAgentSessions {
 
   wantsRpc(memberId) {
     const seed = this.readTeam()?.members?.find((member) => member.id === memberId);
-    return Boolean(seed && usesAdapterHost(this.store.getMember(memberId)?.cli ?? seed.cli, seed.transport));
+    return Boolean(seed && usesAdapterHost(this.store.getMember(memberId)?.cli ?? seed.cli, seed));
+  }
+
+  watchTurns(onFinished) {
+    if (this.watcher || !(this.client instanceof AgentRuntimeHostClient)) return;
+    const watcher = this.watcher = new AbortController();
+    const listen = async () => {
+      let since = 0;
+      while (!watcher.signal.aborted && this.store.headless.size) {
+        const reply = await this.client.command('wait_turn_finished', { since }, watcher.signal);
+        if (!reply.ok || !Number.isInteger(reply.revision) || watcher.signal.aborted) break;
+        if (reply.revision !== since) onFinished();
+        since = reply.revision;
+      }
+    };
+    void listen().finally(() => { this.watcher = null; });
   }
 
   activeKey(id) {
@@ -43,13 +58,13 @@ export class ProjectAgentSessions {
   valid(session) {
     const { target } = session;
     const member = this.store.getMember(target.member_id);
-    if (target.pane_id === null) return member?.pane_id === null && this.wantsRpc(member.id);
+    if (target.pane_id === null) return member?.pane_id === null && (this.store.headless.has(member.id) || this.wantsRpc(member.id));
     return member?.pane_id === target.pane_id && member?.window_id === target.window_id
       && member?.pebrel_process_id === target.pebrel_process_id && member?.pebrel_generation === target.pebrel_generation;
   }
 
   async list() {
-    if (!this.readTeam()?.members?.some((member) => usesAdapterHost(this.store.getMember(member.id)?.cli ?? member.cli, member.transport))) return [];
+    if (!this.store.headless?.size && !this.readTeam()?.members?.some(member => this.wantsRpc(member.id))) return [];
     const bindings = Object.fromEntries(this.store.db.prepare('SELECT member_id, active_key FROM member_quota WHERE active_key IS NOT NULL').all()
       .map(row => [row.member_id, row.active_key]));
     const { sessions = [] } = await this.client.command("list", { bindings });
@@ -94,7 +109,7 @@ export class ProjectAgentSessions {
     return this.client.command(action, { member: { id: memberId }, pane_id: pane.pane_id, id: pane.rpc_session, ...input });
   }
 
-  async close(memberId, { knownRpc = this.wantsRpc(memberId) } = {}) {
+  async close(memberId, { knownRpc = this.store.headless.has(memberId) || this.wantsRpc(memberId) } = {}) {
     if (!knownRpc) return;
     const current = await this.command(memberId, "snapshot");
     if (current.ok) await this.client.command("close", { member: { id: memberId }, id: current.session.id });

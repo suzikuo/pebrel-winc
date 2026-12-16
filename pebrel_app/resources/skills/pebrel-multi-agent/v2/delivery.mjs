@@ -57,8 +57,9 @@ const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
 
 export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
   return store.db.prepare(`
-    SELECT work.*, COALESCE(wake.attempts, 0) AS attempts
+    SELECT work.*, m.attachments_json, COALESCE(wake.attempts, 0) AS attempts
       FROM delivery_work AS work
+      LEFT JOIN messages m ON work.kind='message' AND work.item_id=m.id
       LEFT JOIN delivery_wakes AS wake ON ${generationMatch}
      WHERE (wake.next_at IS NULL OR wake.next_at <= ?)
        AND (work.lease_expires_at IS NULL OR work.lease_expires_at >= ?)
@@ -132,6 +133,29 @@ export function dispatchMessage(job, memberId, body, ts) {
   return { msgId, thread_id: `run:${job.run_id}`, from_id: "scheduler", to_id: memberId, kind: "dispatch", body, ts };
 }
 
+function attachmentContext(items) {
+  const files = items.flatMap(item => JSON.parse(item.attachments_json || '[]'));
+  return files.length ? `\n附件路径 ${JSON.stringify(files)}` : '';
+}
+
+export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set()) {
+  if (!turn || pane?.task_state !== 'running' || pane.rpc_paused || !pane.rpc_session ||
+      pane.agent?.session_id !== turn.session_id) return;
+  for (const item of items) {
+    if (deferred.has(item.wake_key) || item.kind !== 'message' || item.thread_id !== turn.thread_id || item.member_id !== turn.member_id ||
+        !['chat', 'reply', 'steer'].includes(item.message_kind)) continue;
+    const method = item.from_id === 'human' || item.message_kind === 'steer' ? 'steer' : 'follow_up';
+    const text = `[${item.thread_id} · ${item.from_id}] ${item.body}${attachmentContext([item])}`;
+    const result = await sessions.command(item.member_id, 'deliver_running', { id: pane.rpc_session,
+      expected_seq: pane.state_change_seq, method, text }).catch(() => null);
+    if (!result?.ok) {
+      deferred.add(item.wake_key);
+      break;
+    }
+    recordWakeAttempt(store, [item], { sent: true, now, maxDelayMs: 0 });
+  }
+}
+
 export function formatWake(items, { epoch, context, snapshot } = {}) {
   const jobs = items.filter((item) => item.kind === "assigned");
   const obligations = items.filter((item) => item.kind === "obligation");
@@ -157,5 +181,5 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
   detail.push("Call team_inbox to read this thread and execute its pending actions.");
   if (context) detail.push(`Thread ${items[0].thread_id}, context ${context}.`);
   const prompt = `[orch · ${label.join("+")}] ${detail.join(" ")}`.replace(/\s+/g, " ");
-  return snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt;
+  return (snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt) + attachmentContext(messages);
 }

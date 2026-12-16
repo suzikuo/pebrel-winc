@@ -545,6 +545,7 @@ export class OrchStore {
       this.db.exec('ALTER TABLE messages ADD COLUMN receipts_json TEXT');
     }
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
+    if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
     if (!memberCols.has("pebrel_process_id")) this.db.exec("ALTER TABLE members ADD COLUMN pebrel_process_id INTEGER");
     if (!memberCols.has("pebrel_generation")) this.db.exec("ALTER TABLE members ADD COLUMN pebrel_generation TEXT");
@@ -955,11 +956,18 @@ export class OrchStore {
   }
 
   listThreads(limit = 50) {
-    return this.db.prepare("SELECT t.* FROM threads t LEFT JOIN thread_protocols p ON p.thread_id = t.id WHERE COALESCE(p.state, '') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?").all(limit);
+    return this.db.prepare(`SELECT t.*, t.updated_at AS last_activity_at,
+      COALESCE((SELECT substr(body,1,80) FROM messages WHERE thread_id=t.id ORDER BY created_at DESC, rowid DESC LIMIT 1),'') AS last_message_preview,
+      (SELECT count(*) FROM messages WHERE thread_id=t.id AND to_id='human' AND status IN ('queued','delivered','seen')) AS unread_count,
+      p.participants_json FROM threads t LEFT JOIN thread_protocols p ON p.thread_id=t.id
+      WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`).all(limit)
+      .map(({ participants_json, ...thread }) => ({ ...thread, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 
   sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
+    if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) throw new Error('invalid_attachments');
+    if (attachments.length && !String(body ?? '').trim()) body = '[附件]';
     if (!body || !String(body).trim()) throw new Error("message body is required");
     const ts = this._nowIso();
     return this.withTx((emit) => this._insertMessage(emit, {

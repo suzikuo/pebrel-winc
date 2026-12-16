@@ -20,7 +20,7 @@ import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { collaborationError } from "./turn-ledger.mjs";
-import { formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
+import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
 import {
   MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
@@ -50,7 +50,7 @@ import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { persistApprovalConfig } from "./approval-config-http.mjs";
-import { getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { dismissedRosterIds } from "./local-overview.mjs";
@@ -584,6 +584,7 @@ export async function startDaemon({
           ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
           ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
+        store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channelInfo(m.cli, m).channel, m.id);
       } catch {}
     }
     const protect = new Set(["approver", approverId()]);
@@ -1622,6 +1623,16 @@ export async function startDaemon({
   let latestPaneById = new Map();
   let latestRuntimeInstance = {};
   function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
+  function ensureRosterMember(id, seed = memberSeed(id)) {
+    const existing = store.getMember(id);
+    if (existing || !seed) return existing;
+    return store.upsertMember({ id, role: seed.role, cli: seed.cli, model: seed.model, persona: seed.persona,
+      is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
+  }
+  function memberView(member, seed = memberSeed(member.id)) {
+    return { ...memberQuota.view(member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
+      on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id) };
+  }
   function protectedMember(member) {
     const seed = memberSeed(member.id);
     return member.is_coordinator || seed?.is_coordinator || seed?.is_approver || seed?.on_leave ||
@@ -1692,7 +1703,7 @@ export async function startDaemon({
     },
     launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
       mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
-      rpcSessions, useRpc: usesAdapterHost(target?.cli ?? member.cli, memberSeed(member.id)?.transport), close: discardMemberAgent,
+      rpcSessions, useRpc: usesAdapterHost(target?.cli ?? member.cli, memberSeed(member.id)), close: discardMemberAgent,
       openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
         ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
     }),
@@ -2920,6 +2931,7 @@ export async function startDaemon({
   }
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
+  const deferredInjections = new Map();
   let reconciling = false;
   // Accepted-but-unobserved session resets: Runtime may report the old session
   // for a while after accepting /new or new_session. While it does, the work
@@ -3016,8 +3028,12 @@ export async function startDaemon({
 
       collaboration.backfillAsks();
       collaboration.syncJobs();
+      if (store.headless.size) rpcSessions?.watchTurns?.(() => void reconcile({ scanPanes: true }).catch(() => {}));
       ledger.observe(paneById, { completeSnapshot: paneScanOk, skipMember: (id) => memberQuota.frozen(id) });
       memberQuota.syncProtocolClocks();
+      for (const [id, batch] of deferredInjections) {
+        if (ledger.active(id)?.turn_epoch !== batch.epoch) deferredInjections.delete(id);
+      }
       protocol.tick();
       const members = store.listMembers();
       const memberById = new Map(members.map((m) => [m.id, m]));
@@ -3028,7 +3044,7 @@ export async function startDaemon({
         for (const m of members) {
           if (isApproverSeat(m.id) || memberQuota.frozen(m.id)) continue;
           if (m.pane_id == null) {
-            if (!rpcSessions?.wantsRpc?.(m.id)) continue;
+            if (!store.headless.has(m.id) && !rpcSessions?.wantsRpc?.(m.id)) continue;
             const session = paneById.get(m.id);
             const state = !session || session.exited ? 'offline' : session.task_state === 'running' || m.current_job_id ? 'running' : 'idle';
             if (state !== m.state) store.upsertMember({ id: m.id, state });
@@ -3109,17 +3125,26 @@ export async function startDaemon({
         const target = store.getMember(toId);
         if (!target) continue;
         // Dedicated groups can address lead directly without enabling general chatter.
-        if (target.id !== 'lead' && target.is_coordinator && !isPmSeat(target)) continue;
+        const coordinator = (toId === 'lead' || target.is_coordinator) && !isPmSeat(target);
         const pendingForSeat = () => dueWakes(toId).filter(item => {
-          const chat = ['chat', 'reply'].includes(item.message_kind) && (['human', 'user'].includes(item.from_id) ||
-            (target.id === 'lead' && item.thread_id !== 'general' && item.kind === 'message' &&
-             store.getMessage(item.item_id)?.to_id === 'lead' && Boolean(store.getMember(item.from_id))));
-          if (target.id === 'lead' && !chat) return false;
-          return !chat || (target.state !== 'running' && !target.current_job_id && !isApproverSeat(toId));
+          const chat = ['chat', 'reply', 'steer'].includes(item.message_kind) && (['human', 'user'].includes(item.from_id) ||
+            (coordinator && (toId === 'lead' || protocol.get(item.thread_id)) && item.thread_id !== 'general' && item.kind === 'message' &&
+             store.getMessage(item.item_id)?.to_id === toId && Boolean(store.getMember(item.from_id))));
+          if (coordinator && !chat) return false;
+          return !chat || (!isApproverSeat(toId) && (store.headless.has(toId) || (target.state !== 'running' && !target.current_job_id)));
         });
-        if ((target.pane_id == null && !store.headless.has(toId)) || ledger.active(toId) || memberQuota.frozen(toId)) continue;
+        if ((target.pane_id == null && !store.headless.has(toId)) || memberQuota.frozen(toId)) continue;
         const paneId = target.pane_id ?? toId;
         const pane = paneById.get(paneId);
+        const active = ledger.active(toId);
+        if (active) {
+          if (target.pane_id == null && normalizeCliName(target.cli) === 'pi') {
+            const batch = deferredInjections.get(toId) ?? { epoch: active.turn_epoch, failed: new Set() };
+            await deliverRunning(store, rpcSessions, pane, active, dueWakes(toId), nowFn(), batch.failed);
+            if (batch.failed.size) deferredInjections.set(toId, batch);
+          }
+          continue;
+        }
         if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
           && Number(target.window_id) !== Number(pane.window_id))) continue;
         const winId = target.window_id ?? pane?.window_id;
@@ -3332,16 +3357,9 @@ export async function startDaemon({
       }
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"));
-        snap.members = snap.members.map((member) => memberQuota.view(member));
+        const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
+        snap.members = snap.members.map(member => memberView(member, seeds.get(member.id)));
         snap.protocols = protocol.list();
-        try {
-          const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
-          const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
-          const onLeave = new Set(roster.filter((m) => m?.on_leave === true).map((m) => m.id));
-          if (Array.isArray(snap.members)) {
-            snap.members = snap.members.map((m) => ({ ...m, on_leave: onLeave.has(m.id), rpc: store.headless.has(m.id) }));
-          }
-        } catch {}
         return sendJson(res, 200, { ok: true, ...snap, approval_config: approvalConfigPayload() });
       }
       if (req.method === "GET" && pathname === "/events") {
@@ -3390,7 +3408,23 @@ export async function startDaemon({
 
       // Members
       if (req.method === "GET" && pathname === "/members") {
-        return sendJson(res, 200, { ok: true, members: store.listMembers().map((member) => ({ ...memberQuota.view(member), rpc: store.headless.has(member.id) })) });
+        const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
+        return sendJson(res, 200, { ok: true, members: store.listMembers().map(member => memberView(member, seeds.get(member.id))) });
+      }
+      const channelMatch = pathname.match(/^\/members\/([^/]+)\/channel$/);
+      if (req.method === 'POST' && channelMatch) {
+        const id = decodeURIComponent(channelMatch[1]);
+        const { channel } = await readJsonBody(req);
+        const team = readTeamJson();
+        const seed = team?.members?.find(m => m.id === id);
+        if (!seed || !ensureRosterMember(id, seed)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        if (!channelInfo(seed.cli).supported_channels.includes(channel)) return sendJson(res, 400, { ok: false, error: 'unsupported_channel' });
+        seed.channel = channel;
+        seed.rpc = channel === 'rpc';
+        delete seed.transport;
+        writeFileAtomicMode(path.join(absBus, 'team.json'), JSON.stringify(team, null, 2) + '\n', 0o644);
+        store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channel, id);
+        return sendJson(res, 200, { ok: true, member: memberView(store.getMember(id), seed), restarted: false });
       }
       const bindMemberMatch = pathname.match(/^\/members\/([^/]+)\/bind$/);
       if (req.method === "POST" && bindMemberMatch) {
@@ -3450,7 +3484,7 @@ export async function startDaemon({
         const remaining = [];
         const requeuedJobs = [];
         for (const member of store.listMembers()) {
-          if (member.is_coordinator || member.id === "lead" || /^(?:ceo|主控)$/i.test(String(member.role || ""))) continue;
+          if (!store.headless.has(member.id) && (member.is_coordinator || member.id === "lead" || /^(?:ceo|主控)$/i.test(String(member.role || "")))) continue;
           store.cancelResidentRecovery(member.id);
           if (member.pane_id != null && !closed.has(member.pane_id)) {
             remaining.push({ member_id: member.id, pane_id: member.pane_id });
@@ -3471,7 +3505,7 @@ export async function startDaemon({
         if (memberManagement.isDismissing(mid)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
         const existing = store.getMember(mid);
         if (!existing) return sendJson(res, 404, { ok: false, error: "member_not_found" });
-        if (existing.is_coordinator || mid === "lead") {
+        if ((existing.is_coordinator || mid === 'lead') && !store.headless.has(mid) && !(await readJsonBody(req))?.switch_channel) {
           return sendJson(res, 409, { ok: false, error: "coordinator_protected" });
         }
         if (mid === "approver" || mid === approverId()) {
@@ -3576,6 +3610,18 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/threads") {
         const body = await readJsonBody(req);
+        if (body.members !== undefined && body.protocol === undefined) {
+          if (!Array.isArray(body.members) || !body.members.length || body.members.some(id => typeof id !== 'string' || !ensureRosterMember(id))) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+          }
+          if (body.id && (store.getThread(body.id) || body.id === 'general' || String(body.id).startsWith('run:'))) {
+            return sendJson(res, 409, { ok: false, error: 'thread_exists' });
+          }
+          const thread = store.ensureThread({ id: body.id, title: body.title, kind: 'chat', created_by: 'human' });
+          const participants = Object.fromEntries(body.members.map(id => [id, 'member']));
+          const group = protocol.override(thread.id, { revision: 0, participants });
+          return sendJson(res, 200, { ok: true, thread: { ...thread, members: Object.keys(participants) }, protocol: group, started_members: [] });
+        }
         if (body.protocol !== undefined) {
           const actor = body.created_by || route("escalation");
           if (!isCurator(actor)) throw collaborationError("protocol_forbidden", 403);
@@ -3584,6 +3630,30 @@ export async function startDaemon({
           return sendJson(res, 200, { ok: true, thread: store.getThread(protocolThread.thread_id), protocol: protocolThread });
         }
         return sendJson(res, 200, { ok: true, thread: store.ensureThread(body) });
+      }
+      const groupMatch = pathname.match(/^\/threads\/([^/]+)(?:\/(members)(?:\/([^/]+))?)?$/);
+      if (groupMatch && (req.method === 'DELETE' || (req.method === 'POST' && groupMatch[2]))) {
+        const id = decodeURIComponent(groupMatch[1]);
+        const row = protocol.get(id);
+        if (!row || JSON.parse(row.definition_json).id !== 'chat' || row.state !== 'active') {
+          return sendJson(res, 404, { ok: false, error: 'chat_not_found' });
+        }
+        const body = await readJsonBody(req);
+        const participants = JSON.parse(row.participants_json);
+        const members = !groupMatch[2] ? Object.keys(participants) : groupMatch[3] ? [decodeURIComponent(groupMatch[3])] : body?.members;
+        if (!Array.isArray(members) || members.some(mid => typeof mid !== 'string' || !ensureRosterMember(mid))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+        }
+        const removed = [];
+        if (req.method === 'DELETE') {
+          for (const mid of members) if (Object.hasOwn(participants, mid)) { removed.push(mid); delete participants[mid]; }
+        } else {
+          for (const mid of members) if (!Object.hasOwn(participants, mid)) participants[mid] = 'member';
+        }
+        const group = protocol.override(id, { revision: body?.revision ?? row.revision, participants,
+          moderator: participants[row.moderator] ? row.moderator : null, ...(!groupMatch[2] ? { state: 'aborted' } : {}) });
+        return sendJson(res, 200, { ok: true, thread: { ...store.getThread(id), members: Object.keys(participants) },
+          protocol: group, removed_members: removed, started_members: [], stopped_members: [] });
       }
       const overrideMatch = pathname.match(/^\/threads\/([^/]+)\/human_override$/);
       if (req.method === "POST" && overrideMatch) {
@@ -3647,8 +3717,17 @@ export async function startDaemon({
         if (!page) return sendJson(res, 404, { ok: false, error: "message_cursor_not_found" });
         return sendJson(res, 200, { ok: true, ...page });
       }
-      if (req.method === "POST" && pathname === "/messages") {
+      if (req.method === 'POST' && (pathname === '/messages' || thrMsgMatch)) {
         const body = await readJsonBody(req);
+        if (thrMsgMatch) {
+          body.thread_id = decodeURIComponent(thrMsgMatch[1]);
+          if (!store.getThread(body.thread_id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+          body.to_id ??= body.to ?? 'all';
+          if (body.to_id !== 'all') collaboration.checkThread(body.thread_id, body.to_id);
+        }
+        if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.some(file => typeof file !== 'string' || !file.trim()))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_attachments' });
+        }
         body.to_id ??= body.to;
         body.from_id ??= body.from ?? 'human';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
@@ -4653,6 +4732,7 @@ export async function startDaemon({
 
   async function stop() {
     stopping = true;
+    rpcSessions?.watcher?.abort();
     shuttingDown = true;
     clearInterval(fallbackTimer);
     if (rpcTimer) clearInterval(rpcTimer);

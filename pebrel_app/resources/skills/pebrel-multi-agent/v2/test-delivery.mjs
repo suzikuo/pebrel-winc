@@ -100,6 +100,50 @@ async function fixture(t, options = {}) {
   return controls;
 }
 
+for (const cli of ['pi', 'agy']) test(`headless ${cli} respects the active turn and drains after turn_finished`, async t => {
+  const pane = { member_id: 'lead', pane_id: null, rpc_session: 'rpc', task_state: 'idle', state_change_seq: 1,
+    agent: { session_id: 'context' } };
+  const calls = [];
+  let finished, fail = false;
+  const f = await fixture(t, { agentSessions: {
+    wantsRpc: () => true, decorate: async () => [pane], watchTurns: cb => { finished = cb; },
+    command: async (_, action, input) => { calls.push({ action, ...input }); return { ok: !fail }; },
+  } });
+  const { store, reconcile } = f.daemon;
+  store.upsertMember({ id: 'lead', cli, is_coordinator: true, state: 'idle', pane_id: null });
+  store.headless.add('lead');
+  const send = (thread_id, from_id, attachments = []) => store.sendMessage({ thread_id, from_id, to_id: 'lead', body: 'update', attachments });
+  send('chat', 'human', ['/tmp/example file.png']);
+  await reconcile();
+  assert.match(calls[0].text, /example file.png/);
+  const epoch = () => store.db.prepare('SELECT max(turn_epoch) AS n FROM turns').get().n;
+  const first = epoch();
+  pane.task_state = 'running'; pane.state_change_seq++;
+  const user = send('chat', 'human', ['a.png']);
+  f.advance(1);
+  const peer = send('chat', 'worker');
+  const other = send('different', 'human');
+  await reconcile(); await reconcile();
+  assert.equal(epoch(), first);
+  assert.equal(store.getMessage(other.id).status, 'queued');
+  assert.deepEqual(calls.slice(1).map(c => c.method), cli === 'pi' ? ['steer', 'follow_up'] : []);
+  for (const msg of [user, peer]) assert.equal(store.getMessage(msg.id).status, cli === 'pi' ? 'delivered' : 'queued');
+  fail = true;
+  const retry = send('chat', 'human');
+  await reconcile();
+  assert.equal(store.getMessage(retry.id).status, 'queued');
+  fail = false;
+  const beforeRetry = calls.length;
+  await reconcile();
+  assert.equal(calls.length, beforeRetry);
+  assert.equal(store.getMessage(retry.id).status, 'queued');
+  pane.task_state = 'finished'; pane.state_change_seq++;
+  finished();
+  for (let i = 0; i < 30 && epoch() === first; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(epoch() > first);
+  assert.equal(calls.at(-1).action, 'send_turn');
+});
+
 function message(store, to_id = "dev", body = "Please check the build") {
   return store.sendMessage({ from_id: "lead", to_id, body });
 }

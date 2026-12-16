@@ -165,7 +165,7 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
     is_coordinator: Boolean(member.is_coordinator),
     is_approver: Boolean(member.is_approver),
     cli: cliNorm,
-    adapter_host: usesAdapterHost(cliNorm, effective.transport),
+    adapter_host: usesAdapterHost(cliNorm, effective),
     tui: { clear: getTuiCommand(cliNorm, "clear"), exit: getTuiCommand(cliNorm, "exit") },
     managed_kind: managedKind || cliNorm,
     model: effective.model || "default",
