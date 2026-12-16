@@ -55,8 +55,22 @@ fn receipt_labels_follow_inbox_status_and_broadcast_members() {
     assert_eq!(tip.unwrap(), "已读  pm\n未读  dev");
 }
 
+fn single_line_preview(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn discussion_preview_collapses_multiline_messages() {
+    let thread = ThreadInfo {
+        last_message_preview: Some("第一段\n\n第二段\r\n第三段".into()),
+        ..Default::default()
+    };
+    let preview = single_line_preview(thread.last_message_preview.as_deref().unwrap());
+    assert_eq!(preview, "第一段 第二段 第三段");
+}
+
 fn quote(sender: &str, body: &str) -> String {
-    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = single_line_preview(body);
     let mut chars = line.chars();
     let preview: String = chars.by_ref().take(40).collect();
     let suffix = if chars.next().is_some() { "…" } else { "" };
@@ -344,6 +358,7 @@ impl TeamsPanel {
                 })).child(selectors::selectable_chip(selector.clone(), selected)
                     .w_full()
                     .h(px(58.))
+                    .overflow_hidden()
                     .debug_selector(move || selector.clone())
                     .child(
                         v_flex()
@@ -357,7 +372,7 @@ impl TeamsPanel {
                                     .when(thread.unread_count > 0, |row| row.child(div().rounded_full().px_1().text_xs().bg(cx.theme().danger).text_color(cx.theme().primary_foreground).child(thread.unread_count.to_string())))
                                     .when_some(badge, |row, b| row.child(div().text_xs().child(b))),
                             )
-                            .child(div().text_xs().truncate().child(preview)),
+                            .child(div().text_xs().truncate().child(single_line_preview(&preview))),
                     )
                     .on_click(
                         cx.listener(move |panel, _, _, cx| panel.select_thread(tid.clone(), cx)),
