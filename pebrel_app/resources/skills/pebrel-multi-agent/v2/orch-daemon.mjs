@@ -1300,7 +1300,7 @@ export async function startDaemon({
     try {
       const seed = memberSeed(member.id);
       const evalReq = acpToolCallToEvalRequest(
-        perm.tool_call,
+        perm.tool_call ?? { title: perm.message },
         { ...member, approve: seed?.approve },
         member.id === reviewRoute(),
       );
@@ -3635,11 +3635,14 @@ export async function startDaemon({
       if (groupMatch && (req.method === 'DELETE' || (req.method === 'POST' && groupMatch[2]))) {
         const id = decodeURIComponent(groupMatch[1]);
         const row = protocol.get(id);
-        if (!row || JSON.parse(row.definition_json).id !== 'chat' || row.state !== 'active') {
+        // The native panel projects pre-protocol chats as revision zero on first invite.
+        const legacy = !row && req.method === 'POST' && id !== 'general' && !id.startsWith('run:') && store.getThread(id);
+        if (row ? JSON.parse(row.definition_json).id !== 'chat' || row.state !== 'active'
+          : !legacy || legacy.run_id || !['team', 'chat', 'discussion'].includes(legacy.kind)) {
           return sendJson(res, 404, { ok: false, error: 'chat_not_found' });
         }
         const body = await readJsonBody(req);
-        const participants = JSON.parse(row.participants_json);
+        const participants = JSON.parse(row?.participants_json ?? '{}');
         const members = !groupMatch[2] ? Object.keys(participants) : groupMatch[3] ? [decodeURIComponent(groupMatch[3])] : body?.members;
         if (!Array.isArray(members) || members.some(mid => typeof mid !== 'string' || !ensureRosterMember(mid))) {
           return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
@@ -3650,8 +3653,8 @@ export async function startDaemon({
         } else {
           for (const mid of members) if (!Object.hasOwn(participants, mid)) participants[mid] = 'member';
         }
-        const group = protocol.override(id, { revision: body?.revision ?? row.revision, participants,
-          moderator: participants[row.moderator] ? row.moderator : null, ...(!groupMatch[2] ? { state: 'aborted' } : {}) });
+        const group = protocol.override(id, { revision: body?.revision ?? row?.revision ?? 0, participants,
+          moderator: row?.moderator && Object.hasOwn(participants, row.moderator) ? row.moderator : null, ...(!groupMatch[2] ? { state: 'aborted' } : {}) });
         return sendJson(res, 200, { ok: true, thread: { ...store.getThread(id), members: Object.keys(participants) },
           protocol: group, removed_members: removed, started_members: [], stopped_members: [] });
       }

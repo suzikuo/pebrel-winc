@@ -11,7 +11,7 @@ export class PiProviderAdapter {
   #usage = {};
   #quota = null;
   #exit = undefined;
-  #dialogs = new Set();
+  #dialogs = new Map();
 
   constructor({ client, ...options } = {}) {
     this.kind = "pi";
@@ -83,9 +83,21 @@ export class PiProviderAdapter {
     return { contextId: randomUUID() };
   }
 
-  async respondPermission(id, { confirmed, decision } = {}) {
+  async respondPermission(id, { confirmed, decision, optionId } = {}) {
+    const dialog = this.#dialogs.get(id);
     const allow = typeof confirmed === "boolean" ? confirmed : decision === "allow";
-    await this.#client.respondToExtensionUI(id, { confirmed: allow });
+    if (dialog?.method === "select") {
+      const opts = dialog.options || [];
+      if (!allow) {
+        const denyOpt = opts.find((o) => /deny|reject|block|cancel|no|拒绝|取消/i.test(String(o)));
+        await this.#client.respondToExtensionUI(id, denyOpt != null ? { value: String(denyOpt) } : { cancelled: true });
+      } else {
+        const allowOpt = optionId ?? opts.find((o) => /allow.*once|once|allow|approve|yes|confirm|允许|放行|同意/i.test(String(o))) ?? opts[0];
+        await this.#client.respondToExtensionUI(id, allowOpt != null ? { value: String(allowOpt) } : { confirmed: true });
+      }
+    } else {
+      await this.#client.respondToExtensionUI(id, { confirmed: allow });
+    }
     this.#dialogs.delete(id);
     this.#emit({ kind: "permission_resolved", id });
   }
@@ -126,9 +138,12 @@ export class PiProviderAdapter {
         aborted: Boolean(event.aborted),
       });
     } else if (event.type === "extension_ui_request") {
-      if (["select", "confirm", "input", "editor"].includes(event.method)) this.#dialogs.add(event.id);
-      if (event.method === "confirm" && event.title === "Pebrel permission") {
-        this.#emit({ kind: "permission_ask", id: event.id, message: event.message });
+      if (["select", "confirm", "input", "editor"].includes(event.method)) {
+        this.#dialogs.set(event.id, { method: event.method, options: Array.isArray(event.options) ? event.options : [] });
+      }
+      if (event.method === "confirm" || event.method === "select") {
+        const message = [event.title, event.message].filter(Boolean).join(": ") || "Permission required";
+        this.#emit({ kind: "permission_ask", id: event.id, message, ...(Array.isArray(event.options) ? { options: event.options } : {}) });
       }
     }
   }

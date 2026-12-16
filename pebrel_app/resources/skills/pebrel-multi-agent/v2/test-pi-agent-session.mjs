@@ -20,6 +20,7 @@ class FakePi extends EventEmitter {
     this.push("agent_start");
     return { data: { disposition: "started" } };
   }
+  async respondToExtensionUI(id, reply) { this.calls.push([id, reply]); }
   async steer(text) { this.calls.push(["steer", text]); }
   async followUp(text) { this.calls.push(["follow_up", text]); }
   async request(input) { this.calls.push([input.type]); return { data: {} }; }
@@ -27,6 +28,32 @@ class FakePi extends EventEmitter {
 }
 
 const target = { member_id: "dev", pane_id: 7, window_id: 1, pebrel_process_id: 123, pebrel_generation: "first" };
+
+test('Pi forwards extension confirmations and selects, then clears waiting input', async () => {
+  const client = new FakePi();
+  const agent = new PiAgentSession({ target, client });
+  await agent.ready();
+  for (const [id, options, answer, expected] of [
+    ['confirm', null, { decision: 'allow' }, { confirmed: true }],
+    ['decline', null, { confirmed: false }, { confirmed: false }],
+    ['default', ['拒绝', 'Allow once'], { decision: 'allow' }, { value: 'Allow once' }],
+    ['explicit', ['Allow once', 'Allow always'], { decision: 'allow', optionId: 'Allow always' }, { value: 'Allow always' }],
+    ['deny', ['Allow', '拒绝'], { decision: 'deny' }, { value: '拒绝' }],
+    ['cancel', ['A', 'B'], { decision: 'deny' }, { cancelled: true }],
+  ]) {
+    client.push('extension_ui_request', { id, method: options ? 'select' : 'confirm', title: '扩展确认', message: '继续吗', options });
+    assert.equal(agent.pane.rpc_waiting_input, true);
+    const pending = agent.snapshot().pending_permissions;
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].message, '扩展确认: 继续吗');
+    if (options) assert.deepEqual(pending[0].options, options);
+    await agent.control('permission', { permission_id: id, ...answer });
+    assert.deepEqual(client.calls.at(-1), [id, expected]);
+    assert.deepEqual(agent.snapshot().pending_permissions, []);
+    assert.ok(!agent.pane.rpc_waiting_input);
+  }
+  await agent.close();
+});
 
 test("Pi uses native settlement and truncation with paused dispatch and scoped injection", async () => {
   const client = new FakePi();

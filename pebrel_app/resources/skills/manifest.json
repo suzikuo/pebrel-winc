@@ -17,11 +17,11 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.15",
+      "version": "2.8.16",
       "files": {
         "SKILL.md": {
-          "sha256": "aec5f44612a4f5eb1b03d24c6854885d0ebd08655d215be12ba7ad2d036a8867",
-          "len": 2068
+          "sha256": "02737ff7375b45ae8f7b569e692ca56362ec03aed35cf6a058aedebf700f0a2f",
+          "len": 2344
         },
         "references/cli-catalog.json": {
           "sha256": "c9afafec531354f350f3316e14f68d07486a27c22081fb6d1961439dff06d82f",
@@ -44,8 +44,8 @@
           "len": 5586
         },
         "scripts/cli-catalog.mjs": {
-          "sha256": "5dd33240ea5cbb2b53f7a6c5bb51b0fc041a5f485f184455a42244a637cf89fd",
-          "len": 23033
+          "sha256": "deef9a3fc2ecaac2f90294a7c8fa3d789ddfa479a22edd8676817ad6cd53f8c2",
+          "len": 23291
         },
         "scripts/git-exclude.mjs": {
           "sha256": "f1dc435246291dcaf65ecac4069d62b1682b844390a8b6a8467a9174378390de",
@@ -72,8 +72,8 @@
           "len": 13878
         },
         "v2/agent-runtime-host.mjs": {
-          "sha256": "2614981438788fcd889b11c6998b861de23428ce0cdc50c4393699028905f334",
-          "len": 12918
+          "sha256": "42f38e52378097af7af34452043e85fb06c6f709598edd8c56e66c47706ce486",
+          "len": 15801
         },
         "v2/allowlist.mjs": {
           "sha256": "044fdf211c894d5eba6688d16f383edc325ff25ec3babf46694db6f7a8450225",
@@ -88,8 +88,8 @@
           "len": 21343
         },
         "v2/approver.mjs": {
-          "sha256": "e2881bd8dd5286db95d4f91e268f3f66169a0e4ff0dc71969848df5c147fda2a",
-          "len": 24639
+          "sha256": "7b4ff99c118f5e6d11715fe4486096c6ee924d9fe8022bf99b913c400075ccd0",
+          "len": 24734
         },
         "v2/attention-dispatcher.mjs": {
           "sha256": "8681e6532c632cb2e2ca68aa01e3f3703bdd5f971f7fd83cabeb62437e4b8ecc",
@@ -112,12 +112,12 @@
           "len": 7393
         },
         "v2/db.mjs": {
-          "sha256": "55e246b10eea6dd75269c5eb4a5dbad48e37c28184fb0dff7e8b401d6d85c760",
-          "len": 132910
+          "sha256": "28f40b716f4ce2ef5155de85cca49304ea8d0386c1f0c31218653a429f2f8836",
+          "len": 133718
         },
         "v2/delivery.mjs": {
-          "sha256": "ce624fca55bece1a52c2f1c6bad24f4f0bd1445e1bda21285e75ed4a0719b364",
-          "len": 8152
+          "sha256": "7d5907ec0ef9e09803a69b0428f9a37abe26a92f8c87c5110ca1a32a8c17b352",
+          "len": 9502
         },
         "v2/gc.mjs": {
           "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
@@ -128,8 +128,8 @@
           "len": 3403
         },
         "v2/local-overview.mjs": {
-          "sha256": "32e344d38ed1d559d70becf679d2093231f87f4740f2be784af63351f59c4694",
-          "len": 6241
+          "sha256": "a40ff3e553b3142129b1a2b94558b28b45c416cb3cc356690483d67035b950ff",
+          "len": 6341
         },
         "v2/member-agent-runtime.mjs": {
           "sha256": "0eb2ca016ef19ccdceb7beb1acedec39f45a92d7c4ec8e4df1b8043c209ace03",
@@ -164,16 +164,16 @@
           "len": 14374
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "b2b2146342743ddd78bca4ed52f10151f64c19c5fdd2658a283a0506290b0d92",
-          "len": 226286
+          "sha256": "6102313689720c43417daf07458f69dcef613a3b8bd032d7c95d18696ddf64c3",
+          "len": 232356
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "6bb444a1cc2535844a921f75961dcf2976f8e3bffcf448ee0e352d8c78de6927",
-          "len": 209939
+          "sha256": "251bd5c2efa00eadb6006cccdc7d55be44bbdd67c305f8cba70a3391dcd61cf7",
+          "len": 213558
         },
         "v2/orch-mcp.mjs": {
           "sha256": "099b60372e3e8bc3d3195e9e44ce146f5dfd95b407410b596432029076c1fb3c",
@@ -196,8 +196,8 @@
           "len": 6164
         },
         "v2/pi-agent-session.mjs": {
-          "sha256": "07f69ac7328886a1958906e2c533a951f46a309fc7e8163cb02611dcfb75f9a6",
-          "len": 4888
+          "sha256": "820558f37dd380bdfbbad7ddde1577f151c6c4c7be78bb494c18ccc7882c3f4a",
+          "len": 5836
         },
         "v2/pi-rpc-client.mjs": {
           "sha256": "1f4015c4bc85781f33a821272c86f2f6181758cf6a29bbc66e83e5fa975893dd",
@@ -208,8 +208,8 @@
           "len": 140
         },
         "v2/project-agent-sessions.mjs": {
-          "sha256": "550ff8964986362b15c896e0caa0d3436d558a352ccaf7696a3a5f4fe6635701",
-          "len": 5242
+          "sha256": "73fb327d3d1f4e5352086ddb6e73c97ceebc682be6b5426a0344d134902f9154",
+          "len": 5919
         },
         "v2/project-init.mjs": {
           "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",
@@ -244,8 +244,8 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "333055431cf1d2ed4f3be1667a0d9fb2c2c309d7145d6ca6c1a75d6db2e629f8",
-          "len": 12254
+          "sha256": "db948b063ebbc2a8f3cc70a95036c0e161ce77a46762c6725c6026469b7bd7d7",
+          "len": 12604
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
@@ -256,8 +256,8 @@
           "len": 51002
         },
         "v2/redlines.mjs": {
-          "sha256": "cba757b97e2716166ffc6390b856d0d6073dfd33a76edebef280c4c07e682f4a",
-          "len": 33209
+          "sha256": "80595094de708ef3bd4901ba15e9a76b8e7e6b9288792f461bca2775b6c6cdfe",
+          "len": 34220
         },
         "v2/runtime-pane-binding.mjs": {
           "sha256": "f7949facb4983f1e01efdf8f1061aea04053da5e1b88c456df6d7ed3199131ed",
@@ -276,8 +276,8 @@
           "len": 22317
         },
         "v2/team.mjs": {
-          "sha256": "c51f09f86dfb4caeecee53f1125e2551400595aa2461aaa1cd926069bb5a47a4",
-          "len": 35126
+          "sha256": "a725c8d881639435a64ad0e73b102fbb637341c9794c36065bf8b3913aeb5401",
+          "len": 35116
         },
         "v2/turn-ledger.mjs": {
           "sha256": "9967a6c68e134b1968d5b9b36af63676e17dc5ad8939ed54501eb163533c9a15",

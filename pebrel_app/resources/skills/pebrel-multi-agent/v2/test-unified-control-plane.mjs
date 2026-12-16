@@ -146,6 +146,10 @@ test('mounted Hub persists channels and manages chat members and attachments', a
   const updated = await request('members/lead', { channel: 'rpc', restart: true }, 'PATCH');
   assert.equal(updated.restarted, false);
   assert.deepEqual(updated.member.supported_channels, ['rpc', 'pty']);
+  const legacy = await request('threads', { title: 'pre-protocol' });
+  const upgraded = await request(`threads/${legacy.thread.id}/members`, { revision: 0, members: ['lead'], auto_start: false });
+  assert.deepEqual(upgraded.protocol.participants, { lead: 'member' });
+  assert.deepEqual(upgraded.started_members, []);
   const chat = await request('threads', { title: 'test', members: ['lead'] });
   assert.deepEqual(chat.started_members, ['lead'], JSON.stringify(chat));
   const thread = `threads/${chat.thread.id}`;
