@@ -625,7 +625,8 @@ function checkR4(st, env, toks) {
     const evalIdx = toks.findIndex((t, i) => i > 0 && /^(-e|--eval|-p|--print|-c)$/.test(t));
     if (evalIdx !== -1) {
       const script = toks.slice(evalIdx + 1).join(" ");
-      if (/\bgit\s+push\b/i.test(script)) return hit("R1", "script-nested-git-push", script);
+      const push = script.match(/\bgit\s+push\b[^;'"|&)]*/i);
+      if (push && (!env.autoAll || checkGit(st, env, words(push[0])))) return hit('R1', 'script-nested-git-push', script);
       if (/\brm\s+-[a-zA-Z]*[rR]|\bRemove-Item\b[^\n]*-Recurse|\brmdir\s+\/s/i.test(script)) {
         return hit("R2", "script-nested-delete", script);
       }
@@ -748,7 +749,7 @@ function checkStatement(st, env, skipR2 = false) {
   const r3 = checkR3(st, env, toks);
   if (r3) return r3;
   const r4 = checkR4(st, env, toks);
-  if (r4 && (!env.autoAll || ["R3", "R4"].includes(r4.redline_id))) return r4;
+  if (r4 && (!env.autoAll || r4.redline_id !== 'R2')) return r4;
   if (env.autoAll) return null;
   const r5 = checkR5ForStatement(st, env);
   if (r5) return r5;

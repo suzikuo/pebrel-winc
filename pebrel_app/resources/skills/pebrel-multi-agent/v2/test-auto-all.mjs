@@ -33,6 +33,17 @@ test('stale host metadata retires the authenticated host', async t => {
   fs.writeFileSync(path.join(dir, 'host.json'), JSON.stringify({ ...host.meta, fingerprint: undefined }));
   await new AgentRuntimeHostClient(dir, dir).command('list');
   await assert.rejects(fetch(`${host.meta.url}/health`));
+  // An invalid member stops before any CLI launch, but exercises a real replacement process.
+  const replacement = new AgentRuntimeHostClient(dir, dir);
+  try {
+    const result = await replacement.command('start');
+    assert.equal(result.error, 'invalid_member_identity');
+    assert.notEqual(replacement.meta.url, host.meta.url);
+    assert.equal(replacement.meta.fingerprint, hostIdentity.fingerprint);
+  } finally {
+    const meta = replacement.meta;
+    if (meta) await fetch(`${meta.url}/health`, { method: 'DELETE', headers: { Authorization: `Bearer ${meta.token}` } });
+  }
 });
 test("team launch and runtime session selection agree on ACP defaults and explicit PTY", () => {
   for (const [cli, transport, expected] of [

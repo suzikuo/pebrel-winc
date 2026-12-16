@@ -267,14 +267,20 @@ export async function startAgentRuntimeHost({
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
+  let shutdown;
   async function stop() {
+    if (shutdown) return shutdown;
+    shutdown = (async () => {
+      const closed = new Promise(resolve => server.close(resolve));
       for (const project of finished.eventNames()) finished.emit(project);
       await Promise.allSettled(
         [...projects.values()].flatMap((sessions) =>
           [...sessions.values()].map(async (entry) => (await entry.ready).close()),
         ),
       );
-      await new Promise((resolve) => server.close(resolve));
+      await closed;
+    })();
+    return shutdown;
   }
   return { meta: { token, url: `http://127.0.0.1:${server.address().port}`, ...hostIdentity }, stop };
 }
@@ -289,9 +295,10 @@ function retireLegacy(pid, dir) {
   if (cmd.endsWith(` ${script} ${dir}`)) process.kill(pid, 'SIGTERM');
 }
 
-async function metadata(dir) {
+async function metadata(dir, injected) {
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(dir, "host.json"), "utf8"));
+    const file = path.join(dir, 'host.json');
+    const meta = injected && !fs.existsSync(file) ? injected : JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(meta.url) || !/^[0-9a-f]{48}$/.test(meta.token)) return null;
     const response = await fetch(`${meta.url}/health`, {
       headers: { Authorization: `Bearer ${meta.token}` },
@@ -331,7 +338,7 @@ export class AgentRuntimeHostClient {
   }
 
   async command(action, fields = {}, signal) {
-    let meta = action === 'start' ? null : this.meta ?? (await metadata(this.dir));
+    let meta = action === 'start' ? (this.meta && await metadata(this.dir, this.meta)) : this.meta ?? (await metadata(this.dir));
     if (!meta && action === "list") return { ok: true, sessions: [] };
     if (!meta && action === "start") {
       if (!pendingHosts.has(this.dir)) {

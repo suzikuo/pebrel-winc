@@ -504,7 +504,7 @@ export class ResidentApprover {
     // 1. Cross-shell parse + hard red lines (R0~R5) — absolute, never cached.
     let parsed = null;
     if (kind === "command") parsed = this._parseForEval(command, req);
-    const redlineKind = kind === "file_write" ? "file-write" : kind;
+    const redlineKind = kind === 'file_write' ? 'file-write' : ['read', 'file_read'].includes(kind) ? 'file-read' : kind;
     const rl = evaluateRedlines({ ...req, kind: redlineKind }, parsed, { ...this._redlineCtx(req), autoAll: this.mode === "auto-all" });
     if (rl && rl.hit) {
       this._bump("escalated_redline");

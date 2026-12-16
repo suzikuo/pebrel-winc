@@ -169,6 +169,10 @@ test("CLI and MCP see live effective configuration including hot approval update
     assert.equal(response.ok, true);
     return response.json();
   }
+  daemon.store.upsertMember({ id: 'lead', role: 'CEO', is_coordinator: true, pane_id: 19 });
+  const leadAsk = await request('/hook/pre-tool-use', { pane_id: 19, command: 'echo review' });
+  assert.equal(leadAsk.decision, 'ask');
+  assert.ok(leadAsk.approval_id);
   await request("/approval/config", { mode: "auto-safe", policy: { audit_file_mirror: false } }, "PUT");
   const call = (name, args) => request("/mcp?member=dev", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
   const direct = await request("/config/show?cli=qoder");
@@ -184,6 +188,9 @@ test("CLI and MCP see live effective configuration including hot approval update
   // Explicit auto-all hot update & stats check (never default).
   const hotAll = await request("/approval/config", { mode: "auto-all" }, "PUT");
   assert.equal(hotAll.mode, "auto-all");
+  const allowed = await request('/hook/pre-tool-use', { pane_id: 19, command: 'rm -rf ../out' });
+  assert.equal(allowed.decision, 'allow');
+  assert.ok(daemon.store.listAudit(50).some(row => row.actor === 'hook:L2-auto-all' && row.target === 'lead'));
   const saved = JSON.parse(fs.readFileSync(path.join(dir, "team.json"), "utf8"));
   assert.equal(saved.members.length, 2);
   assert.equal(saved.approval_mode, "auto-all");
@@ -217,6 +224,7 @@ test("auto-all is opt-in and keeps system redlines and memory ownership", async 
   assert.equal(loaded.approvalMode, "auto-all");
 
   const approver = new ResidentApprover({ busDir: dir, mode: "auto-all", allowedRoots: [dir] });
+  assert.equal((await approver.evaluate({ member_id: 'lead', kind: 'read', target_path: '/home/user/.ssh/id_rsa' })).redline_id, 'R3');
   const redlinePass = await approver.evaluate({
     member_id: "dev",
     kind: "command",
