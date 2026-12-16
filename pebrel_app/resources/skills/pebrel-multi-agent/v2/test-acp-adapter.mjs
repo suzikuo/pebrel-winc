@@ -598,8 +598,8 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   const { member: dev } = await bound.json();
   assert.equal(dev.pane_id, null);
   assert.equal(dev.state, 'idle');
-  const stream = async (since = 0, limit = 50) => (await fetch(
-    `${daemon.meta.url}/members/${actor}/stream?since_seq=${since}&limit=${limit}`, { headers })).json();
+  const stream = async (since = 0, limit = 50, tail = false) => (await fetch(
+    `${daemon.meta.url}/members/${actor}/stream?since_seq=${since}&limit=${limit}${tail ? '&tail=1' : ''}`, { headers })).json();
   const started = (await daemon.rpcSessions.command(actor, 'snapshot')).session;
   assert.ok(started);
 
@@ -611,6 +611,16 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
     const busy = await fetch(`${daemon.meta.url}/members/lead/reset-session`, { method: 'POST', headers });
     assert.equal(busy.status, 409);
     assert.equal((await busy.json()).error, 'member_busy');
+    for (let i = 0; i < 240; i++) {
+      acpChildren[0].sendNotification('session/update', { sessionId: started.pane.agent.session_id,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: String(i) } } });
+    }
+    await delay(20);
+    const tail = await stream(0, 500, true);
+    assert.ok(tail.seq >= 240);
+    assert.deepEqual(tail.events.map(e => e.seq), Array.from({ length: 200 }, (_, i) => tail.seq - 199 + i));
+    assert.deepEqual((await stream(0, 2, true)).events, tail.events.slice(-2));
+    assert.deepEqual((await stream(tail.seq)).events, []);
     for (const [sessionUpdate, text] of [['agent_thought_chunk', 'private'], ['agent_message_chunk', '原群'], ['agent_message_chunk', '回复']]) {
       acpChildren[0].sendNotification('session/update', { sessionId: started.pane.agent.session_id,
         update: { sessionUpdate, content: { type: 'text', text } } });
@@ -618,6 +628,10 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
     acpChildren[0].sendResult(request.id, { stopReason: 'end_turn', usage: { inputTokens: 41 } });
     await delay(20);
     await daemon.reconcile();
+    const delta = await stream(tail.seq, 2);
+    assert.deepEqual(delta.events.map(e => e.seq), [tail.seq + 1, tail.seq + 2]);
+    assert.equal(delta.events[0].data.text, 'private');
+    assert.equal((await stream(delta.events.at(-1).seq)).events[0].data.text, '回复');
     assert.equal((await stream()).last_input_tokens, 41);
     assert.deepEqual(daemon.store.listInbox('human').map(m => m.body), ['原群回复']);
   }
@@ -699,7 +713,7 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   assert.equal(pending.length, 1);
   assert.equal(pending[0].source, "acp");
   assert.equal(pending[0].kind, "mcp");
-  const permission = (await stream()).events.find(e => e.type === 'permission');
+  const permission = (await stream(0, 50, true)).events.find(e => e.type === 'permission');
   assert.equal(permission.data.approval_id, pending[0].id);
   assert.equal(permission.data.status, 'pending');
 

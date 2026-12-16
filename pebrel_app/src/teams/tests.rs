@@ -46,6 +46,21 @@ impl Transport for MockTransport {
 }
 
 #[test]
+fn member_stream_requests_tail_only_for_initial_cursor() {
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"member_id":"dev","seq":240,"events":[{"seq":240,"type":"text_delta"}]}"#),
+        ok_json(r#"{"member_id":"dev","seq":310,"events":[{"seq":241,"type":"text_delta"}]}"#),
+    ]);
+    let first = client.member_stream("p", "dev", 0).unwrap();
+    assert_eq!((first.seq, first.events[0].seq), (240, 240));
+    let next = client.member_stream("p", "dev", first.seq).unwrap();
+    assert_eq!((next.seq, next.events[0].seq), (310, 241));
+    let requests = calls.requests();
+    assert!(requests[0].1.ends_with("/members/dev/stream?since_seq=0&limit=200&tail=1"));
+    assert!(requests[1].1.ends_with("/members/dev/stream?since_seq=240&limit=50"));
+}
+
+#[test]
 fn routing_and_context_fields_are_optional_and_reset_checks_identity() {
     let old: super::ThreadInfo = serde_json::from_str("{}").unwrap();
     assert_eq!(old.default_target_id, None);

@@ -230,9 +230,15 @@ export class BaseAgentSession extends EventEmitter {
     };
   }
 
-  snapshot(since = 0, limit = Infinity) {
+  snapshot(since = 0, limit = Infinity, tail = false) {
     const events = [];
-    if (since < this.#sequence) {
+    if (tail && since === 0) {
+      for (let i = this.#history.length - 1; i >= 0 && events.length < limit; i--) {
+        const bucket = this.#history[i];
+        for (let j = bucket.length - 1; j >= 0 && events.length < limit; j--) events.push(bucket[j]);
+      }
+      events.reverse();
+    } else if (since < this.#sequence) {
       for (const bucket of this.#history) {
         if (bucket.at(-1)?.seq <= since) continue;
         for (const event of bucket) {

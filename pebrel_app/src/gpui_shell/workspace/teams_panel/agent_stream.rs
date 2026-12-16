@@ -221,6 +221,64 @@ enum Update {
     Events(StreamPage),
 }
 
+impl Update {
+    // Measure against the previous layout. An empty poll must not consume first-load follow.
+    fn apply_to(
+        self,
+        transcript: &mut Transcript,
+        session: &mut Option<RpcSession>,
+        gap: gpui::Pixels,
+    ) -> bool {
+        let follow = transcript.blocks.is_empty() || gap <= px(8.);
+        match self {
+            Self::Session(mut snapshot) => {
+                *transcript = Transcript::default();
+                for (index, mut event) in snapshot.events.drain(..).enumerate() {
+                    event.seq = index as u64 + 1;
+                    transcript.push(event);
+                }
+                *session = Some(snapshot);
+            },
+            Self::Events(page) => {
+                transcript.apply(page);
+                session.get_or_insert_default();
+            },
+        }
+        follow && !transcript.blocks.is_empty()
+    }
+}
+
+#[test]
+fn stream_follows_first_content_then_respects_scroll_for_both_sources() {
+    for legacy in [false, true] {
+        let mut transcript = Transcript::default();
+        let mut session = None;
+        let cases = [(0, 40., false), (240, 40., true), (241, 9., false), (242, 8., true)];
+        for (seq, gap, follows) in cases {
+            let events = if seq == 0 {
+                vec![]
+            } else {
+                vec![RpcEvent {
+                    seq,
+                    kind: "text_delta".into(),
+                    text: Some("x".into()),
+                    ..Default::default()
+                }]
+            };
+            let update = if legacy {
+                Update::Session(RpcSession { events, ..Default::default() })
+            } else {
+                Update::Events(StreamPage { seq: seq + 10, events, ..Default::default() })
+            };
+            assert_eq!(update.apply_to(&mut transcript, &mut session, px(gap)), follows);
+            if !legacy {
+                assert_eq!(transcript.seq, seq);
+            }
+        }
+        assert_eq!(transcript.blocks[0].text, if legacy { "x" } else { "xxx" });
+    }
+}
+
 pub(super) struct AgentStream {
     project: String,
     member: String,
@@ -309,45 +367,39 @@ impl TeamsPanel {
                         }
                         if !stream.busy && stream.resets == resets {
                             stream.error = match outcome {
-                                Ok(Update::Session(mut session))
-                                    if session.pane.pane_id == pane
-                                        && stream
-                                            .session
-                                            .as_ref()
-                                            .is_none_or(|prior| prior.id == session.id) =>
+                                Ok(Update::Session(ref session))
+                                    if session.pane.pane_id != pane
+                                        || stream.session.as_ref().is_some_and(|prior| prior.id != session.id) =>
                                 {
-                                    stream.transcript = Transcript::default();
-                                    for (index, mut event) in session.events.drain(..).enumerate() {
-                                        event.seq = index as u64 + 1;
-                                        stream.transcript.push(event);
-                                    }
-                                    stream.session = Some(session);
-                                    None
+                                    Some("会话已更换，请重新打开".into())
                                 },
-                                Ok(Update::Session(_)) => Some("会话已更换，请重新打开".into()),
-                                Ok(Update::Events(page)) => {
-                                    if page.events.is_empty()
-                                        && since == page.seq
-                                        && page.last_input_tokens.is_none_or(|n| Some(n) == stream.transcript.tokens)
-                                        && page.context_limit_tokens.is_none_or(|n| Some(n) == stream.transcript.limit)
-                                        && stream.error.is_none()
-                                        && stream.session.is_some()
-                                    {
-                                        return true;
+                                Ok(update) => {
+                                    if let Update::Events(page) = &update {
+                                        if page.events.is_empty()
+                                            && since == page.seq
+                                            && page.last_input_tokens.is_none_or(|n| Some(n) == stream.transcript.tokens)
+                                            && page.context_limit_tokens.is_none_or(|n| Some(n) == stream.transcript.limit)
+                                            && stream.error.is_none()
+                                            && stream.session.is_some()
+                                        {
+                                            return true;
+                                        }
+                                        if page.seq < since {
+                                            stream.expanded.clear();
+                                        }
                                     }
-                                    if page.seq < since {
-                                        stream.expanded.clear();
-                                    }
-                                    if stream.scroll.max_offset().y + stream.scroll.offset().y
-                                        <= px(8.)
-                                    {
+                                    let gap = stream.scroll.max_offset().y + stream.scroll.offset().y;
+                                    if update.apply_to(
+                                        &mut stream.transcript,
+                                        &mut stream.session,
+                                        gap,
+                                    ) {
+                                        // GPUI consumes this flag after measuring the new content.
                                         stream.scroll.scroll_to_bottom();
                                     }
-                                    stream.transcript.apply(page);
                                     stream.expanded.retain(|seq| {
                                         stream.transcript.blocks.iter().any(|b| b.seq == *seq)
                                     });
-                                    stream.session.get_or_insert_default();
                                     None
                                 },
                                 Err(error) => Some(error.to_string()),
