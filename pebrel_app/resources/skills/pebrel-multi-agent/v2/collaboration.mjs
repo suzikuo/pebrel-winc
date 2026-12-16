@@ -164,7 +164,7 @@ export class Collaboration {
     }
   }
 
-  send(actor, input) {
+  send(actor, input, senderContext) {
     if (input.kind === "ask") throw collaborationError("use_team_ask", 400);
     const original = input.reply_to ? this.store.getMessage(input.reply_to) : null;
     if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
@@ -176,7 +176,7 @@ export class Collaboration {
     const known = mentions.length ? new Set(this.store.listMembers().map(member => member.id)) : null;
     this.checkThread(threadId, actor, ...[input.to, ...mentions.filter(id => known.has(id))].filter(id => !['human', 'all', '全员'].includes(id)));
     const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
-      kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments });
+      kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments }, senderContext);
     const wake = this.ledger.wakes.get(turn?.turn_epoch);
     if (wake && threadId === active) wake.replied = true;
     return message;

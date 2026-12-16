@@ -368,6 +368,7 @@ export class AcpProviderAdapter {
     const kind = u.sessionUpdate;
     if (kind === 'usage_update') {
       this.#limit = reportedLimit(u) ?? reportedLimit({ contextWindow: u.size }) ?? this.#limit;
+      this.#emit({ kind: 'context_usage', context_tokens: u.used });
     }
     if (kind === 'available_commands_update') {
       this.#canCompact = Boolean(u.availableCommands?.some(command => command.name === 'compact'));

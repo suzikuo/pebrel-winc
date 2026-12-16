@@ -341,10 +341,12 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
     sessionId: "acp-sess-1",
     update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "internal thought" } },
   });
-  acpChild.sendNotification("session/update", {
-    sessionId: "acp-sess-1",
-    update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
-  });
+  for (const used of [90, 110, 100]) {
+    acpChild.sendNotification("session/update", {
+      sessionId: "acp-sess-1",
+      update: { sessionUpdate: "usage_update", used, size: 1000 },
+    });
+  }
 
   // Real tool_call + duplicate tool_call_update + permission request + completed + message chunks.
   acpChild.sendNotification("session/update", {
@@ -358,6 +360,7 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
   });
   await delay(10);
   assert.equal(session.pane.context_limit_tokens, 1000);
+  assert.equal(session.pane.last_input_tokens, 100);
   assert.equal(session.pane.rpc_waiting_input, true);
   assert.equal(session.snapshot().pending_permissions.length, 1);
   await assert.rejects(session.send_turn("blocked", session.contextId), { code: "agent_paused" });
@@ -385,8 +388,11 @@ test("ProviderAdapter contract, streaming normalization, permissions, cancel and
   assert.equal(session.snapshot().queued, 1);
 
   const promptReq = acpChild.records.find((r) => r.method === "session/prompt");
-  acpChild.sendResult(promptReq.id, { stopReason: "end_turn" });
+  acpChild.sendResult(promptReq.id, { stopReason: "end_turn", usage: { inputTokens: 300 } });
   await delay(10);
+  assert.equal(session.pane.turn_usage.input_tokens, 300);
+  assert.equal(session.pane.turn_usage.context_tokens, 100);
+  assert.equal(session.pane.last_input_tokens, 100);
 
   const events = session.snapshot().events;
   assert.equal(events.filter((e) => e.type === "tool_call" && e.data.phase === "start").length, 1);

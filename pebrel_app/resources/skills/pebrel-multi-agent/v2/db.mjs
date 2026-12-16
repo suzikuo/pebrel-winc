@@ -1000,7 +1000,7 @@ export class OrchStore {
       .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 
-  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
+  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }, senderContext) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
     if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) throw new Error('invalid_attachments');
     if (attachments.length && !String(body ?? '').trim()) body = '[附件]';
@@ -1008,7 +1008,7 @@ export class OrchStore {
     const ts = this._nowIso();
     return this.withTx((emit) => this._insertMessage(emit, {
       msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
-    })).result;
+    }, senderContext)).result;
   }
 
   // Durable dedupe for system notices: the message id is derived from the key,
@@ -1030,7 +1030,7 @@ export class OrchStore {
     }).result;
   }
 
-  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }) {
+  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts }, senderContext) {
     if (!this.getThread(thread_id)) {
       this.db
         .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
@@ -1047,7 +1047,7 @@ export class OrchStore {
       if (mentions.has('all') || mentions.has('全员')) recipients = eligible;
       else if (target && !group.members.some(m => mentions.has(m.id))) to_id = target;
     }
-    const ctx = ['human', 'user', 'system'].includes(from_id) ? null : this.senderContext?.(from_id);
+    const ctx = ['human', 'user', 'system'].includes(from_id) ? null : senderContext ?? this.senderContext?.(from_id);
     this.db
       .prepare(
         `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at,

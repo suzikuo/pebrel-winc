@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PiRpcClient } from "./pi-rpc-client.mjs";
-import { BaseAgentSession, codeError, reportedLimit } from "./provider-adapter.mjs";
+import { BaseAgentSession, codeError, contextTokens, reportedLimit } from "./provider-adapter.mjs";
 import { providerQuota } from "./member-quota-signals.mjs";
 
 export class PiProviderAdapter {
@@ -125,11 +125,19 @@ export class PiProviderAdapter {
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
       this.#emit({ kind: event.type, tool_call_id: event.toolCallId, tool_name: event.toolName ?? "", failed: Boolean(event.isError) });
     } else if (event.type === "message_end" && event.message?.role === "assistant") {
+      const request = {};
       for (const [key, field] of Object.entries({ input: 'input_tokens', output: 'output_tokens', cacheRead: 'cache_read_tokens', cacheWrite: 'cache_write_tokens' })) {
         const n = event.message.usage?.[key];
-        if (Number.isSafeInteger(n) && n >= 0) this.#usage[field] = (this.#usage[field] ?? 0) + n;
+        if (!Number.isSafeInteger(n) || n < 0) continue;
+        request[field] = n;
+        this.#usage[field] = (this.#usage[field] ?? 0) + n;
       }
       this.#limit = reportedLimit(event.message) ?? this.#limit;
+      const context = contextTokens(request);
+      if (context != null) {
+        this.#usage.context_tokens = context;
+        this.#emit({ kind: 'context_usage', context_tokens: context });
+      }
       const cost = event.message.usage?.cost?.total;
       if (Number.isFinite(cost) && cost >= 0) this.#usage.cost_usd = (this.#usage.cost_usd ?? 0) + cost;
       this.#stopReason = event.message.stopReason ?? null;

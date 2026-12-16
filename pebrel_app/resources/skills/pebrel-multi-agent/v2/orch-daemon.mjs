@@ -1631,6 +1631,18 @@ export async function startDaemon({
     const seed = contextRoster.find(entry => entry?.id === id);
     if (member || seed) return guard.view(latestPaneById.get(member?.pane_id ?? id), seed ?? member);
   };
+  async function liveSenderContext(id) {
+    // team_send can arrive before the daemon's next pane poll. Read only the current snapshot.
+    if (!rpcSessions || !store.headless.has(id)) return;
+    try {
+      const snapshot = await rpcSessions.command(id, 'snapshot', { since: Number.MAX_SAFE_INTEGER });
+      if (snapshot.ok && snapshot.session?.pane) {
+        return guard.view(snapshot.session.pane, memberSeed(id) ?? store.getMember(id));
+      }
+    } catch {
+      // Keep delivery available with the last observed context if the host is unavailable.
+    }
+  }
   let latestRuntimeInstance = {};
   function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
   function ensureRosterMember(id, seed = memberSeed(id)) {
@@ -3782,7 +3794,7 @@ export async function startDaemon({
         if (body.from_id === 'human') body.to_id ??= 'all';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
         const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
-          thread_id: body.thread_id }).message : store.sendMessage(body);
+          thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message });
       }
@@ -4402,7 +4414,7 @@ export async function startDaemon({
           else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers().map((member) => ({ ...memberQuota.view(member), rpc: store.headless.has(member.id) })) };
           else if (tn === "team_send") {
             try {
-              resultObj = { ok: true, message: collaboration.send(memberId, ta) };
+              resultObj = { ok: true, message: collaboration.send(memberId, ta, await liveSenderContext(memberId)) };
               setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
             } catch (error) {
               resultObj = { ok: false, error: error?.code || error.message };

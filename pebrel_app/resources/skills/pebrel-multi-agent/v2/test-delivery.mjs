@@ -754,12 +754,34 @@ test('daemon snapshots CTX at send and applies the same limit to maintenance', a
   assert.equal((await f.http('/threads/general/messages')).messages[0].sender_ctx_tokens, 31999);
 });
 
+test('team_send reads live CTX between polls and maintenance ignores cumulative input', async t => {
+  const { f, pane, reconcile, calls, store } = await headlessFixture(t);
+  pane.context_limit_tokens = 256000;
+  pane.last_input_tokens = 42000;
+  await reconcile();
+  Object.assign(pane, { task_state: 'running', state_change_seq: 2, last_activity_at: Date.now(), last_input_tokens: 100000 });
+  const sent = await f.mcp('lead', 'team_send', { to: 'human', body: 'in progress' });
+  assert.ok(sent.ok);
+  const saved = store.listThreadMessages('general').find(message => message.body === 'in progress');
+  assert.equal(saved.sender_ctx_tokens, 100000);
+  assert.equal(saved.sender_ctx_limit, 256000);
+  Object.assign(pane, { task_state: 'finished', state_change_seq: 3, can_compact: true,
+    turn_usage: { input_tokens: 6000, cache_read_tokens: 291000, cache_write_tokens: 3000, context_tokens: 100000 } });
+  await reconcile();
+  assert.equal((await f.http('/members/lead/stream')).last_input_tokens, 100000);
+  assert.ok(!calls.includes('compact') && !calls.includes('new_session'));
+  pane.turn_usage.context_tokens = 256000;
+  pane.state_change_seq++;
+  await reconcile();
+  assert.equal(calls.filter(action => action === 'compact').length, 1);
+});
+
 async function headlessFixture(t) {
   const pane = { member_id: 'lead', pane_id: null, rpc_session: 'rpc', task_state: 'idle', state_change_seq: 1,
     agent: { session_id: 'context' }, last_input_tokens: null };
   const calls = [];
   const f = await fixture(t, { agentSessions: {
-    wantsRpc: id => id === 'lead', decorate: async panes => [...panes, pane],
+    wantsRpc: id => id === 'lead', decorate: async panes => [...panes, { ...pane }],
     start: async () => {
       calls.push('start');
       Object.assign(pane, { rpc_session: 'next', task_state: 'idle', state_change_seq: 1, agent: { session_id: 'next' } });

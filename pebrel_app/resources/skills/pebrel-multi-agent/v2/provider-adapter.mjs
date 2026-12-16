@@ -15,6 +15,9 @@ export function reportedLimit(value) {
 }
 
 export function contextTokens(usage) {
+  if (usage?.context_tokens != null) {
+    return Number.isSafeInteger(usage.context_tokens) && usage.context_tokens >= 0 ? usage.context_tokens : null;
+  }
   const counts = [usage?.input_tokens, usage?.cache_read_tokens, usage?.cache_write_tokens].filter(Number.isFinite);
   return counts.length ? counts.reduce((sum, count) => sum + count) : null;
 }
@@ -98,8 +101,10 @@ export class BaseAgentSession extends EventEmitter {
         this.#history.push([]);
       } else {
         this.#activeTools = 0;
-        this.#lastInput = contextTokens(data.usage);
-        this.#usage = data.usage ?? null;
+        // A live provider measurement belongs only to this turn. Billing may span many requests.
+        const context = data.usage?.context_tokens ?? this.#usage?.context_tokens;
+        this.#usage = context == null ? data.usage ?? null : { ...data.usage, context_tokens: context };
+        this.#lastInput = contextTokens(this.#usage);
         data.usage = this.#usage;
       }
     } else if (type === 'tool_execution_start' || type === 'tool_execution_end') {
@@ -150,6 +155,13 @@ export class BaseAgentSession extends EventEmitter {
       this.stopReason = null;
       this.quota = null;
       this.#publish("running");
+      return;
+    }
+    if (event.kind === 'context_usage') {
+      if (this.state === 'running' && Number.isSafeInteger(event.context_tokens) && event.context_tokens >= 0) {
+        this.#lastInput = event.context_tokens;
+        this.#usage = { context_tokens: this.#lastInput };
+      }
       return;
     }
     if (event.kind === "turn_end") {

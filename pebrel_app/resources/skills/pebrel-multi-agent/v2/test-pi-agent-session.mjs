@@ -118,6 +118,26 @@ test("Pi uses native settlement and truncation with paused dispatch and scoped i
   assert.equal(agent.snapshot().exit.code, 17);
 });
 
+test('Pi refreshes CTX before tools run while billing all three requests', async () => {
+  const client = new FakePi();
+  const agent = new PiAgentSession({ target, client });
+  await agent.ready();
+  await agent.send_turn('tools');
+  for (const input of [1000, 3000, 2000]) {
+    client.push('message_end', { message: { role: 'assistant', usage: {
+      input, cacheRead: 97000, cacheWrite: 1000, output: 10, cost: { total: 0.25 },
+    } } });
+    assert.equal(agent.pane.task_state, 'running');
+    assert.equal(agent.pane.last_input_tokens, input + 98000);
+  }
+  client.push('agent_settled');
+  assert.equal(agent.pane.last_input_tokens, 100000);
+  assert.deepEqual(agent.pane.turn_usage, {
+    input_tokens: 6000, cache_read_tokens: 291000, cache_write_tokens: 3000,
+    output_tokens: 30, cost_usd: 0.75, context_tokens: 100000,
+  });
+});
+
 test('Pi replays exactly forty complete turns with six event kinds and summed native usage', async () => {
   const client = new FakePi();
   const agent = new PiAgentSession({ target: { member_id: 'dev', pane_id: null, window_id: null }, client });
@@ -139,9 +159,9 @@ test('Pi replays exactly forty complete turns with six event kinds and summed na
   assert.equal(events[0].turn_id, `${agent.id}:3`);
   assert.equal(events.filter(e => e.type === 'turn' && e.data.phase === 'end').length, 40);
   assert.deepEqual(new Set(events.map(e => e.type)), new Set(['turn', 'session_state', 'tool_call', 'permission', 'thinking_delta', 'text_delta']));
-  assert.equal(agent.pane.last_input_tokens, 12);
+  assert.equal(agent.pane.last_input_tokens, 6);
   assert.deepEqual(events.find(e => e.type === 'turn' && e.data.phase === 'end').data.usage,
-    { input_tokens: 10, output_tokens: 4, cache_read_tokens: 0, cache_write_tokens: 2 });
+    { input_tokens: 10, output_tokens: 4, cache_read_tokens: 0, cache_write_tokens: 2, context_tokens: 6 });
   assert.ok(events.every(e => e.member_id === 'dev' && e.turn_id && Number.isInteger(e.seq)));
   assert.deepEqual(agent.snapshot(last_seq - 1).events, [events.at(-1)]);
   await agent.close();
