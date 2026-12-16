@@ -505,7 +505,7 @@ export class ResidentApprover {
     let parsed = null;
     if (kind === "command") parsed = this._parseForEval(command, req);
     const redlineKind = kind === "file_write" ? "file-write" : kind;
-    const rl = evaluateRedlines({ ...req, kind: redlineKind }, parsed, this._redlineCtx(req));
+    const rl = evaluateRedlines({ ...req, kind: redlineKind }, parsed, { ...this._redlineCtx(req), autoAll: this.mode === "auto-all" });
     if (rl && rl.hit) {
       this._bump("escalated_redline");
       const out = {

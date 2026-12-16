@@ -2,7 +2,8 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
 import { PiAgentSession } from "./pi-agent-session.mjs";
@@ -19,6 +20,12 @@ import { writeMcpConfigFile } from "./orch.mjs";
 
 const pendingHosts = new Map();
 const script = fileURLToPath(import.meta.url);
+const hash = createHash('sha256');
+for (const file of ['agent-runtime-host', 'provider-adapter', 'acp-agent-session', 'pi-agent-session', 'acp-client', 'pi-rpc-client', '../scripts/cli-catalog']) {
+  hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
+}
+export const hostIdentity = Object.freeze({ version: '2.8.16', fingerprint: hash.digest('hex') });
+const compatible = value => value?.version === hostIdentity.version && value.fingerprint === hostIdentity.fingerprint;
 const scriptDir = path.dirname(script);
 
 const sameTarget = (a, b) =>
@@ -146,16 +153,31 @@ export async function startAgentRuntimeHost({
 }) {
   const token = randomBytes(24).toString("hex");
   const projects = new Map();
+  const finished = new EventEmitter();
+  const revisions = new Map();
   const server = http.createServer(async (req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) return json(res, 401, { ok: false, error: "unauthorized" });
     if (req.url !== "/sessions" && req.url !== "/health") return json(res, 404, { ok: false, error: "not_found" });
     try {
-      if (req.url === "/health" && req.method === "GET") return json(res, 200, { ok: true, pid: process.pid });
+      if (req.url === '/health' && req.method === 'GET') return json(res, 200, { ok: true, pid: process.pid, ...hostIdentity });
+      if (req.url === '/health' && req.method === 'DELETE') {
+        json(res, 200, { ok: true });
+        void stop();
+        return;
+      }
       if (req.method !== "POST") return json(res, 404, { ok: false, error: "not_found" });
       const { project, member, action, target, previous, pane_id, cwd, since, id, text, context, ...input } =
         await bodyOf(req);
       if (typeof project !== "string" || !path.isAbsolute(project)) throw new Error("invalid_project_identity");
       let sessions = projects.get(project);
+      if (action === 'wait_turn_finished') {
+        const reply = () => json(res, 200, { ok: true, revision: revisions.get(project) ?? 0 });
+        if (since !== (revisions.get(project) ?? 0)) return reply();
+        const timer = setTimeout(reply, 20000);
+        finished.once(project, reply);
+        res.once('close', () => { clearTimeout(timer); finished.off(project, reply); });
+        return;
+      }
       if (action === "list") {
         const data = [...(sessions?.values() ?? [])]
           .filter((entry) => entry.session && (!input.bindings || entry.paneId != null ||
@@ -190,6 +212,11 @@ export async function startAgentRuntimeHost({
         fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
         const launch = buildLaunchOptions(member, sessionDir, project, env);
         const session = createSession({ target, cwd, member, project, ...launch });
+        session.on?.('turn', ({ data }) => {
+          if (data.phase !== 'end') return;
+          revisions.set(project, (revisions.get(project) ?? 0) + 1);
+          finished.emit(project);
+        });
         entry = {
           memberId: member.id,
           key: member.session_key ?? null,
@@ -240,17 +267,26 @@ export async function startAgentRuntimeHost({
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  return {
-    meta: { token, url: `http://127.0.0.1:${server.address().port}` },
-    async stop() {
+  async function stop() {
+      for (const project of finished.eventNames()) finished.emit(project);
       await Promise.allSettled(
         [...projects.values()].flatMap((sessions) =>
           [...sessions.values()].map(async (entry) => (await entry.ready).close()),
         ),
       );
       await new Promise((resolve) => server.close(resolve));
-    },
-  };
+  }
+  return { meta: { token, url: `http://127.0.0.1:${server.address().port}`, ...hostIdentity }, stop };
+}
+
+// Old hosts predate authenticated shutdown. Verify both executable script and storage
+// directory before signalling a process, never trust a PID supplied by metadata.
+function retireLegacy(pid, dir) {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return;
+  const cmd = process.platform === 'win32'
+    ? execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim().replaceAll('"', '')
+    : fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' ');
+  if (cmd.endsWith(` ${script} ${dir}`)) process.kill(pid, 'SIGTERM');
 }
 
 async function metadata(dir) {
@@ -261,7 +297,13 @@ async function metadata(dir) {
       headers: { Authorization: `Bearer ${meta.token}` },
       signal: AbortSignal.timeout(300),
     });
-    return response.ok ? meta : null;
+    if (!response.ok) return null;
+    const health = await response.json();
+    if (compatible(meta) && compatible(health)) return meta;
+    const stopped = await fetch(`${meta.url}/health`, { method: 'DELETE',
+      headers: { Authorization: `Bearer ${meta.token}` }, signal: AbortSignal.timeout(1500) });
+    if (!stopped.ok) retireLegacy(health.pid, dir);
+    return null;
   } catch {
     return null;
   }
@@ -288,8 +330,8 @@ export class AgentRuntimeHostClient {
     this.project = project;
   }
 
-  async command(action, fields = {}) {
-    let meta = this.meta ?? (await metadata(this.dir));
+  async command(action, fields = {}, signal) {
+    let meta = action === 'start' ? null : this.meta ?? (await metadata(this.dir));
     if (!meta && action === "list") return { ok: true, sessions: [] };
     if (!meta && action === "start") {
       if (!pendingHosts.has(this.dir)) {
@@ -307,7 +349,7 @@ export class AgentRuntimeHostClient {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${meta.token}` },
         body: JSON.stringify({ ...fields, project: this.project, action }),
-        signal: AbortSignal.timeout(35_000),
+        signal: signal ?? AbortSignal.timeout(35_000),
       });
       return await response.json();
     } catch {

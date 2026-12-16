@@ -262,11 +262,17 @@ function checkGit(st, env, toks) {
         if (op.split(":").length > 1 && op.split(":")[1] === "") refspecHit = true;
       }
     }
-    if (forced || refspecHit || branchHit || env.blockAllGitPush) {
+    if (env.autoAll) {
+      const destructive = forced || refspecHit || flags.some(f => ["--delete", "-d"].includes(f));
+      const implicit = operands.length < 2 || flags.some(f => ["--mirror", "--all"].includes(f));
+      if (!destructive || !(branchHit || implicit)) return null;
+    }
+    if (forced || refspecHit || branchHit || env.blockAllGitPush || env.autoAll) {
       return hit("R1", "git-push-force-or-protected", st.raw);
     }
     return null;
   }
+  if (env.autoAll) return null;
   if (lowSub === "filter-branch" || lowSub === "filter-repo") {
     return hit("R1", "git-history-rewrite", st.raw);
   }
@@ -742,7 +748,8 @@ function checkStatement(st, env, skipR2 = false) {
   const r3 = checkR3(st, env, toks);
   if (r3) return r3;
   const r4 = checkR4(st, env, toks);
-  if (r4) return r4;
+  if (r4 && (!env.autoAll || ["R3", "R4"].includes(r4.redline_id))) return r4;
+  if (env.autoAll) return null;
   const r5 = checkR5ForStatement(st, env);
   if (r5) return r5;
   return null;
@@ -789,6 +796,8 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   const input = req || {};
   const kind = input.kind || "command";
   const env = buildCtx(input, ctx || {});
+  env.autoAll = ctx?.autoAll === true;
+  if (env.autoAll && ["file-write", "file-delete"].includes(kind)) return { hit: false };
 
   if (kind === "folder-trust") return { hit: false };
   if (kind === "file-read") return evaluateFileRead(input, env);
@@ -798,7 +807,15 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   const P = parsed || parseCommand(input.command || "", { cwd: (env.workRoot || env.projectRoot) ?? undefined });
   if (!P || P.ok !== true) {
     const reason = (P && P.reason) || "unbalanced_syntax";
-    return hit("R0_PARSE", `parse-${reason}`, input.command || "");
+    if (!env.autoAll) return hit("R0_PARSE", `parse-${reason}`, input.command || "");
+    const raw = String(input.command || "");
+    const pipe = checkPipeline(raw);
+    if (pipe) return pipe;
+    for (const part of raw.split(/[;|&\n]/)) {
+      const danger = checkStatement({ raw: part.trim(), redirects: [], args: [], flags: [] }, env, true);
+      if (danger) return danger;
+    }
+    return { hit: false };
   }
 
   const pipeHit = checkPipeline(P.raw);
@@ -814,6 +831,7 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   for (const st of statements) {
     const v = checkStatement(st, env, true);
     if (v) return v;
+    if (env.autoAll) continue;
     const r2 = checkR2(st, env, words(st.raw));
     if (r2 && r2.hit) return r2.hit;
     if (r2 && r2.cleanup) {
