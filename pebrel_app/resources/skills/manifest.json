@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.19",
+      "version": "2.8.20",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -64,15 +64,15 @@
           "len": 6427
         },
         "v2/acp-agent-session.mjs": {
-          "sha256": "74575f2aca1b5bad94fe1ee8f8eedd4e1f7c3ebeb82b0738c8013c2658ebf914",
-          "len": 15495
+          "sha256": "fbd2802721dead244725bc5b9b7c6ba46b3eb7bdd39a3685de9edeed93c94192",
+          "len": 15564
         },
         "v2/acp-client.mjs": {
           "sha256": "371c0da5fa005bc7fc45932608eee2251d782d7ed4ffe83b1ba8469e207cc406",
           "len": 13878
         },
         "v2/agent-runtime-host.mjs": {
-          "sha256": "a45d31ed0e8e194d87b844b596d2942de0607623dfcc00a18590636b27fc4892",
+          "sha256": "586304298a537606f59aa83e6ecf6d0bd703811393ed0368516f5aba0a46678c",
           "len": 16273
         },
         "v2/allowlist.mjs": {
@@ -104,20 +104,32 @@
           "len": 4377
         },
         "v2/collaboration.mjs": {
-          "sha256": "b270eb53f68447ac6516889b5d9da618e1a232d964a198bc1c77974968bb4950",
-          "len": 15707
+          "sha256": "da503e31850e25cb6162a2be04f0b9180187547376f59350ee570dbfbded34de",
+          "len": 15737
         },
         "v2/command-inbox.mjs": {
           "sha256": "79ef22eb601a917cf202ba3ac283f7b7d8adeb6ea6b77ce29169943434eb47e6",
           "len": 7652
         },
+        "v2/control-plane-cli.mjs": {
+          "sha256": "450260006e62a8be0c2b40db795656a7a0f7e6d1a925ad1580f8ec074756c0f6",
+          "len": 895
+        },
         "v2/db.mjs": {
-          "sha256": "dca0f02b700e88619a0e61b832adcc601f925c5b8344bb7cebf245a5de10731c",
-          "len": 135964
+          "sha256": "36b28f4bde87c099b13f683272fe7e5ed33b796c394ee86e50f65a2b0f8df121",
+          "len": 136057
         },
         "v2/delivery.mjs": {
           "sha256": "453aa4242d0d9a2b66f6770db8932e01c738dfd4f791d50fe859f7636f264907",
           "len": 9665
+        },
+        "v2/ephemeral-chat.mjs": {
+          "sha256": "5e6e85a59844b8ddce9280cbf405390558a4a47c3ec0c381ec192ec11854dba9",
+          "len": 5342
+        },
+        "v2/ephemeral-teams.mjs": {
+          "sha256": "c430cafc9e4e94db219b804f1f3c7a2b8cc58bd05dd71d70f19989ec3a25918f",
+          "len": 3869
         },
         "v2/gc.mjs": {
           "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
@@ -168,16 +180,16 @@
           "len": 14466
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "0ceea0d65f161b2b25f6a85e37931845416952e98bf0b221c6101f18a356e5fb",
-          "len": 236227
+          "sha256": "4adfe1e92055093826d3b155e18ca85521cbeb553919f6d3399f9cf3ebbbc5cb",
+          "len": 237393
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "251bd5c2efa00eadb6006cccdc7d55be44bbdd67c305f8cba70a3391dcd61cf7",
-          "len": 213558
+          "sha256": "7bfeae56930968e58e2a54a47afb04e0868216279b58e099157ae06b83c2634e",
+          "len": 214189
         },
         "v2/orch-mcp.mjs": {
           "sha256": "099b60372e3e8bc3d3195e9e44ce146f5dfd95b407410b596432029076c1fb3c",
@@ -200,8 +212,8 @@
           "len": 6164
         },
         "v2/pi-agent-session.mjs": {
-          "sha256": "13af6308249fbb4a640f455726d320f2bba843f72603ad2c871c24a827631059",
-          "len": 6109
+          "sha256": "0efa79584e732a716526c42123903aed9f4e22c33201f7e63af5900b93a0ddb3",
+          "len": 6397
         },
         "v2/pi-rpc-client.mjs": {
           "sha256": "1f4015c4bc85781f33a821272c86f2f6181758cf6a29bbc66e83e5fa975893dd",
@@ -248,8 +260,8 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "17f3953891a3c378cc90071e2396d934fbe1d4ea22a28dc5cec46c82bc9b7fda",
-          "len": 15330
+          "sha256": "7e230d950702afd9bc701fa0041e6dd878676151c8e562d312bb12e8678d6855",
+          "len": 16022
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
