@@ -710,7 +710,7 @@ pub(super) fn default_switch_member_model(
             .map_err(|error| error.to_string())
     } else {
         client
-            .update_member_model_roster(project_id, member_id, model)
+            .update_member_model_roster(project_id, member_id, cli, model)
             .map_err(|error| error.to_string())
     }
 }

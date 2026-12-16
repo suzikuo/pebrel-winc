@@ -106,7 +106,7 @@ impl TeamsPanel {
                 .default_value(current_timeout.to_string())
         });
 
-        let mut model_inputs: HashMap<String, Entity<InputState>> = HashMap::new();
+        let mut member_inputs = HashMap::new();
         for member in &self.data.members {
             if member.id.trim().is_empty() || member.is_approver || member.id == "approver" {
                 continue;
@@ -121,7 +121,10 @@ impl TeamsPanel {
                     .placeholder("default")
                     .default_value(initial_model)
             });
-            model_inputs.insert(member.id.clone(), input);
+            let cli = cx.new(|cx| {
+                InputState::new(window, cx).default_value(member.cli.trim().to_owned())
+            });
+            member_inputs.insert(member.id.clone(), (cli, input));
         }
 
         let owner = cx.entity().downgrade();
@@ -467,7 +470,26 @@ impl TeamsPanel {
                             ),
                     );
 
+                let protected = member.is_coordinator || member.on_leave || member.id == "lead"
+                    || member.role.eq_ignore_ascii_case("ceo") || member.role == "主控";
+                let can_choose_cli = locked_reason.is_none() && !daemon_offline && !protected
+                    && member.state != "running";
+                let draft = member_inputs.get(&member.id);
+                let selected_cli = draft.map(|(cli, _)| cli.read(cx).value().to_string())
+                    .unwrap_or_else(|| member.cli.clone());
+                let cli_changed = selected_cli != member.cli.trim();
                 let mut channels = h_flex().gap_1().items_center();
+                if can_choose_cli && let Some((cli, model)) = draft {
+                    channels = channels.child(div().text_xs().text_color(muted).child("CLI"));
+                    channels = channels.child(div().w(px(120.)).child(selectors::picker(
+                        format!("teams-settings-cli-picker-{}", member.id),
+                        cli,
+                        selectors::clis(cli_catalog.as_deref().unwrap_or_default()),
+                        Some(model),
+                        false,
+                        cx,
+                    )));
+                }
                 for channel in ["acp", "rpc", "pty"] {
                     let supported = if member.supported_channels.is_empty() {
                         channel == "pty" || match member.cli.to_ascii_lowercase().as_str() {
@@ -483,7 +505,7 @@ impl TeamsPanel {
                     let owner = owner.clone();
                     channels = channels.child(selectors::selectable_chip(SharedString::from(selector.clone()), active)
                         .debug_selector(move || selector.clone()).label(channel.to_ascii_uppercase())
-                        .disabled(active || locked_reason.is_some() || daemon_offline)
+                        .disabled(active || locked_reason.is_some() || daemon_offline || cli_changed)
                         .tooltip(if live_switch { "切换并重启该成员" } else { "下次上线生效" })
                         .on_click(move |_, _, cx| {
                             if let Some(panel) = owner.upgrade() { panel.update(cx, |panel, cx| panel.switch_channel(id.clone(), channel, live_switch, cx)); }
@@ -502,13 +524,13 @@ impl TeamsPanel {
                             })
                             .child(reason),
                     );
-                } else if let Some(input) = model_inputs.get(&member.id) {
+                } else if let Some((_, input)) = draft {
                     let typed = input.read(cx).value().trim().to_owned();
-                    let unchanged = typed.is_empty() || typed == current_model;
+                    let unchanged = !cli_changed && (typed.is_empty() || typed == current_model);
                     let apply_owner = owner.clone();
                     let apply_input = input.clone();
                     let apply_id = member.id.clone();
-                    let apply_cli = member.cli.clone();
+                    let apply_cli = selected_cli.clone();
                     let button_label = language.text(if live_switch {
                         Message::WorkspaceTeamsSettingsModelApply
                     } else {
@@ -531,7 +553,7 @@ impl TeamsPanel {
                             .child(selectors::picker(
                                 format!("teams-settings-model-picker-{}", member.id),
                                 input,
-                                selectors::models(cli_catalog.as_deref().unwrap_or_default(), cli_name, language),
+                                selectors::models(cli_catalog.as_deref().unwrap_or_default(), &selected_cli, language),
                                 None,
                                 true,
                                 cx,
@@ -541,11 +563,12 @@ impl TeamsPanel {
                                     .xsmall()
                                     .debug_selector(move || button_id.clone())
                                     .label(button_label)
-                                    .disabled(unchanged)
+                                    .disabled(unchanged || protected || daemon_offline || (cli_changed && !can_choose_cli))
                                     .on_click(move |_, _, cx| {
-                                        let next_model = apply_input.read(cx).value().trim().to_owned();
+                                        let mut next_model = apply_input.read(cx).value().trim().to_owned();
                                         if next_model.is_empty() {
-                                            return;
+                                            if !cli_changed { return; }
+                                            next_model = "default".to_owned();
                                         }
                                         if let Some(panel) = apply_owner.upgrade() {
                                             panel.update(cx, |panel, cx| {
@@ -653,6 +676,7 @@ impl TeamsPanel {
         let switch_fn = self.switch_member_model_fn.clone();
         let generation = self.generation;
         let lookup = member_id.clone();
+        let next_cli = cli.clone();
         let next_model = model.clone();
         let task = cx.background_executor().spawn(async move {
             (switch_fn)(&project_id, &member_id, &cli, &model, live_switch)
@@ -668,10 +692,20 @@ impl TeamsPanel {
                 let name = format::participant_label(language, &panel.data.members, &lookup);
                 match result {
                     Ok(outcome) => {
+                        let mut cli_changed = false;
                         if let Some(member) = panel.data.members.iter_mut().find(|m| m.id == lookup) {
+                            cli_changed = member.cli != next_cli;
+                            if cli_changed {
+                                member.cli = next_cli.clone();
+                                member.channel = None;
+                                member.rpc = false;
+                                member.supported_channels.clear();
+                            }
                             member.model = next_model.clone();
                         }
                         let detail = match outcome {
+                            _ if cli_changed && !live_switch => format!("{name} 已保存为 {next_cli}，下次上线生效"),
+                            _ if cli_changed => format!("{name} 已切换为 {next_cli}，模型为 {next_model}"),
                             MemberModelUpdateOutcome::HotSwitched => language.format(
                                 Message::WorkspaceTeamsSettingsModelSwitched,
                                 &[("name", &name), ("model", &next_model)],

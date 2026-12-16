@@ -453,6 +453,8 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     draw(window);
     assert!(window.debug_bounds("teams-dialog-scroll").unwrap().size.height <= px(560.));
     assert!(window.debug_bounds("teams-settings-model-locked-lead").is_none());
+    assert!(window.debug_bounds("teams-settings-cli-picker-lead").is_none());
+    assert!(window.debug_bounds("teams-settings-cli-picker-m1").is_none());
     assert!(window.debug_bounds("teams-channel-lead-pty").is_some());
     assert!(window.debug_bounds("teams-settings-model-picker-m1").is_some());
     let model_input = window.debug_bounds("teams-settings-model-input-m1").expect("m1 model input");
@@ -468,6 +470,68 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
         *model_switches.lock().unwrap(),
         vec![("proj".to_owned(), "m1".to_owned(), "".to_owned(), "gpt-5.4".to_owned(), true)]
     );
+}
+
+#[gpui::test]
+fn settings_switches_cli_without_a_model_edit(cx: &mut TestAppContext) {
+    check_settings_cli_switch(cx, true);
+}
+
+#[gpui::test]
+fn settings_saves_offline_cli_with_new_model(cx: &mut TestAppContext) {
+    check_settings_cli_switch(cx, false);
+}
+
+fn check_settings_cli_switch(cx: &mut TestAppContext, live: bool) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let mut data = config_snapshot("manual", 120, false);
+    data.members[0].cli = "qodercli".into();
+    data.members[0].model = if live { "default" } else { "old-model" }.into();
+    data.members[0].state = if live { "idle" } else { "offline" }.into();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let switches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = switches.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = counting_fetch(data, calls.clone());
+        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
+            sink.lock().unwrap().push(format!("{project}/{member}/{cli}/{model}/{live}"));
+            Ok(if live {
+                crate::teams::MemberModelUpdateOutcome::HotSwitched
+            } else {
+                crate::teams::MemberModelUpdateOutcome::SavedNextStart
+            })
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    for selector in [
+        "teams-settings-button",
+        "teams-model-toggle",
+        "teams-settings-model-apply-m1",
+        "teams-settings-cli-picker-m1",
+        "teams-settings-cli-picker-m1-option-pi",
+    ] {
+        click_control(window, selector);
+        draw(window);
+    }
+    if !live {
+        click_control(window, "teams-settings-model-input-m1");
+        window.simulate_keystrokes("ctrl-a");
+        window.simulate_input("new-model");
+        draw(window);
+    }
+    click_control(window, "teams-settings-model-apply-m1");
+    draw(window);
+    let expected = if live { "proj/m1/pi/default/true" } else { "proj/m1/pi/new-model/false" };
+    assert_eq!(*switches.lock().unwrap(), [expected]);
+    panel.update(window, |panel, _| {
+        let (ok, detail) = panel.settings_feedback.as_ref().unwrap();
+        assert!(*ok && detail.contains("pi"));
+        assert_eq!(detail.contains("下次上线生效"), !live);
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(window.debug_bounds("teams-settings-feedback").is_some());
 }
 
 #[gpui::test]

@@ -1333,3 +1333,33 @@ fn approval_config_and_member_model_updates_handle_applied_and_rejections() {
         serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
     assert_eq!(payload, serde_json::json!({"cli": "codex", "model": "gpt-5.2"}));
 }
+
+#[test]
+fn switch_cli_with_default_model_and_save_offline_roster() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.switch_member_model("proj", "dev", "pi", "default").unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(recorded.requests()[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"cli":"pi", "model":"default"}));
+
+    for cli in ["pi", "codex"] {
+        let (client, recorded) = scripted_client(vec![
+            ok_json(r#"{"team":{"members":[{"id":"dev","cli":"codex","model":"old","channel":"acp","rpc":false,"effort":"high","role":"dev"},{"id":"qa"}]}}"#),
+            ok_json(r#"{"applied_to_daemon":false}"#),
+        ]);
+        let result = client.update_member_model_roster("proj", "dev", cli, "new").unwrap();
+        assert!(matches!(result, super::MemberModelUpdateOutcome::SavedNextStart));
+        let requests = recorded.requests();
+        assert_eq!(requests[1].0, "PUT");
+        let payload: serde_json::Value =
+            serde_json::from_slice(requests[1].2.as_ref().unwrap()).unwrap();
+        let members = &payload["team"]["members"];
+        assert_eq!(members[0]["cli"], cli);
+        assert_eq!(members[0]["model"], "new");
+        assert_eq!(members[0]["role"], "dev");
+        for key in ["channel", "rpc", "effort"] {
+            assert_eq!(members[0].get(key).is_some(), cli == "codex");
+        }
+        assert_eq!(members[1], serde_json::json!({"id":"qa"}));
+    }
+}

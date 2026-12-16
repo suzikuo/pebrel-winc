@@ -480,11 +480,12 @@ impl HubClient {
         Ok(())
     }
 
-    /// Update a member's configured model in `team.json` via `GET/PUT /team`.
+    /// Save the member's CLI and model for the next launch via `GET/PUT /team`.
     pub fn update_member_model_roster(
         &self,
         project_id: &str,
         member_id: &str,
+        cli: &str,
         model: &str,
     ) -> Result<MemberModelUpdateOutcome, HubError> {
         let model = model.trim();
@@ -526,6 +527,14 @@ impl HubClient {
             });
         };
         if let Some(object) = entry.as_object_mut() {
+            let cli = cli.trim();
+            if !cli.is_empty() && object.get("cli").and_then(serde_json::Value::as_str) != Some(cli) {
+                object.insert("cli".to_owned(), serde_json::json!(cli));
+                // Let the new CLI select its own transport and reasoning defaults.
+                for key in ["channel", "rpc", "effort"] {
+                    object.remove(key);
+                }
+            }
             object.insert("model".to_owned(), serde_json::json!(model));
         }
         let body = serde_json::to_vec(&serde_json::json!({ "team": team }))
