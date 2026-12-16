@@ -603,6 +603,25 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   const started = (await daemon.rpcSessions.command(actor, 'snapshot')).session;
   assert.ok(started);
 
+  if (actor === 'lead') {
+    daemon.store.sendMessage({ from_id: 'human', to_id: 'all', body: '请回复' });
+    await daemon.reconcile();
+    const request = acpChildren[0].records.find(r => r.method === 'session/prompt');
+    assert.ok(request);
+    const busy = await fetch(`${daemon.meta.url}/members/lead/reset-session`, { method: 'POST', headers });
+    assert.equal(busy.status, 409);
+    assert.equal((await busy.json()).error, 'member_busy');
+    for (const [sessionUpdate, text] of [['agent_thought_chunk', 'private'], ['agent_message_chunk', '原群'], ['agent_message_chunk', '回复']]) {
+      acpChildren[0].sendNotification('session/update', { sessionId: started.pane.agent.session_id,
+        update: { sessionUpdate, content: { type: 'text', text } } });
+    }
+    acpChildren[0].sendResult(request.id, { stopReason: 'end_turn', usage: { inputTokens: 41 } });
+    await delay(20);
+    await daemon.reconcile();
+    assert.equal((await stream()).last_input_tokens, 41);
+    assert.deepEqual(daemon.store.listInbox('human').map(m => m.body), ['原群回复']);
+  }
+
   if (actor === 'dev-opus') {
     daemon.store.enqueueJob({ id: 'null-pane', run_id: 'run', title: 'headless', role: 'dev' });
     await daemon.reconcile();

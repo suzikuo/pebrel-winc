@@ -42,6 +42,10 @@ export class BaseAgentSession extends EventEmitter {
   #turn = 0;
   #startedAt = Date.now();
   #usage = null;
+  #lastInput = null;
+  #lastActivity = Date.now();
+  #activeTools = 0;
+  #turnText = '';
   #held = [];
   #sequence = 0;
   #stateSequence = 0;
@@ -71,11 +75,16 @@ export class BaseAgentSession extends EventEmitter {
       kind = 'turn';
       phase = type === 'running' ? 'start' : 'end';
       if (phase === 'start') {
+        this.#turnText = '';
+        this.#activeTools = 0;
+        this.#lastActivity = Date.now();
         this.#turn++;
         this.#usage = null;
         if (this.#history.length === 40) this.#history.shift();
         this.#history.push([]);
       } else {
+        this.#activeTools = 0;
+        this.#lastInput = data.usage?.input_tokens ?? null;
         this.#usage = data.usage ?? null;
         data.usage = this.#usage;
       }
@@ -87,7 +96,11 @@ export class BaseAgentSession extends EventEmitter {
     } else if (type !== 'text_delta' && type !== 'thinking_delta') {
       kind = 'session_state';
       phase = type;
-      if (type === 'context_changed') this.#startedAt = Date.now();
+      if (type === 'context_changed') {
+        this.#startedAt = Date.now();
+        this.#usage = this.#lastInput = null;
+        this.#turnText = '';
+      }
     }
     if (kind === 'turn') data = { phase, status: data.stop_reason ?? this.state, ...data };
     if (kind === 'tool_call') data = { phase, name: data.tool_name, call_id: data.tool_call_id ?? '',
@@ -112,6 +125,10 @@ export class BaseAgentSession extends EventEmitter {
 
   #onAdapterEvent(event) {
     if (!event || typeof event.kind !== "string") return;
+    if (['running', 'text_delta', 'thinking_delta', 'tool_execution_start', 'tool_execution_end',
+      'permission_ask', 'permission_resolved', 'turn_end'].includes(event.kind)) this.#lastActivity = Date.now();
+    if (event.kind === 'tool_execution_start') this.#activeTools++;
+    if (event.kind === 'tool_execution_end') this.#activeTools = Math.max(0, this.#activeTools - 1);
     if (event.kind === "running") {
       if (this.state === 'running') return;
       this.#stateSequence++;
@@ -165,6 +182,7 @@ export class BaseAgentSession extends EventEmitter {
       this.#publish("process_exit", this.exit);
       return;
     }
+    if (event.kind === 'text_delta' && this.state === 'running') this.#turnText += event.text ?? '';
     const { kind, ...rest } = event;
     this.#publish(kind, rest);
   }
@@ -184,12 +202,19 @@ export class BaseAgentSession extends EventEmitter {
     this.#publish('ready');
   }
 
+  get turnText() { return this.state === 'finished' ? this.#turnText : ''; }
+
   get pane() {
     const st = this.#adapter.status();
     const waiting = Boolean(st.waitingInput || this.#pendingPermissions.size > 0);
     return {
       ...this.target,
       session_started_at: this.#startedAt,
+      can_compact: typeof this.#adapter.compact === 'function' && this.#adapter.canCompact !== false,
+      last_input_tokens: this.#lastInput,
+      last_activity_at: this.#lastActivity,
+      active_tool_count: this.#activeTools,
+      waiting_permission: waiting,
       turn_usage: this.#usage,
       task_state: this.state,
       state_change_seq: this.#stateSequence,
@@ -271,7 +296,7 @@ export class BaseAgentSession extends EventEmitter {
     }
   }
 
-  control(action, { text, id, permission_id, confirmed, decision, optionId, method, expected_seq, approval_id, command, status } = {}) {
+  control(action, { text, id, permission_id, confirmed, decision, optionId, method, expected_seq, expected_activity, approval_id, command, status } = {}) {
     return this.#serialize(async () => {
       if (action === "pause" || action === "resume") {
         this.paused = action === "pause";
@@ -292,8 +317,14 @@ export class BaseAgentSession extends EventEmitter {
           this.#held.push(text);
           this.#publish("queued", { count: this.#held.length });
         }
-      } else if (action === "new_session") {
-        if (this.state === "running" || this.paused) throw codeError("agent_busy");
+      } else if (action === 'new_session' || action === 'compact') {
+        if (this.state === 'running' || this.paused || this.pane.waiting_permission ||
+            (expected_seq != null && expected_seq !== this.#stateSequence)) throw codeError('agent_busy');
+        if (action === 'compact') {
+          if (!this.pane.can_compact) throw codeError('compact_unavailable');
+          await this.#adapter.compact();
+          return this.snapshot(this.#sequence);
+        }
         const res = await this.#adapter.resetSession();
         if (res?.cancelled) throw codeError("new_session_cancelled");
         if (res?.contextId) this.contextId = res.contextId;
@@ -323,6 +354,8 @@ export class BaseAgentSession extends EventEmitter {
           title: pending.message, command: pending.command,
           status: status ?? (confirmed || decision === 'allow' ? 'allowed' : 'denied') });
       } else if (action === "cancel") {
+        if (expected_seq != null && (this.state !== 'running' || expected_seq !== this.#stateSequence ||
+            expected_activity !== this.#lastActivity || this.pane.waiting_permission)) throw codeError('stale_agent_session');
         if (typeof this.#adapter.cancel === "function") await this.#adapter.cancel();
       } else {
         throw codeError("unknown_agent_action");

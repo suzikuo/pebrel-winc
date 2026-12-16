@@ -955,13 +955,31 @@ export class OrchStore {
     return this.db.prepare("SELECT * FROM threads WHERE id = ?").get(String(id)) || null;
   }
 
+  groupRoster() {
+    const members = this.db.prepare("SELECT id, pane_id, state FROM members WHERE id <> 'approver' ORDER BY rowid").all();
+    const online = new Set(members.filter(m => m.state !== 'offline' && (m.pane_id != null || this.headless.has(m.id))).map(m => m.id));
+    return { members, online };
+  }
+
+  groupRoute(threadId, { members, online } = this.groupRoster()) {
+    const group = this.db.prepare(`SELECT participants_json, moderator FROM thread_protocols
+      WHERE thread_id = ? AND state NOT IN ('aborted','archived')`).get(threadId);
+    const roster = threadId === 'general' ? members.map(m => m.id) : Object.keys(JSON.parse(group?.participants_json ?? '{}'));
+    const eligible = roster.filter(id => online.has(id));
+    const last = this.db.prepare(`SELECT from_id FROM messages WHERE thread_id = ? AND from_id <> 'human'
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(threadId);
+    const target = [last?.from_id, group?.moderator, 'lead', 'pm'].find(id => eligible.includes(id)) ?? eligible[0] ?? null;
+    return { roster, eligible, target };
+  }
+
   listThreads(limit = 50) {
+    const roster = this.groupRoster();
     return this.db.prepare(`SELECT t.*, t.updated_at AS last_activity_at,
       COALESCE((SELECT substr(body,1,80) FROM messages WHERE thread_id=t.id ORDER BY created_at DESC, rowid DESC LIMIT 1),'') AS last_message_preview,
       (SELECT count(*) FROM messages WHERE thread_id=t.id AND to_id='human' AND status IN ('queued','delivered','seen')) AS unread_count,
       p.participants_json FROM threads t LEFT JOIN thread_protocols p ON p.thread_id=t.id
       WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`).all(limit)
-      .map(({ participants_json, ...thread }) => ({ ...thread, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
+      .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 
   sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
@@ -1002,23 +1020,25 @@ export class OrchStore {
     } else {
       this.db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(ts, thread_id);
     }
+    let recipients;
+    if (to_id === 'all' && ['human', 'user'].includes(from_id) && ['chat', 'reply'].includes(kind)) {
+      const group = this.groupRoster();
+      const { roster, eligible, target } = this.groupRoute(thread_id, group);
+      const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
+      recipients = roster.filter(id => mentions.has(id) && id !== 'approver');
+      if (mentions.has('all') || mentions.has('全员')) recipients = eligible;
+      else if (from_id === 'human' && target && !group.members.some(m => mentions.has(m.id))) to_id = target;
+      else if (!recipients.length && from_id === 'user') recipients = eligible;
+    }
     this.db
       .prepare(
         `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)`,
       )
       .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts);
-    if (to_id === "all" && ["human", "user"].includes(from_id) && ["chat", "reply"].includes(kind)) {
-      const roster = this.db.prepare(`SELECT id, pane_id, state FROM members WHERE id <> 'approver' AND (? = 'general' OR id IN (
-        SELECT j.key FROM thread_protocols p, json_each(p.participants_json) j
-        WHERE p.thread_id = ? AND p.state NOT IN ('aborted','archived')
-      ))`).all(thread_id, thread_id);
-      const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
-      const eligible = roster.filter(m => m.pane_id != null || (this.headless.has(m.id) && m.state !== 'offline'));
-      const targets = (thread_id === 'general' ? eligible : roster).filter(m => mentions.has(m.id));
-      const recipients = targets.length ? targets : eligible;
+    if (to_id === 'all' && recipients) {
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
-        .run(JSON.stringify(Object.fromEntries(recipients.map(m => [m.id, 'queued']))), msgId);
+        .run(JSON.stringify(Object.fromEntries(recipients.map(id => [id, 'queued']))), msgId);
     }
     if (reply_to) {
       const original = this.getMessage(reply_to);

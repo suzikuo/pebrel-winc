@@ -138,7 +138,7 @@ function attachmentContext(items) {
   return files.length ? `\n附件路径 ${JSON.stringify(files)}` : '';
 }
 
-export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set()) {
+export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set(), onDelivered) {
   if (!turn || pane?.task_state !== 'running' || pane.rpc_paused || !pane.rpc_session ||
       pane.agent?.session_id !== turn.session_id) return;
   for (const item of items) {
@@ -152,6 +152,7 @@ export async function deliverRunning(store, sessions, pane, turn, items, now, de
       deferred.add(item.wake_key);
       break;
     }
+    onDelivered?.(item);
     recordWakeAttempt(store, [item], { sent: true, now, maxDelayMs: 0 });
   }
 }
@@ -177,6 +178,7 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
     label.push(corrections.length ? `correction(${corrections.length})` : `obligation(${obligations.length})`);
     detail.push(obligations.map((item) => `${item.message_kind} ${item.title} [${item.item_id}]`).join(", "));
   }
+  if (messages.some(item => item.from_id === 'human')) detail.push('请用 team_send(to="human") 在原群回复客户。');
   if (epoch) detail.push(`Turn ${epoch}.`);
   detail.push("Call team_inbox to read this thread and execute its pending actions.");
   if (context) detail.push(`Thread ${items[0].thread_id}, context ${context}.`);

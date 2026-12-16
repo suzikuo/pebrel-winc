@@ -24,7 +24,7 @@ const hash = createHash('sha256');
 for (const file of ['agent-runtime-host', 'provider-adapter', 'acp-agent-session', 'pi-agent-session', 'acp-client', 'pi-rpc-client', '../scripts/cli-catalog']) {
   hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
 }
-export const hostIdentity = Object.freeze({ version: '2.8.16', fingerprint: hash.digest('hex') });
+export const hostIdentity = Object.freeze({ version: '2.8.17', fingerprint: hash.digest('hex') });
 const compatible = value => value?.version === hostIdentity.version && value.fingerprint === hostIdentity.fingerprint;
 const scriptDir = path.dirname(script);
 
@@ -182,7 +182,11 @@ export async function startAgentRuntimeHost({
         const data = [...(sessions?.values() ?? [])]
           .filter((entry) => entry.session && (!input.bindings || entry.paneId != null ||
             entry.key === (input.bindings[entry.memberId] ?? null)))
-          .map(({ session }) => session.snapshot(Number.MAX_SAFE_INTEGER));
+          .map(({ session }) => {
+            const snapshot = session.snapshot(Number.MAX_SAFE_INTEGER);
+            if (input.active?.includes(snapshot.target.member_id)) snapshot.pane.turn_text = session.turnText;
+            return snapshot;
+          });
         return json(res, 200, { ok: true, sessions: data });
       }
       if (!member || typeof member.id !== "string" || !member.id) throw new Error("invalid_member_identity");
@@ -248,6 +252,10 @@ export async function startAgentRuntimeHost({
       if (id !== session.id && action !== "snapshot") return json(res, 409, { ok: false, error: "stale_agent_session" });
       if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since, input.limit) });
       if (action === "close") {
+        if (input.expected_seq != null && (session.pane.state_change_seq !== input.expected_seq ||
+            session.pane.task_state !== 'running' || session.pane.waiting_permission)) {
+          return json(res, 409, { ok: false, error: 'stale_agent_session' });
+        }
         await session.close();
         if (sessions.get(slot) === entry) sessions.delete(slot);
         return json(res, 200, { ok: true });

@@ -1,3 +1,4 @@
+import { contextLimit } from './headless-guard.mjs';
 import { channelInfo } from '../scripts/cli-catalog.mjs';
 import fs from "node:fs";
 import path from "node:path";
@@ -96,7 +97,7 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
     const { team, error } = roster ?? readRoster(project.bus);
     if (error) degradation.push(error);
     snapshot.members = (team?.members || []).filter((member) => typeof member?.id === "string").map((member) => ({
-      ...channelInfo(member.cli, member),
+      ...channelInfo(member.cli, member), last_input_tokens: null, context_limit_tokens: contextLimit(),
       id: member.id, role: member.role, cli: member.cli, model: member.model ?? "default", mode: member.mode ?? null,
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,

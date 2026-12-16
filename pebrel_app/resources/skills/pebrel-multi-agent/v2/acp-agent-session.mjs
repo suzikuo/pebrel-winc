@@ -115,6 +115,11 @@ export class AcpProviderAdapter {
   #mode;
   #effort;
   #sessionId = null;
+  #canCompact = false;
+
+  get canCompact() { return this.#canCompact; }
+
+  compact() { return this.send('/compact'); }
   #contextId = randomUUID();
   #state = "idle";
   #stopReason = null;
@@ -286,6 +291,7 @@ export class AcpProviderAdapter {
 
   async resetSession() {
     await this.start();
+    this.#canCompact = false;
     const prevId = this.#sessionId;
     if (prevId) {
       await this.#client.closeSession(prevId).catch(() => {});
@@ -350,6 +356,10 @@ export class AcpProviderAdapter {
     const u = params.update;
     if (!u || typeof u !== "object") return;
     const kind = u.sessionUpdate;
+    if (kind === 'available_commands_update') {
+      this.#canCompact = Boolean(u.availableCommands?.some(command => command.name === 'compact'));
+      return;
+    }
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
       const text = typeof u.content?.text === "string"
         ? u.content.text

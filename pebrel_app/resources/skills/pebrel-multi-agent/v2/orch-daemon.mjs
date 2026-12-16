@@ -19,6 +19,7 @@ import { isMain } from "../scripts/is-main.mjs";
 import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
+import { headlessGuard } from './headless-guard.mjs';
 import { collaborationError } from "./turn-ledger.mjs";
 import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
 import {
@@ -516,6 +517,7 @@ export async function startDaemon({
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
+  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn });
   const reviewRoute = () => route("review");
   // PM seat identity is independent of collaboration_routes.review: that route is a
   // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
@@ -1630,7 +1632,7 @@ export async function startDaemon({
       is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
   }
   function memberView(member, seed = memberSeed(member.id)) {
-    return { ...memberQuota.view(member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
+    return { ...memberQuota.view(member), ...guard.view(latestPaneById.get(member.id)), ...channelInfo(member.cli || seed?.cli, seed ?? member),
       on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id) };
   }
   function protectedMember(member) {
@@ -3044,10 +3046,11 @@ export async function startDaemon({
         for (const m of members) {
           if (isApproverSeat(m.id) || memberQuota.frozen(m.id)) continue;
           if (m.pane_id == null) {
-            if (!store.headless.has(m.id) && !rpcSessions?.wantsRpc?.(m.id)) continue;
+            if (!guard.restarting.has(m.id) && !store.headless.has(m.id) && !rpcSessions?.wantsRpc?.(m.id)) continue;
             const session = paneById.get(m.id);
             const state = !session || session.exited ? 'offline' : session.task_state === 'running' || m.current_job_id ? 'running' : 'idle';
-            if (state !== m.state) store.upsertMember({ id: m.id, state });
+            if (state !== m.state) m.state = store.upsertMember({ id: m.id, state }).state;
+            await guard.tick(m.id, session);
             continue;
           }
           const pane = paneById.get(m.pane_id ?? m.id);
@@ -3115,6 +3118,7 @@ export async function startDaemon({
 
       // 3. Send one doorbell per member for all its currently due work.
       store.skipOldBroadcasts(nowFn(), new Map([...paneById.values()].flatMap(p => {
+        if (p.rpc_session && p.pane_id == null) return []; // Session rotation preserves queued group receipts.
         const started = p.agent?.started_at ?? p.session_started_at;
         const member = p.member_id ?? store.getMemberByPane(p.pane_id)?.id;
         return started && member ? [[member, typeof started === 'number' ? started : Date.parse(started)]] : [];
@@ -3140,7 +3144,8 @@ export async function startDaemon({
         if (active) {
           if (target.pane_id == null && normalizeCliName(target.cli) === 'pi') {
             const batch = deferredInjections.get(toId) ?? { epoch: active.turn_epoch, failed: new Set() };
-            await deliverRunning(store, rpcSessions, pane, active, dueWakes(toId), nowFn(), batch.failed);
+            await deliverRunning(store, rpcSessions, pane, active, dueWakes(toId), nowFn(), batch.failed,
+              item => ledger.trackWake(active.turn_epoch, [item]));
             if (batch.failed.size) deferredInjections.set(toId, batch);
           }
           continue;
@@ -3234,7 +3239,7 @@ export async function startDaemon({
             contextResets.delete(toId);
           }
         }
-        if (!stillBound() || stopping) continue;
+        if (!stillBound() || stopping || guard.maintenance.has(toId)) continue;
         if (job && !store.getMember(toId)?.current_job_id) {
           try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
@@ -3261,6 +3266,7 @@ export async function startDaemon({
           }
           continue;
         }
+        if (epoch && expectedPane?.rpc_session && target.pane_id == null) ledger.trackWake(epoch, work);
         const prompt = formatWake(work, { epoch, context: context.mode,
           snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "" });
         const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
@@ -3378,6 +3384,19 @@ export async function startDaemon({
         return;
       }
 
+      const resetRoute = pathname.match(/^\/members\/([^/]+)\/reset-session$/);
+      if (req.method === 'POST' && resetRoute) {
+        const id = decodeURIComponent(resetRoute[1]);
+        const member = store.getMember(id);
+        if (!member) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        if (member.state === 'running' || ledger.active(id)) return sendJson(res, 409, { ok: false, error: 'member_busy' });
+        const current = member.pane_id == null && await rpcSessions?.command(id, 'snapshot', { since: Number.MAX_SAFE_INTEGER });
+        if (!current?.ok) return sendJson(res, 409, { ok: false, error: 'agent_session_unavailable' });
+        const pane = { ...current.session.pane, rpc_session: current.session.id, rpc_paused: current.session.paused };
+        const result = await guard.reset(id, pane);
+        if (result.ok) latestPaneById.set(id, pane);
+        return sendJson(res, result.ok ? 200 : 409, result);
+      }
       const streamRoute = pathname.match(/^\/members\/([^/]+)\/stream$/);
       if (req.method === 'GET' && streamRoute) {
         const member_id = decodeURIComponent(streamRoute[1]);
@@ -3390,7 +3409,7 @@ export async function startDaemon({
         const result = await rpcSessions?.command(member_id, 'snapshot', { since, limit: Math.min(limit, 50) });
         if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
         const { last_seq: seq, events } = result.session;
-        return sendJson(res, 200, { ok: true, member_id, seq, events });
+        return sendJson(res, 200, { ok: true, member_id, seq, events, ...guard.view(result.session.pane) });
       }
       const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
       if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
@@ -3681,7 +3700,8 @@ export async function startDaemon({
       }
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
-        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(decodeURIComponent(thrMsgMatch[1])) });
+        const id = decodeURIComponent(thrMsgMatch[1]);
+        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id), default_target_id: store.groupRoute(id).target });
       }
       const inboxMatch = pathname.match(/^\/inbox\/([^/]+)$/);
       if (req.method === "GET" && inboxMatch) {
@@ -3726,13 +3746,14 @@ export async function startDaemon({
           body.thread_id = decodeURIComponent(thrMsgMatch[1]);
           if (!store.getThread(body.thread_id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
           body.to_id ??= body.to ?? 'all';
-          if (body.to_id !== 'all') collaboration.checkThread(body.thread_id, body.to_id);
+          if (!['human', 'all'].includes(body.to_id)) collaboration.checkThread(body.thread_id, body.to_id);
         }
         if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.some(file => typeof file !== 'string' || !file.trim()))) {
           return sendJson(res, 400, { ok: false, error: 'invalid_attachments' });
         }
         body.to_id ??= body.to;
         body.from_id ??= body.from ?? 'human';
+        if (body.from_id === 'human') body.to_id ??= 'all';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
         const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
           thread_id: body.thread_id }).message : store.sendMessage(body);
@@ -4697,7 +4718,7 @@ export async function startDaemon({
   }, 5000);
   fallbackTimer.unref();
   const rpcTimer = rpcSessions && setInterval(() => {
-    if (!reconciling && store.headless.size) {
+    if (!reconciling && (store.headless.size || guard.restarting.size)) {
       void reconcile({ scanPanes: true }).catch(() => {});
     }
   }, 250);

@@ -89,6 +89,18 @@ export class TurnLedger {
     }).result;
   }
 
+  wakes = new Map();
+
+  trackWake(epoch, items) {
+    const wake = this.wakes.get(epoch) ?? { messages: new Set(), replied: false };
+    for (const item of items) {
+      if (item.kind !== 'message') continue;
+      wake.messages.add(item.item_id);
+      if (item.from_id === 'human' && ['chat', 'reply', 'steer'].includes(item.message_kind)) wake.human = item.item_id;
+    }
+    this.wakes.set(epoch, wake);
+  }
+
   observe(panes, { completeSnapshot = false, skipMember = () => false } = {}) {
     for (const turn of this.db.prepare("SELECT * FROM turns WHERE ended_at IS NULL").all()) {
       if (skipMember(turn.member_id)) continue;
@@ -108,20 +120,41 @@ export class TurnLedger {
             WHERE turn_epoch = ? AND ended_at IS NULL`).run(seq, turn.turn_epoch);
         } else if (["idle", "finished"].includes(state)
             && (turn.running_seq != null ? seq > turn.running_seq : state === "finished" && seq > turn.start_seq + 1)) {
-          this.end(turn.member_id, turn.turn_epoch, "turn_end", pane.turn_usage);
+          this.end(turn.member_id, turn.turn_epoch, 'turn_end', pane.turn_usage, pane.turn_text);
         }
       }
     }
   }
 
-  end(memberId, epoch, reason, usage = {}) {
-    return this.store.withTx((emit) => {
+  end(memberId, epoch, reason, usage = {}, text = '') {
+    const wake = this.wakes.get(epoch);
+    const result = this.store.withTx((emit) => {
       const changed = this.db.prepare(`UPDATE turns SET ended_at = ?, end_reason = ?, input_tokens = ?, output_tokens = ?,
         cache_read_tokens = ?, cache_write_tokens = ? WHERE turn_epoch = ? AND member_id = ? AND ended_at IS NULL`)
         .run(this.now(), reason, usage?.input_tokens ?? null, usage?.output_tokens ?? null,
           usage?.cache_read_tokens ?? null, usage?.cache_write_tokens ?? null, epoch, memberId);
       if (!changed.changes) return false;
       emit("turn.ended", "turn", epoch, { turn_epoch: epoch, member_id: memberId, reason });
+      if (wake?.interrupted) {
+        reason = 'member_suspended';
+        for (const id of wake.messages) {
+          const message = this.store.getMessage(id);
+          if (!message || message.acked_at || (wake.replied && message.from_id === 'human')) continue;
+          if (message.to_id === 'all') {
+            const receipts = JSON.parse(message.receipts_json);
+            if (!['seen', 'delivered'].includes(receipts[memberId])) continue;
+            receipts[memberId] = 'queued';
+            this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?').run(JSON.stringify(receipts), id);
+          } else if (message.to_id === memberId) {
+            this.db.prepare(`UPDATE messages SET status = 'queued' WHERE id = ? AND status IN ('seen','delivered')`).run(id);
+          }
+          this.db.prepare(`DELETE FROM delivery_wakes WHERE kind = 'message' AND member_id = ? AND item_id IN (?, ?)`).run(memberId, id, `${id}:${memberId}`);
+        }
+      }
+      if (reason === 'turn_end' && wake?.human && !wake.replied && text?.trim()) {
+        this.message(emit, { thread_id: this.store.getMessage(wake.human).thread_id, from_id: memberId,
+          to_id: 'human', kind: 'reply', body: text.trim(), reply_to: wake.human });
+      }
       if (reason === "not_submitted" || reason === "member_suspended") {
         this.db.prepare("UPDATE obligations SET turn_epoch = NULL WHERE state = 'open' AND turn_epoch = ?").run(epoch);
         return true;
@@ -137,6 +170,8 @@ export class TurnLedger {
       }
       return true;
     }).result;
+    this.wakes.delete(epoch);
+    return result;
   }
 
   notifyEscalation(emit, row, body) {

@@ -67,7 +67,8 @@ export class ProjectAgentSessions {
     if (!this.store.headless?.size && !this.readTeam()?.members?.some(member => this.wantsRpc(member.id))) return [];
     const bindings = Object.fromEntries(this.store.db.prepare('SELECT member_id, active_key FROM member_quota WHERE active_key IS NOT NULL').all()
       .map(row => [row.member_id, row.active_key]));
-    const { sessions = [] } = await this.client.command("list", { bindings });
+    const active = this.store.db.prepare('SELECT member_id FROM turns WHERE ended_at IS NULL AND pane_id IS NULL').all().map(row => row.member_id);
+    const { sessions = [] } = await this.client.command("list", { bindings, active });
     return sessions.filter((session) => this.valid(session));
   }
 

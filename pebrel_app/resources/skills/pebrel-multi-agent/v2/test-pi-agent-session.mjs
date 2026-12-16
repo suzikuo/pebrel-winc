@@ -29,6 +29,35 @@ class FakePi extends EventEmitter {
 
 const target = { member_id: "dev", pane_id: 7, window_id: 1, pebrel_process_id: 123, pebrel_generation: "first" };
 
+test('Pi tracks live tool, permission, text and token state across maintenance', async () => {
+  const client = new FakePi();
+  const agent = new PiAgentSession({ target, client });
+  await agent.ready();
+  await agent.send_turn('hello');
+  const start = agent.pane.last_activity_at;
+  client.push('tool_execution_start', { toolCallId: 'one' });
+  assert.equal(agent.pane.active_tool_count, 1);
+  client.push('extension_ui_request', { id: 'approval', method: 'confirm', title: 'confirm' });
+  assert.ok(agent.pane.waiting_permission);
+  await assert.rejects(agent.control('compact'), { code: 'agent_busy' });
+  await agent.control('permission', { permission_id: 'approval', confirmed: true });
+  assert.equal(agent.pane.waiting_permission, false);
+  client.push('tool_execution_end', { toolCallId: 'one' });
+  assert.equal(agent.pane.active_tool_count, 0);
+  for (const type of ['thinking_delta', 'text_delta']) client.push('message_update', { assistantMessageEvent: { type, delta: type } });
+  client.push('message_end', { message: { role: 'assistant', usage: { input: 42 } } });
+  client.push('agent_settled', {});
+  assert.ok(agent.pane.last_activity_at >= start);
+  assert.equal(agent.turnText, 'text_delta');
+  assert.equal(agent.pane.last_input_tokens, 42);
+  await agent.control('compact');
+  assert.deepEqual(client.calls.at(-1), ['compact']);
+  await agent.control('new_session');
+  assert.equal(agent.pane.last_input_tokens, null);
+  assert.equal(agent.turnText, '');
+  await agent.close();
+});
+
 test('Pi forwards extension confirmations and selects, then clears waiting input', async () => {
   const client = new FakePi();
   const agent = new PiAgentSession({ target, client });

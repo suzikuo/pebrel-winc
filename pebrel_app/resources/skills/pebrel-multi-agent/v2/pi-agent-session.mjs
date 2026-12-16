@@ -69,6 +69,10 @@ export class PiProviderAdapter {
     return this.#client.followUp(text);
   }
 
+  compact() {
+    return this.#client.request({ type: 'compact' });
+  }
+
   cancel() {
     return this.#client.abort();
   }

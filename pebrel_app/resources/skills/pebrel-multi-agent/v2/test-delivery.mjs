@@ -642,6 +642,129 @@ test('legacy turns retain obligations and accept NULL panes after migration and 
   }
 });
 
+test('group default follows last speaker, moderator, lead, pm, first online and nobody', async t => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  const ids = ['qa', 'pm', 'lead', 'chair', 'dev'];
+  ids.forEach((id, i) => f.bind(id, i + 1));
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare(`UPDATE thread_protocols SET participants_json = ?, moderator = 'chair'`).run(JSON.stringify(Object.fromEntries(ids.map(id => [id,id]))));
+  threadMessage(store, 'human', 'group', 'answer', 'dev');
+  const send = body => threadMessage(store, 'all', 'group', body, 'human');
+  assert.deepEqual(Object.keys(JSON.parse(send('@全员').receipts_json)).sort(), [...ids].sort());
+  assert.deepEqual(JSON.parse(send('@pm').receipts_json), { pm: 'queued' });
+  for (const id of ids.reverse()) {
+    assert.equal(store.listThreads().find(row => row.id === 'group').default_target_id, id);
+    assert.equal(send('继续').to_id, id);
+    assert.equal(send('再问').to_id, id);
+    store.upsertMember({ id, state: 'offline' });
+  }
+  assert.deepEqual(JSON.parse(send('离线').receipts_json), {});
+});
+
+async function headlessFixture(t) {
+  const pane = { member_id: 'lead', pane_id: null, rpc_session: 'rpc', task_state: 'idle', state_change_seq: 1,
+    agent: { session_id: 'context' }, last_input_tokens: null };
+  const calls = [];
+  const f = await fixture(t, { agentSessions: {
+    wantsRpc: id => id === 'lead', decorate: async panes => [...panes, pane],
+    start: async () => {
+      calls.push('start');
+      Object.assign(pane, { rpc_session: 'next', task_state: 'idle', state_change_seq: 1, agent: { session_id: 'next' } });
+      return { pane };
+    },
+    command: async (_, action) => {
+      calls.push(action);
+      if (action === 'new_session') {
+        pane.state_change_seq++;
+        Object.assign(pane, { agent: { session_id: `new-${pane.state_change_seq}` }, last_input_tokens: null, task_state: 'idle' });
+      }
+      return { ok: true, session: { id: pane.rpc_session, pane, last_seq: 1, events: [] } };
+    },
+  } });
+  const { store } = f.daemon;
+  store.upsertMember({ id: 'lead', cli: 'agy', state: 'idle', pane_id: null });
+  store.headless.add('lead');
+  return { f, store, pane, calls, reconcile: f.daemon.reconcile };
+}
+
+test('headless chat validates team_send in the active group and bridges only unsent text once', async t => {
+  const { f, store, pane, reconcile } = await headlessFixture(t);
+  f.bind('qa', 2); f.bind('outside', 3);
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ lead: 'lead', qa: 'qa' }));
+  const send = (to, body = 'answer', thread_id = 'group') => f.mcp('lead', 'team_send', { to, body, thread_id });
+  threadMessage(store, 'lead', 'group', 'question', 'human');
+  await reconcile();
+  assert.equal((await send('human', 'x', 'other')).error, 'cross_thread_forbidden');
+  assert.equal((await send('outside')).error, 'thread_membership_required');
+  assert.equal((await send('human', '@outside')).error, 'thread_membership_required');
+  assert.ok((await send('outside', 'contact', 'general')).ok);
+  const finish = async text => {
+    pane.task_state = 'finished'; pane.state_change_seq += 2; pane.turn_text = text;
+    await reconcile(); await reconcile();
+  };
+  await finish('  自动回复  ');
+  const replies = () => store.listThreadMessages('group').filter(m => m.to_id === 'human');
+  assert.deepEqual(replies().map(m => m.body), ['自动回复']);
+  assert.equal(replies()[0].kind, 'reply');
+  threadMessage(store, 'lead', 'group', 'again', 'human');
+  await reconcile();
+  assert.ok((await send('human')).ok);
+  assert.equal(store.listInbox('qa').length, 0);
+  assert.ok((await send('all')).ok);
+  await finish('duplicate');
+  assert.equal(replies().length, 2);
+  threadMessage(store, 'lead', 'group', 'again', 'human');
+  await reconcile(); await finish('  ');
+  assert.equal(replies().length, 2);
+});
+
+test('stream and overview CTX, manual reset, deferred maintenance and compact preference', async t => {
+  const { f, pane, calls, reconcile } = await headlessFixture(t);
+  const reset = () => f.http('/members/lead/reset-session', {});
+  pane.last_input_tokens = 4000;
+  await reconcile();
+  assert.equal((await f.http('/members/lead/stream')).last_input_tokens, 4000);
+  assert.equal((await f.http('/snapshot')).members[0].last_input_tokens, 4000);
+  assert.equal((await reset()).context_id, 'new-2');
+  assert.equal((await f.http('/members/lead/stream')).last_input_tokens, null);
+  Object.assign(pane, { last_input_tokens: 512000, task_state: 'running', state_change_seq: 3 });
+  await reconcile();
+  assert.equal((await reset()).error, 'member_busy');
+  assert.equal(calls.filter(x => x === 'new_session').length, 1);
+  pane.task_state = 'finished'; pane.state_change_seq++;
+  await reconcile();
+  assert.equal(calls.filter(x => x === 'new_session').length, 2);
+  pane.last_input_tokens = 512001; pane.can_compact = true; pane.state_change_seq++;
+  await reconcile(); await reconcile();
+  assert.equal(calls.filter(x => x === 'compact').length, 1);
+});
+
+for (const tools of [0, 1]) test(`silence guard exempts approvals and restores interrupted work, tools=${tools}`, async t => {
+  const { f, store, calls, pane, reconcile } = await headlessFixture(t);
+  const msg = threadMessage(store, 'lead', 'general', 'hello', 'human');
+  await reconcile();
+  await f.mcp('lead', 'team_inbox');
+  Object.assign(pane, { task_state: 'running', state_change_seq: 2, last_activity_at: Date.now(), active_tool_count: tools });
+  f.advance(179000); await reconcile();
+  f.advance(2000); pane.waiting_permission = true; await reconcile();
+  assert.ok(!calls.includes('cancel'));
+  pane.waiting_permission = false;
+  if (tools) {
+    await reconcile(); assert.ok(!calls.includes('cancel'));
+    f.advance(720000);
+  }
+  await reconcile();
+  assert.equal(calls.at(-1), 'cancel');
+  if (tools) { pane.task_state = 'finished'; pane.state_change_seq++; }
+  f.advance(5100); await reconcile(); await reconcile();
+  assert.equal(calls.includes('close'), !tools);
+  assert.equal(calls.includes('start'), !tools);
+  assert.equal(store.getMessage(msg.id).status, 'delivered');
+  assert.equal(calls.filter(x => x === 'send_turn').length, 2);
+});
+
 test('CLI positional, named and thread ACK stay scoped to the recipient', async t => {
   const f = await fixture(t);
   f.bind('dev', 1); f.bind('qa', 2);
@@ -649,7 +772,7 @@ test('CLI positional, named and thread ACK stay scoped to the recipient', async 
   const cli = (...args) => promisify(execFile)(process.execPath, [fileURLToPath(new URL('./orch.mjs', import.meta.url)),
     'ack', ...args, '--member', 'dev', '--bus', path.join(f.root, '.agent-bus')]);
   for (const flag of [[], ['--id']]) {
-    const m = threadMessage(store, 'all', 'general', 'hello', 'human');
+    const m = threadMessage(store, 'all', 'general', '@全员 hello', 'human');
     await cli(...flag, m.id);
     assert.deepEqual(JSON.parse(store.getMessage(m.id).receipts_json), { dev: 'acked', qa: 'queued' });
     assert.equal(store.getMessage(m.id).acked_at, null);
@@ -658,7 +781,7 @@ test('CLI positional, named and thread ACK stay scoped to the recipient', async 
   }
   const other = threadMessage(store, 'dev', 'other');
   const direct = threadMessage(store, 'dev', 'general');
-  const all = threadMessage(store, 'all', 'general', 'hello', 'human');
+  const all = threadMessage(store, 'all', 'general', '@all hello', 'human');
   await cli('--thread', 'general');
   assert.equal(store.getMessage(direct.id).status, 'acked');
   assert.deepEqual(JSON.parse(store.getMessage(all.id).receipts_json), { dev: 'acked', qa: 'queued' });
@@ -669,7 +792,7 @@ test('HTTP and MCP reply_to ack only their own receipt and never overwrite an ea
   const f = await fixture(t);
   f.bind('dev', 1); f.bind('qa', 2);
   const { store } = f.daemon;
-  const original = threadMessage(store, 'all', 'general', 'hello', 'human');
+  const original = threadMessage(store, 'all', 'general', '@all hello', 'human');
   const reply = await f.http('/messages', { from_id: 'dev', to_id: 'human', reply_to: original.id, body: 'ok' });
   assert.equal(reply.ok, true);
   assert.equal(JSON.parse(store.getMessage(original.id).receipts_json).dev, 'acked');
@@ -691,7 +814,7 @@ test('adjacent mentions only ring named participants, old broadcasts skip and jo
   store.ensureThread({ id: 'group', kind: 'team' });
   const { protocol } = await f.http('/threads/group/human_override', { revision: 0, participants: { qa: 'first', dev: 'second', pm: 'pm' } });
   assert.ok(protocol);
-  const old = threadMessage(store, 'all', 'group', 'hello', 'human');
+  const old = threadMessage(store, 'all', 'group', '@all hello', 'human');
   const beforeStart = threadMessage(store, 'all', 'group', '@pm', 'human');
   store.db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 1900000).toISOString(), old.id);
   f.panes.get(3).agent.started_at = Date.now() + 1;
@@ -748,7 +871,7 @@ test('broadcast has independent receipts, honors roster and leaves busy panes al
   protocolThread(store, 'group', 'sticky');
   store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'first', qa: 'second' }));
   f.paneState(2, 'running');
-  const msg = threadMessage(store, 'all', 'group', 'hello', 'human');
+  const msg = threadMessage(store, 'all', 'group', '@all hello', 'human');
   await reconcile();
   assert.deepEqual(f.sends.map(s => s.paneId), [1]);
   assert.match(f.sends[0].text, new RegExp(msg.id));
@@ -788,7 +911,7 @@ test('general broadcasts to bound seats and legacy chat can be archived', async 
   store.upsertMember({ id: 'offline', role: 'dev' });
   f.bind('busy', 3);
   store.upsertMember({ id: 'busy', state: 'running' });
-  threadMessage(store, 'all', 'general', 'hello', 'human');
+  threadMessage(store, 'all', 'general', '@全员 hello', 'human');
   await reconcile();
   assert.deepEqual(f.sends.map(s => s.paneId).sort(), [1, 2]);
   assert.equal(store.listInbox('offline').length, 0);

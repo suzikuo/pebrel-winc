@@ -178,6 +178,10 @@ test('Hub forwards member stream cursors and keeps each project scoped', async t
   const agentSessions = {
     wantsRpc: () => true,
     command: async (member_id, action, { since, limit }) => {
+      if (action === 'new_session' || since === Number.MAX_SAFE_INTEGER) {
+        return { ok: true, session: { id: 'rpc', pane: { task_state: 'idle', state_change_seq: 1,
+          agent: { session_id: action === 'new_session' ? 'fresh' : 'old' } } } };
+      }
       assert.equal(action, 'snapshot');
       assert.deepEqual([since, limit], [12, 2]);
       return { ok: true, session: { last_seq: 13, events: [
@@ -195,10 +199,13 @@ test('Hub forwards member stream cursors and keeps each project scoped', async t
   await send(`${base}/mount`);
   await send(`${base}/members`, { id: 'dev' });
   const page = await (await fetch(`${base}/members/dev/stream?since_seq=12&limit=2`)).json();
-  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, events: [
+  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, last_input_tokens: null, context_limit_tokens: 512000, events: [
     { seq: 13, ts: 100, member_id: 'dev', type: 'text_delta', data: { text: 'hello' } },
   ] });
   assert.equal((await fetch(`${base}/members/unknown/stream`)).status, 404);
+  const response = await fetch(`${base}/members/dev/reset-session`, { method: 'POST' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, member_id: 'dev', context_id: 'fresh' });
 });
 
 test("explicit bind and launchSeat share pane ownership across projects and generations", async (t) => {

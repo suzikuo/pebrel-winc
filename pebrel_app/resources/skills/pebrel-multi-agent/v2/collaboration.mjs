@@ -168,12 +168,17 @@ export class Collaboration {
     if (input.kind === "ask") throw collaborationError("use_team_ask", 400);
     const original = input.reply_to ? this.store.getMessage(input.reply_to) : null;
     if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
-    const active = this.ledger.active(actor)?.thread_id;
+    const turn = this.ledger.active(actor);
+    const active = turn?.thread_id;
     const threadId = input.thread_id || original?.thread_id || active || 'general';
-    if (active && threadId !== active) throw collaborationError("active_thread_mismatch");
-    this.checkThread(threadId, actor, input.to);
-    return this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
+    if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
+    const mentions = Array.from(String(input.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]);
+    this.checkThread(threadId, actor, ...[input.to, ...mentions].filter(id => !['human', 'all', '全员'].includes(id)));
+    const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
       kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments });
+    const wake = this.ledger.wakes.get(turn?.turn_epoch);
+    if (wake && threadId === active) wake.replied = true;
+    return message;
   }
 
   syncJobs() {
