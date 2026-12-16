@@ -24,7 +24,7 @@ const hash = createHash('sha256');
 for (const file of ['agent-runtime-host', 'provider-adapter', 'acp-agent-session', 'pi-agent-session', 'acp-client', 'pi-rpc-client', '../scripts/cli-catalog']) {
   hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
 }
-export const hostIdentity = Object.freeze({ version: '2.8.17', fingerprint: hash.digest('hex') });
+export const hostIdentity = Object.freeze({ version: '2.8.18', fingerprint: hash.digest('hex') });
 const compatible = value => value?.version === hostIdentity.version && value.fingerprint === hostIdentity.fingerprint;
 const scriptDir = path.dirname(script);
 
@@ -250,7 +250,7 @@ export async function startAgentRuntimeHost({
           : json(res, 404, { ok: false, error: "rpc_session_not_found" });
       }
       if (id !== session.id && action !== "snapshot") return json(res, 409, { ok: false, error: "stale_agent_session" });
-      if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since, input.limit) });
+      if (action === "snapshot") return json(res, 200, { ok: true, session: session.snapshot(since, input.limit, input.tail) });
       if (action === "close") {
         if (input.expected_seq != null && (session.pane.state_change_seq !== input.expected_seq ||
             session.pane.task_state !== 'running' || session.pane.waiting_permission)) {

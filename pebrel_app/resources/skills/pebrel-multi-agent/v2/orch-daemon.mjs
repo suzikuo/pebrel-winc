@@ -45,7 +45,7 @@ import {
   PebrelEventBridge,
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
-import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { ProjectAgentSessions, streamSnapshotOptions } from "./project-agent-sessions.mjs";
 import { acpToolCallToEvalRequest } from "./acp-agent-session.mjs";
 import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
@@ -3401,12 +3401,9 @@ export async function startDaemon({
       if (req.method === 'GET' && streamRoute) {
         const member_id = decodeURIComponent(streamRoute[1]);
         if (!store.getMember(member_id)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
-        const since = Number(url.searchParams.get('since_seq') ?? 0);
-        const limit = Number(url.searchParams.get('limit') ?? 50);
-        if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1) {
-          return sendJson(res, 400, { ok: false, error: 'invalid_stream_page' });
-        }
-        const result = await rpcSessions?.command(member_id, 'snapshot', { since, limit: Math.min(limit, 50) });
+        const options = streamSnapshotOptions(url.searchParams);
+        if (!options) return sendJson(res, 400, { ok: false, error: 'invalid_stream_page' });
+        const result = await rpcSessions?.command(member_id, 'snapshot', options);
         if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
         const { last_seq: seq, events } = result.session;
         return sendJson(res, 200, { ok: true, member_id, seq, events, ...guard.view(result.session.pane) });

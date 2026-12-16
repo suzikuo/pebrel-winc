@@ -274,7 +274,8 @@ impl HubClient {
     }
 
     pub fn member_stream(&self, project: &str, member: &str, since: u64) -> Result<StreamPage, HubError> {
-        let path = format!("/api/projects/{}/members/{}/stream?since_seq={since}&limit=50",
+        let window = if since == 0 { "limit=200&tail=1" } else { "limit=50" };
+        let path = format!("/api/projects/{}/members/{}/stream?since_seq={since}&{window}",
             encode_path_segment(project), encode_path_segment(member));
         let page: StreamPage = self.get_json(&path)?;
         if (!page.member_id.is_empty() && page.member_id != member)

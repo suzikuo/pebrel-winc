@@ -1,6 +1,13 @@
 import { AgentRuntimeHostClient } from "./agent-runtime-host.mjs";
 import { hasAcp, normalizeCliName, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 
+export function streamSnapshotOptions(params) {
+  const since = Number(params.get('since_seq') ?? 0);
+  const limit = Number(params.get('limit') ?? 50);
+  if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1) return null;
+  return { since, limit: Math.min(limit, 200), tail: since === 0 && params.get('tail') === '1' };
+}
+
 export class ProjectAgentSessions {
   constructor({ dir, bus, store, readTeam, client = new AgentRuntimeHostClient(dir, bus) }) {
     this.client = client;
@@ -90,7 +97,7 @@ export class ProjectAgentSessions {
     const pane_id = this.store.getMember(memberId)?.pane_id;
     const member = { id: memberId, session_key: pane_id == null ? this.activeKey(memberId) : undefined };
     const current = await this.client.command("snapshot", { member, pane_id,
-      id: input.id, limit: input.limit, since: action === 'snapshot' ? input.since : Number.MAX_SAFE_INTEGER });
+      id: input.id, limit: input.limit, tail: input.tail, since: action === 'snapshot' ? input.since : Number.MAX_SAFE_INTEGER });
     if (!current.ok) return current;
     if (!this.valid(current.session)) return { ok: false, error: "stale_pane_binding" };
     if (input.id != null && input.id !== current.session.id) return { ok: false, error: "stale_agent_session" };

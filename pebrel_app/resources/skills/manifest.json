@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.17",
+      "version": "2.8.18",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -72,8 +72,8 @@
           "len": 13878
         },
         "v2/agent-runtime-host.mjs": {
-          "sha256": "94920cc1cfa5f0d910cb7617dbb5a8d38bdfe00dbc14ca90af07b57a4325c8ce",
-          "len": 16261
+          "sha256": "7a828a6bb6718588d8f5e7be81d76b6c73a91a4a4b22e5a1994c24356f2558e3",
+          "len": 16273
         },
         "v2/allowlist.mjs": {
           "sha256": "044fdf211c894d5eba6688d16f383edc325ff25ec3babf46694db6f7a8450225",
@@ -124,8 +124,8 @@
           "len": 31779
         },
         "v2/headless-guard.mjs": {
-          "sha256": "68a78365cfa1002487939be922c73cb5f811d28411b2b5fe9811fed11e598b5f",
-          "len": 5340
+          "sha256": "8dda8dd7285f2198119a06425ec5f51fd0e4a5ce2051f10e468688e4bbe3588e",
+          "len": 5409
         },
         "v2/keepalive.mjs": {
           "sha256": "8ef7eeca19957d507360af48e8a128ae4e8a4424f4d99422bb110f1c9401c1bb",
@@ -168,8 +168,8 @@
           "len": 14374
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "9d01a5796c13adfd76ff0aebbb5581907f6c7bad65a18a58d61a72939e0a4181",
-          "len": 234151
+          "sha256": "9ce31018639690312ee53f6ce660bb85b8302e681d03a8566d3a4811ea498f25",
+          "len": 233972
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
@@ -212,8 +212,8 @@
           "len": 140
         },
         "v2/project-agent-sessions.mjs": {
-          "sha256": "ef08bbca19bc03f6dd18ec11d1a39a3d07beecad2432165d6c1f3debe0b1d560",
-          "len": 6075
+          "sha256": "8078ed20ad6d5bf5662a7f3098b4eef378012a0e40d96ff0ad82f7fd61498a22",
+          "len": 6454
         },
         "v2/project-init.mjs": {
           "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",
@@ -248,8 +248,8 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "8980c1bbb57646e3d7be03e0f0e73e22744e47fa9df03076123c495ed8d06ad8",
-          "len": 14403
+          "sha256": "6dfe08032a12515ea9a0288770e63c42a9e1fd4638e93dc3006eee6bd8ab8dc3",
+          "len": 14943
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
@@ -300,8 +300,8 @@
           "len": 4521
         },
         "v2/wsl-host.mjs": {
-          "sha256": "0b072b6b90a0f1db1c402c40ac1c02e5aa5eae6a6dd93e733af5d5ad3aeb4768",
-          "len": 6698
+          "sha256": "2f31fd8a803e2df3f159ee6cddb228a1f83aedb3e7c5e713aa8dab9686db4ae5",
+          "len": 8445
         }
       }
     }

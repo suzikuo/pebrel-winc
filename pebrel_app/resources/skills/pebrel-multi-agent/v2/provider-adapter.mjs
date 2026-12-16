@@ -5,6 +5,11 @@ export function codeError(code, status = 409) {
   return Object.assign(new Error(code), { code, status });
 }
 
+export function contextTokens(usage) {
+  const counts = [usage?.input_tokens, usage?.cache_read_tokens, usage?.cache_write_tokens].filter(Number.isFinite);
+  return counts.length ? counts.reduce((sum, count) => sum + count) : null;
+}
+
 const REQUIRED_ADAPTER_METHODS = [
   "start",
   "send",
@@ -84,7 +89,7 @@ export class BaseAgentSession extends EventEmitter {
         this.#history.push([]);
       } else {
         this.#activeTools = 0;
-        this.#lastInput = data.usage?.input_tokens ?? null;
+        this.#lastInput = contextTokens(data.usage);
         this.#usage = data.usage ?? null;
         data.usage = this.#usage;
       }
@@ -230,9 +235,15 @@ export class BaseAgentSession extends EventEmitter {
     };
   }
 
-  snapshot(since = 0, limit = Infinity) {
+  snapshot(since = 0, limit = Infinity, tail = false) {
     const events = [];
-    if (since < this.#sequence) {
+    if (tail && since === 0) {
+      for (let i = this.#history.length - 1; i >= 0 && events.length < limit; i--) {
+        const bucket = this.#history[i];
+        for (let j = bucket.length - 1; j >= 0 && events.length < limit; j--) events.push(bucket[j]);
+      }
+      events.reverse();
+    } else if (since < this.#sequence) {
       for (const bucket of this.#history) {
         if (bucket.at(-1)?.seq <= since) continue;
         for (const event of bucket) {
