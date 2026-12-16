@@ -684,6 +684,16 @@ pub(super) fn default_send_thread_message(
         .map_err(|error| error.to_string())
 }
 
+pub(super) type TeamsPatchThread = Arc<dyn Fn(&str, &str, &crate::teams::ThreadPatch) -> Result<ThreadInfo, String> + Send + Sync>;
+
+pub(super) fn default_patch_thread(
+    project: &str,
+    thread: &str,
+    patch: &crate::teams::ThreadPatch,
+) -> Result<ThreadInfo, String> {
+    default_hub_client().patch_thread(project, thread, patch).map_err(|e| e.to_string())
+}
+
 pub(super) fn default_override_thread(
     project_id: &str,
     thread_id: &str,

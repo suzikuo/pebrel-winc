@@ -47,6 +47,8 @@ fn job(id: &str, title: &str, state: &str) -> Job {
 fn message() -> TeamMessage {
     TeamMessage {
         id: "msg1".to_owned(),
+        sender_ctx_tokens: None,
+        sender_ctx_limit: None,
         attachments: vec![],
         thread_id: "general".to_owned(),
         from_id: "pm".to_owned(),
@@ -1797,6 +1799,8 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
         .map(|index| TeamMessage {
             attachments: vec![],
             id: format!("msg-{index:02}"),
+            sender_ctx_tokens: None,
+            sender_ctx_limit: None,
             thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "fe".to_owned(),

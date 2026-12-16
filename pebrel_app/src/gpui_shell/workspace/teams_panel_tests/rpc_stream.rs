@@ -10,9 +10,13 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
         let theme = cx.theme();
         use agent_stream::context_badge;
         assert_eq!(context_badge(28_000, None, theme), ("CTX 28K".into(), theme.muted_foreground));
-        assert_eq!(context_badge(409_600, None, theme).1, theme.warning);
-        assert_eq!(context_badge(512_000, None, theme).1, theme.warning);
-        assert_eq!(context_badge(520_000, None, theme), ("CTX 520K".into(), theme.danger));
+        assert_eq!(context_badge(409_600, Some(512_000), theme).1, theme.warning);
+        assert_eq!(context_badge(512_000, Some(512_000), theme).1, theme.danger);
+        assert_eq!(context_badge(520_000, None, theme), ("CTX 520K".into(), theme.muted_foreground));
+        assert_eq!(context_badge(175_000, Some(512_000), theme).0, "CTX 175K/512K");
+        assert_eq!(context_badge(25_599, Some(32_000), theme).1, theme.muted_foreground);
+        assert_eq!(context_badge(25_600, Some(32_000), theme).1, theme.warning);
+        assert_eq!(context_badge(32_001, Some(32_000), theme).1, theme.danger);
         assert_eq!(context_badge(28_000, Some(32_000), theme).1, theme.warning);
     });
     let resets = Arc::new(AtomicUsize::new(0));

@@ -404,7 +404,8 @@ impl TeamsPanel {
                                             panel.submit_thread_change(
                                                 confirm_thread.clone(),
                                                 confirm_revision,
-                                                ThreadChange::Decision { state: target_state, note: note_opt },
+                                                Some(ThreadChange::Decision { state: target_state, note: note_opt }),
+                                                None,
                                                 vec![],
                                                 window,
                                                 cx,
@@ -422,7 +423,8 @@ impl TeamsPanel {
         &mut self,
         thread_id: String,
         revision: u64,
-        change: ThreadChange,
+        change: Option<ThreadChange>,
+        patch: Option<crate::teams::ThreadPatch>,
         stop_members: Vec<String>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -437,20 +439,32 @@ impl TeamsPanel {
         self.decide_dialog_error = None;
         let override_fn = self.override_thread_fn.clone();
         let generation = self.generation;
-        let decision = matches!(&change, ThreadChange::Decision { state, .. } if state != "aborted");
+        let patch_fn = self.patch_thread_fn.clone();
+        let decision = matches!(&change, Some(ThreadChange::Decision { state, .. }) if state != "aborted");
         // Older role-based groups only expose human_override, which does not start seats.
-        let start_ids: Vec<_> = if let ThreadChange::Members { participants, .. } = &change {
+        let start_ids: Vec<_> = if let Some(ThreadChange::Members { participants, .. }) = &change {
             let old = self.protocol_for_thread(&thread_id);
             self.data.members.iter().filter(|m| (m.on_leave || m.state == "offline") && participants.contains_key(&m.id) && old.is_none_or(|p| !p.participants.contains_key(&m.id))).map(|m| m.id.clone()).collect()
         } else { vec![] };
         let start = self.restart_member_fn.clone();
         let stop = self.stop_member_fn.clone();
         let task = cx.background_executor().spawn(async move {
-            (override_fn)(&project_id, &thread_id, revision, &change).map(|updated| {
-                let mut failed = start_ids.into_iter().filter(|id| start(&project_id, id).is_err()).map(|id| format!("{id} 上线")).collect::<Vec<_>>();
-                failed.extend(stop_members.into_iter().filter(|id| stop(&project_id, id).is_err()).map(|id| format!("{id} 下线")));
-                (updated, failed)
-            })
+            let updated = change.as_ref().map(|change| {
+                override_fn(&project_id, &thread_id, revision, change)
+            }).transpose()?;
+            let mut failed = start_ids.into_iter().filter(|id| start(&project_id, id).is_err())
+                .map(|id| format!("{id} 上线")).collect::<Vec<_>>();
+            failed.extend(stop_members.into_iter().filter(|id| stop(&project_id, id).is_err())
+                .map(|id| format!("{id} 下线")));
+            let settings = match patch.map(|p| patch_fn(&project_id, &thread_id, &p)).transpose() {
+                Ok(thread) => thread,
+                Err(error) if updated.is_some() => {
+                    failed.push(format!("保存群设置（{error}）"));
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            Ok((updated, settings, failed))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -462,13 +476,22 @@ impl TeamsPanel {
                 }
                 let language = crate::gpui_shell::config::ui_language(cx);
                 match result {
-                    Ok((updated, failed)) => {
+                    Ok((updated, settings, failed)) => {
                         panel.decide_dialog_error = None;
-                        panel.data.protocols.retain(|proto| proto.thread_id != updated.thread_id);
-                        panel.data.protocols.push(updated);
+                        if let Some(updated) = updated {
+                            panel.data.protocols.retain(|proto| proto.thread_id != updated.thread_id);
+                            panel.data.protocols.push(updated);
+                            panel.reply = None;
+                        }
+                        if let Some(thread) = settings
+                            && let Some(current) = panel.data.threads.iter_mut().find(|t| t.id == thread.id)
+                        {
+                            current.title = thread.title;
+                            current.pinned_target_id = thread.pinned_target_id;
+                            current.default_target_id = thread.default_target_id;
+                        }
                         fetch::normalize_discussions(&mut panel.data.threads, &mut panel.data.protocols);
                         panel.selected_thread_id = panel.active_thread_id();
-                        panel.reply = None;
                         if decision && let Some(input) = panel.chat_input.clone() {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }

@@ -39,15 +39,18 @@ fn usage_line(usage: &serde_json::Value) -> String {
 }
 
 pub(super) fn context_badge(tokens: u64, limit: Option<u64>, theme: &gpui_component::Theme) -> (String, gpui::Hsla) {
-    let limit = limit.filter(|n| *n > 0).unwrap_or(512_000);
-    let color = if tokens > limit {
+    let used = tokens.saturating_add(500) / 1000;
+    let Some(limit) = limit.filter(|n| *n > 0) else {
+        return (format!("CTX {used}K"), theme.muted_foreground);
+    };
+    let color = if tokens >= limit {
         theme.danger
     } else if tokens >= limit - limit / 5 {
         theme.warning
     } else {
         theme.muted_foreground
     };
-    (format!("CTX {}K", tokens.saturating_add(500) / 1000), color)
+    (format!("CTX {used}K/{}K", limit.saturating_add(500) / 1000), color)
 }
 
 impl Transcript {
