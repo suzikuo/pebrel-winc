@@ -26,6 +26,13 @@ fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(cx: 
         }).collect();
         panel.data.recent_messages.push(message());
         assert_eq!(panel.chat_placeholder(), "发给 CEO · lead（输入 @ 切换对象或 @全员）");
+        panel.data.threads[1].pinned_target_id = Some("dev".into());
+        assert!(panel.chat_placeholder().contains("已固定"));
+        panel.data.members[0].on_leave = true;
+        assert!(!panel.chat_placeholder().contains("已固定"));
+        panel.data.members[0].on_leave = false;
+        panel.data.threads[1].pinned_target_id = Some("outside".into());
+        assert!(!panel.chat_placeholder().contains("已固定"));
         panel.data.threads[1].default_target_id = None;
         for i in [4, 3, 2, 1, 5, 0] {
             let name = format::member_name(&panel.data.members[i]);
@@ -121,6 +128,8 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-general-1".to_owned(),
+            sender_ctx_tokens: None,
+            sender_ctx_limit: None,
             attachments: vec![],
             thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
@@ -134,6 +143,8 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-orch-noise".to_owned(),
+            sender_ctx_tokens: None,
+            sender_ctx_limit: None,
             attachments: vec![],
             thread_id: "general".to_owned(),
             from_id: "scheduler".to_owned(),
@@ -147,6 +158,8 @@ fn chat_snapshot() -> TeamsSnapshot {
         },
         TeamMessage {
             id: "msg-arch-1".to_owned(),
+            sender_ctx_tokens: None,
+            sender_ctx_limit: None,
             attachments: vec![],
             thread_id: "review-arch".to_owned(),
             from_id: "dev".to_owned(),
@@ -452,6 +465,128 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     draw(window);
     assert!(window.debug_bounds("teams-chat-composer").is_none());
     assert!(window.debug_bounds("teams-chat-thread-topic-2-checked").is_some());
+}
+
+#[gpui::test]
+fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.members[0].rpc = true;
+    let source = Arc::new(std::sync::Mutex::new(data));
+    panel.update(window, |panel, cx| {
+        panel.fetch = shared_fetch(source.clone());
+        let stop = source.clone();
+        panel.stop_member_fn = Arc::new(move |_, member| {
+            assert_eq!(member, "pm");
+            stop.lock().unwrap().members[0].state = "offline".into();
+            Ok(())
+        });
+        let restart = source.clone();
+        panel.restart_member_fn = Arc::new(move |_, member| {
+            assert_eq!(member, "pm");
+            restart.lock().unwrap().members[0].state = "idle".into();
+            Ok(())
+        });
+        panel.patch_thread_fn = Arc::new(move |_, id, patch| {
+            assert_eq!(id, "review-arch");
+            let mut data = source.lock().unwrap();
+            let thread = &mut data.threads[1];
+            if let Some(title) = &patch.title { thread.title.clone_from(title); }
+            thread.pinned_target_id = patch.pinned_target_id.clone().unwrap();
+            Ok(thread.clone())
+        });
+        panel.override_thread_fn = Arc::new(|_, _, _, _| panic!("unexpected roster edit"));
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-review-arch");
+    draw(window);
+    click_control(window, "teams-chat-manage");
+    draw(window);
+    click_control(window, "teams-group-title");
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("新名称");
+    draw(window);
+    click_control(window, "teams-group-pin-member-pm");
+    draw(window);
+    click_control(window, "teams-group-save");
+    draw(window);
+    panel.read_with(window, |p, _| {
+        let thread = p.data.threads.iter().find(|t| t.id == "review-arch").unwrap();
+        assert_eq!(super::super::chat::thread_display_title(crate::i18n::UiLanguage::ZhCn, thread, p.protocol_for_thread(&thread.id)), "新名称");
+        assert!(p.chat_placeholder().contains("已固定"));
+    });
+    click_control(window, "teams-chat-manage");
+    draw(window);
+    click_control(window, "teams-group-toggle-pm");
+    draw(window);
+    panel.read_with(window, |p, _| assert!(!p.chat_placeholder().contains("已固定")));
+    click_control(window, "teams-group-toggle-pm");
+    draw(window);
+    panel.read_with(window, |p, _| assert!(p.chat_placeholder().contains("已固定")));
+    click_control(window, "teams-group-pin-auto");
+    draw(window);
+    click_control(window, "teams-group-save");
+    draw(window);
+    panel.read_with(window, |p, _| assert!(!p.chat_placeholder().contains("已固定")));
+}
+
+#[gpui::test]
+fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.members[0].context_limit_tokens = Some(32_000);
+    for msg in &mut data.recent_messages {
+        if matches!(msg.id.as_str(), "msg-general-1" | "mine") { msg.sender_ctx_tokens = Some(28_000); }
+    }
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = sent.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+            sink.lock().unwrap().push(body.to_owned());
+            Ok(())
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    assert!(window.debug_bounds("teams-message-ctx-msg-general-1").is_some());
+    assert!(window.debug_bounds("teams-message-ctx-mine").is_none());
+    assert!(window.debug_bounds("teams-message-ctx-lead").is_none());
+    for (width, wide, distance, height) in [(360., false, -350., 280.), (1100., true, 300., 56.)] {
+        window.simulate_resize(size(px(width), px(1000.)));
+        panel.update(window, |p, cx| { p.wide_chat = wide; cx.notify(); });
+        draw(window);
+        let from = window.debug_bounds("teams-chat-resize").unwrap().center();
+        let mut to = from;
+        window.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        to.y -= px(8.);
+        window.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        draw(window);
+        to.y = from.y + px(distance);
+        window.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        window.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(window);
+        let input = window.debug_bounds("teams-chat-input").unwrap();
+        assert_eq!(input.size.height, px(height));
+        assert!(input.right() <= px(width) && input.bottom() <= px(1000.));
+        click_control(window, "teams-chat-input");
+        window.simulate_input("第一行");
+        window.simulate_keystrokes("shift-enter");
+        window.simulate_input("第二行");
+        draw(window);
+        panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "第一行\n第二行"));
+        window.simulate_keystrokes("enter");
+        draw(window);
+    }
+    assert_eq!(*sent.lock().unwrap(), ["第一行\n第二行", "第一行\n第二行"]);
 }
 
 #[gpui::test]

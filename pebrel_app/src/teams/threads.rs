@@ -30,6 +30,8 @@ pub struct ThreadInfo {
     #[serde(default)]
     pub default_target_id: Option<String>,
     #[serde(default)]
+    pub pinned_target_id: Option<String>,
+    #[serde(default)]
     pub members: Vec<String>,
 }
 
@@ -284,7 +286,41 @@ struct CreateThreadResponse {
     protocol: Option<ThreadProtocol>,
 }
 
+#[derive(Default, Debug, serde::Serialize)]
+pub struct ThreadPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Omit unchanged pins, send null to resume automatic routing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_target_id: Option<Option<String>>,
+}
+
 impl HubClient {
+    pub fn patch_thread(
+        &self,
+        project: &str,
+        thread: &str,
+        patch: &ThreadPatch,
+    ) -> Result<ThreadInfo, HubError> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            ok: bool,
+            thread: ThreadInfo,
+        }
+        let url = self.url(&format!(
+            "/api/projects/{}/threads/{}",
+            encode_path_segment(project), encode_path_segment(thread)
+        ));
+        let body = serde_json::to_vec(patch).map_err(|e| HubError::Decode(e.to_string()))?;
+        let response = self.execute_with_rejection("PATCH", &url, Some(&body))?;
+        let result: Response = serde_json::from_slice(&response.body)
+            .map_err(|e| HubError::Decode(e.to_string()))?;
+        if !result.ok || result.thread.id != thread {
+            return Err(HubError::Decode("群设置更新结果异常".into()));
+        }
+        Ok(result.thread)
+    }
+
     pub fn list_threads(&self, project_id: &str) -> Result<Vec<ThreadInfo>, HubError> {
         let response: ThreadsResponse = self.get_json(&format!(
             "/api/projects/{}/threads",

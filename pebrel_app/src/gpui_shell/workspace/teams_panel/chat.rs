@@ -6,6 +6,14 @@ use crate::teams::{ThreadInfo, ThreadProtocol};
 
 const CHAT_STREAM_LIMIT: usize = 50;
 
+struct ResizeComposer(std::cell::Cell<Option<f32>>);
+
+impl gpui::Render for ResizeComposer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
 fn receipt(message: &TeamMessage, language: UiLanguage) -> Option<(String, bool, Option<String>)> {
     let read = language.text(Message::WorkspaceTeamsChatRead);
     let unread = language.text(Message::WorkspaceTeamsChatUnread);
@@ -130,6 +138,17 @@ impl TeamsPanel {
         self.show_context_menu(menu, position, window, cx);
     }
 
+    pub(super) fn open_member_output(&mut self, member: &Member, window: &mut Window, cx: &mut Context<Self>) {
+        if format::member_channel(member) != "terminal" {
+            self.open_agent_stream(member.id.clone(), member.pane_id, window, cx);
+        } else if let Some(pane) = member.pane_id {
+            self.request_focus(pane, member.window_id, cx);
+        } else {
+            self.feedback_warn("该成员没有在线终端".into(), cx);
+        }
+        cx.notify();
+    }
+
     fn member_card(&mut self, id: &str, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(member) = self.data.members.iter().find(|m| m.id == id) else { return };
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -148,12 +167,7 @@ impl TeamsPanel {
                         if let Some(panel) = owner.upgrade() {
                             panel.update(cx, |panel, cx| {
                                 panel.member_menu = None;
-                                if format::member_channel(&member) != "terminal" {
-                                    panel.open_agent_stream(member.id.clone(), member.pane_id, window, cx);
-                                } else if let Some(pane) = member.pane_id {
-                                    panel.request_focus(pane, member.window_id, cx);
-                                } else { panel.feedback_warn("该成员没有在线终端".into(), cx); }
-                                cx.notify();
+                                panel.open_member_output(&member, window, cx);
                             });
                         }
                     }))
@@ -241,10 +255,15 @@ impl TeamsPanel {
         let moderator = self.protocol_for_thread(&id).and_then(|p| p.moderator.as_deref());
         let roster = thread.filter(|_| id != "general").map(|t| t.members.as_slice()).unwrap_or_default();
         let online = || self.chat_targets().filter(|m| {
-            m.state != "offline" && !m.on_leave
+            !matches!(station_state(m, &self.data.approval_config), StationState::OfflineOrLeave)
                 && (m.pane_id.is_some() || format::member_channel(m) != "terminal")
         });
-        let member = target.and_then(|id| self.data.members.iter().find(|m| m.id == id))
+        if let Some(pin) = thread.and_then(|t| t.pinned_target_id.as_ref())
+            && let Some(m) = online().find(|m| &m.id == pin)
+        {
+            return format!("发给 {}（已固定，输入 @ 切换）", format::member_name(m));
+        }
+        let member = target.and_then(|id| online().find(|m| m.id == id))
             .or_else(|| [last, moderator, Some("lead"), Some("pm")].into_iter().flatten()
                 .find_map(|id| online().find(|m| m.id == id)))
             .or_else(|| online().min_by_key(|m| roster.iter().position(|id| id == &m.id).unwrap_or(usize::MAX)));
@@ -645,6 +664,15 @@ impl TeamsPanel {
                         )
                     })
                     .child(div().flex_1())
+                    .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
+                        let limit = message.sender_ctx_limit.filter(|n| *n > 0)
+                            .or_else(|| member.and_then(|m| m.context_limit_tokens));
+                        let (label, color) = agent_stream::context_badge(tokens, limit, theme);
+                        let id = message.id.clone();
+                        row.child(div().text_size(px(10.)).text_color(color.opacity(0.8))
+                            .debug_selector(move || format!("teams-message-ctx-{id}"))
+                            .child(label))
+                    })
                     .child(div().flex_shrink_0().text_xs().text_color(fg)
                         .debug_selector({
                             let id = message.id.clone();
@@ -748,8 +776,34 @@ impl TeamsPanel {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
+            // submit_on_enter emits PressEnter and bubbles the action. Consume it
+            // here so the host cannot also insert a newline into a mention or draft.
+            .on_action(|_: &gpui_component::input::Enter, _, cx| cx.stop_propagation())
             .capture_action(cx.listener(|panel, _: &gpui_component::input::Paste, _, cx| panel.paste_chat_files(cx)))
             .debug_selector(|| "teams-chat-composer".to_owned())
+            .flex_shrink_0()
+            .child(
+                h_flex().id("teams-chat-resize").w_full().h(px(10.)).justify_center()
+                    .debug_selector(|| "teams-chat-resize".into())
+                    .cursor_row_resize().rounded_md()
+                    .hover(|s| s.bg(theme.secondary))
+                    .active(|s| s.bg(theme.primary.opacity(0.15)))
+                    .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(theme.border))
+                    .on_drag(ResizeComposer(Default::default()), |_, _, _, cx| {
+                        cx.new(|_| ResizeComposer(Default::default()))
+                    })
+                    .on_drag_move::<ResizeComposer>(cx.listener(|panel, event: &gpui::DragMoveEvent<ResizeComposer>, _, cx| {
+                        // Keep the initial anchor even when multiple events arrive before layout.
+                        let anchor = &event.drag(cx).0;
+                        let bottom = anchor.get().unwrap_or_else(|| {
+                            let bottom = panel.chat_height + f32::from(event.bounds.center().y);
+                            anchor.set(Some(bottom));
+                            bottom
+                        });
+                        panel.chat_height = (bottom - f32::from(event.event.position.y)).clamp(56., 280.);
+                        cx.notify();
+                    })),
+            )
             .when(self.reply.is_some(), |column| column.capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
                 panel.reply = None;
                 cx.stop_propagation();
@@ -812,7 +866,7 @@ impl TeamsPanel {
                         .debug_selector(|| "teams-chat-input".to_owned())
                         .child(
                             Input::new(input)
-                                .large()
+                                .h(px(self.chat_height))
                                 .w_full()
                                 .accessibility_id("teams-chat-message"),
                         ),
@@ -879,11 +933,10 @@ pub(super) fn thread_display_title(
     if thread.id == "general" {
         return language.text(Message::WorkspaceTeamsChatGeneralThread).to_owned();
     }
-    let title = protocol
-        .and_then(|proto| proto.title.as_deref())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| thread.title.trim());
+    let title = Some(thread.title.trim())
+        .filter(|text| !text.is_empty() && *text != thread.id)
+        .or_else(|| protocol.and_then(|proto| proto.title.as_deref()).map(str::trim))
+        .unwrap_or_default();
     if !title.is_empty() && title != thread.id {
         return title.to_owned();
     }

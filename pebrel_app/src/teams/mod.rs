@@ -19,7 +19,7 @@ pub use create::{
 };
 pub use threads::{
     CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
-    ThreadChange, ThreadInfo, ThreadPreset, ThreadProtocol, build_protocol_participants,
+    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol, build_protocol_participants,
 };
 
 const HUB_FILE_DIR: &str = ".pebrel-orch";
@@ -173,6 +173,9 @@ impl Transport for UreqTransport {
                 } else {
                     req.send(payload)
                 }
+            }
+            ("PATCH", Some(payload)) => {
+                agent.patch(url).header("content-type", "application/json").send(payload)
             }
             ("PUT", Some(payload)) => {
                 agent.put(url).header("content-type", "application/json").send(payload)
@@ -1617,6 +1620,10 @@ pub struct Run {
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Message {
+    #[serde(default)]
+    pub sender_ctx_tokens: Option<u64>,
+    #[serde(default)]
+    pub sender_ctx_limit: Option<u64>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]

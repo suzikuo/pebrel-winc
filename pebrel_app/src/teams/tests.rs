@@ -46,6 +46,42 @@ impl Transport for MockTransport {
 }
 
 #[test]
+fn patch_group_settings_distinguishes_automatic_and_unchanged() {
+    use super::ThreadPatch;
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b","title":"设计","pinned_target_id":"pm"}}"#),
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b"}}"#),
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b"}}"#),
+    ]);
+    let result = client.patch_thread("p", "a/b", &ThreadPatch {
+        title: Some("设计".into()), pinned_target_id: Some(Some("pm".into())),
+    }).unwrap();
+    assert_eq!(result.pinned_target_id.as_deref(), Some("pm"));
+    assert_eq!(result.title, "设计");
+    client.patch_thread("p", "a/b", &ThreadPatch {
+        pinned_target_id: Some(None), ..Default::default()
+    }).unwrap();
+    client.patch_thread("p", "a/b", &ThreadPatch {
+        title: Some("新名称".into()), ..Default::default()
+    }).unwrap();
+    let requests = calls.requests();
+    let payload = |i: usize| serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap();
+    assert_eq!(requests[0].0, "PATCH");
+    assert!(requests[0].1.ends_with("/api/projects/p/threads/a%2Fb"));
+    assert_eq!(payload(0), serde_json::json!({"title":"设计","pinned_target_id":"pm"}));
+    assert_eq!(payload(1), serde_json::json!({"pinned_target_id":null}));
+    assert_eq!(payload(2), serde_json::json!({"title":"新名称"}));
+}
+
+#[test]
+fn messages_accept_historical_context_or_missing_usage() {
+    let old: super::Message = serde_json::from_str("{}").unwrap();
+    assert_eq!((old.sender_ctx_tokens, old.sender_ctx_limit), (None, None));
+    let msg: super::Message = serde_json::from_str(r#"{"sender_ctx_tokens":175000,"sender_ctx_limit":512000}"#).unwrap();
+    assert_eq!((msg.sender_ctx_tokens, msg.sender_ctx_limit), (Some(175000), Some(512000)));
+}
+
+#[test]
 fn member_stream_requests_tail_only_for_initial_cursor() {
     let (client, calls) = scripted_client(vec![
         ok_json(r#"{"member_id":"dev","seq":240,"events":[{"seq":240,"type":"text_delta"}]}"#),

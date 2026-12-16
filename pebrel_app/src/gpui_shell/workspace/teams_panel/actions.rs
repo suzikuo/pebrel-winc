@@ -88,12 +88,15 @@ impl TeamsPanel {
             return;
         }
         self.chat_placeholder = placeholder.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| InputState::new(window, cx)
+            .multi_line(true)
+            .submit_on_enter(true)
+            .placeholder(placeholder));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&input, window, |panel, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 panel.mention_index = 0;
-            } else if matches!(event, InputEvent::PressEnter { .. }) {
+            } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let candidates = panel.mentions(cx);
                 if let Some(id) = candidates.get(panel.mention_index) {
                     panel.insert_mention(id, window, cx);
