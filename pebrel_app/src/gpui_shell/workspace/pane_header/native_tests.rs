@@ -84,7 +84,7 @@ fn hover(window: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixel
     });
 }
 
-fn open_split_fixture(
+pub(in super::super) fn open_split_fixture(
     cx: &mut TestAppContext,
     mode: pebrel_settings::TabsPositionName,
     directory: &std::path::Path,

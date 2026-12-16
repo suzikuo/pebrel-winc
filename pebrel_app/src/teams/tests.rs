@@ -219,6 +219,42 @@ fn discovery_rejects_missing_corrupt_or_non_loopback() {
 }
 
 #[test]
+fn ephemeral_teams_decode_old_projects_and_only_use_temporary_routes() {
+    let old: ProjectSummary = serde_json::from_str(r#"{"id":"legacy"}"#).unwrap();
+    assert!(!old.ephemeral);
+    let pane = super::EphemeralPaneInput {
+        pane_id: 7,
+        window_id: Some(2),
+        ..Default::default()
+    };
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"project_id":"a/b","project":{"id":"a/b","ephemeral":true}}"#),
+        ok_json(r#"{"ok":true,"project_id":"a/b"}"#),
+        ok_json(r#"{"ok":true,"project_id":"a/b","disbanded":true}"#),
+        ok_json(r#"{"ok":true,"project_id":"other","disbanded":true}"#),
+    ]);
+    let team = client.create_ephemeral_team(None, &[pane], None).unwrap();
+    assert!(team.ephemeral);
+    let extra = super::EphemeralPaneInput { pane_id: 9, ..Default::default() };
+    client.add_ephemeral_pane(&team.id, &extra).unwrap();
+    client.disband_ephemeral_team(&team.id).unwrap();
+    assert!(client.disband_ephemeral_team(&team.id).is_err());
+    let requests = calls.requests();
+    let body = |i: usize| {
+        serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/ephemeral-teams"));
+    assert_eq!(body(0), serde_json::json!({"panes":[{"pane_id":7,"window_id":2}]}));
+    assert_eq!(requests[1].0, "POST");
+    assert!(requests[1].1.ends_with("/api/ephemeral-teams/a%2Fb/panes"));
+    assert_eq!(body(1), serde_json::json!({"panes":[{"pane_id":9}]}));
+    assert_eq!(requests[2].0, "DELETE");
+    assert!(requests[2].1.ends_with("/api/ephemeral-teams/a%2Fb"));
+    assert!(requests[2].2.is_none());
+}
+
+#[test]
 fn projects_decode_with_missing_optional_fields() {
     let (client, recorded) = client_with(ok_json(
         r#"{"ok":true,"projects":[

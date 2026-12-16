@@ -657,4 +657,4 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
-mod native_tests;
+pub(super) mod native_tests;

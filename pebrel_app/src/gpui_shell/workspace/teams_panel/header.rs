@@ -83,7 +83,7 @@ impl TeamsPanel {
         let mut list = v_flex().w_full().gap_2().px_2();
         for project in &self.data.all_projects {
             let id = project.id.clone();
-            let running = project.state == "running";
+            let running = project.ephemeral || project.state == "running";
             let name = if project.name.is_empty() { id.clone() } else { project.name.clone() };
             let debug = format!("teams-project-{}", id);
             let selected = self.selected_project.as_ref() == Some(&id);
@@ -121,6 +121,9 @@ impl TeamsPanel {
                             name
                         }))
                         .child(div().truncate().text_xs().text_color(muted).child(project.root.clone())))
+                    .when(project.ephemeral, |row| row.child(
+                        div().flex_shrink_0().rounded_md().px_1().text_xs()
+                            .bg(pressed).text_color(cx.theme().primary).child("⚡ 临时")))
                     .child(div().flex_shrink_0().text_xs().text_color(muted)
                         .child(format!("{}/{}", project.members_online, project.members_total)))
                     .child(action),
@@ -893,6 +896,7 @@ impl TeamsPanel {
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        self.ephemeral.bounds.set(None);
         if self.local_preview.is_some() && self.report_preview.is_some() && self.wide_chat {
             return v_flex().size_full().child(self.render_report_preview(cx)).into_any_element();
         }
@@ -904,8 +908,10 @@ impl Render for TeamsPanel {
         if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
             self.ensure_chat_input(_window, cx);
         }
-        if self.wide_chat || (self.segment == Segment::Messages && self.in_conversation) {
+        if !self.project_picker_open && self.data.project.is_some()
+            && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation)) {
             return v_flex().size_full().p_2().gap_2().text_sm()
+                .child(self.ephemeral_bar(cx))
                 .children(self.render_feedback_banner(cx))
                 .child(self.render_group_chat_view(cx))
                 .children(self.render_member_menu()).into_any_element();
@@ -968,6 +974,7 @@ impl Render for TeamsPanel {
             return root.child(self.render_command_center(cx)).into_any_element();
         }
 
+        root = root.child(self.ephemeral_bar(cx));
         if !self.online {
             let hub_label = if self.hub_starting { "正在启动团队服务…" } else { "▶ 启动团队服务" };
             return root
@@ -1019,6 +1026,9 @@ impl Render for TeamsPanel {
                 .into_any_element();
         };
 
+        if project.ephemeral {
+            return root.child(self.render_group_chat_view(cx)).into_any_element();
+        }
         root = root.child(self.render_hero_card(&project, cx));
         if let Some(strip) = self.render_pending_approvals(&project, cx) {
             root = root.child(strip);

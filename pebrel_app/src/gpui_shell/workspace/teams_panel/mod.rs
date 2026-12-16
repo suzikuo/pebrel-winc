@@ -40,6 +40,7 @@ mod command_center;
 mod create;
 mod dialog;
 use dialog::teams_dialog;
+mod ephemeral;
 mod feedback;
 mod fetch;
 mod format;
@@ -149,6 +150,7 @@ pub(super) struct TeamsPanel {
     feedback_seq: u64,
     project_picker_open: bool,
     project_pinned: bool,
+    ephemeral: ephemeral::Ephemeral,
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
     pub(super) active_pane_id: Option<i64>,
@@ -280,6 +282,7 @@ impl TeamsPanel {
             feedback_seq: 0,
             project_picker_open: false,
             project_pinned: false,
+            ephemeral: Default::default(),
             active_pane_id: None,
             pane_choices: None,
             active_group: None,
@@ -390,6 +393,8 @@ impl TeamsPanel {
             }
         } else if self.active {
             self.active = false;
+            self.ephemeral.pending = None;
+            self.ephemeral.bounds.set(None);
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
@@ -462,6 +467,7 @@ impl TeamsPanel {
                     return;
                 }
                 panel.apply(outcome);
+                panel.resume_ephemeral(cx);
                 cx.notify();
             });
         }));
@@ -1262,6 +1268,7 @@ impl TeamsPanel {
     /// The workspace could not open the hub tab (e.g. orch.mjs is missing).
     pub(super) fn hub_tab_failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.hub_starting = false;
+        self.ephemeral.pending = None;
         self.feedback_warn(message, cx);
     }
 
@@ -1471,7 +1478,7 @@ impl TeamsPanel {
         if project.is_none() && !self.matches.iter().any(|m| m.project_id == project_id) {
             return;
         }
-        let running = project.is_some_and(|p| p.state == "running");
+        let running = project.is_some_and(|p| p.ephemeral || p.state == "running");
         if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
             self.project_picker_open = false;
             self.project_pinned = true;

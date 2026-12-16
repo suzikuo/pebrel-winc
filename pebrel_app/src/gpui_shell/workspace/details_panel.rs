@@ -182,6 +182,7 @@ impl NebulaWorkspace {
         let workspace = cx.entity().downgrade();
         let panel = cx.new(|cx| {
             let mut panel = super::teams_panel::TeamsPanel::new(cx);
+            panel.set_ephemeral_window(self.runtime_window_id);
             panel.pane_choices = Some(Box::new(move |cx| {
                 workspace
                     .upgrade()

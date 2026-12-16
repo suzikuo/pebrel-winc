@@ -28,6 +28,7 @@ pub(in super::super) struct PaneDrag {
 pub(super) enum PaneDrop {
     #[default]
     None,
+    Team,
     Swap(u64),
     NewTab,
     NewWindow,
@@ -135,6 +136,9 @@ impl NebulaWorkspace {
         if outside_window(position, window) {
             return PaneDrop::NewWindow;
         }
+        if self.over_ephemeral_bar(position, cx) {
+            return PaneDrop::Team;
+        }
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         if self.active_terminal_area().is_some_and(|area| !area.contains(x, y)) {
             PaneDrop::NewTab
@@ -194,6 +198,7 @@ impl NebulaWorkspace {
         windowing::clear_cross_window_drag_target(drag.target.preview_window(), cx);
         let pane_id = drag.source.pane_id;
         match drag.target {
+            PaneDrop::Team => self.drop_team_pane(pane_id, cx),
             PaneDrop::None => {},
             PaneDrop::Swap(target) => {
                 if let Some(WorkspaceTab::Terminal { tree, .. }) = self.tabs.get_mut(self.active)
@@ -282,11 +287,12 @@ impl NebulaWorkspace {
         let theme = cx.theme();
         let language = crate::gpui_shell::config::ui_language(cx);
         let (message, accent) = match drag.target {
-            PaneDrop::None => (Message::WorkspacePaneExtractDragHint, false),
-            PaneDrop::Swap(_) => (Message::WorkspacePaneSwapRelease, true),
-            PaneDrop::NewTab => (Message::WorkspacePaneExtractRelease, true),
-            PaneDrop::NewWindow => (Message::WorkspacePaneWindowRelease, true),
-            PaneDrop::Dock(_) => (Message::WorkspacePaneDockRelease, true),
+            PaneDrop::Team => ("松开以加入临时讨论", true),
+            PaneDrop::None => (language.text(Message::WorkspacePaneExtractDragHint), false),
+            PaneDrop::Swap(_) => (language.text(Message::WorkspacePaneSwapRelease), true),
+            PaneDrop::NewTab => (language.text(Message::WorkspacePaneExtractRelease), true),
+            PaneDrop::NewWindow => (language.text(Message::WorkspacePaneWindowRelease), true),
+            PaneDrop::Dock(_) => (language.text(Message::WorkspacePaneDockRelease), true),
         };
         let viewport = window.viewport_size();
         let max_width = (viewport.width - px(16.0)).clamp(px(1.0), px(320.0));
@@ -316,7 +322,7 @@ impl NebulaWorkspace {
                         } else {
                             theme.muted_foreground
                         })
-                        .child(language.text(message)),
+                        .child(message),
                 )
                 .into_any_element(),
         )

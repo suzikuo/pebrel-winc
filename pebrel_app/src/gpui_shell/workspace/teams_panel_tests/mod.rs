@@ -1,5 +1,6 @@
 //! Teams panel: injected hub snapshots, member focus events and poll lifetime.
 
+mod ephemeral;
 mod rpc_stream;
 
 use super::*;

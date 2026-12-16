@@ -11,6 +11,8 @@ use std::time::Duration;
 
 mod command_center;
 mod create;
+mod ephemeral;
+pub use ephemeral::EphemeralPaneInput;
 mod threads;
 pub use command_center::{InboxMessage, InboxPage};
 pub use create::{
@@ -180,6 +182,7 @@ impl Transport for UreqTransport {
             ("PUT", Some(payload)) => {
                 agent.put(url).header("content-type", "application/json").send(payload)
             }
+            ("DELETE", None) => agent.delete(url).call(),
             ("PUT", None) => agent.put(url).send_empty(),
             _ => return Err(format!("unsupported request {method}")),
         };
@@ -1221,6 +1224,8 @@ pub struct DisbandSkippedPane {
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct ProjectSummary {
+    #[serde(default)]
+    pub ephemeral: bool,
     #[serde(default)]
     pub id: String,
     #[serde(default)]

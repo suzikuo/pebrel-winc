@@ -126,8 +126,36 @@ impl NebulaWorkspace {
         if active && outside_window(position, window) && self.tear_out_active_tab_drag(cx) {
             return true;
         }
+        if active && self.over_ephemeral_bar(position, cx) {
+            let drag = self.tab_drag.take().expect("active drag checked above");
+            windowing::clear_cross_window_drag_target(drag.cross_window_target, cx);
+            if let Some(source) = drag.cross_window
+                && source.source_tab_index(self).is_some()
+            {
+                self.drop_team_pane(source.pane_id, cx);
+            }
+            cx.notify();
+            return true;
+        }
         self.release_tab_drag(window, cx);
         active
+    }
+
+    pub(super) fn over_ephemeral_bar(&self, position: Point<Pixels>, cx: &Context<Self>) -> bool {
+        self.details_panel.teams.as_ref().is_some_and(|panel| panel.read(cx).ephemeral_hit(position))
+    }
+
+    pub(super) fn drop_team_pane(&self, pane_id: u64, cx: &mut Context<Self>) {
+        let Some(panel) = self.details_panel.teams.clone() else { return };
+        let Ok(id) = i64::try_from(pane_id) else { return };
+        // The live pane picker reads this workspace, so release its update borrow first.
+        cx.defer(move |cx| {
+            panel.update(cx, |panel, cx| {
+                if panel.active {
+                    panel.drop_ephemeral_pane(id, cx);
+                }
+            });
+        });
     }
 
     pub(super) fn pointer_drag_active(&self) -> bool {
