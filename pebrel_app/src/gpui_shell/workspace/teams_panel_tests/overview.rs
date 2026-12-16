@@ -474,6 +474,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     data.recent_messages = vec![
         TeamMessage {
             id: "msg-plain".into(),
+            attachments: vec![],
             thread_id: "general".into(),
             from_id: "pm".into(),
             to_id: "be".into(),
@@ -486,6 +487,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
         },
         TeamMessage {
             id: "msg-internal".into(),
+            attachments: vec![],
             thread_id: "general".into(),
             from_id: "system".into(),
             to_id: "pm".into(),
@@ -498,6 +500,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
         },
         TeamMessage {
             id: "msg-merge".into(),
+            attachments: vec![],
             thread_id: "general".into(),
             from_id: "merge-worker".into(),
             to_id: "pm".into(),

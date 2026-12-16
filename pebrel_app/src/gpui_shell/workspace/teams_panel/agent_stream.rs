@@ -17,6 +17,7 @@ struct Block {
     kind: String,
     key: String,
     text: String,
+    detail: String,
 }
 
 fn usage_line(usage: &serde_json::Value) -> String {
@@ -60,13 +61,14 @@ impl Transcript {
         let data = &event.data;
         let field = |key: &str| data[key].as_str().unwrap_or_default();
         let mut key = String::new();
+        let mut detail = String::new();
         let mut kind = event.kind;
         let text = match kind.as_str() {
             "session_state" => {
                 self.state = field("state").to_owned();
                 return;
             },
-            "turn" if field("phase") == "start" => "新一轮".into(),
+            "turn" if field("phase") == "start" => String::new(),
             "turn" | "turn_end" => {
                 kind = "end".into();
                 let usage = usage_line(&data["usage"]);
@@ -91,13 +93,30 @@ impl Transcript {
             "tool_call" | "tool_execution_start" | "tool_execution_end" => {
                 key = field("call_id").to_owned();
                 let name = event.tool_name.as_deref().unwrap_or_else(|| field("name"));
-                let status = match (field("status"), field("phase")) {
-                    ("", "end") => "已结束",
-                    ("", _) if kind == "tool_execution_end" => "已结束",
-                    ("", _) => "执行中",
-                    (s, _) => s,
+                let icon = match (field("status"), field("phase")) {
+                    ("failed" | "error" | "cancelled", _) => "✗",
+                    ("completed" | "success", _) | (_, "end") => "✓",
+                    _ if kind == "tool_execution_end" => "✓",
+                    _ => "◐",
                 };
-                format!("工具 · {name} · {status} {}", field("summary"))
+                kind = "tool_call".into();
+                let previous = self.blocks.iter().rev().find(|b| {
+                    !key.is_empty() && b.key == key && b.turn == event.turn_id && b.kind == kind
+                });
+                let summary = ["summary", "arguments", "args", "input"]
+                    .iter()
+                    .filter_map(|k| data.get(*k))
+                    .find(|v| !v.is_null() && v.as_str() != Some(""))
+                    .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_default();
+                detail = if summary.is_empty()
+                    && let Some(old) = previous
+                {
+                    old.detail.clone()
+                } else {
+                    format!("{name}  {summary}").trim().to_owned()
+                };
+                format!("├ {icon} {}", detail.lines().next().unwrap_or_default())
             },
             "permission" => {
                 key = field("approval_id").to_owned();
@@ -111,9 +130,17 @@ impl Transcript {
             })
         {
             block.text = text;
+            block.detail = detail;
             return;
         }
-        self.blocks.push_back(Block { seq: event.seq, turn: event.turn_id, kind, key, text });
+        self.blocks.push_back(Block {
+            seq: event.seq,
+            turn: event.turn_id,
+            kind,
+            key,
+            text,
+            detail,
+        });
     }
 }
 
@@ -125,7 +152,7 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
         {"seq":3,"type":"thinking_delta","data":{"text":"想"}},
         {"seq":4,"type":"text_delta","data":{"text":"你"}},
         {"seq":5,"kind":"text_delta","text":"好"},
-        {"seq":6,"type":"tool_call","data":{"name":"read","call_id":"c","phase":"start"}},
+        {"seq":6,"type":"tool_call","data":{"name":"read","call_id":"c","phase":"start","summary":"lib.rs"}},
         {"seq":7,"type":"tool_call","data":{"name":"read","call_id":"c","phase":"end"}},
         {"seq":8,"type":"permission","data":{"approval_id":"a","status":"pending"}},
         {"seq":9,"type":"turn","data":{"phase":"end","usage":{"input_tokens":10,"output_tokens":3}}}
@@ -137,7 +164,8 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
     assert_eq!(transcript.blocks.len(), 6);
     assert_eq!(transcript.blocks[1].text, "想");
     assert_eq!(transcript.blocks[2].text, "你好");
-    assert!(transcript.blocks[3].text.contains("已结束"));
+    assert!(transcript.blocks[0].text.is_empty());
+    assert_eq!(transcript.blocks[3].text, "├ ✓ read  lib.rs");
     assert_eq!(transcript.blocks[4].key, "a");
     assert_eq!(transcript.blocks[5].text, "输入 10 · 输出 3");
 }
@@ -177,6 +205,16 @@ impl TeamsPanel {
         }
         let project = project.id.clone();
         let input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&input, window, |panel, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && let Some(stream) = &panel.agent_stream
+                && &stream.input == input
+            {
+                let action = if stream.pane.is_none() { "send" } else { "inject" };
+                panel.control_agent_stream(action, window, cx);
+            }
+        })
+        .detach();
         let key = (project.clone(), member.clone());
         let executor = cx.background_executor().clone();
         let poll = cx.spawn(async move |this, cx| {
@@ -294,7 +332,11 @@ impl TeamsPanel {
         let Some(endpoint) = self.endpoint.clone() else { return };
         let Some(stream) = self.agent_stream.as_mut() else { return };
         let Some(session) = &stream.session else { return };
-        if stream.busy || stream.error.is_some() {
+        if stream.busy
+            || stream.error.is_some()
+            || !self.online
+            || (action == "inject" && !session.paused)
+        {
             return;
         }
         let text = stream.input.read(cx).value().trim().to_owned();
@@ -369,7 +411,7 @@ impl TeamsPanel {
             Some("idle" | "ready" | "") => "就绪".into(),
             Some(state) => state.to_owned(),
         };
-        let mut feed = v_flex().gap_2().w_full();
+        let mut feed = v_flex().gap(px(2.)).w_full();
         for block in &view.transcript.blocks {
             let seq = block.seq;
             let id = SharedString::from(format!("agent-block-{seq}"));
@@ -378,30 +420,61 @@ impl TeamsPanel {
                     feed = feed
                         .child(TextView::markdown(id, block.text.clone()).selectable(true).w_full())
                 },
-                "thinking_delta" => {
-                    let open = view.expanded.contains(&seq);
+                "turn" => feed = feed.child(div().w_full().h(px(1.)).my_1().bg(theme.border)),
+                "end" if !block.text.is_empty() => {
                     feed = feed.child(
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .label(if open { "▾ 收起思考" } else { "▸ 展开思考" })
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                if let Some(stream) = &mut panel.agent_stream {
-                                    if !stream.expanded.remove(&seq) {
-                                        stream.expanded.insert(seq);
-                                    }
-                                    cx.notify();
-                                }
-                            })),
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground.opacity(0.75))
+                            .child(block.text.clone()),
                     );
+                },
+                "thinking_delta" | "tool_call" => {
+                    let open = view.expanded.contains(&seq);
+                    let thinking = block.kind == "thinking_delta";
+                    let label = if thinking {
+                        let active = view.transcript.blocks.back().is_some_and(|b| b.seq == seq)
+                            && state == Some("running");
+                        format!(
+                            "{} {}",
+                            if open { "▾" } else { "▸" },
+                            if active { "思考中…" } else { "思考过程" }
+                        )
+                    } else {
+                        block.text.clone()
+                    };
+                    let mut line = v_flex()
+                        .id(id)
+                        .w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .when(thinking, |row| row.border_l_1().border_color(theme.border).pl_2())
+                        .child(div().truncate().child(label))
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            if let Some(stream) = &mut panel.agent_stream {
+                                if !stream.expanded.remove(&seq) {
+                                    stream.expanded.insert(seq);
+                                }
+                                cx.notify();
+                            }
+                        }));
                     if open {
-                        feed = feed.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(block.text.clone()),
-                        );
+                        let text = if thinking {
+                            block.text.clone()
+                        } else if block.key.is_empty() {
+                            block.detail.clone()
+                        } else {
+                            format!("{}\n调用 {}", block.detail, block.key)
+                        };
+                        line = line.child(div().pl_3().child(text));
                     }
+                    feed = feed.child(line);
                 },
                 "permission"
                     if let Some(a) = self
@@ -413,18 +486,24 @@ impl TeamsPanel {
                     feed = feed.child(self.approval_banner(a, cx));
                 },
                 _ if !block.text.is_empty() => {
-                    feed = feed.child(
-                        div()
-                            .rounded_md()
-                            .bg(theme.secondary)
-                            .p_1()
-                            .text_xs()
-                            .child(block.text.clone()),
-                    )
+                    feed = feed.child(div().text_xs().child(block.text.clone()))
                 },
                 _ => {},
             }
         }
+        let info = self
+            .data
+            .members
+            .iter()
+            .find(|m| m.id == view.member)
+            .map(|m| {
+                let model = if m.model.is_empty() { &m.cli } else { &m.model };
+                format!(
+                    "{model} · {} · {status}",
+                    member_channel_label(crate::gpui_shell::config::ui_language(cx), m)
+                )
+            })
+            .unwrap_or(status);
         let send = if view.pane.is_none() { "send" } else { "inject" };
         v_flex()
             .gap_2()
@@ -451,7 +530,6 @@ impl TeamsPanel {
                         )
                     }),
             )
-            .child(div().text_xs().text_color(theme.muted_foreground).child(status))
             .when_some(view.error.as_ref().or(view.send_error.as_ref()), |column, error| {
                 column.child(
                     div()
@@ -474,43 +552,69 @@ impl TeamsPanel {
                     .text_sm()
                     .child(feed),
             )
-            .when(view.pane.is_some(), |column| {
-                column.child(
-                    Button::new("teams-agent-pause")
-                        .debug_selector(|| "teams-agent-pause".to_owned())
-                        .small()
-                        .label(if paused { "恢复" } else { "暂停" })
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.control_agent_stream(
-                                if paused { "resume" } else { "pause" },
-                                window,
-                                cx,
-                            )
-                        })),
-                )
-            })
-            .when(paused || view.pane.is_none(), |column| {
-                column
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
                     .child(
-                        div().debug_selector(|| "teams-agent-injection".to_owned()).child(
-                            Input::new(&view.input)
+                        div()
+                            .text_color(if enabled {
+                                theme.success
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if state == Some("running") { "◐" } else { "●" }),
+                    )
+                    .child(div().flex_1().truncate().child(info))
+                    .when(view.pane.is_some(), |column| {
+                        column.child(
+                            Button::new("teams-agent-pause")
+                                .debug_selector(|| "teams-agent-pause".to_owned())
                                 .small()
-                                .w_full()
+                                .label(if paused { "恢复" } else { "暂停" })
                                 .disabled(!enabled)
-                                .accessibility_id("teams-agent-injection"),
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.control_agent_stream(
+                                        if paused { "resume" } else { "pause" },
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    }),
+            )
+            .when(paused || view.pane.is_none(), |column| {
+                column.child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child("❯")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "teams-agent-injection".to_owned())
+                                .child(
+                                    Input::new(&view.input)
+                                        .small()
+                                        .w_full()
+                                        .disabled(!enabled)
+                                        .accessibility_id("teams-agent-injection"),
+                                ),
+                        )
+                        .child(
+                            Button::new("teams-agent-inject")
+                                .debug_selector(|| "teams-agent-inject".to_owned())
+                                .small()
+                                .ghost()
+                                .label("↵")
+                                .disabled(!enabled)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    panel.control_agent_stream(send, window, cx)
+                                })),
                         ),
-                    )
-                    .child(
-                        Button::new("teams-agent-inject")
-                            .debug_selector(|| "teams-agent-inject".to_owned())
-                            .small()
-                            .label(if paused { "插入消息" } else { "发送" })
-                            .disabled(!enabled)
-                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                panel.control_agent_stream(send, window, cx)
-                            })),
-                    )
+                )
             })
             .into_any_element()
     }

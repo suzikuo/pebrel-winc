@@ -91,10 +91,12 @@ impl TeamsPanel {
     fn message_menu(&mut self, message: TeamMessage, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity().downgrade();
         let sender = participant_label(crate::gpui_shell::config::ui_language(cx), &self.data.members, &message.from_id);
+        let recipient = self.chat_targets().find(|m| m.id == message.from_id).map(|m| m.id.clone());
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             for (action, label) in [("reply", "引用回复"), ("copy", "复制内容")] {
                 let owner = owner.clone();
                 let reply = (message.id.clone(), quote(&sender, &message.body));
+                let recipient = recipient.clone();
                 let body = message.body.clone();
                 menu = menu.item(PopupMenuItem::element(move |_, _| {
                     div().debug_selector(move || format!("teams-chat-{action}")).child(label)
@@ -105,7 +107,15 @@ impl TeamsPanel {
                             if action == "reply" {
                                 panel.reply = Some(reply.clone());
                                 if let Some(input) = &panel.chat_input {
-                                    input.update(cx, |state, cx| state.focus(window, cx));
+                                    input.update(cx, |state, cx| {
+                                        if let Some(id) = &recipient {
+                                            let draft = state.value();
+                                            if !draft.starts_with(&format!("@{id} ")) {
+                                                state.set_value(format!("@{id} {draft}"), window, cx);
+                                            }
+                                        }
+                                        state.focus(window, cx);
+                                    });
                                 }
                             } else {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(body.clone()));
@@ -116,6 +126,37 @@ impl TeamsPanel {
                 }));
             }
             menu
+        });
+        self.show_context_menu(menu, position, window, cx);
+    }
+
+    fn member_card(&mut self, id: &str, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(member) = self.data.members.iter().find(|m| m.id == id) else { return };
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let name = format::member_name(member);
+        let model = if member.model.is_empty() { "默认模型" } else { &member.model };
+        let status = station_state_label(language, station_state(member, &self.data.approval_config));
+        let detail = format!("{model} · {} · {status}", member_channel_label(language, member));
+        let job = self.job_title(member).or(member.current_job_id.as_deref()).unwrap_or("暂无任务").to_owned();
+        let owner = cx.entity().downgrade();
+        let member = member.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            menu.item(PopupMenuItem::element(move |_, _| v_flex().gap_1().text_xs()
+                .child(name.clone()).child(detail.clone()).child(div().truncate().child(job.clone()))))
+                    .item(PopupMenuItem::element(|_, _| div().debug_selector(|| "teams-member-output".into()).child("进入内部消息 / 查看输出"))
+                    .on_click(move |_, window, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                if format::member_channel(&member) != "terminal" {
+                                    panel.open_agent_stream(member.id.clone(), member.pane_id, window, cx);
+                                } else if let Some(pane) = member.pane_id {
+                                    panel.request_focus(pane, member.window_id, cx);
+                                } else { panel.feedback_warn("该成员没有在线终端".into(), cx); }
+                                cx.notify();
+                            });
+                        }
+                    }))
         });
         self.show_context_menu(menu, position, window, cx);
     }
@@ -154,7 +195,7 @@ impl TeamsPanel {
             let right_rank = thread_sort_rank(right, self.protocol_for_thread(&right.id));
             left_rank
                 .cmp(&right_rank)
-                .then_with(|| right.updated_at.cmp(&left.updated_at))
+                .then_with(|| right.last_activity_at.as_ref().or(right.updated_at.as_ref()).cmp(&left.last_activity_at.as_ref().or(left.updated_at.as_ref())))
                 .then_with(|| left.id.cmp(&right.id))
         });
         list
@@ -171,6 +212,7 @@ impl TeamsPanel {
         if self.selected_thread_id == thread_id {
             return;
         }
+        self.chat_files.clear();
         self.selected_thread_id = thread_id;
         self.reply = None;
         self.mention_index = 0;
@@ -232,7 +274,7 @@ impl TeamsPanel {
             let protocol = self.protocol_for_thread(&tid);
             let title = thread_display_title(language, &thread, protocol);
             let badge = protocol.map(|p| format::protocol_short_badge(language, p).0);
-            let preview = self
+            let preview = thread.last_message_preview.clone().filter(|s| !s.is_empty()).or_else(|| self
                 .messages(&tid)
                 .rev()
                 .find(|m| !format::is_noise_message(m, language))
@@ -249,7 +291,7 @@ impl TeamsPanel {
                             .collect::<String>()
                     )
                 })
-                .or_else(|| thread.updated_at.as_deref().map(short_time).map(str::to_owned))
+                .or_else(|| thread.last_activity_at.as_deref().or(thread.updated_at.as_deref()).map(short_time).map(str::to_owned)))
                 .unwrap_or_else(|| language.text(Message::WorkspaceTeamsChatEmptyStream).into());
             let selector = format!("teams-chat-thread-{tid}");
             let selected = tid == self.selected_thread_id;
@@ -271,6 +313,7 @@ impl TeamsPanel {
                                 h_flex()
                                     .gap_1()
                                     .child(div().flex_1().truncate().child(title))
+                                    .when(thread.unread_count > 0, |row| row.child(div().rounded_full().px_1().text_xs().bg(cx.theme().danger).text_color(cx.theme().primary_foreground).child(thread.unread_count.to_string())))
                                     .when_some(badge, |row, b| row.child(div().text_xs().child(b))),
                             )
                             .child(div().text_xs().truncate().child(preview)),
@@ -445,6 +488,9 @@ impl TeamsPanel {
                     .debug_selector(|| "teams-chat-stream".to_owned())
                     .child(feed),
             )
+            .when(self.feedback.as_ref().is_some_and(|f| matches!(f.notice, Some(Message::WorkspaceTeamsChatSent))), |layer| {
+                layer.child(div().absolute().bottom_2().right_3().rounded_md().bg(theme.secondary).px_2().py_1().text_xs().debug_selector(|| "teams-chat-toast".into()).child("✓ 已发送"))
+            })
             .child(
                 div()
                     .absolute()
@@ -486,7 +532,7 @@ impl TeamsPanel {
         let from = participant_label(language, &self.data.members, &message.from_id);
         let to_trimmed = message.to_id.trim();
         let target_tag = (!to_trimmed.is_empty() && to_trimmed != "all")
-            .then(|| format!("@{}", participant_label(language, &self.data.members, to_trimmed)));
+            .then(|| format!("@{}", self.data.members.iter().find(|m| m.id == to_trimmed).map(format::member_name).unwrap_or_else(|| participant_label(language, &self.data.members, to_trimmed))));
         let kind_lower = message.kind.trim().to_ascii_lowercase();
         let show_kind = !kind_lower.is_empty() && kind_lower != "chat";
         let kind_label = message_kind_label(language, &message.kind);
@@ -498,6 +544,7 @@ impl TeamsPanel {
         let body = sanitize_message_body(&message.body, language);
         let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
         let own = matches!(message.from_id.as_str(), "human" | "user");
+        let member = self.data.members.iter().find(|m| m.id == message.from_id);
         let avatar = from.chars().next().unwrap_or('?').to_string();
         let fg = theme.foreground;
         let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
@@ -507,7 +554,7 @@ impl TeamsPanel {
             .px_2()
             .py_1()
             .rounded_md()
-            .max_w(gpui::relative(0.82))
+            .max_w(gpui::relative(0.78))
             .min_w_0()
             .flex_shrink_0()
             .bg(bubble)
@@ -575,15 +622,22 @@ impl TeamsPanel {
             );
 
         let id = message.id.clone();
+        let owner = cx.entity().downgrade();
+        let links = chat_files::bare_paths(&body);
         card = card.child(
-            div().min_w_0().w_full().text_sm().text_color(fg)
+            div().min_w_0().text_sm().text_color(fg)
                 .id(SharedString::from(format!("chat-body-{id}")))
-                .overflow_x_scroll()
                 .debug_selector(move || format!("teams-message-full-{id}"))
                 .child(gpui_component::text::TextView::markdown(
                     SharedString::from(format!("chat-markdown-{}", message.id)), body,
-                ).selectable(true).min_w_0().w_full()),
+                ).selectable(true).min_w_0().on_link_click(move |url, _, _, cx| {
+                    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { cx.open_url(url); }
+                    else if let Some(panel) = owner.upgrade() { panel.update(cx, |panel, cx| panel.open_chat_path(url, cx)); }
+                })),
         );
+        let mut files = message.attachments.clone();
+        for path in links { if !files.contains(&path) { files.push(path); } }
+        if !files.is_empty() { card = card.child(self.file_chips(&files, &message.id, false, cx)); }
 
         if own && let Some((label, read, details)) = receipt(message, language) {
             let id = message.id.clone();
@@ -614,6 +668,14 @@ impl TeamsPanel {
                         .rounded_full()
                         .bg(theme.primary.opacity(0.15))
                         .text_color(theme.primary)
+                        .when_some(member, |avatar, member| {
+                            let id = member.id.clone();
+                            let message_id = message.id.clone();
+                            avatar.debug_selector(move || format!("teams-avatar-{message_id}")).cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                panel.member_card(&id, event.position, window, cx);
+                            }))
+                        })
                         .child(avatar),
                 )
             })
@@ -638,7 +700,7 @@ impl TeamsPanel {
             .map(|input| input.read(cx).value().trim().to_owned())
             .unwrap_or_default();
         let can_send =
-            self.data.project.is_some() && !sending && !offline && !draft.is_empty() && self.online;
+            self.data.project.is_some() && !sending && !offline && (!draft.is_empty() || !self.chat_files.is_empty()) && self.online;
         let can_decide_protocol = active_protocol
             .filter(|proto| !proto.is_terminal() && proto.terminals.iter().any(|s| s != "aborted"))
             .cloned();
@@ -650,6 +712,7 @@ impl TeamsPanel {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
+            .capture_action(cx.listener(|panel, _: &gpui_component::input::Paste, _, cx| panel.paste_chat_files(cx)))
             .debug_selector(|| "teams-chat-composer".to_owned())
             .when(self.reply.is_some(), |column| column.capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
                 panel.reply = None;
@@ -674,12 +737,16 @@ impl TeamsPanel {
                     panel.reply = None;
                     cx.notify();
                 })))));
+        if !self.chat_files.is_empty() { composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx)); }
+        for member in self.chat_targets().filter(|m| draft.split_whitespace().any(|word| word.strip_prefix('@') == Some(m.id.as_str()))) {
+            composer = composer.child(div().text_xs().text_color(muted).child(format!("@{}", format::member_name(member))));
+        }
         if !candidates.is_empty() {
             let mut list = v_flex().p_1().bg(theme.secondary).rounded_md();
             for (index, id) in candidates.into_iter().enumerate() {
                 let selector = format!("teams-mention-{id}");
                 list = list.child(selectors::selectable_chip(SharedString::from(selector.clone()), index == self.mention_index)
-                    .debug_selector(move || selector.clone()).label(format!("@{id}"))
+                    .debug_selector(move || selector.clone()).label(format!("@{}", self.data.members.iter().find(|m| m.id == id).map(format::member_name).unwrap_or_else(|| id.clone())))
                     .on_click(cx.listener(move |panel, _, window, cx| panel.insert_mention(&id, window, cx))));
             }
             // Keep positioning and hit testing on the scroll container itself.
@@ -699,6 +766,7 @@ impl TeamsPanel {
 
         if let Some(input) = &self.chat_input {
             let mut action_row = h_flex()
+                .child(Button::new("teams-add-file").small().ghost().label("＋").tooltip("添加图片或文件").on_click(cx.listener(|panel, _, _, cx| panel.pick_chat_files(cx))))
                 .items_center()
                 .gap_1()
                 .child(

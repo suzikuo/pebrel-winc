@@ -38,7 +38,8 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
         }
     });
     let mut team = snapshot();
-    team.members[0].rpc = true;
+    team.members[0].channel = Some("acp".into());
+    team.members[0].is_coordinator = true;
     team.members[0].pane_id = None;
     panel.update(window, |panel, cx| {
         panel.fetch = Arc::new(move |_| TeamsFetchResult { endpoint: Some(HubEndpoint { url: url.clone() }), online: true,
@@ -52,7 +53,7 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     click_control(window, "teams-agent-injection");
     window.simulate_input("hello");
     draw(window);
-    click_control(window, "teams-agent-inject");
+    window.simulate_keystrokes("enter");
     wait(window, |_| server.is_finished());
     server.join().unwrap();
 }

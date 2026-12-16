@@ -107,7 +107,7 @@ pub(in crate::gpui_shell::workspace) type TeamsCreateThread =
     Arc<dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String> + Send + Sync>;
 /// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
 pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
-    Arc<dyn Fn(&str, &str, &str, Option<&str>) -> Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<(), String> + Send + Sync>;
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
@@ -677,9 +677,10 @@ pub(super) fn default_send_thread_message(
     thread_id: &str,
     body: &str,
     reply_to: Option<&str>,
+    attachments: &[String],
 ) -> Result<(), String> {
     default_hub_client()
-        .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to)
+        .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to, attachments)
         .map_err(|error| error.to_string())
 }
 

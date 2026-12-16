@@ -429,8 +429,6 @@ impl TeamsPanel {
                 };
                 let locked_reason: Option<&'static str> = if !online {
                     Some(language.text(Message::WorkspaceTeamsSettingsModelLockedOffline))
-                } else if member.is_coordinator {
-                    Some(language.text(Message::WorkspaceTeamsSettingsModelLockedCoordinator))
                 } else if member.state == "switching_agent" || switching_models.contains(&member.id) {
                     Some(language.text(Message::WorkspaceTeamsSettingsModelLockedSwitching))
                 } else {
@@ -469,6 +467,29 @@ impl TeamsPanel {
                             ),
                     );
 
+                let mut channels = h_flex().gap_1().items_center();
+                for channel in ["acp", "rpc", "pty"] {
+                    let supported = if member.supported_channels.is_empty() {
+                        channel == "pty" || match member.cli.to_ascii_lowercase().as_str() {
+                            "pi" => channel == "rpc",
+                            "agy" | "claude" | "codex" | "gemini" => channel == "acp",
+                            _ => false,
+                        }
+                    } else { member.supported_channels.iter().any(|c| c == channel) };
+                    if !supported { continue; }
+                    let active = format::member_channel(member) == if channel == "pty" { "terminal" } else { channel };
+                    let id = member.id.clone();
+                    let selector = format!("teams-channel-{id}-{channel}");
+                    let owner = owner.clone();
+                    channels = channels.child(selectors::selectable_chip(SharedString::from(selector.clone()), active)
+                        .debug_selector(move || selector.clone()).label(channel.to_ascii_uppercase())
+                        .disabled(active || locked_reason.is_some() || daemon_offline)
+                        .tooltip(if live_switch { "切换并重启该成员" } else { "下次上线生效" })
+                        .on_click(move |_, _, cx| {
+                            if let Some(panel) = owner.upgrade() { panel.update(cx, |panel, cx| panel.switch_channel(id.clone(), channel, live_switch, cx)); }
+                        }));
+                }
+                row = row.child(channels);
                 if let Some(reason) = locked_reason {
                     row = row.child(
                         div()
@@ -585,6 +606,32 @@ impl TeamsPanel {
             });
         })
         .detach();
+    }
+
+    fn switch_channel(&mut self, id: String, channel: &'static str, restart: bool, cx: &mut Context<Self>) {
+        let (Some(endpoint), Some(project)) = (self.endpoint.clone(), self.data.project.as_ref()) else { return };
+        if !self.switching_models.insert(id.clone()) { return; }
+        let project = project.id.clone();
+        let generation = self.generation;
+        let member = id.clone();
+        self.settings_feedback = None;
+        let task = cx.background_executor().spawn(async move { HubClient::new(endpoint).set_member_channel(&project, &member, channel, restart) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                if generation != panel.generation { return; }
+                panel.switching_models.remove(&id);
+                panel.settings_feedback = Some(match result {
+                    Ok(()) => {
+                        panel.start_fetch(cx);
+                        (true, format!("{id} 已切换为 {}，{}", channel.to_ascii_uppercase(), if restart { "正在重启" } else { "下次上线生效" }))
+                    },
+                    Err(error) => (false, error.to_string()),
+                });
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     pub(super) fn switch_member_model(

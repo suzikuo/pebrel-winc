@@ -33,6 +33,7 @@ mod views;
 mod actions;
 mod agent_stream;
 mod chat;
+mod chat_files;
 mod chat_dialogs;
 mod chat_manage;
 mod command_center;
@@ -203,6 +204,9 @@ pub(super) struct TeamsPanel {
     pub(super) reply: Option<(String, String)>,
     pub(super) mention_index: usize,
     /// Direct chat send request in flight (re-entry guard).
+    chat_files: Vec<String>,
+    local_preview: Option<PathBuf>,
+    preview_media: Option<Entity<crate::gpui_shell::file_preview::FilePreview>>,
     pub(super) chat_sending: bool,
     /// Approval config update in flight (re-entry guard).
     pub(super) approval_saving: bool,
@@ -311,6 +315,9 @@ impl TeamsPanel {
             chat_input: None,
             reply: None,
             mention_index: 0,
+            chat_files: Vec::new(),
+            local_preview: None,
+            preview_media: None,
             chat_sending: false,
             approval_saving: false,
             pending_mode: None,
@@ -466,6 +473,7 @@ impl TeamsPanel {
                 fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
                 if self.selected_thread_id != self.active_thread_id() {
                     self.selected_thread_id = self.active_thread_id();
+                    self.chat_files.clear();
                     self.reply = None;
                 }
                 if last != self.last_chat_id() {
@@ -504,6 +512,11 @@ impl TeamsPanel {
                     self.reports_task = None;
                     self.expanded_job = None;
                     self.in_conversation = false;
+                    self.chat_files.clear();
+                    self.local_preview = None;
+                    self.preview_media = None;
+                    self.report_preview = None;
+                    self.report_task = None;
                     self.chat_input = None;
                     self.reply = None;
                     self.agent_stream = None;
@@ -1452,6 +1465,11 @@ impl TeamsPanel {
         self.reports_task = None;
         self.expanded_job = None;
         self.in_conversation = false;
+        self.chat_files.clear();
+        self.local_preview = None;
+        self.report_preview = None;
+        self.preview_media = None;
+        self.report_task = None;
         self.chat_input = None;
         self.reply = None;
         self.agent_stream = None;
@@ -1589,6 +1607,8 @@ impl TeamsPanel {
     }
 
     pub(super) fn close_report_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_media = None;
+        self.local_preview = None;
         self.report_preview = None;
         self.report_loading = None;
         cx.notify();
@@ -1615,7 +1635,9 @@ impl TeamsPanel {
             .w_full()
             .gap_1()
             .debug_selector(|| "teams-report-preview-body".to_owned());
-        if body.is_empty() && error.is_none() {
+        if let Some(media) = &self.preview_media {
+            lines = lines.child(media.clone());
+        } else if body.is_empty() && error.is_none() {
             lines = lines.child(
                 div()
                     .text_xs()
@@ -1664,7 +1686,7 @@ impl TeamsPanel {
                             .text_xs()
                             .text_color(muted)
                             .debug_selector(|| "teams-report-preview-proxy".to_owned())
-                            .child(language.pick("Hub 代理只读加载", "Read-only via Hub")),
+                            .child(if self.local_preview.is_some() { "本地只读预览" } else { "Hub 代理只读加载" }),
                     )
                     .child(
                         Button::new("teams-report-preview-close")

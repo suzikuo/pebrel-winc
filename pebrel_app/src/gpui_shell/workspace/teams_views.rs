@@ -551,7 +551,16 @@ impl TeamsPanel {
             if !expanded {
                 continue;
             }
+            let internal_key = format!("internal:{run_key}");
+            let internal = run.reports.iter().filter(|file| internal_report(&file.name)).count();
+            let show_internal = self.report_run_toggled.contains(&internal_key);
+            if internal > 0 {
+                column = column.child(Button::new(SharedString::from(format!("teams-internal-{run_index}"))).small().ghost()
+                    .label(format!("{} 内部过程文档（{internal}）", if show_internal { "▾" } else { "▸" }))
+                    .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_report_run(internal_key.clone(), cx))));
+            }
             for (file_index, file) in run.reports.iter().enumerate() {
+                if !show_internal && internal_report(&file.name) { continue; }
                 let path = report_host_path(file);
                 let mut meta = vec![human_size(file.size)];
                 if let Some(stamp) = non_empty(file.mtime.as_deref()) {
@@ -661,7 +670,8 @@ impl TeamsPanel {
         } else if let Some(job) = &job {
             Some(format!("{}: {}", language.text(Message::WorkspaceTeamsCurrentJob), job))
         } else {
-            None
+            self.data.recent_messages.iter().rev().find(|m| m.from_id == member.id && !format::is_noise_message(m, language))
+                .map(|m| sanitize_message_body(&m.body, language).chars().take(80).collect::<String>())
         };
         // The row is named by its role (中文角色名), falling back to the id; the
         // raw id always stays visible on the secondary line.
@@ -842,7 +852,7 @@ impl TeamsPanel {
                         .child(badge_text),
                 )
             })
-            .when(member.rpc && !offline, |row| {
+            .when(format::member_channel(member) != "terminal" && !offline, |row| {
                 let selector = format!("teams-agent-stream-{stream_member}");
                 row.child(Button::new(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone()).small().label(language.text(Message::WorkspaceTeamsAgentStream))
@@ -903,6 +913,12 @@ impl TeamsPanel {
                     panel.open_member_menu(member_for_menu.clone(), event.position, window, cx);
                 }),
             );
+        if format::member_channel(member) != "terminal" && !offline && !approver {
+            let id = member.id.clone();
+            return row.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
+                panel.open_agent_stream(id.clone(), pane_id, window, cx);
+            })).into_any_element();
+        }
         row.when_some(pane_id, |row, pane_id| {
             row.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.request_focus(pane_id, window_id, cx)
@@ -1281,6 +1297,19 @@ impl TeamsPanel {
 }
 
 /// Coordinator first, then active/pending, then idle, then offline/leave.
+fn internal_report(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let stem = name.strip_suffix(".md").unwrap_or(&name);
+    !matches!(stem, "report" | "final" | "summary" | "delivery" | "最终报告" | "交付汇总")
+        && !["report-final", "report-summary", "report-delivery", "report-customer", "final-report", "customer-summary", "最终交付"].iter().any(|prefix| stem.starts_with(*prefix) && !name.ends_with(".log"))
+}
+
+#[test]
+fn reports_show_only_delivery_summaries_by_default() {
+    for name in ["brief-ui.md", "report-dev-ui.md", "report-qa.md", "report-final.log", "notes.md"] { assert!(internal_report(name)); }
+    for name in ["report.md", "report-final.md", "交付汇总.md"] { assert!(!internal_report(name)); }
+}
+
 fn member_rank(member: &Member, config: &crate::teams::ApprovalConfig) -> u8 {
     if member.is_coordinator {
         0

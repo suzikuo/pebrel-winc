@@ -21,6 +21,12 @@ pub struct ThreadInfo {
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    #[serde(default)]
+    pub unread_count: u64,
 }
 
 /// Protocol state projection returned by `/snapshot` (`protocols[]`),
@@ -82,7 +88,7 @@ pub struct ProtocolObligation {
     pub state: String,
 }
 
-/// Backend protocol presets offered when creating a native discussion group.
+/// Existing group protocols still require role mapping during roster edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadPreset {
     PairChat,
@@ -91,14 +97,6 @@ pub enum ThreadPreset {
 }
 
 impl ThreadPreset {
-    pub fn protocol_id(self) -> &'static str {
-        match self {
-            Self::PairChat => "pair-chat",
-            Self::ReviewPair => "review-pair",
-            Self::Brainstorm => "brainstorm",
-        }
-    }
-
     pub fn min_participants(self) -> usize {
         match self {
             Self::PairChat | Self::ReviewPair => 2,
@@ -111,7 +109,6 @@ impl ThreadPreset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateThreadRequest {
     pub title: String,
-    pub preset: ThreadPreset,
     pub participant_ids: Vec<String>,
 }
 
@@ -126,6 +123,7 @@ pub struct CreateThreadOutcome {
 #[derive(Clone, Debug)]
 pub enum ThreadChange {
     Decision { state: String, note: Option<String> },
+    Invite { members: Vec<String>, remove: Vec<String> },
     Members { participants: BTreeMap<String, String>, moderator: Option<String> },
 }
 
@@ -330,18 +328,12 @@ impl HubClient {
                 message: "thread title is required".to_owned(),
             });
         }
-        let (participants, moderator) =
-            build_protocol_participants(request.preset, &request.participant_ids, roster)?;
-        let id = build_thread_id(title);
-        let mut payload = serde_json::json!({
-            "id": id,
-            "title": title,
-            "protocol": request.preset.protocol_id(),
-            "participants": participants,
-        });
-        if let Some(moderator) = moderator {
-            payload["moderator"] = serde_json::json!(moderator);
+        let members = &request.participant_ids;
+        if members.is_empty() || members.iter().any(|id| !roster.iter().any(|m| &m.id == id && !m.is_approver)) {
+            return Err(HubError::Rejected { status: 400, message: "请选择有效成员".into() });
         }
+        let id = build_thread_id(title);
+        let payload = serde_json::json!({"id": id, "title": title, "members": members, "auto_start": true});
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!("/api/projects/{}/threads", encode_path_segment(project_id)));
@@ -365,6 +357,7 @@ impl HubClient {
         body: &str,
         kind: &str,
         reply_to: Option<&str>,
+        attachments: &[String],
     ) -> Result<(), HubError> {
         let thread_id = thread_id.trim();
         let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
@@ -383,6 +376,9 @@ impl HubClient {
             "kind": kind,
             "body": body,
         });
+        if !attachments.is_empty() {
+            payload["attachments"] = serde_json::json!(attachments);
+        }
         if let Some(id) = reply_to {
             payload["reply_to"] = id.into();
         }
@@ -403,6 +399,20 @@ impl HubClient {
         revision: u64,
         change: &ThreadChange,
     ) -> Result<ThreadProtocol, HubError> {
+        if let ThreadChange::Invite { members, remove } = change {
+            if thread_id.is_empty() || thread_id == "general" || members.is_empty() {
+                return Err(HubError::Rejected { status: 400, message: "无效的群聊邀请".into() });
+            }
+            let url = self.url(&format!("/api/projects/{}/threads/{}/members", encode_path_segment(project_id), encode_path_segment(thread_id)));
+            let payload = serde_json::json!({"members": members, "revision": revision, "auto_start": true}).to_string();
+            let response = self.execute_with_rejection("POST", &url, Some(payload.as_bytes()))?;
+            let mut updated: ThreadProtocolResponse = serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))?;
+            if remove.is_empty() { return Ok(updated.protocol); }
+            // A mixed roster edit must use the revision returned by the invite.
+            updated.protocol.participants.retain(|id, _| !remove.contains(id));
+            let moderator = updated.protocol.moderator.filter(|id| !remove.contains(id));
+            return self.human_override_thread(project_id, thread_id, updated.protocol.revision, &ThreadChange::Members { participants: updated.protocol.participants, moderator });
+        }
         let (payload, note) = match change {
             ThreadChange::Decision { state, note } if !state.trim().is_empty() => (
                 serde_json::json!({ "revision": revision, "state": state.trim() }), note.as_deref(),
@@ -429,7 +439,7 @@ impl HubClient {
         let parsed: ThreadProtocolResponse = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;
         if let Some(note) = note.map(str::trim).filter(|text| !text.is_empty()) {
-            let _ = self.send_thread_message(project_id, thread_id, "all", note, "decision", None);
+            let _ = self.send_thread_message(project_id, thread_id, "all", note, "decision", None, &[]);
         }
         Ok(parsed.protocol)
     }

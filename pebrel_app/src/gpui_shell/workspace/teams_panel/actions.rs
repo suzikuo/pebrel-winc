@@ -121,7 +121,8 @@ impl TeamsPanel {
             let value = input.read(cx).value();
             value.trim().to_owned()
         };
-        if body.is_empty() {
+        let attachments = self.chat_files.clone();
+        if body.is_empty() && attachments.is_empty() {
             return;
         }
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
@@ -137,8 +138,11 @@ impl TeamsPanel {
         let submitted = body.clone();
         let send_thread = self.send_thread_message_fn.clone();
         let generation = self.generation;
+        let sent_thread = thread_id.clone();
+        let sent_files = attachments.clone();
         let task = cx.background_executor().spawn(async move {
-            (send_thread)(&project_id, &thread_id, &body, reply_id.as_deref())
+            let body = if body.is_empty() { "请查看附件" } else { &body };
+            (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -150,6 +154,12 @@ impl TeamsPanel {
                 }
                 match result {
                     Ok(()) => {
+                        if panel.active_thread_id() != sent_thread {
+                            panel.start_fetch(cx);
+                            cx.notify();
+                            return;
+                        }
+                        panel.chat_files.retain(|file| !sent_files.contains(file));
                         if panel.reply == reply { panel.reply = None; }
                         if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
                             input.update(cx, |input, cx| input.set_value("", window, cx));

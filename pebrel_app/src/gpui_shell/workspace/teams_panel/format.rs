@@ -257,6 +257,12 @@ pub(super) fn station_state_label(language: UiLanguage, state: StationState) -> 
 /// Which transport the seat uses: pi speaks RPC, ACP-capable CLIs speak ACP,
 /// everything else is a plain terminal seat.
 pub(super) fn member_channel(member: &Member) -> &'static str {
+    match member.channel.as_deref() {
+        Some("acp") => return "acp",
+        Some("rpc") => return "rpc",
+        Some("pty") => return "terminal",
+        _ => {}
+    }
     if !member.rpc {
         return "terminal";
     }
@@ -413,6 +419,19 @@ pub(super) fn message_kind_label(language: UiLanguage, kind: &str) -> String {
         _ => Message::WorkspaceTeamsMessageKindOther,
     };
     language.text(message).to_owned()
+}
+
+pub(super) fn member_name(member: &Member) -> String {
+    let role = member.role.trim();
+    if role.is_empty() || role.eq_ignore_ascii_case(&member.id) { member.id.clone() }
+    else { format!("{role} · {}", member.id) }
+}
+
+pub(super) fn invite_label(member: &Member) -> String {
+    let mut label = member_name(member);
+    if member.on_leave { label.push_str(" · 休假，拉入自动上线"); }
+    else if member.state == "offline" { label.push_str(" · 离线，拉入自动上线"); }
+    label
 }
 
 pub(super) fn participant_label(
