@@ -556,6 +556,7 @@ impl TeamsPanel {
             let show_internal = self.report_run_toggled.contains(&internal_key);
             if internal > 0 {
                 column = column.child(Button::new(SharedString::from(format!("teams-internal-{run_index}"))).small().ghost()
+                    .debug_selector(move || format!("teams-internal-{run_index}"))
                     .label(format!("{} 内部过程文档（{internal}）", if show_internal { "▾" } else { "▸" }))
                     .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_report_run(internal_key.clone(), cx))));
             }

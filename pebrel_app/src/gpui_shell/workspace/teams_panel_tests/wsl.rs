@@ -185,12 +185,12 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
     let runs = vec![ReportRun {
         run_id: "run1".to_owned(),
         reports: vec![ReportFile {
-            name: "dev.md".to_owned(),
+            name: "report-final.md".to_owned(),
             size: 10,
             mtime: None,
-            path: "/home/a/app/.agent-bus/v2/runs/run1/dev.md".to_owned(),
+            path: "/home/a/app/.agent-bus/v2/runs/run1/report-final.md".to_owned(),
             host_path: Some(
-                "\\\\wsl.localhost\\Ubuntu\\home\\a\\app-worktrees\\dev\\.agent-bus\\dev.md"
+                "\\\\wsl.localhost\\Ubuntu\\home\\a\\app-worktrees\\dev\\.agent-bus\\report-final.md"
                     .to_owned(),
             ),
         }],
@@ -229,7 +229,7 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-report-preview-proxy").is_some(), "badge must name the hub");
     assert_eq!(
         *asked.lock().unwrap(),
-        vec![("proj".to_owned(), "run1".to_owned(), "dev.md".to_owned())]
+        vec![("proj".to_owned(), "run1".to_owned(), "report-final.md".to_owned())]
     );
     let preview = panel
         .read_with(window, |panel, _| {
@@ -238,7 +238,7 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
             })
         })
         .expect("preview state");
-    assert_eq!(preview.0, "dev.md");
+    assert_eq!(preview.0, "report-final.md");
     assert!(preview.1.contains("Dev report"));
     assert_eq!(preview.2, None);
 
@@ -273,6 +273,10 @@ fn wsl_report_preview_reports_hub_failures(cx: &mut TestAppContext) {
     draw(window);
     let reports = window.debug_bounds("teams-segment-reports").unwrap();
     window.simulate_click(reports.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-report-0-0").is_none());
+    let internal = window.debug_bounds("teams-internal-0").expect("internal documents");
+    window.simulate_click(internal.center(), Modifiers::default());
     draw(window);
     let row = window.debug_bounds("teams-report-0-0").unwrap();
     window.simulate_click(row.center(), Modifiers::default());
