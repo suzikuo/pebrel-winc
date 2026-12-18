@@ -11,7 +11,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
-import { DELIVERY_SCHEMA, dispatchMessage } from "./delivery.mjs";
+import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
@@ -287,6 +287,7 @@ CREATE TABLE IF NOT EXISTS messages (
   reply_to TEXT,
   status TEXT NOT NULL DEFAULT 'queued',
   retry_count INTEGER NOT NULL DEFAULT 0,
+  actionable INTEGER NOT NULL DEFAULT 1,
   delivered_at TEXT,
   acked_at TEXT,
   created_at TEXT NOT NULL,
@@ -551,6 +552,9 @@ export class OrchStore {
     if (!messageCols.has('receipts_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN receipts_json TEXT');
     }
+    if (!messageCols.has('actionable')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN actionable INTEGER NOT NULL DEFAULT 1');
+    }
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
@@ -591,7 +595,19 @@ export class OrchStore {
       content_hash TEXT NOT NULL DEFAULT '',
       injected_at INTEGER NOT NULL,
       PRIMARY KEY (member_id, session_id)
+    );
+    CREATE TABLE IF NOT EXISTS thread_delivery_cursors (
+      member_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      confirmed_session_id TEXT NOT NULL,
+      last_created_at TEXT NOT NULL,
+      last_rowid INTEGER NOT NULL,
+      ahead_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (member_id, thread_id, confirmed_session_id)
     );`);
+    const cursorCols = new Set(this.db.prepare("PRAGMA table_info(thread_delivery_cursors)").all().map((c) => c.name));
+    if (!cursorCols.has("ahead_json")) this.db.exec("ALTER TABLE thread_delivery_cursors ADD COLUMN ahead_json TEXT NOT NULL DEFAULT '[]'");
     this.db.exec(PROTOCOL_SCHEMA);
     this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
@@ -1000,21 +1016,23 @@ export class OrchStore {
       .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 
-  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }, senderContext, recipients) {
+  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null, actionable }, senderContext, recipients) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
     if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) throw new Error('invalid_attachments');
     if (attachments.length && !String(body ?? '').trim()) body = '[附件]';
     if (!body || !String(body).trim()) throw new Error("message body is required");
     const ts = this._nowIso();
+    const requiresAction = actionable === undefined ? kind !== "system" : actionable !== false;
     return this.withTx((emit) => this._insertMessage(emit, {
       msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts, recipients,
+      actionable: requiresAction ? 1 : 0,
     }, senderContext)).result;
   }
 
   // Durable dedupe for system notices: the message id is derived from the key,
   // so re-submitting the same event (or replaying it after a restart) cannot
   // enqueue a second wake. An existing row is returned with sent=false.
-  sendNotice({ dedupe_key, thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
+  sendNotice({ dedupe_key, thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null, actionable = true }) {
     const key = String(dedupe_key || "").trim();
     if (!key) throw new Error("dedupe_key is required");
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
@@ -1026,11 +1044,12 @@ export class OrchStore {
       if (existing) return { message: existing, sent: false };
       return { message: this._insertMessage(emit, {
         msgId, thread_id, from_id, to_id, kind, body, attachments, reply_to, ts,
+        actionable: actionable === false ? 0 : 1,
       }), sent: true };
     }).result;
   }
 
-  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts, recipients }, senderContext) {
+  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts, recipients, actionable = 1 }, senderContext) {
     if (!this.getThread(thread_id)) {
       this.db
         .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
@@ -1049,10 +1068,10 @@ export class OrchStore {
     const ctx = ['human', 'user', 'system'].includes(from_id) ? null : senderContext ?? this.senderContext?.(from_id);
     this.db
       .prepare(
-        `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at,
-          sender_ctx_tokens, sender_ctx_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
+        `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, actionable, created_at,
+          sender_ctx_tokens, sender_ctx_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)`,
       )
-      .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts,
+      .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, actionable === 0 ? 0 : 1, ts,
         ctx?.last_input_tokens ?? null, ctx?.context_limit_tokens ?? null);
     if (to_id === 'all' && recipients) {
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
@@ -1096,28 +1115,112 @@ export class OrchStore {
     }
   }
 
-  threadContext(member, session, thread, triggers) {
-    if (!thread || (thread !== 'general' && !this.db.prepare(`SELECT 1 FROM thread_protocols p, json_each(p.participants_json) j
-      WHERE p.thread_id = ? AND j.key = ?`).get(thread, member))) return null;
-    const previous = session && this.db.prepare(`SELECT started_at FROM turns WHERE member_id = ? AND session_id = ?
-      AND thread_id = ? AND ended_at IS NOT NULL AND COALESCE(end_reason, '') <> 'not_submitted' ORDER BY turn_epoch DESC LIMIT 1`).get(member, session, thread);
-    const ids = JSON.stringify(triggers.map(m => m.id));
-    const cursor = previous && this.db.prepare(`SELECT m.created_at, m.rowid AS seq FROM messages m
-      LEFT JOIN json_each(m.receipts_json) r ON r.key = ? WHERE m.thread_id = ? AND m.kind IN ('chat','reply')
-      AND m.id NOT IN (SELECT value FROM json_each(?)) AND (m.to_id = ? OR r.key IS NOT NULL)
-      AND COALESCE(r.value, m.status) IN ('seen','acked') ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1`).get(member, thread, ids, member);
-    const rows = this.db.prepare(`SELECT id, from_id, kind, substr(body,1,600) AS body, created_at, COUNT(*) OVER () AS total FROM messages
-      WHERE thread_id = ? AND kind IN ('chat','reply') AND (created_at, rowid) > (?, ?)
-      AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC, rowid DESC LIMIT ?`)
-      .all(thread, cursor?.created_at ?? (previous ? new Date(previous.started_at).toISOString() : ''), cursor?.seq ?? 0, ids, previous ? 15 : 8);
+  threadVisibleToMember(memberId, threadId) {
+    if (!memberId || !threadId || !this.getMember(memberId)) return false;
+    const protocol = this.db.prepare("SELECT participants_json, state FROM thread_protocols WHERE thread_id = ?").get(String(threadId));
+    if (protocol) {
+      if (["aborted", "archived"].includes(String(protocol.state || ""))) return false;
+      return Object.hasOwn(safeJsonParse(protocol.participants_json, {}), String(memberId));
+    }
+    return threadId === "general" || Boolean(this.getThread(threadId));
+  }
+
+  messageVisibleToMember(memberId, message) {
+    return Boolean(message) && this.threadVisibleToMember(memberId, message.thread_id);
+  }
+
+  deliveryCursor(memberId, threadId, sessionId) {
+    if (!memberId || !threadId || !sessionId) return null;
+    return this.db.prepare(`SELECT * FROM thread_delivery_cursors
+      WHERE member_id = ? AND thread_id = ? AND confirmed_session_id = ?`)
+      .get(String(memberId), String(threadId), String(sessionId)) || null;
+  }
+
+  threadContext(member, session, thread, triggers = [], { commit = false } = {}) {
+    if (!thread || !this.threadVisibleToMember(member, thread)) return null;
+    const ids = JSON.stringify((triggers || []).map(m => m.id));
+    const cursor = this.deliveryCursor(member, thread, session);
+    const ahead = new Set(safeJsonParse(cursor?.ahead_json, []));
+    const aheadJson = JSON.stringify([...ahead]);
+    const startAt = cursor?.last_created_at || "";
+    const startSeq = Number(cursor?.last_rowid) || 0;
+    const maxCount = cursor ? 15 : 8;
+    const budgetLimit = cursor ? 4096 : 2048;
+    const where = `thread_id = ? AND kind IN ('chat','reply')
+      AND (created_at > ? OR (created_at = ? AND rowid > ?))
+      AND id NOT IN (SELECT value FROM json_each(?))
+      AND id NOT IN (SELECT value FROM json_each(?))`;
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE ${where}`)
+      .get(thread, startAt, startAt, startSeq, ids, aheadJson)?.c || 0);
+    const rows = this.db.prepare(`SELECT id, from_id, kind, substr(body,1,600) AS body, created_at
+      FROM messages WHERE ${where} ORDER BY created_at ASC, rowid ASC LIMIT ?`)
+      .all(thread, startAt, startAt, startSeq, ids, aheadJson, maxCount);
     const messages = [];
-    let budget = (previous ? 4096 : 2048) - Buffer.byteLength(JSON.stringify({ thread_id: thread, messages, omitted_count: rows[0]?.total ?? 0 }));
-    for (const { total, ...row } of rows) {
+    let budget = budgetLimit - Buffer.byteLength(JSON.stringify({ thread_id: thread, messages, omitted_count: total }));
+    for (const row of rows) {
       budget -= Buffer.byteLength(JSON.stringify(row)) + Number(messages.length > 0);
       if (budget < 0) break;
-      messages.unshift(row);
+      messages.push(row);
     }
-    return { thread_id: thread, messages, omitted_count: (rows[0]?.total ?? 0) - messages.length };
+    const context = { thread_id: thread, messages, omitted_count: Math.max(0, total - messages.length) };
+    if (commit && session) {
+      const delivered = new Set([...messages.map(m => m.id), ...(triggers || []).map(m => m.id)]);
+      const candidates = this.db.prepare(`SELECT id, created_at, rowid AS seq FROM messages
+        WHERE thread_id = ? AND kind IN ('chat','reply')
+        AND (created_at > ? OR (created_at = ? AND rowid > ?))
+        ORDER BY created_at ASC, rowid ASC LIMIT 500`)
+        .all(thread, startAt, startAt, startSeq);
+      let last = cursor ? { created_at: cursor.last_created_at, seq: cursor.last_rowid } : null;
+      let advanced = false;
+      const consumed = new Set();
+      for (const row of candidates) {
+        if (!delivered.has(row.id) && !ahead.has(row.id)) break;
+        last = { created_at: row.created_at, seq: row.seq };
+        advanced = true;
+        consumed.add(row.id);
+      }
+      const afterCursor = new Set(candidates.map((row) => row.id));
+      const future = new Set(ahead);
+      for (const id of delivered) if (afterCursor.has(id) && !consumed.has(id)) future.add(id);
+      if (advanced || future.size) {
+        const lastAt = last?.created_at || "";
+        const lastSeq = Number(last?.seq) || 0;
+        this.db.prepare(`INSERT INTO thread_delivery_cursors
+          (member_id, thread_id, confirmed_session_id, last_created_at, last_rowid, ahead_json, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(member_id, thread_id, confirmed_session_id) DO UPDATE SET
+            last_created_at = excluded.last_created_at, last_rowid = excluded.last_rowid,
+            ahead_json = excluded.ahead_json, updated_at = excluded.updated_at`)
+          .run(String(member), String(thread), String(session), lastAt, lastSeq, JSON.stringify([...future]), this._nowIso());
+      }
+    }
+    return context;
+  }
+
+  readMessageForMember(memberId, messageId, { offset = 0, maxChars = 2000 } = {}) {
+    const message = this.getMessage(messageId);
+    if (!message) return { ok: false, error: "message_not_found" };
+    if (!this.messageVisibleToMember(memberId, message)) return { ok: false, error: "message_not_visible" };
+    const chars = Array.from(String(message.body ?? ""));
+    const start = Math.max(0, Math.min(chars.length, Number.isSafeInteger(offset) ? offset : 0));
+    const limit = Math.max(1, Math.min(Number(maxChars) || 2000, 8000));
+    const end = Math.min(chars.length, start + limit);
+    const truncated = end < chars.length;
+    return {
+      ok: true,
+      read_only: true,
+      message: {
+        id: message.id, thread_id: message.thread_id, from_id: message.from_id, to_id: message.to_id,
+        kind: message.kind, body: chars.slice(start, end).join(""), attachments: message.attachments,
+        reply_to: message.reply_to, created_at: message.created_at,
+      },
+      truncated,
+      offset: start,
+      next_offset: truncated ? end : null,
+      next_cursor: truncated ? String(end) : null,
+      has_more: truncated,
+      total_chars: chars.length,
+    };
   }
 
   listThreadMessages(threadId, limit = 100) {
@@ -1179,6 +1282,57 @@ export class OrchStore {
   ackMessage(msgId, actorId = null) {
     const ts = this._nowIso();
     return this.withTx((emit) => this._ackMessage(emit, msgId, actorId, ts)).result;
+  }
+
+  directReplyAndAck({ memberId, replyTo, ackDeliveryId, to, body, attachments = [], kind = "reply", threadId = null }, senderContext = null) {
+    if (!memberId || !this.getMember(memberId)) throw Object.assign(new Error("member_not_found"), { code: "member_not_found" });
+    const ackId = String(ackDeliveryId || "").trim();
+    if (!ackId) throw Object.assign(new Error("ack_delivery_id_required"), { code: "ack_delivery_id_required" });
+    const original = this.getMessage(replyTo);
+    if (!original) throw Object.assign(new Error("reply_target_not_found"), { code: "reply_target_not_found" });
+    if (threadId && String(threadId) !== original.thread_id) {
+      throw Object.assign(new Error("ack_thread_mismatch"), { code: "ack_thread_mismatch" });
+    }
+    if (!this.messageVisibleToMember(memberId, original)) {
+      throw Object.assign(new Error("reply_target_not_visible"), { code: "reply_target_not_visible" });
+    }
+    const sender = String(original.from_id || "");
+    if (!["human", "user"].includes(sender) && !this.getMember(sender)) {
+      throw Object.assign(new Error("reply_sender_invalid"), { code: "reply_sender_invalid" });
+    }
+    if (String(to || sender) !== sender) {
+      throw Object.assign(new Error("ack_recipient_mismatch"), { code: "ack_recipient_mismatch" });
+    }
+    let eligible = original.to_id === memberId;
+    if (!eligible && original.to_id === "all") {
+      const receipts = safeJsonParse(original.receipts_json, null);
+      eligible = Boolean(receipts && Object.hasOwn(receipts, memberId) && receipts[memberId] !== "skipped");
+    }
+    if (!eligible) throw Object.assign(new Error("not_recipient"), { code: "not_recipient", status: 403 });
+    const allowed = allowedAckDeliveryIds(memberId, original);
+    if (!allowed.has(ackId)) throw Object.assign(new Error("invalid_ack_delivery_id"), { code: "invalid_ack_delivery_id", status: 403 });
+    if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) {
+      throw Object.assign(new Error("invalid_attachments"), { code: "invalid_attachments" });
+    }
+    if (!body || !String(body).trim()) throw Object.assign(new Error("message body is required"), { code: "message body is required" });
+    const ts = this._nowIso();
+    return this.withTx((emit) => {
+      const existing = this.db.prepare(`SELECT * FROM delivery_replies WHERE member_id = ? AND message_id = ?`)
+        .get(String(memberId), String(original.id));
+      if (existing) {
+        return { message: this.getMessage(existing.reply_message_id), replayed: true, acknowledged: this.getMessage(original.id) };
+      }
+      const msgId = newId("msg");
+      const message = this._insertMessage(emit, {
+        msgId, thread_id: original.thread_id, from_id: memberId, to_id: sender,
+        kind, body: String(body), attachments, reply_to: original.id, ts,
+      }, senderContext);
+      const acknowledged = this._ackMessage(emit, original.id, memberId, ts);
+      this.db.prepare(`INSERT INTO delivery_replies
+        (member_id, message_id, ack_delivery_id, reply_message_id, created_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(String(memberId), String(original.id), ackId, msgId, ts);
+      return { message, replayed: false, acknowledged };
+    }).result;
   }
 
   ackThread(threadId, actorId) {

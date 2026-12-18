@@ -21,7 +21,7 @@ import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { headlessGuard } from './headless-guard.mjs';
 import { collaborationError } from "./turn-ledger.mjs";
-import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
+import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff, directReplyAckId, deliveryAckId } from "./delivery.mjs";
 import {
   MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
@@ -89,6 +89,27 @@ export function needsThreadIsolation({ pmSeat, session, mode, thread, previous, 
   if (mode === 'sticky' && !thread.startsWith('run:')) return false;
   return Boolean((previous && previous !== thread) || mode === 'clean' || (mode === 'snapshot' && previous)
     || (explicit && !previous && finished));
+}
+
+const DIRECT_REPLY_MAX_CHARS = 500;
+const DIRECT_REPLY_MAX_BYTES = 1200;
+
+function directReplyPlan(store, memberId, target, item, pane) {
+  if (!item || item.kind !== "message" || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
+  const message = store.getMessage(item.item_id);
+  if (!message || Number(message.actionable) === 0) return null;
+  if (message.reply_to || (message.attachments && message.attachments.length)) return null;
+  if (!["human", "user"].includes(message.from_id) && !store.getMember(message.from_id)) return null;
+  const body = String(message.body ?? "");
+  if (!body.trim() || Array.from(body).length > DIRECT_REPLY_MAX_CHARS || Buffer.byteLength(body) > DIRECT_REPLY_MAX_BYTES) return null;
+  if (store.db.prepare("SELECT 1 FROM obligations WHERE member_id = ? AND state IN ('open','escalated') LIMIT 1").get(memberId)) return null;
+  if (target?.current_job_id) return null;
+  if (store.db.prepare("SELECT 1 FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running') LIMIT 1").get(memberId)) return null;
+  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2 });
+  if (unprocessed.length !== 1 || unprocessed[0].id !== message.id) return null;
+  if (pane && pane.exited === true) return null;
+  const ackDeliveryId = item.wake_key || deliveryAckId(memberId, message) || directReplyAckId(memberId, message.id);
+  return { message_id: message.id, thread_id: message.thread_id, from_id: message.from_id, body, ack_delivery_id: ackDeliveryId };
 }
 
 export function runIdFromThread(threadId) {
@@ -1946,7 +1967,7 @@ export async function startDaemon({
     const body = circuit
       ? `[常驻自愈熔断] ${memberId} 在 10 分钟内已重试 ${detail.attempts} 次，自动重启暂停至 ${detail.retry_at}。请人工检查 CLI。`
       : `[常驻自愈] ${memberId} 已重启并绑定窗格 ${detail.pane_id}。`;
-    store.sendMessage({ thread_id: "general", from_id: "daemon:recovery", to_id: leadId, kind: "alert", body });
+    store.sendMessage({ thread_id: "general", from_id: "daemon:recovery", to_id: leadId, kind: "alert", body, actionable: circuit });
   }
 
   function isBareShell(pane) {
@@ -2558,10 +2579,40 @@ export async function startDaemon({
     return { lines: kept, redacted };
   }
 
-  function inboxPayload(memberId, pkg) {
+  const REPLY_QUOTE_BUDGET_BYTES = 2048;
+  function enrichReplyQuotes(memberId, pkg) {
+    let budget = REPLY_QUOTE_BUDGET_BYTES;
+    for (const message of pkg.messages || []) {
+      if (!message?.reply_to) continue;
+      const original = store.getMessage(message.reply_to);
+      if (!original || original.thread_id !== message.thread_id || !store.messageVisibleToMember(memberId, original)) continue;
+      const quote = { id: original.id, from_id: original.from_id, body: String(original.body ?? ""), created_at: original.created_at };
+      const cost = Buffer.byteLength(JSON.stringify(quote));
+      if (cost > budget) continue;
+      budget -= cost;
+      message.quoted_message = quote;
+    }
+    return pkg;
+  }
+
+  function inboxPayload(memberId, pkg, { advanceCursor = false } = {}) {
+    enrichReplyQuotes(memberId, pkg);
     const thread = pkg.active_thread || pkg.messages?.[0]?.thread_id;
-    const thread_context = store.threadContext(memberId, memberSessionIdentity(memberId).session_id, thread, pkg.messages || []);
+    const thread_context = store.threadContext(memberId, memberSessionIdentity(memberId).session_id, thread, pkg.messages || [],
+      { commit: advanceCursor });
     return { ok: true, ...pkg, thread_context, memories: [], memory_hint: "", project_memory: projectMemoryForInbox(memberId) };
+  }
+
+  function readOnlyInboxPayload(memberId, input = {}) {
+    const messageId = typeof input.message_id === "string" ? input.message_id : "";
+    if (!messageId) return { ok: false, error: "message_id_required" };
+    let offset = Number.isSafeInteger(input.offset) ? input.offset : null;
+    if (offset == null && input.cursor != null) {
+      const parsed = Number(input.cursor);
+      if (Number.isSafeInteger(parsed)) offset = parsed;
+    }
+    if ((offset ?? 0) < 0) return { ok: false, error: "invalid_offset" };
+    return store.readMessageForMember(memberId, messageId, { offset: offset ?? 0 });
   }
 
   // Inline only the bounded project skeleton, once per trusted runtime session.
@@ -3143,13 +3194,21 @@ export async function startDaemon({
         if (stopping) break;
         const target = store.getMember(toId);
         if (!target) continue;
-        // Dedicated groups can address lead directly without enabling general chatter.
+        // Coordinator seats only wake for direct user messages and server-side
+        // actionable work (jobs, obligations, actionable notices); member chatter
+        // stays unread in the manual inbox regardless of @text or channel name.
         const coordinator = (toId === 'lead' || target.is_coordinator) && !isPmSeat(target);
+        const chatKinds = ['chat', 'reply', 'steer'];
         const pendingForSeat = () => dueWakes(toId).filter(item => {
-          const chat = ['chat', 'reply', 'steer'].includes(item.message_kind) && (['human', 'user'].includes(item.from_id) ||
-            (coordinator && (toId === 'lead' || protocol.get(item.thread_id)) && item.thread_id !== 'general' && item.kind === 'message' &&
-             store.getMessage(item.item_id)?.to_id === toId && Boolean(store.getMember(item.from_id))));
-          if (coordinator && !chat) return false;
+          const chat = item.kind === 'message' && chatKinds.includes(item.message_kind);
+          const humanChat = chat && ['human', 'user'].includes(item.from_id);
+          const dedicatedMemberChat = chat && item.kind === 'message'
+            && (toId === 'lead' || Boolean(protocol.get(item.thread_id)))
+            && item.thread_id !== 'general' && store.getMessage(item.item_id)?.to_id === toId
+            && Boolean(store.getMember(item.from_id));
+          const actionableWork = item.kind === 'obligation' || item.kind === 'assigned';
+          const actionableNotice = item.kind === 'message' && !chat;
+          if (coordinator && !humanChat && !dedicatedMemberChat && !actionableWork && !actionableNotice) return false;
           return !chat || (!isApproverSeat(toId) && (store.headless.has(toId) || (target.state !== 'running' && !target.current_job_id)));
         });
         if ((target.pane_id == null && !store.headless.has(toId)) || memberQuota.frozen(toId)) continue;
@@ -3282,8 +3341,10 @@ export async function startDaemon({
           continue;
         }
         if (epoch && expectedPane?.rpc_session && target.pane_id == null) ledger.trackWake(epoch, work);
+        const directReply = !ephemeral && work.length === 1 ? directReplyPlan(store, toId, target, work[0], expectedPane) : null;
         const prompt = ephemeral ? ephemeralWake(absBus, toId, threadId, work) : formatWake(work, { epoch, context: context.mode,
-          snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "" });
+          snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "",
+          directReply });
         const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
         const rejected = !sent?.ok && (sent?.error?.uncertain === false || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
           "cannot_target_remote_pane", "input_in_progress"].includes(sent?.error?.code));
@@ -3502,6 +3563,7 @@ export async function startDaemon({
               from_id: "system",
               to_id: reviewer,
               kind: "system",
+              actionable: false,
               body: `[团队变动] 新增成员 ${member.id} (${member.role}, ${member.cli}/${member.model})${member.persona ? ` — 职责: ${member.persona}` : ""}`,
             });
           }
@@ -4362,7 +4424,7 @@ export async function startDaemon({
           ...CONFIG_TOOLS,
           ...COLLABORATION_TOOLS,
           { name: "team_members", description: "List all team members, roles, live states, worktrees, and current jobs.", inputSchema: { type: "object", properties: {} } },
-          { name: "team_send", description: "Send a message to another team member.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, attachments: { type: "array", items: { type: "string" } } } } },
+          { name: "team_send", description: "Send a message to another team member. Optionally pass ack_delivery_id with reply_to for an atomic idempotent direct reply.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, ack_delivery_id: { type: "string" }, attachments: { type: "array", items: { type: "string" } } } } },
           { name: "job_enqueue", description: "Enqueue a new DAG job into the Task Pool.", inputSchema: { type: "object", required: ["run_id", "title"], properties: { id: { type: "string" }, run_id: { type: "string" }, title: { type: "string" }, role: { type: "string" }, priority: { type: "number" }, depends_on: { type: "array", items: { type: "string" } }, brief_path: { type: "string" }, report_path: { type: "string" }, max_rework: { type: "number" } } } },
           { name: "job_list", description: "List jobs in the Task Pool.", inputSchema: { type: "object", properties: { run_id: { type: "string" } } } },
           { name: "job_claim", description: "Claim a queued job (queued -> running).", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, member_id: { type: "string" } } } },
@@ -4412,14 +4474,21 @@ export async function startDaemon({
           else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers().map((member) => ({ ...memberQuota.view(member), rpc: store.headless.has(member.id) })) };
           else if (tn === "team_send") {
             try {
-              resultObj = { ok: true, message: collaboration.send(memberId, ta, await liveSenderContext(memberId)) };
+              const sent = collaboration.send(memberId, ta, await liveSenderContext(memberId));
+              resultObj = sent?.deliveryReply
+                ? { ok: true, message: sent.message, replayed: Boolean(sent.replayed) }
+                : { ok: true, message: sent };
               setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
             } catch (error) {
               resultObj = { ok: false, error: error?.code || error.message };
             }
           } else if (tn === "team_inbox") {
-            const pkg = collaboration.inbox(memberId, ta);
-            resultObj = inboxPayload(memberId, pkg);
+            if (ta.message_id !== undefined && ta.message_id !== null && ta.message_id !== "") {
+              resultObj = readOnlyInboxPayload(memberId, ta);
+            } else {
+              const pkg = collaboration.inbox(memberId, ta);
+              resultObj = inboxPayload(memberId, pkg, { advanceCursor: true });
+            }
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"

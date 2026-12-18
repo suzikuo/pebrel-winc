@@ -967,7 +967,7 @@ test('adjacent mentions only ring named participants, old broadcasts skip and jo
   assert.equal(store.listInbox('other').length, 0);
 });
 
-test('thread_context uses per-session bounded history, then only new chat and reply rows', async t => {
+test('thread_context uses per-session delivery cursor and bounded incremental history', async t => {
   const f = await fixture(t);
   f.bind('dev', 1);
   const { store, reconcile } = f.daemon;
@@ -981,8 +981,9 @@ test('thread_context uses per-session bounded history, then only new chat and re
   const initial = (await f.mcp('dev', 'team_inbox')).thread_context;
   assert.equal(initial.messages.length, 8);
   assert.equal(initial.omitted_count, 4);
-  assert.equal(initial.messages.at(-1).body, 'history-11');
+  assert.equal(initial.messages.at(-1).body, 'history-7');
   assert.ok(Buffer.byteLength(JSON.stringify(initial.messages)) <= 2048);
+  const initialIds = new Set(initial.messages.map((m) => m.id));
   await f.end(1);
   store.ackMessage(first.id, 'dev');
   store.sendMessage({ from_id: 'pm', to_id: 'other', kind: 'alert', body: 'noise', thread_id: 'group' });
@@ -991,8 +992,9 @@ test('thread_context uses per-session bounded history, then only new chat and re
   await reconcile();
   const next = (await f.mcp('dev', 'team_inbox')).thread_context;
   assert.equal(next.messages.length, 15);
-  assert.equal(next.omitted_count, 3);
-  assert.equal(next.messages.at(-1).body, 'new-17');
+  assert.equal(next.messages[0].body, 'history-8');
+  assert.ok(next.messages.every((m) => !initialIds.has(m.id)));
+  assert.ok(Buffer.byteLength(JSON.stringify(next.messages)) <= 4096);
   threadMessage(store, 'other', 'group', '字'.repeat(900));
   const bounded = store.threadContext('dev', 'session-1', 'group', []);
   assert.equal(bounded.messages.at(-1).body.length, 600);
@@ -1629,4 +1631,320 @@ test("every finished run reminds the curator exactly once and queued notices sur
   assert.ok(f.sends.some(({ paneId, text }) => paneId === 11 && text.includes("[记忆蒸馏提醒]")));
   emitFinished("failed-run");
   assert.equal(distill("failed-run").length, 1, "persistent dedupe survives restart");
+});
+
+// ---------------- Phase 1: delivery dedupe, direct reply & cursor ----------------
+
+test('phase1.1 pure broadcasts persist for history but never wake; actionable notices still wake', async t => {
+  const f = await fixture(t);
+  f.bind('pm', 2, 'pm');
+  f.bind('qa', 3, 'qa');
+  const { store, reconcile } = f.daemon;
+  const broadcast = store.sendMessage({ thread_id: 'general', from_id: 'system', to_id: 'pm',
+    kind: 'system', actionable: false, body: '[团队变动] 新增成员 ghost (dev, pi/default)' });
+  await reconcile();
+  assert.equal(f.sends.filter(({ paneId }) => paneId === 2).length, 0);
+  assert.equal(store.getMessage(broadcast.id).status, 'queued');
+  assert.ok(store.listThreadMessages('general').some((m) => m.id === broadcast.id));
+  const manual = await f.mcp('pm', 'team_inbox');
+  assert.ok(manual.messages.some((m) => m.id === broadcast.id));
+  const notice = store.sendNotice({ dedupe_key: 'phase1-actionable', thread_id: 'general',
+    from_id: 'scheduler', to_id: 'qa', kind: 'wake', body: '[需行动] 请处理' });
+  await reconcile();
+  const qaSends = f.sends.filter(({ paneId }) => paneId === 3);
+  assert.equal(qaSends.length, 1);
+  assert.match(qaSends[0].text, new RegExp(notice.message.id));
+});
+
+test('phase1.1 PM structured ask in general wakes Lead while member chatter and @text do not', async t => {
+  const f = await fixture(t);
+  f.bind('lead', 1, 'lead');
+  f.bind('pm', 2, 'pm');
+  const { store, reconcile } = f.daemon;
+  const chatter = store.sendMessage({ thread_id: 'general', from_id: 'pm', to_id: 'lead',
+    kind: 'chat', body: '@lead 普通闲聊，不触发唤醒' });
+  await reconcile();
+  assert.equal(f.sends.filter(({ paneId }) => paneId === 1).length, 0);
+  f.paneState(1, 'running');
+  const asked = await f.mcp('pm', 'team_ask', { to: 'lead', question: '请在 general 评审结构化请求', thread_id: 'general' });
+  assert.equal(asked.state, 'pending');
+  await reconcile();
+  assert.equal(f.sends.filter(({ paneId }) => paneId === 1).length, 0, 'busy Lead keeps work queued');
+  f.paneState(1, 'finished');
+  await reconcile();
+  const wakes = f.sends.filter(({ paneId }) => paneId === 1);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0].text, new RegExp(asked.message.id));
+  assert.match(wakes[0].text, /obligation|ask/);
+  await reconcile();
+  assert.equal(f.sends.filter(({ paneId }) => paneId === 1).length, 1, 'reconcile must not replay delivered wake');
+});
+
+test('phase1.2 short message uses direct reply without team_inbox and does not wake again', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store, reconcile } = f.daemon;
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: '今天构建通过了吗？' });
+  await reconcile();
+  const wake = f.sends.find(({ paneId }) => paneId === 1)?.text ?? '';
+  assert.match(wake, new RegExp(msg.id));
+  assert.match(wake, /今天构建通过了吗/);
+  assert.match(wake, /无需先调 team_inbox/);
+  const ackId = wake.match(/ack_delivery_id="([^"]+)"/)?.[1];
+  assert.ok(ackId);
+  const out = await f.mcp('dev', 'team_send', { to: 'human', body: '通过了', reply_to: msg.id, ack_delivery_id: ackId });
+  assert.equal(out.ok, true);
+  assert.equal(out.replayed, false);
+  assert.equal(out.message.reply_to, msg.id);
+  assert.equal(out.message.to_id, 'human');
+  assert.equal(store.getMessage(msg.id).status, 'acked');
+  await reconcile();
+  await f.end(1);
+  await reconcile();
+  assert.equal(f.sends.filter(({ paneId }) => paneId === 1).length, 1);
+});
+
+test('phase1.2 direct reply write failure rolls back and can retry safely', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store, reconcile } = f.daemon;
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: '短问题' });
+  await reconcile();
+  const wake = f.sends.find(({ paneId }) => paneId === 1).text;
+  const ackId = wake.match(/ack_delivery_id="([^"]+)"/)[1];
+  const originalInsert = store._insertMessage;
+  let shouldFail = true;
+  store._insertMessage = function (...args) {
+    if (shouldFail) { shouldFail = false; throw new Error('simulated_write_failure'); }
+    return originalInsert.apply(this, args);
+  };
+  const failed = await f.mcp('dev', 'team_send', { to: 'human', body: '重试回复', reply_to: msg.id, ack_delivery_id: ackId });
+  assert.equal(failed.ok, false);
+  assert.equal(store.listRepliesTo(msg.id).length, 0);
+  assert.equal(store.getMessage(msg.id).status, 'delivered');
+  const retried = await f.mcp('dev', 'team_send', { to: 'human', body: '重试回复', reply_to: msg.id, ack_delivery_id: ackId });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.message.reply_to, msg.id);
+  assert.equal(store.listRepliesTo(msg.id).length, 1);
+  assert.equal(store.getMessage(msg.id).status, 'acked');
+});
+
+test('phase1.2 lost response retry is idempotent and returns the original reply id', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store, reconcile } = f.daemon;
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: '请确认' });
+  await reconcile();
+  const ackId = f.sends.find(({ paneId }) => paneId === 1).text.match(/ack_delivery_id="([^"]+)"/)[1];
+  const args = { to: 'human', body: '已确认', reply_to: msg.id, ack_delivery_id: ackId };
+  const first = await f.mcp('dev', 'team_send', args);
+  const replay = await f.mcp('dev', 'team_send', args);
+  assert.equal(first.ok, true);
+  assert.equal(replay.ok, true);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.message.id, first.message.id);
+  assert.equal(store.listRepliesTo(msg.id).length, 1);
+});
+
+test('phase1.2 broadcast direct replies keep independent per-member receipts', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  f.bind('qa', 2);
+  const { store, reconcile } = f.daemon;
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'all', body: '@全员 请确认收到' });
+  await reconcile();
+  const wakeFor = (paneId) => f.sends.find(({ paneId: id }) => id === paneId).text;
+  const devAck = wakeFor(1).match(/ack_delivery_id="([^"]+)"/)?.[1];
+  const qaAck = wakeFor(2).match(/ack_delivery_id="([^"]+)"/)?.[1];
+  assert.ok(devAck && qaAck && devAck !== qaAck);
+  const devReply = await f.mcp('dev', 'team_send', { to: 'human', body: 'dev ok', reply_to: msg.id, ack_delivery_id: devAck });
+  assert.equal(devReply.ok, true);
+  let receipts = JSON.parse(store.getMessage(msg.id).receipts_json);
+  assert.equal(receipts.dev, 'acked');
+  assert.notEqual(receipts.qa, 'acked');
+  const forged = await f.mcp('dev', 'team_send', { to: 'human', body: '代签', reply_to: msg.id, ack_delivery_id: qaAck });
+  assert.equal(forged.ok, false);
+  const qaReply = await f.mcp('qa', 'team_send', { to: 'human', body: 'qa ok', reply_to: msg.id, ack_delivery_id: qaAck });
+  assert.equal(qaReply.ok, true);
+  receipts = JSON.parse(store.getMessage(msg.id).receipts_json);
+  assert.equal(receipts.dev, 'acked');
+  assert.equal(receipts.qa, 'acked');
+  assert.equal(store.listRepliesTo(msg.id).length, 2);
+});
+
+test('phase1.2 reply_to, attachments, backlog, obligations and long bodies fall back to team_inbox', async t => {
+  const cases = [
+    ['quote', (store) => {
+      const original = store.sendMessage({ thread_id: 'general', from_id: 'pm', to_id: 'qa', body: 'original' });
+      return store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'reply', reply_to: original.id });
+    }],
+    ['attachments', (store) => store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'see', attachments: ['a.png'] })],
+    ['long', (store) => store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'x'.repeat(600) })],
+  ];
+  for (const [name, setup] of cases) {
+    const f = await fixture(t);
+    f.bind('dev', 1, 'dev', false);
+    const { store, reconcile } = f.daemon;
+    setup(store);
+    await reconcile();
+    assert.equal(f.sends.length, 1, name);
+    assert.doesNotMatch(f.sends[0].text, /无需先调 team_inbox/, name);
+    assert.match(f.sends[0].text, /Call team_inbox/, name);
+  }
+  // multiple backlog
+  {
+    const f = await fixture(t);
+    f.bind('dev', 1);
+    const { store, reconcile } = f.daemon;
+    store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'one' });
+    store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'two' });
+    await reconcile();
+    assert.equal(f.sends.length, 1);
+    assert.doesNotMatch(f.sends[0].text, /无需先调 team_inbox/);
+    assert.match(f.sends[0].text, /共 2 条积压未读/);
+  }
+  // pending obligation
+  {
+    const f = await fixture(t);
+    f.bind('dev', 1);
+    const { store, reconcile } = f.daemon;
+    store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: 'short but obligation pending' });
+    store.db.prepare(`INSERT INTO obligations
+      (id, thread_id, member_id, kind, subject_id, generation, actions_json, state, failed_turns, created_at)
+      VALUES ('obl-direct-block', 'general', 'dev', 'ask', 'question-x', 'g', '["reply_ask"]', 'open', 0, ?)`)
+      .run(Date.now());
+    await reconcile();
+    assert.doesNotMatch(f.sends[0].text, /无需先调 team_inbox/);
+  }
+});
+
+test('phase1.2 ordinary team_send(reply_to) without ack_delivery_id keeps follow-up replies', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store } = f.daemon;
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'human', to_id: 'dev', body: '请回复' });
+  const first = await f.mcp('dev', 'team_send', { to: 'human', body: 'first', reply_to: msg.id });
+  const second = await f.mcp('dev', 'team_send', { to: 'human', body: 'second', reply_to: msg.id });
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.notEqual(first.message.id, second.message.id);
+  assert.equal(store.listRepliesTo(msg.id).length, 2);
+});
+
+test('phase1.3 delivery cursor delivers bounded chunks without repeats or skipping', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store, reconcile } = f.daemon;
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev', other: 'other' }));
+  for (let i = 0; i < 10; i += 1) {
+    threadMessage(store, 'other', 'group', `chunk-${i}-` + 'x'.repeat(330), 'pm');
+  }
+  threadMessage(store, 'dev', 'group', 'trigger', 'human');
+  await reconcile();
+  const first = (await f.mcp('dev', 'team_inbox')).thread_context;
+  assert.ok(first.messages.length > 0 && first.messages.length < 10);
+  assert.equal(first.messages[0].body.slice(0, 7), 'chunk-0');
+  assert.ok(first.omitted_count > 0);
+  const cursor = store.deliveryCursor('dev', 'group', 'session-1');
+  assert.ok(cursor);
+  const lastDelivered = store.db.prepare('SELECT id FROM messages WHERE rowid = ?').get(cursor.last_rowid);
+  assert.equal(lastDelivered.id, first.messages.at(-1).id);
+  const second = (await f.mcp('dev', 'team_inbox')).thread_context;
+  assert.ok(second.messages.length > 0);
+  const firstIds = new Set(first.messages.map((m) => m.id));
+  assert.ok(second.messages.every((m) => !firstIds.has(m.id)), 'cursor must not repeat delivered messages');
+  assert.equal(second.messages[0].body.slice(0, 7), `chunk-${first.messages.length}`);
+});
+
+test('phase1.3 confirmed_session_id switch gets an independent cursor without missing context', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-cursor-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new OrchStore(path.join(dir, 'state.db'));
+  t.after(() => store.close());
+  store.upsertMember({ id: 'dev', role: 'dev', cli: 'pi' });
+  store.ensureThread({ id: 'group' });
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));
+  store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'old-1' });
+  store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'old-2' });
+  const a1 = store.threadContext('dev', 'sess-a', 'group', [], { commit: true });
+  assert.deepEqual(a1.messages.map((m) => m.body), ['old-1', 'old-2']);
+  store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'new-3' });
+  const a2 = store.threadContext('dev', 'sess-a', 'group', [], { commit: true });
+  assert.deepEqual(a2.messages.map((m) => m.body), ['new-3']);
+  const b1 = store.threadContext('dev', 'sess-b', 'group', [], { commit: true });
+  assert.deepEqual(b1.messages.map((m) => m.body), ['old-1', 'old-2', 'new-3']);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM thread_delivery_cursors').get().c, 2);
+  assert.deepEqual(store.threadContext('dev', 'sess-a', 'group', [], { commit: false }).messages, []);
+});
+
+test('phase1.3 team_inbox quotes visible reply_to within budget and preserves reply_to when not visible/too large', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store } = f.daemon;
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));
+  const quoted = store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'dev', body: '被引用原文-完整' });
+  const incoming = store.sendMessage({ thread_id: 'group', from_id: 'human', to_id: 'dev', body: '短回复', reply_to: quoted.id });
+  const inbox = await f.mcp('dev', 'team_inbox');
+  const message = inbox.messages.find((m) => m.id === incoming.id);
+  assert.ok(message);
+  assert.equal(message.reply_to, quoted.id);
+  assert.equal(message.quoted_message?.body, '被引用原文-完整');
+  const huge = store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'dev', body: '长'.repeat(1200) });
+  const incoming2 = store.sendMessage({ thread_id: 'group', from_id: 'human', to_id: 'dev', body: '再次回复', reply_to: huge.id });
+  const inbox2 = await f.mcp('dev', 'team_inbox');
+  const message2 = inbox2.messages.find((m) => m.id === incoming2.id);
+  assert.ok(message2);
+  assert.equal(message2.reply_to, huge.id);
+  assert.equal(message2.quoted_message, undefined);
+  protocolThread(store, 'secret', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ pm: 'pm' }));
+  const secret = store.sendMessage({ thread_id: 'secret', from_id: 'pm', to_id: 'pm', body: '机密原文' });
+  const crossIncoming = store.sendMessage({ thread_id: 'group', from_id: 'human', to_id: 'dev', body: '跨群引用', reply_to: secret.id });
+  const inbox3 = await f.mcp('dev', 'team_inbox');
+  const message3 = inbox3.messages.find((m) => m.id === crossIncoming.id);
+  assert.ok(message3);
+  assert.equal(message3.reply_to, secret.id);
+  assert.equal(message3.quoted_message, undefined);
+  assert.equal(store.messageVisibleToMember('dev', secret), false);
+});
+
+test('phase1.3 team_inbox(message_id) is read-only, permission-checked and supports chunked continuation', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  const memoryDir = path.join(f.root, '.agent-bus', 'memory');
+  fs.mkdirSync(memoryDir, { recursive: true });
+  fs.writeFileSync(path.join(memoryDir, 'MEMORY.md'), '# Project rule\n');
+  const msg = store.sendMessage({ thread_id: 'general', from_id: 'pm', to_id: 'dev', body: 'X'.repeat(2500) });
+  const read = await f.mcp('dev', 'team_inbox', { message_id: msg.id });
+  assert.equal(read.ok, true);
+  assert.equal(read.read_only, true);
+  assert.equal(read.truncated, true);
+  assert.equal(read.has_more, true);
+  assert.equal(read.message.body.length, 2000);
+  assert.equal(store.getMessage(msg.id).status, 'queued');
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM inbox_memory_injections').get().c, 0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM thread_delivery_cursors').get().c, 0);
+  assert.equal(read.thread_context, undefined);
+  assert.equal(read.messages, undefined);
+  const rest = await f.mcp('dev', 'team_inbox', { message_id: msg.id, offset: read.next_offset });
+  assert.equal(rest.ok, true);
+  assert.equal(rest.truncated, false);
+  assert.equal(read.message.body + rest.message.body, 'X'.repeat(2500));
+  const normal = await f.mcp('dev', 'team_inbox');
+  assert.equal(normal.project_memory.injected, true);
+  assert.equal(store.getMessage(msg.id).status, 'seen');
+  protocolThread(store, 'private', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ pm: 'pm' }));
+  const hidden = store.sendMessage({ thread_id: 'private', from_id: 'pm', to_id: 'pm', body: '不可见' });
+  const denied = await f.mcp('dev', 'team_inbox', { message_id: hidden.id });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error, 'message_not_visible');
+  const missing = await f.mcp('dev', 'team_inbox', { message_id: 'msg_missing' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'message_not_found');
 });

@@ -11,8 +11,8 @@ const text = { type: "string" };
 const obligationFields = { obligation_id: text, turn_epoch: { type: "integer" }, body: text };
 const obligationRequired = ["obligation_id", "turn_epoch"];
 export const COLLABORATION_TOOLS = [
-  tool("team_inbox", "Read your inbox and mark messages seen. Returns pending obligations and allowed actions.",
-    { include_acked: { type: "boolean" } }, []),
+  tool("team_inbox", "Read your inbox and mark messages seen. Returns pending obligations and allowed actions. Pass message_id for a strictly read-only single-message lookup; offset/cursor continue a truncated body.",
+    { include_acked: { type: "boolean" }, message_id: text, offset: { type: "integer", minimum: 0 }, cursor: text }, []),
   tool("team_ask", "Ask asynchronously. A reply is delivered to your inbox when submitted.",
     { to: text, question: text, thread_id: text }, ["to", "question"]),
   tool("reply_ask", "Reply to a question and fulfill its obligation in this turn.", obligationFields, [...obligationRequired, "body"]),
@@ -170,6 +170,16 @@ export class Collaboration {
     if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
     const turn = this.ledger.active(actor);
     const active = turn?.thread_id;
+    if (input.ack_delivery_id != null && String(input.ack_delivery_id).trim()) {
+      const outcome = this.store.directReplyAndAck({
+        memberId: actor, replyTo: input.reply_to, ackDeliveryId: input.ack_delivery_id,
+        to: input.to, body: input.body, attachments: input.attachments || [],
+        kind: input.kind || "reply", threadId: input.thread_id || null,
+      }, senderContext);
+      const wake = this.ledger.wakes.get(turn?.turn_epoch);
+      if (wake && original && original.thread_id === active) wake.replied = true;
+      return { ...outcome, deliveryReply: true };
+    }
     const threadId = input.thread_id || original?.thread_id || active || 'general';
     if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
     const mentions = Array.from(String(input.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]);

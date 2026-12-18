@@ -100,6 +100,7 @@ const TOOLS = [
         thread_id: { type: "string", description: "Optional thread id (defaults to 'general')" },
         kind: { type: "string", enum: ["chat", "dispatch", "reply", "wake"], description: "Message kind" },
         reply_to: { type: "string", description: "Optional message id being replied to" },
+        ack_delivery_id: { type: "string", description: "Optional idempotent direct-reply delivery id from the wake prompt" },
         attachments: { type: "array", items: { type: "string" }, description: "Optional file paths" },
       },
     },
@@ -371,7 +372,7 @@ async function executeTool(name, args = {}) {
     case "job_rework": {
       const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
         jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-      }, { retry: COMPOUND_ACTIONS.includes(name) });
+      }, { retry: COMPOUND_ACTIONS.includes(name) || (name === "team_send" && Boolean(args.ack_delivery_id)) });
       return JSON.parse(rpc.result.content[0].text);
     }
     case "job_enqueue":

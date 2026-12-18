@@ -27,20 +27,29 @@ CREATE TABLE IF NOT EXISTS delivery_wakes (
   next_at INTEGER NOT NULL,
   PRIMARY KEY (kind, item_id)
 );
+CREATE TABLE IF NOT EXISTS delivery_replies (
+  member_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  ack_delivery_id TEXT NOT NULL,
+  reply_message_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (member_id, message_id),
+  UNIQUE (ack_delivery_id)
+);
 CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
 DROP VIEW IF EXISTS delivery_work;
 CREATE VIEW delivery_work AS
   SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
          thread_id, body, from_id, kind AS message_kind, status, NULL AS run_id, NULL AS title,
          NULL AS lease_expires_at, 0 AS blocking, id AS wake_key
-    FROM messages WHERE status = 'queued' AND to_id <> 'all' AND NOT EXISTS (
+    FROM messages WHERE status = 'queued' AND to_id <> 'all' AND actionable = 1 AND NOT EXISTS (
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
     )
   UNION ALL
   SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
          r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
     FROM messages m, json_each(m.receipts_json) r
-    WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL
+    WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL AND m.actionable = 1
   UNION ALL
   SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
          'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0, id
@@ -50,6 +59,27 @@ CREATE VIEW delivery_work AS
          NULL, subject_id, NULL, failed_turns + 1, id
     FROM obligations WHERE state = 'open' AND turn_epoch IS NULL;
 `;
+
+// Deterministic member-scoped fallback used when a delivery has no stable
+// transport key. The direct-reply path prefers the existing wake_key so
+// retries reuse the same identifier.
+export function directReplyAckId(memberId, messageId) {
+  return `ack_${createHash("sha256").update(JSON.stringify([String(memberId), String(messageId)])).digest("hex").slice(0, 24)}`;
+}
+
+export function deliveryAckId(memberId, message) {
+  if (!message) return null;
+  if (message.to_id === "all") return `${message.id}:${memberId}`;
+  if (message.to_id === memberId) return message.id;
+  return null;
+}
+
+export function allowedAckDeliveryIds(memberId, message) {
+  const ids = new Set([directReplyAckId(memberId, message.id)]);
+  const existing = deliveryAckId(memberId, message);
+  if (existing) ids.add(existing);
+  return ids;
+}
 
 // Keep retry keys per recipient without rewriting existing delivery_wakes tables.
 const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
@@ -157,7 +187,7 @@ export async function deliverRunning(store, sessions, pane, turn, items, now, de
   }
 }
 
-export function formatWake(items, { epoch, context, snapshot } = {}) {
+export function formatWake(items, { epoch, context, snapshot, directReply = null } = {}) {
   const jobs = items.filter((item) => item.kind === "assigned");
   const obligations = items.filter((item) => item.kind === "obligation");
   const messages = items.filter((item) => item.kind === "message" &&
@@ -167,7 +197,11 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
   if (messages.length) {
     if (messages.length > 1) detail.push(`共 ${messages.length} 条积压未读，请结合最新上下文统一处理，勿逐条补回已过时寒暄`);
     label.push(`inbox(${messages.length})`);
-    detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
+    if (directReply) {
+      detail.push(`Message ${directReply.message_id} from ${directReply.from_id} in ${directReply.thread_id}: ${JSON.stringify(directReply.body)}`);
+    } else {
+      detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
+    }
   }
   if (jobs.length) {
     label.push(`job ${jobs[0].item_id}`);
@@ -178,10 +212,15 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
     label.push(corrections.length ? `correction(${corrections.length})` : `obligation(${obligations.length})`);
     detail.push(obligations.map((item) => `${item.message_kind} ${item.title} [${item.item_id}]`).join(", "));
   }
-  if (messages.some(item => item.from_id === 'human')) detail.push('请用 team_send(to="human") 在原群回复客户。');
+  if (messages.some(item => item.from_id === 'human') && !directReply) detail.push('请用 team_send(to="human") 在原群回复客户。');
   if (epoch) detail.push(`Turn ${epoch}.`);
-  detail.push("Call team_inbox to read this thread and execute its pending actions.");
+  if (directReply) {
+    detail.push(`短消息直回: 无需先调 team_inbox，可直接调用 team_send(to=${JSON.stringify(directReply.from_id)}, reply_to=${JSON.stringify(directReply.message_id)}, ack_delivery_id=${JSON.stringify(directReply.ack_delivery_id)}, body="<回复内容>") 回复；回执会随回复原子确认。`);
+  } else {
+    detail.push("Call team_inbox to read this thread and execute its pending actions.");
+  }
   if (context) detail.push(`Thread ${items[0].thread_id}, context ${context}.`);
-  const prompt = `[orch · ${label.join("+")}] ${detail.join(" ")}`.replace(/\s+/g, " ");
-  return (snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt) + attachmentContext(messages);
+  const raw = `[orch · ${label.join("+")}] ${detail.join(" ")}`;
+  const prompt = directReply ? raw : raw.replace(/\s+/g, " ");
+  return (snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt) + (directReply ? "" : attachmentContext(messages));
 }

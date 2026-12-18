@@ -115,7 +115,7 @@ export function createMemberManagement({ store, readTeam, writeTeam, approverId,
           wtNote = worktree.removed ? "；worktree 已安全回收" : `；worktree 已保留（${worktree.reason || "preserved"}${patch}）`;
         }
         store.sendMessage({
-          thread_id: "general", from_id: "system", to_id: reviewer, kind: "system",
+          thread_id: "general", from_id: "system", to_id: reviewer, kind: "system", actionable: false,
           body: `[团队变动] 移除成员 ${id} (${existing?.role || id})${rqNote}${wtNote}`,
         });
       }
