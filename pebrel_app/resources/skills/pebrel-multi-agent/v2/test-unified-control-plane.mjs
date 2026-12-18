@@ -176,6 +176,20 @@ test('mounted Hub persists channels and manages chat members and attachments', a
   assert.equal(summary.pinned_target_id, 'lead');
   assert.equal(summary.last_message_preview, 'hello');
   assert.ok(summary.last_activity_at && summary.unread_count === 0);
+  // Unread is per (channel, member): an agent reply to the human raises it,
+  // marking the channel read clears it, and a newer reply counts again.
+  await request(`${thread}/messages`, { from_id: 'lead', to_id: 'human', body: 'reply one' });
+  const unreadSummary = (await request('threads')).threads.find(entry => entry.id === chat.thread.id);
+  assert.equal(unreadSummary.unread_count, 1);
+  const read = await request(`${thread}/read`, { member_id: 'human' });
+  assert.equal(read.cursor.unread_count, 0);
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 0);
+  await request(`${thread}/messages`, { from_id: 'lead', to_id: 'human', body: 'reply two' });
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 1);
+  const otherMember = await request(`${thread}/read`, { member_id: 'lead' });
+  assert.equal(otherMember.cursor.member_id, 'lead');
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 1);
+  assert.equal((await send(`${base}/${thread}/read`, { member_id: ' ' })).status, 400);
   const removed = await request(`${thread}/members`, { members: ['other'], stop_members: ['other', 'lead'] }, 'DELETE');
   assert.deepEqual(removed.stopped_members, ['other']);
   assert.deepEqual((await request(thread, { stop_members: ['lead'] }, 'DELETE')).stopped_members, ['lead']);

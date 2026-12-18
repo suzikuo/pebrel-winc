@@ -1520,3 +1520,23 @@ mod dispatch {
         }
     }
 }
+
+#[test]
+fn chat_detail_back_bindings_only_apply_in_the_detail_context() {
+    use gpui::{KeyContext, Keymap, Keystroke};
+    let keymap = Keymap::new(chat_detail_navigation_bindings().to_vec());
+    let detail_context = [KeyContext::parse(
+        crate::gpui_shell::workspace::teams_panel::chat_details::DETAIL_KEY_CONTEXT,
+    )
+    .unwrap()];
+    let terminal_context = [KeyContext::parse(crate::gpui_shell::terminal::KEY_CONTEXT).unwrap()];
+    for combo in ["alt-left", "escape"] {
+        let keystroke = [Keystroke::parse(combo).unwrap()];
+        let (bindings, pending) = keymap.bindings_for_input(&keystroke, &detail_context);
+        assert!(!pending, "{combo} pending in detail");
+        assert_eq!(bindings.len(), 1, "{combo} bound in detail");
+        assert!(bindings[0].action().as_any().is::<BackChatDetail>(), "{combo} action");
+        let (bindings, _) = keymap.bindings_for_input(&keystroke, &terminal_context);
+        assert!(bindings.is_empty(), "{combo} must not capture terminal keys");
+    }
+}

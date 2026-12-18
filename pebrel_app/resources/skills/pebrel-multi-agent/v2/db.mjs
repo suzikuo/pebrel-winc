@@ -297,6 +297,18 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at
 CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
 CREATE INDEX IF NOT EXISTS idx_messages_created_id ON messages(created_at, id);
 
+-- Personal read position per channel. last_rowid is the highest messages.rowid
+-- the member has read in that thread; unread counts compare against it so
+-- refresh, pagination and reconnect keep one counting rule. No foreign key:
+-- cursors may exist for the implicit general channel before any row is created.
+CREATE TABLE IF NOT EXISTS thread_read_cursors (
+  thread_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  last_rowid INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, member_id)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -990,13 +1002,69 @@ export class OrchStore {
     }).result;
   }
 
-  listThreads(limit = 50) {
+  // Unread is per (channel, member): messages newer than that member's read
+  // cursor where the member is a recipient and the sender is someone else.
+  // Self-sent messages never count, and a cursor only advances, so repeated
+  // syncs, pagination and reconnect cannot inflate or lose the count.
+  unreadCount(threadId, memberId = 'human') {
+    const member = String(memberId || 'human');
+    const row = this.db.prepare(`SELECT count(*) AS n FROM messages m
+      LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+      LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
+      WHERE m.thread_id = ?
+        AND m.rowid > COALESCE(c.last_rowid, 0)
+        AND m.from_id <> ? AND m.from_id <> 'system'
+        AND m.kind IN ('chat','reply')
+        AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)`)
+      .get(member, member, String(threadId), member, member);
+    return Number(row?.n ?? 0);
+  }
+
+  threadReadCursor(threadId, memberId = 'human') {
+    return this.db.prepare('SELECT * FROM thread_read_cursors WHERE thread_id = ? AND member_id = ?')
+      .get(String(threadId), String(memberId || 'human')) || null;
+  }
+
+  // Advance one member's read position in a channel. `upto_rowid` lets a client
+  // pin the position to the newest message it actually rendered; the cursor
+  // never moves backwards.
+  markThreadRead({ thread_id, member_id = 'human', upto_rowid = null } = {}) {
+    const threadId = String(thread_id ?? '').trim();
+    const member = String(member_id ?? '').trim();
+    if (!threadId) throw new Error('thread_id is required');
+    if (!member) throw new Error('member_id is required');
+    return this.withTx((emit) => {
+      const latest = Number(this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS last FROM messages WHERE thread_id = ?')
+        .get(threadId)?.last ?? 0);
+      const requested = upto_rowid === null || upto_rowid === undefined ? latest : Number(upto_rowid);
+      const target = Math.max(0, Math.min(latest, Number.isFinite(requested) ? Math.trunc(requested) : latest));
+      const existing = Number(this.threadReadCursor(threadId, member)?.last_rowid ?? 0);
+      const last_rowid = Math.max(existing, target);
+      const ts = this._nowIso();
+      this.db.prepare(`INSERT INTO thread_read_cursors (thread_id, member_id, last_rowid, updated_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(thread_id, member_id) DO UPDATE SET last_rowid = excluded.last_rowid, updated_at = excluded.updated_at`)
+        .run(threadId, member, last_rowid, ts);
+      const cursor = { thread_id: threadId, member_id: member, last_rowid, updated_at: ts };
+      if (last_rowid !== existing) emit('thread.read', 'thread', threadId, cursor);
+      return { ...cursor, unread_count: this.unreadCount(threadId, member) };
+    }).result;
+  }
+
+  listThreads(limit = 50, memberId = 'human') {
     const roster = this.groupRoster();
+    const member = String(memberId || 'human');
     return this.db.prepare(`SELECT t.*, t.updated_at AS last_activity_at,
       COALESCE((SELECT substr(body,1,80) FROM messages WHERE thread_id=t.id ORDER BY created_at DESC, rowid DESC LIMIT 1),'') AS last_message_preview,
-      (SELECT count(*) FROM messages WHERE thread_id=t.id AND to_id='human' AND status IN ('queued','delivered','seen')) AS unread_count,
+      COALESCE((SELECT count(*) FROM messages m
+        LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+        LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+          AND m.from_id <> ? AND m.from_id <> 'system'
+          AND m.kind IN ('chat','reply')
+          AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)), 0) AS unread_count,
       p.participants_json FROM threads t LEFT JOIN thread_protocols p ON p.thread_id=t.id
-      WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`).all(limit)
+      WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`)
+      .all(member, member, member, member, limit)
       .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
   }
 

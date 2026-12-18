@@ -151,7 +151,8 @@ gpui::actions!(
         CopySelection,
         PasteClipboard,
         ToggleFullscreen,
-        OpenQuickJump
+        OpenQuickJump,
+        BackChatDetail
     ]
 );
 

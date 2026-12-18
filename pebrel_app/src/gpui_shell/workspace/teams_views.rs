@@ -1154,7 +1154,7 @@ impl TeamsPanel {
             .into_any_element()
     }
 
-    fn render_job_detail(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_job_detail(&self, job: &Job, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1279,7 +1279,7 @@ impl TeamsPanel {
         column.into_any_element()
     }
 
-    fn render_open_path(
+    pub(super) fn render_open_path(
         &self,
         cx: &mut Context<Self>,
         id: String,
@@ -1369,7 +1369,7 @@ pub(super) fn message_kind_color(theme: &gpui_component::Theme, kind: &str) -> g
     }
 }
 
-fn detail_row(label: &'static str, value: String, muted: gpui::Hsla) -> gpui::AnyElement {
+pub(super) fn detail_row(label: &'static str, value: String, muted: gpui::Hsla) -> gpui::AnyElement {
     h_flex()
         .gap_2()
         .text_xs()
@@ -1378,7 +1378,7 @@ fn detail_row(label: &'static str, value: String, muted: gpui::Hsla) -> gpui::An
         .into_any_element()
 }
 
-fn non_empty(value: Option<&str>) -> Option<&str> {
+pub(super) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
 

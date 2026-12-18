@@ -21,7 +21,7 @@ pub use create::{
 };
 pub use threads::{
     CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
-    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol,
+    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol, ThreadReadCursor,
     build_protocol_participants,
 };
 

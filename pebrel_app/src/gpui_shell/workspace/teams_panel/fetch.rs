@@ -685,6 +685,20 @@ pub(super) fn default_send_thread_message(
         .map_err(|error| error.to_string())
 }
 
+pub(super) type TeamsMarkThreadRead = Arc<
+    dyn Fn(&str, &str, &str) -> Result<crate::teams::ThreadReadCursor, String> + Send + Sync,
+>;
+
+pub(super) fn default_mark_thread_read(
+    project_id: &str,
+    thread_id: &str,
+    member_id: &str,
+) -> Result<crate::teams::ThreadReadCursor, String> {
+    default_hub_client()
+        .mark_thread_read(project_id, thread_id, member_id)
+        .map_err(|error| error.to_string())
+}
+
 pub(super) type TeamsPatchThread =
     Arc<dyn Fn(&str, &str, &crate::teams::ThreadPatch) -> Result<ThreadInfo, String> + Send + Sync>;
 

@@ -5,6 +5,9 @@
 use super::*;
 use crate::teams::{CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol};
 
+#[path = "chat_details.rs"]
+mod chat_details;
+
 #[gpui::test]
 fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(
     cx: &mut TestAppContext,
@@ -402,7 +405,7 @@ fn chat_follows_late_history_and_new_messages_until_scrolled_up(cx: &mut TestApp
                 online: true,
                 snapshot: Ok(data.clone()),
                 matches: Vec::new(),
-            });
+            }, cx);
             cx.notify();
         });
         draw(window);
@@ -1045,4 +1048,320 @@ fn equivalent_poll_results_skip_notify_while_changes_and_loading_notify(cx: &mut
     draw(window);
     assert_eq!(notifies.get(), 1, "painted loading state must repaint when the poll finishes");
     panel.read_with(window, |panel, _| assert!(!panel.loading));
+}
+
+fn unread_chat_message(index: usize) -> TeamMessage {
+    TeamMessage {
+        id: format!("msg-{index}"),
+        thread_id: "general".into(),
+        from_id: "pm".into(),
+        to_id: "human".into(),
+        kind: "chat".into(),
+        body: format!("第 {index} 条未读消息 {}", "连续的长段落，英文 mixed text。".repeat(8)),
+        ..Default::default()
+    }
+}
+
+fn unread_chat_snapshot() -> TeamsSnapshot {
+    let mut data = chat_snapshot();
+    data.threads[0].unread_count = 2;
+    data.recent_messages = (1..=20).map(unread_chat_message).collect();
+    data
+}
+
+fn wait_draws(window: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        draw(window);
+        if done(window) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "condition was not reached");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn visible_tail_chat_advances_read_cursor_once_and_history_keeps_unread(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open(cx);
+    // TestPlatform starts windows inactive; reading requires an active window.
+    window.update(|window, _| window.activate_window());
+    let data = unread_chat_snapshot();
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data.clone());
+        panel.mark_thread_read_fn = Arc::new(move |project, thread, member| {
+            recorded.lock().unwrap().push((
+                project.to_owned(),
+                thread.to_owned(),
+                member.to_owned(),
+            ));
+            Ok(crate::teams::ThreadReadCursor {
+                thread_id: thread.to_owned(),
+                member_id: member.to_owned(),
+                last_rowid: 2,
+                updated_at: None,
+                unread_count: 0,
+            })
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    // Merely listing discussions does not advance any cursor.
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    assert!(calls.lock().unwrap().is_empty(), "the thread list must not mark read");
+
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(
+            panel.active && panel.window_active && panel.chat_at_tail,
+            "active={} window={} tail={} unread={} inflight={:?} thread={}",
+            panel.active,
+            panel.window_active,
+            panel.chat_at_tail,
+            panel.data.threads[0].unread_count,
+            panel.chat_read_inflight,
+            panel.selected_thread_id,
+        );
+    });
+    wait_draws(window, |_| !calls.lock().unwrap().is_empty());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("proj".to_owned(), "general".to_owned(), "human".to_owned())]
+    );
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.threads[0].unread_count, 0, "badge clears to zero");
+    });
+    // The badge is hidden once read; repeated renders do not re-post the tail.
+    draw(window);
+    draw(window);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // A new message arriving while the user reads at the tail advances again.
+    let mut next = data.clone();
+    next.threads[0].unread_count = 1;
+    next.recent_messages.push(unread_chat_message(21));
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(next.clone());
+        panel.refresh(cx);
+    });
+    wait_draws(window, |_| calls.lock().unwrap().len() == 2);
+
+    // Scrolling up into history keeps the next unread message unread.
+    let scroll = panel.read_with(window, |panel, _| panel.chat_scroll.clone());
+    assert!(scroll.max_offset().y > px(120.), "fixture must overflow to scroll, max={:?}", scroll.max_offset());
+    scroll.set_offset(gpui::point(px(0.), px(0.)));
+    let mut history = next.clone();
+    history.threads[0].unread_count = 1;
+    history.recent_messages.push(unread_chat_message(22));
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(history.clone());
+        panel.refresh(cx);
+    });
+    draw(window);
+    draw(window);
+    assert_eq!(calls.lock().unwrap().len(), 2, "reading history must not clear unread");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.threads[0].unread_count, 1);
+    });
+
+    // A hidden panel never advances the cursor either.
+    panel.update(window, |panel, cx| panel.set_active(false, None, cx));
+    draw(window);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // A backgrounded window likewise keeps unread messages unread.
+    window.deactivate_window();
+    window.update(|window, _| assert!(!window.is_window_active(), "window must be inactive"));
+    let data = unread_chat_snapshot();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch({
+            let mut d = data.clone();
+            d.threads[0].unread_count = 1;
+            d
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.window_active, "panel saw an active window while inactive");
+    });
+    draw(window);
+    assert_eq!(calls.lock().unwrap().len(), 2, "inactive window must not mark read");
+    // Reactivating and reading at the tail advances it again.
+    window.update(|window, _| window.activate_window());
+    wait_draws(window, |_| calls.lock().unwrap().len() == 3);
+}
+
+#[gpui::test]
+fn unsent_draft_defers_team_follow_until_cleared_or_sent(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.all_projects = vec![project("proj", "/work/orch"), project("beta", "/work/beta")];
+    let queries: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = queries.clone();
+    let fetched = data.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = Arc::new(move |query: TeamsFetchQuery| {
+            recorded.lock().unwrap().push(query.project_id.clone());
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(fetched.clone()),
+                matches: Vec::new(),
+            }
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    // No draft: moving the terminal to another project re-follows immediately.
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/beta")), cx);
+    });
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.follow_deferred);
+        assert_eq!(panel.selected_project, None);
+    });
+
+    // Restore the bound team, then type a draft.
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, None, cx);
+        cx.notify();
+    });
+    draw(window);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("未发送草稿");
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, Some(PathBuf::from("/work/beta")), cx);
+    });
+    panel.update(window, |panel, cx| {
+        assert!(panel.follow_deferred, "a draft pauses automatic team switching");
+        assert_eq!(panel.selected_project.as_deref(), Some("proj"));
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("proj"));
+        // The hub resolves the terminal cwd to the switchable project list.
+        panel.matches = vec![matched("beta", "beta", "/work/beta")];
+        cx.notify();
+    });
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-follow-deferred").is_some(),
+        "the chat view names the projects that can be switched to"
+    );
+    assert!(window.debug_bounds("teams-follow-switch-beta").is_some());
+
+    // Clearing the draft resumes following the terminal's project.
+    window.simulate_keystrokes(
+        "backspace backspace backspace backspace backspace backspace",
+    );
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(!panel.follow_deferred));
+    assert_eq!(
+        queries.lock().unwrap().last().cloned(),
+        Some(None),
+        "clearing the draft resumes following the terminal project"
+    );
+}
+
+#[gpui::test]
+fn team_and_channel_drafts_restore_across_manual_switches(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let all_projects = vec![project("proj", "/work/orch"), project("beta", "/work/beta")];
+    let mut alpha = chat_snapshot();
+    alpha.all_projects = all_projects.clone();
+    let mut beta = chat_snapshot();
+    beta.all_projects = all_projects;
+    beta.project = Some(project("beta", "/work/beta"));
+    beta.threads[0].title = "general".into();
+    beta.threads.push(ThreadInfo {
+        id: "ops".into(),
+        title: "运维".into(),
+        kind: "team".into(),
+        ..Default::default()
+    });
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(alpha.clone());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("alpha draft");
+    draw(window);
+
+    // Switch to beta via the manual project picker path.
+    let state = Arc::new(std::sync::Mutex::new(beta.clone()));
+    let beta_state = state.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = Arc::new(move |query: TeamsFetchQuery| {
+            let mut snapshot = beta_state.lock().unwrap().clone();
+            if query.project_id.is_none() {
+                snapshot.project = None;
+            }
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(snapshot),
+                matches: Vec::new(),
+            }
+        });
+        panel.switch_project("beta".to_owned(), cx);
+    });
+    draw(window);
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("beta"));
+        assert_eq!(panel.selected_thread_id, "general");
+        assert_eq!(panel.pending_draft_restore, None);
+    });
+    // Beta's ops channel keeps its own draft and last channel memory.
+    panel.update(window, |panel, cx| {
+        panel.select_thread("ops".to_owned(), cx);
+    });
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("beta ops draft");
+    draw(window);
+
+    // Switch back to alpha: the general draft and channel are restored.
+    let alpha_state = alpha.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(alpha_state);
+        panel.switch_project("proj".to_owned(), cx);
+    });
+    draw(window);
+    draw(window);
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.selected_thread_id, "general");
+        assert_eq!(panel.current_draft_text(cx), "alpha draft");
+    });
+
+    // And back to beta: it remembers the ops channel and its draft.
+    let beta_state = beta.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(beta_state);
+        panel.switch_project("beta".to_owned(), cx);
+    });
+    draw(window);
+    draw(window);
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.selected_thread_id, "ops");
+        assert_eq!(panel.current_draft_text(cx), "beta ops draft");
+    });
 }

@@ -80,10 +80,16 @@ fn member_field(
 impl TeamsPanel {
     pub(super) fn ensure_chat_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = self.chat_placeholder();
-        if let Some(input) = &self.chat_input {
+        if let Some(input) = self.chat_input.clone() {
             if self.chat_placeholder != placeholder {
                 self.chat_placeholder = placeholder.clone();
                 input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+            }
+            if let Some(text) = self.pending_draft_restore.take() {
+                if input.read(cx).value() != text {
+                    input.update(cx, |state, cx| state.set_value(text, window, cx));
+                }
+                self.chat_draft = self.draft_state(cx);
             }
             return;
         }
@@ -103,6 +109,15 @@ impl TeamsPanel {
                     panel.mention_index = 0;
                     cx.notify();
                 }
+                // Emptying the draft releases the deferred auto-follow.
+                if panel.follow_deferred
+                    && !panel.project_pinned
+                    && !panel.chat_input_has_text(cx)
+                {
+                    panel.follow_deferred = false;
+                    panel.selected_project = None;
+                    panel.start_fetch(cx);
+                }
             } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let candidates = panel.mentions(cx);
                 if let Some(id) = candidates.get(panel.mention_index) {
@@ -112,6 +127,10 @@ impl TeamsPanel {
                 }
             }
         }).detach();
+        if let Some(text) = self.pending_draft_restore.take() {
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+        self.chat_draft = self.draft_state(cx);
         self.chat_input = Some(input);
     }
 
@@ -184,6 +203,13 @@ impl TeamsPanel {
                             panel.chat_draft = Default::default();
                             panel.mention_index = 0;
                         }
+                        if panel.follow_deferred
+                            && !panel.project_pinned
+                            && !panel.chat_input_has_text(cx)
+                        {
+                            panel.follow_deferred = false;
+                            panel.selected_project = None;
+                        }
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
                         panel.start_fetch(cx);
@@ -199,6 +225,74 @@ impl TeamsPanel {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Advance the personal read cursor for the visible channel. Only runs
+    /// while the transcript is rendered at its tail in an active window;
+    /// backgrounded windows, hidden panels and history views keep unread.
+    pub(super) fn maybe_advance_thread_read(
+        &mut self,
+        latest: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active || !self.window_active || !self.chat_at_tail {
+            return;
+        }
+        if self.chat_read_inflight.is_some() {
+            return;
+        }
+        if !self.online || self.data.daemon_offline {
+            return;
+        }
+        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
+            return;
+        };
+        let thread_id = self.active_thread_id();
+        let Some(thread) = self.data.threads.iter().find(|thread| thread.id == thread_id) else {
+            return;
+        };
+        if thread.unread_count == 0 {
+            return;
+        }
+        // Same tail already advanced (or attempted): wait for a newer message
+        // or a fresh channel before posting again.
+        let tail_key = latest.unwrap_or_default();
+        if !tail_key.is_empty() && self.chat_read_tail.as_deref() == Some(tail_key.as_str()) {
+            return;
+        }
+        self.chat_read_inflight = Some(thread_id.clone());
+        let generation = self.generation;
+        let mark = self.mark_thread_read_fn.clone();
+        let read_thread = thread_id.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { mark(&project_id, &thread_id, "human") });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.chat_read_inflight.as_deref() == Some(read_thread.as_str()) {
+                    panel.chat_read_inflight = None;
+                }
+                if panel.generation != generation || !panel.active || !panel.window_active {
+                    cx.notify();
+                    return;
+                }
+                if panel.active_thread_id() != read_thread {
+                    cx.notify();
+                    return;
+                }
+                panel.chat_read_tail = Some(tail_key);
+                if let Ok(cursor) = result {
+                    if let Some(thread) =
+                        panel.data.threads.iter_mut().find(|thread| thread.id == read_thread)
+                    {
+                        thread.unread_count = cursor.unread_count;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn effective_approval_mode(&self) -> Option<&str> {

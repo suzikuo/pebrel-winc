@@ -4403,7 +4403,7 @@ export async function startHub({
         const rest = projectMatch[2] || "";
         const project = findProject(decodeURIComponent(projectMatch[1]));
         if (project?.ephemeral && (rest.startsWith('panes/') || (method !== 'GET' &&
-            !/^(?:messages(?:\/.*)?|threads\/[^/]+\/messages|focus\/[^/]+|disband)\/?$/.test(rest)))) {
+            !/^(?:messages(?:\/.*)?|threads\/[^/]+\/(?:messages|read)|focus\/[^/]+|disband)\/?$/.test(rest)))) {
           return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
         }
         if (!project) {

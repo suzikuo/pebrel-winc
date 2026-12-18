@@ -3338,7 +3338,7 @@ export async function startDaemon({
       return sendJson(res, 401, { ok: false, error: "unauthorized" });
     }
 
-    if (ephemeral && req.method !== 'GET' && !(req.method === 'POST' && /^\/(?:messages(?:\/.*)?|threads\/[^/]+\/messages)$/.test(pathname))) {
+    if (ephemeral && req.method !== 'GET' && !(req.method === 'POST' && /^\/(?:messages(?:\/.*)?|threads\/[^/]+\/(?:messages|read))$/.test(pathname))) {
       return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
     }
     const scopedMember = req.headers["x-orch-member"];
@@ -3664,6 +3664,25 @@ export async function startDaemon({
           return sendJson(res, 200, { ok: true, thread: store.getThread(protocolThread.thread_id), protocol: protocolThread });
         }
         return sendJson(res, 200, { ok: true, thread: store.ensureThread(body) });
+      }
+      const thrReadMatch = pathname.match(/^\/threads\/([^/]+)\/read$/);
+      if (req.method === "POST" && thrReadMatch) {
+        const id = decodeURIComponent(thrReadMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        if (body.member_id !== undefined && (typeof body.member_id !== 'string' || !body.member_id.trim())) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_member_id' });
+        }
+        if (body.upto_rowid !== undefined && body.upto_rowid !== null && (!Number.isSafeInteger(Number(body.upto_rowid)) || Number(body.upto_rowid) < 0)) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_cursor' });
+        }
+        if (id !== 'general' && !store.getThread(id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+        try {
+          const cursor = store.markThreadRead({ thread_id: id, member_id: body.member_id ?? 'human', upto_rowid: body.upto_rowid ?? null });
+          return sendJson(res, 200, { ok: true, cursor });
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: String(error?.message || error) });
+        }
       }
       const groupMatch = pathname.match(/^\/threads\/([^/]+)(?:\/(members)(?:\/([^/]+))?)?$/);
       if (groupMatch && !groupMatch[2] && req.method === 'PATCH') {

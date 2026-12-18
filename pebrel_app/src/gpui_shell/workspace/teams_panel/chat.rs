@@ -376,12 +376,24 @@ impl TeamsPanel {
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
         self.in_conversation = true;
         self.pending_chat_bottom = true;
+        self.chat_read_tail = None;
+        self.chat_read_inflight = None;
         cx.notify();
         if self.selected_thread_id == thread_id {
             return;
         }
+        self.stash_current_draft(cx);
         self.chat_files.clear();
-        self.selected_thread_id = thread_id;
+        self.selected_thread_id = thread_id.clone();
+        self.remember_channel();
+        let draft = self
+            .data
+            .project
+            .as_ref()
+            .map(|project| project.id.clone())
+            .and_then(|project_id| self.drafts.get(&(project_id, thread_id)).cloned())
+            .unwrap_or_default();
+        self.pending_draft_restore = Some(draft);
         self.reply = None;
         self.mention_index = 0;
         self.sync_chat_feed(cx);
@@ -513,6 +525,9 @@ impl TeamsPanel {
         let pinned = self.pending_chat_bottom
             || gap <= px(0.)
             || (latest.is_some() && latest != self.rendered_chat_tail && gap <= px(24.));
+        // Reading only advances when the transcript is parked at its tail; a
+        // user who scrolled back into history keeps earlier messages unread.
+        self.chat_at_tail = pinned;
         // A cached transcript never consumes the handle's scroll-to-bottom flag,
         // so only arm it on frames that actually re-render the feed.
         if pinned && feed_changed {
@@ -520,6 +535,30 @@ impl TeamsPanel {
             self.chat_scroll.scroll_to_bottom();
         }
         self.rendered_chat_tail = latest;
+    }
+
+    /// Current send destination shown inside the composer: team · channel.
+    pub(super) fn chat_destination_label(&self, cx: &Context<Self>) -> String {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let team = self
+            .data
+            .project
+            .as_ref()
+            .map(|project| {
+                if project.name.is_empty() { project.id.clone() } else { project.name.clone() }
+            })
+            .unwrap_or_default();
+        let thread_id = self.active_thread_id();
+        let protocol = self.protocol_for_thread(&thread_id);
+        let thread = self
+            .data
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+            .unwrap_or_else(|| crate::teams::ThreadInfo { id: thread_id, ..Default::default() });
+        let channel = thread_display_title(language, &thread, protocol);
+        format!("{team} · {channel}")
     }
 
     pub(super) fn render_group_chat_view(
@@ -553,8 +592,54 @@ impl TeamsPanel {
             .min_h_0()
             .size_full()
             .debug_selector(|| "teams-view-messages".into())
+            .when(self.follow_deferred && !self.matches.is_empty(), |view| {
+                view.child(self.render_follow_deferred_banner(cx))
+            })
             .child(content)
             .into_any_element()
+    }
+
+    /// Shown while an unsent draft holds the current team instead of following
+    /// the terminal's project. Lists the projects that can be switched to.
+    fn render_follow_deferred_banner(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let current = self.data.project.as_ref().map(|project| project.id.clone());
+        let mut row = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .mb_1()
+            .rounded_md()
+            .bg(theme.warning.opacity(0.12))
+            .debug_selector(|| "teams-follow-deferred".to_owned())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child("有未发送草稿，已暂缓跟随终端项目"),
+            );
+        for matched in &self.matches {
+            if current.as_deref() == Some(matched.project_id.as_str()) {
+                continue;
+            }
+            let id = matched.project_id.clone();
+            let name = if matched.name.is_empty() { id.clone() } else { matched.name.clone() };
+            let selector = format!("teams-follow-switch-{id}");
+            row = row.child(
+                Button::new(SharedString::from(selector.clone()))
+                    .xsmall()
+                    .ghost()
+                    .label(format!("切换到 {name}"))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.switch_project(id.clone(), cx);
+                    })),
+            );
+        }
+        row.into_any_element()
     }
 
     fn render_discussions(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
@@ -718,6 +803,8 @@ impl TeamsPanel {
             feed.cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
+        let theme_secondary = theme.secondary;
+        let theme_muted = theme.muted_foreground;
         let active_id = self.active_thread_id();
         let active_protocol = self.protocol_for_thread(&active_id).cloned();
         let title = self
@@ -728,6 +815,8 @@ impl TeamsPanel {
             .map(|t| thread_display_title(language, t, active_protocol.as_ref()))
             .unwrap_or_default();
         let manage_id = active_id.clone();
+        let member_attention = self.chat_member_attention_count();
+        let task_attention = self.chat_task_attention_count();
         let bar = h_flex()
             .gap_1()
             .items_center()
@@ -751,6 +840,38 @@ impl TeamsPanel {
                     .truncate()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child(title),
+            )
+            .child(
+                Button::new("chat-detail-members")
+                    .small()
+                    .ghost()
+                    .label(if member_attention > 0 {
+                        format!("成员 {member_attention}")
+                    } else {
+                        "成员".to_owned()
+                    })
+                    .debug_selector(|| "teams-chat-members".into())
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.open_chat_detail(
+                            chat_details::ChatDetailView::Members,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new("chat-detail-tasks")
+                    .small()
+                    .ghost()
+                    .label(if task_attention > 0 {
+                        format!("任务 {task_attention}")
+                    } else {
+                        "任务".to_owned()
+                    })
+                    .debug_selector(|| "teams-chat-tasks".into())
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.open_chat_detail(chat_details::ChatDetailView::Tasks, window, cx);
+                    })),
             )
             .child(
                 Button::new("chat-manage")
@@ -804,7 +925,7 @@ impl TeamsPanel {
                 )
         });
 
-        self.prepare_chat_scroll(latest);
+        self.prepare_chat_scroll(latest.clone());
         let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
             self.feedback
                 .as_ref()
@@ -816,7 +937,7 @@ impl TeamsPanel {
                         .bottom_2()
                         .right_3()
                         .rounded_md()
-                        .bg(theme.secondary)
+                        .bg(theme_secondary)
                         .px_2()
                         .py_1()
                         .text_xs()
@@ -826,7 +947,7 @@ impl TeamsPanel {
             },
         );
 
-        v_flex()
+        let element = v_flex()
             .size_full()
             .min_h_0()
             .gap_2()
@@ -848,13 +969,15 @@ impl TeamsPanel {
                         .flex_shrink_0()
                         .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(theme_muted)
                         .debug_selector(|| "teams-chat-processing".to_owned())
                         .child(label),
                 )
             })
             .child(self.render_group_chat_composer(active_protocol.as_ref(), cx))
-            .into_any_element()
+            .into_any_element();
+        self.maybe_advance_thread_read(latest, cx);
+        element
     }
 
     fn render_group_chat_composer(
@@ -890,6 +1013,15 @@ impl TeamsPanel {
             .capture_action(cx.listener(|panel, _: &gpui_component::input::Paste, _, cx| panel.paste_chat_files(cx)))
             .debug_selector(|| "teams-chat-composer".to_owned())
             .flex_shrink_0()
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .debug_selector(|| "teams-chat-destination".to_owned())
+                    .child(self.chat_destination_label(cx)),
+            )
             .child(
                 h_flex().id("teams-chat-resize").w_full().h(px(10.)).justify_center()
                     .debug_selector(|| "teams-chat-resize".into())

@@ -42,8 +42,10 @@ pub(super) fn chat_listener<E: ?Sized>(
 mod actions;
 mod agent_stream;
 mod chat;
+pub(in crate::gpui_shell::workspace) mod chat_details;
 mod chat_dialogs;
 mod chat_feed;
+mod chat_follow;
 mod chat_files;
 mod chat_manage;
 mod command_center;
@@ -74,12 +76,12 @@ pub(super) use fetch::{
     TeamsUpdateApproval,
 };
 use fetch::{
-    default_add_member, default_bind_member, default_bind_member_current, default_create_thread,
-    default_decide, default_fetch, default_override_thread, default_report_content,
-    default_reports, default_reset_recovery, default_restart_member, default_send_thread_message,
-    default_start, default_stop, default_stop_member, default_switch_member_model,
-    default_templates, default_toggle_recovery, default_toggle_script, default_update_approval,
-    is_wsl_unc,
+    TeamsMarkThreadRead, default_add_member, default_bind_member, default_bind_member_current,
+    default_create_thread, default_decide, default_fetch, default_mark_thread_read,
+    default_override_thread, default_report_content, default_reports, default_reset_recovery,
+    default_restart_member, default_send_thread_message, default_start, default_stop,
+    default_stop_member, default_switch_member_model, default_templates, default_toggle_recovery,
+    default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
     StationState, approval_mode_label, disband_partial_detail, disband_success_detail,
@@ -244,6 +246,21 @@ pub(super) struct TeamsPanel {
     pub(super) in_conversation: bool,
     pub(super) chat_scroll: gpui::ScrollHandle,
     pub(super) pending_chat_bottom: bool,
+    /// Tail render state + read cursor: only an active, visible, tail-parked
+    /// conversation advances personal unread.
+    pub(super) chat_at_tail: bool,
+    pub(super) window_active: bool,
+    pub(super) chat_read_inflight: Option<String>,
+    pub(super) chat_read_tail: Option<String>,
+    /// Unsent draft per (team, channel), last channel per team and the text
+    /// waiting to be loaded into the composer.
+    drafts: std::collections::HashMap<(String, String), String>,
+    last_channels: std::collections::HashMap<String, String>,
+    pending_draft_restore: Option<String>,
+    pub(super) follow_deferred: bool,
+    /// Main-chat member/task detail stack and its focus owner.
+    chat_detail: chat_details::ChatDetailState,
+    pub(super) detail_focus: gpui::FocusHandle,
     rendered_chat_tail: Option<String>,
     /// Message stream cached independently of the composer so composer
     /// repaints do not rebuild the transcript.
@@ -268,6 +285,7 @@ pub(super) struct TeamsPanel {
     pub(super) switching_models: std::collections::HashSet<String>,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) mark_thread_read_fn: TeamsMarkThreadRead,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
     pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
@@ -289,7 +307,7 @@ impl gpui::EventEmitter<OpenBoardTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
 
 impl TeamsPanel {
-    pub(super) fn new(_cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
         Self {
             data: TeamsSnapshot::default(),
             endpoint: None,
@@ -369,6 +387,16 @@ impl TeamsPanel {
             in_conversation: false,
             chat_scroll: gpui::ScrollHandle::new(),
             pending_chat_bottom: true,
+            chat_at_tail: false,
+            window_active: false,
+            chat_read_inflight: None,
+            chat_read_tail: None,
+            drafts: std::collections::HashMap::new(),
+            last_channels: std::collections::HashMap::new(),
+            pending_draft_restore: None,
+            follow_deferred: false,
+            chat_detail: Default::default(),
+            detail_focus: cx.focus_handle(),
             rendered_chat_tail: None,
             chat_feed: None,
             chat_feed_dirty: false,
@@ -382,6 +410,7 @@ impl TeamsPanel {
             switching_models: std::collections::HashSet::new(),
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
+            mark_thread_read_fn: Arc::new(default_mark_thread_read),
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
             switch_member_model_fn: Arc::new(default_switch_member_model),
@@ -431,7 +460,15 @@ impl TeamsPanel {
                 self.resolve_pending = true;
                 self.matches.clear();
                 if !self.project_pinned {
-                    self.selected_project = None;
+                    if self.chat_input_has_text(cx) && self.data.project.is_some() {
+                        // Keep the draft's team; the chat lists switchable projects.
+                        self.follow_deferred = true;
+                        self.selected_project =
+                            self.data.project.as_ref().map(|project| project.id.clone());
+                    } else {
+                        self.follow_deferred = false;
+                        self.selected_project = None;
+                    }
                 }
             }
             if !self.active {
@@ -525,7 +562,7 @@ impl TeamsPanel {
                 if panel.generation != generation {
                     return;
                 }
-                let changed = panel.apply(outcome);
+                let changed = panel.apply(outcome, cx);
                 panel.sync_chat_feed(cx);
                 panel.resume_ephemeral(cx);
                 if changed || loading_painted {
@@ -538,7 +575,7 @@ impl TeamsPanel {
     /// Applies one poll result and reports whether any visible state changed.
     /// Equivalent polls leave the panel untouched so the cached chat subtree can
     /// skip repaint; task/request lifecycle fields stay here for all callers.
-    pub(super) fn apply(&mut self, outcome: TeamsFetchResult) -> bool {
+    pub(super) fn apply(&mut self, outcome: TeamsFetchResult, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         if let Some(endpoint) = outcome.endpoint {
             if self.endpoint.as_ref() != Some(&endpoint) {
@@ -555,12 +592,18 @@ impl TeamsPanel {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
                 snapshot.sort_projects();
                 fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
+                // Stash the leaving team's draft before the snapshot swaps it out.
+                if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
+                    self.begin_team_switch(cx);
+                }
                 if self.data != snapshot {
                     self.data = snapshot;
                     changed = true;
                 }
                 let next = self.data.project.as_ref().map(|project| project.id.clone());
-                if self.selected_thread_id != self.active_thread_id() {
+                if self.selected_thread_id != self.active_thread_id()
+                    && !self.data.threads.is_empty()
+                {
                     self.selected_thread_id = self.active_thread_id();
                     self.pending_chat_bottom = true;
                     self.chat_files.clear();
@@ -626,11 +669,14 @@ impl TeamsPanel {
                     self.preview_media = None;
                     self.report_preview = None;
                     self.report_task = None;
-                    self.reset_chat_input();
                     self.reply = None;
                     self.agent_stream = None;
-                    self.selected_thread_id = "general".to_owned();
+                    self.finish_team_switch(next.is_some());
                     self.pending_chat_bottom = true;
+                    self.chat_at_tail = false;
+                    self.chat_read_inflight = None;
+                    self.chat_read_tail = None;
+                    self.chat_detail = Default::default();
                     self.decide_dialog_error = None;
                     self.offline_members_expanded = false;
                     self.settings_feedback = None;
@@ -1590,6 +1636,7 @@ impl TeamsPanel {
         if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
             self.project_picker_open = false;
             self.project_pinned = true;
+            self.follow_deferred = false;
             self.selected_project = Some(project_id);
         } else {
             self.show_project(project_id, cx);
@@ -1605,6 +1652,8 @@ impl TeamsPanel {
     fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.project_picker_open = false;
         self.project_pinned = true;
+        self.follow_deferred = false;
+        self.begin_team_switch(cx);
         let all_projects = std::mem::take(&mut self.data.all_projects);
         self.data = TeamsSnapshot {
             project: all_projects.iter().find(|p| p.id == project_id).cloned(),
@@ -1623,10 +1672,10 @@ impl TeamsPanel {
         self.report_preview = None;
         self.preview_media = None;
         self.report_task = None;
-        self.reset_chat_input();
         self.reply = None;
         self.agent_stream = None;
-        self.selected_thread_id = "general".to_owned();
+        self.chat_detail = Default::default();
+        self.restore_team_channel_draft(true);
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;
         self.settings_feedback = None;

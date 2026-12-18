@@ -273,6 +273,28 @@ struct ThreadMessagesResponse {
     messages: Vec<Message>,
 }
 
+/// Stored read position returned by `POST /threads/:id/read`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ThreadReadCursor {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub last_rowid: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub unread_count: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ThreadReadResponse {
+    #[serde(default)]
+    ok: bool,
+    cursor: ThreadReadCursor,
+}
+
 #[derive(serde::Deserialize)]
 struct ThreadProtocolResponse {
     protocol: ThreadProtocol,
@@ -340,6 +362,37 @@ impl HubClient {
             encode_path_segment(thread_id)
         ))?;
         Ok(response.messages)
+    }
+
+    /// Advance the personal read cursor for one channel (`POST /threads/:id/read`).
+    /// The hub returns the stored cursor and the recomputed unread count.
+    pub fn mark_thread_read(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        member_id: &str,
+    ) -> Result<ThreadReadCursor, HubError> {
+        let member_id = member_id.trim();
+        if project_id.trim().is_empty() || thread_id.trim().is_empty() || member_id.is_empty() {
+            return Err(HubError::Rejected {
+                status: 400,
+                message: "project, thread and member are required".to_owned(),
+            });
+        }
+        let url = self.url(&format!(
+            "/api/projects/{}/threads/{}/read",
+            encode_path_segment(project_id),
+            encode_path_segment(thread_id)
+        ));
+        let body = serde_json::to_vec(&serde_json::json!({ "member_id": member_id }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        let parsed: ThreadReadResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if !parsed.ok || parsed.cursor.thread_id != thread_id {
+            return Err(HubError::Decode("已读位置更新结果异常".into()));
+        }
+        Ok(parsed.cursor)
     }
 
     pub fn thread_protocol(

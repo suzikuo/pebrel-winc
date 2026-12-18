@@ -46,6 +46,29 @@ impl Transport for MockTransport {
 }
 
 #[test]
+fn mark_thread_read_posts_member_and_parses_cursor() {
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"cursor":{"thread_id":"a/b","member_id":"human","last_rowid":42,"updated_at":"2026-12-18T10:00:00.000Z","unread_count":0}}"#),
+        ok_json(r#"{"ok":true,"cursor":{"thread_id":"other","member_id":"human","last_rowid":1,"unread_count":0}}"#),
+    ]);
+    let cursor = client.mark_thread_read("p", "a/b", "human").unwrap();
+    assert_eq!(cursor.thread_id, "a/b");
+    assert_eq!(cursor.member_id, "human");
+    assert_eq!(cursor.last_rowid, 42);
+    assert_eq!(cursor.unread_count, 0);
+    let requests = calls.requests();
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/projects/p/threads/a%2Fb/read"));
+    let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"member_id":"human"}));
+    // A cursor for another channel is rejected instead of being applied blindly.
+    assert!(client.mark_thread_read("p", "a/b", "human").is_err());
+    // Empty identifiers never reach the transport.
+    assert!(client.mark_thread_read("p", "a/b", "  ").is_err());
+    assert_eq!(calls.requests().len(), 2);
+}
+
+#[test]
 fn patch_group_settings_distinguishes_automatic_and_unchanged() {
     use super::ThreadPatch;
     let (client, calls) = scripted_client(vec![

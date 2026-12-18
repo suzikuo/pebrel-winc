@@ -64,6 +64,17 @@ impl TeamsPanel {
                         })),
                 )
             })
+            .when(has_team && self.project_pinned && !self.project_picker_open, |row| {
+                row.child(
+                    Button::new("teams-follow-restore")
+                        .xsmall()
+                        .ghost()
+                        .label("跟随终端")
+                        .tooltip("恢复跟随当前终端项目")
+                        .debug_selector(|| "teams-follow-restore".into())
+                        .on_click(cx.listener(|panel, _, _, cx| panel.resume_terminal_follow(cx))),
+                )
+            })
             .when(has_team && !self.project_picker_open, |row| {
                 row.child(self.create_team_button("teams-create-header", cx))
             })
@@ -920,11 +931,12 @@ impl TeamsPanel {
 }
 
 impl Render for TeamsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(test, feature = "gpui-test-support"))]
         {
             self.test_render_count += 1;
         }
+        self.window_active = window.is_window_active();
         self.loading_painted = self.loading;
         let language = crate::gpui_shell::config::ui_language(cx);
         self.ephemeral.bounds.set(None);
@@ -942,13 +954,48 @@ impl Render for TeamsPanel {
                 .into_any_element();
         }
         if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
-            self.ensure_chat_input(_window, cx);
+            self.ensure_chat_input(window, cx);
         }
         if !self.project_picker_open
             && self.data.project.is_some()
             && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation))
         {
+            let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(cx));
             let chat = self.render_group_chat_view(cx);
+            let body: gpui::AnyElement = match (self.wide_chat, detail) {
+                // Wide: side by side so the report stays readable while typing.
+                (true, Some(detail)) => h_flex()
+                    .size_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().h_full().child(chat))
+                    .child(
+                        div()
+                            .w(gpui::relative(0.36))
+                            .min_w(px(240.0))
+                            .max_w(px(380.0))
+                            .h_full()
+                            .child(detail),
+                    )
+                    .into_any_element(),
+                // Narrow: the detail overlays the conversation while the
+                // transcript and composer stay mounted underneath.
+                (false, Some(detail)) => div()
+                    .relative()
+                    .size_full()
+                    .child(chat)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .occlude()
+                            .child(detail),
+                    )
+                    .into_any_element(),
+                (_, None) => chat,
+            };
             return v_flex()
                 .size_full()
                 .p_2()
@@ -957,7 +1004,7 @@ impl Render for TeamsPanel {
                 .when(self.wide_chat, |view| view.child(self.render_status_bar(cx)))
                 .child(self.ephemeral_bar(cx))
                 .children(self.render_feedback_banner(cx))
-                .child(chat)
+                .child(body)
                 .children(self.render_member_menu())
                 .into_any_element();
         }
