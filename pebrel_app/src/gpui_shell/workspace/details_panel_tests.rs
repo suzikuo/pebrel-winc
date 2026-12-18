@@ -792,7 +792,7 @@ fn cached_chat_tab_keeps_focus_draft_and_updates_on_notify_theme_and_resize(
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = sent.clone();
     panel.update(&mut cx, |panel, _| {
-        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _, _| {
             sink.lock().unwrap().push(body.to_owned());
             Ok(None)
         });

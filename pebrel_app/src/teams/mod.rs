@@ -25,8 +25,8 @@ pub use create::{
     TeamTemplateMember,
 };
 pub use threads::{
-    CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
-    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol,
+    CreateThreadOutcome, CreateThreadRequest, JointReview, MemberModelUpdateOutcome,
+    ProtocolCurrentState, ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol,
     build_protocol_participants,
 };
 
@@ -1349,6 +1349,8 @@ pub struct TeamSnapshot {
     pub threads: Vec<ThreadInfo>,
     #[serde(default)]
     pub protocols: Vec<ThreadProtocol>,
+    #[serde(default)]
+    pub joint_reviews: Vec<JointReview>,
     /// Lightweight self-healing counters from `/snapshot`; hubs that predate
     /// P26 omit the field and decode to the zero value.
     #[serde(default)]
@@ -1385,6 +1387,7 @@ impl Default for TeamSnapshot {
             recent_messages: Vec::new(),
             threads: Vec::new(),
             protocols: Vec::new(),
+            joint_reviews: Vec::new(),
             recovery_summary: RecoverySummary::default(),
             scripts_summary: ScriptsSummary::default(),
             permission_issues: Vec::new(),

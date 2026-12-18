@@ -110,6 +110,19 @@ impl TeamsPanel {
         self.chat_draft = DraftState::default();
         self.mention_index = 0;
         self.mention_dismissed = None;
+        self.draft_joint_override = None;
+    }
+
+    pub(super) fn reload_multi_mention_default(&mut self) {
+        self.multi_mention_default = (self.load_multi_mention_default_fn)();
+        self.draft_joint_override = None;
+    }
+
+    pub(super) fn choose_joint_mode(&mut self, mode: MultiMentionDefault, cx: &mut Context<Self>) {
+        if self.draft_joint_override != Some(mode) {
+            self.draft_joint_override = Some(mode);
+            cx.notify();
+        }
     }
 
     /// Whether the active conversation may broadcast to everyone: the team
@@ -463,6 +476,7 @@ impl TeamsPanel {
         self.reply = None;
         self.mention_index = 0;
         self.mention_dismissed = None;
+        self.draft_joint_override = None;
         self.sync_chat_feed(cx);
         self.start_fetch(cx);
     }
@@ -511,7 +525,12 @@ impl TeamsPanel {
                 );
             }
         }
-        super::chat_feed::ChatFeedModel { members: self.data.members.clone(), messages, replies }
+        super::chat_feed::ChatFeedModel {
+            members: self.data.members.clone(),
+            messages,
+            replies,
+            joint_reviews: self.data.joint_reviews.clone(),
+        }
     }
 
     fn ensure_chat_feed(
@@ -947,6 +966,8 @@ impl TeamsPanel {
         let draft = self.chat_draft.clone();
         let candidates = draft.candidates.clone();
         let picker_open = draft.picker_open;
+        let joint_mode = chat_joint::effective_mode(self.multi_mention_default, self.draft_joint_override);
+        let show_joint_mode = chat_joint::explicit_recipient_count(&draft.mentioned) >= 2;
         let sending = self.chat_sending;
         let offline = self.data.daemon_offline || self.data.approval_config.daemon_offline;
         let can_send = self.data.project.is_some()
@@ -1083,6 +1104,47 @@ impl TeamsPanel {
                     .unwrap_or_else(|| id.clone())
             };
             composer = composer.child(div().text_xs().text_color(muted).child(format!("@{label}")));
+        }
+        if show_joint_mode {
+            let joint = joint_mode == MultiMentionDefault::Joint;
+            let separate = joint_mode == MultiMentionDefault::Separate;
+            composer = composer.child(
+                h_flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_1()
+                    .debug_selector(|| "teams-joint-switch".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .debug_selector(|| "teams-joint-hint".to_owned())
+                            .child(if joint {
+                                "一起审查，通过后统一提交"
+                            } else {
+                                "分别通知每位成员，各自处理"
+                            }),
+                    )
+                    .child(
+                        selectors::selectable_chip("teams-joint-separate", separate)
+                            .debug_selector(|| "teams-joint-separate".to_owned())
+                            .label("分别通知")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.choose_joint_mode(MultiMentionDefault::Separate, cx);
+                            })),
+                    )
+                    .child(
+                        selectors::selectable_chip("teams-joint-joint", joint)
+                            .debug_selector(|| "teams-joint-joint".to_owned())
+                            .label("联合处理")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.choose_joint_mode(MultiMentionDefault::Joint, cx);
+                            })),
+                    ),
+            );
         }
         // The picker attaches to the input's top edge and follows its width.
         let picker = picker_open.then(|| {

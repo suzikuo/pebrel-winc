@@ -217,3 +217,140 @@ test("recall avoids unrelated turns and reports completed or failed interrupts t
   assert.equal(f.keys.length, 1);
   assert.ok(store.getMessage(fresh.id).revoked_at, "recall state is kept even when the interrupt fails");
 });
+
+test("concurrent recalls claim once, withdraw the queue first, and never duplicate interrupts", async t => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let interruptCalls = 0;
+  const f = await fixture(t, {
+    pebrelSendKeyFn: async (paneId, _windowId, key) => {
+      interruptCalls += 1;
+      await gate;
+      f.keys.push({ paneId, key });
+      return { ok: true };
+    },
+  });
+  const { store } = f.daemon;
+  store.upsertMember({ id: "dev", role: "dev", cli: "pi", state: "offline", pane_id: null });
+  f.bind("pm", 8);
+  const broadcast = human(store, "all", "@dev @pm 一起看下");
+  await f.daemon.reconcile();
+  const sendsBefore = f.sends.length;
+  f.paneState(8, "running");
+  await f.daemon.reconcile();
+
+  const first = f.http(`/messages/${broadcast.id}/revoke`, { actor_id: "human" });
+  const second = f.http(`/messages/${broadcast.id}/revoke`, { actor_id: "human" });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // The atomic claim already withdrew queued dev and left pm pending interrupt.
+  const during = store.getMessage(broadcast.id);
+  assert.ok(during.revoked_at);
+  assert.equal(JSON.parse(during.receipts_json).dev, "revoked");
+  assert.equal(JSON.parse(during.receipts_json).pm, "delivered");
+  const pendingOutcomes = JSON.parse(during.revoke_json).outcomes;
+  assert.equal(pendingOutcomes.find((entry) => entry.member_id === "dev").outcome, "revoked");
+  assert.equal(pendingOutcomes.find((entry) => entry.member_id === "pm").outcome, "stop_pending");
+  const due = store.db.prepare("SELECT count(*) AS n FROM delivery_work WHERE item_id = ?").get(broadcast.id);
+  assert.equal(due.n, 0, "queued recipient is out of the delivery view before interrupts finish");
+  await f.daemon.reconcile();
+  assert.equal(f.sends.length, sendsBefore, "no delivery race while recall is interrupting a running turn");
+  assert.equal(interruptCalls, 1, "only the claim winner issues one interrupt");
+
+  release();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(interruptCalls, 1);
+  for (const response of [r1, r2]) {
+    const byMember = Object.fromEntries(response.body.result.outcomes.map((entry) => [entry.member_id, entry]));
+    assert.equal(byMember.dev.outcome, "revoked");
+    assert.equal(byMember.pm.outcome, "stop_requested");
+    assert.equal(byMember.pm.via, "pane_key");
+  }
+  assert.equal(f.keys.length, 1);
+});
+
+test("old message recall never interrupts a replacement turn in the same thread", async t => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  f.bind("dev", 7);
+  const first = human(store, "dev", "第一件事");
+  await f.daemon.reconcile();
+  f.paneState(7, "running");
+  await f.daemon.reconcile();
+  const firstTurn = store.db.prepare("SELECT * FROM turns WHERE member_id = 'dev' AND ended_at IS NULL").get();
+  assert.ok(firstTurn);
+
+  f.paneState(7, "idle");
+  await f.daemon.reconcile();
+  const second = human(store, "dev", "第二件事");
+  await f.daemon.reconcile();
+  f.paneState(7, "running");
+  await f.daemon.reconcile();
+  const secondTurn = store.db.prepare("SELECT * FROM turns WHERE member_id = 'dev' AND ended_at IS NULL").get();
+  assert.ok(secondTurn);
+  assert.notEqual(secondTurn.turn_epoch, firstTurn.turn_epoch);
+
+  const revokedOld = await f.http(`/messages/${first.id}/revoke`, { actor_id: "human" });
+  const oldOutcome = revokedOld.body.result.outcomes[0];
+  assert.equal(oldOutcome.outcome, "completed");
+  assert.ok(["turn_ended", "unrelated_turn"].includes(oldOutcome.detail));
+  assert.equal(f.keys.length, 0, "replacement turn is untouched");
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM turns WHERE member_id = 'dev' AND ended_at IS NULL").get().n, 1);
+
+  const revokedCurrent = await f.http(`/messages/${second.id}/revoke`, { actor_id: "human" });
+  assert.equal(revokedCurrent.body.result.outcomes[0].outcome, "stop_requested");
+  assert.equal(f.keys.length, 1);
+});
+
+test("recall requires a durable message-turn association before interrupting", async t => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  f.bind("dev", 7);
+  const message = human(store, "dev", "请立即处理");
+  await f.daemon.reconcile();
+  f.paneState(7, "running");
+  await f.daemon.reconcile();
+
+  // Without a durable wake association the active turn could belong to anything.
+  const original = store.db.prepare("SELECT * FROM turn_wake_messages WHERE message_id = ?").get(message.id);
+  assert.ok(original, "turn start recorded the message association");
+  store.db.prepare("DELETE FROM turn_wake_messages WHERE message_id = ?").run(message.id);
+  const unassociated = await f.http(`/messages/${message.id}/revoke`, { actor_id: "human" });
+  assert.equal(unassociated.body.result.outcomes[0].outcome, "completed");
+  assert.equal(unassociated.body.result.outcomes[0].detail, "unrelated_turn");
+  assert.equal(f.keys.length, 0, "no Escape without a verifiable message-turn binding");
+});
+
+test("recall refuses Escape when the live pane session no longer matches the turn", async t => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  f.bind("dev", 7);
+  const message = human(store, "dev", "请立即处理");
+  await f.daemon.reconcile();
+  f.paneState(7, "running");
+  await f.daemon.reconcile();
+
+  f.panes.get(7).agent.session_id = "session-replaced";
+  const stale = await f.http(`/messages/${message.id}/revoke`, { actor_id: "human" });
+  assert.equal(stale.body.result.outcomes[0].outcome, "completed");
+  assert.equal(stale.body.result.outcomes[0].detail, "stale_turn_session");
+  assert.equal(f.keys.length, 0, "no Escape after the pane switched sessions");
+});
+
+test("recall reports pane_unavailable without sending Escape to a vanished pane", async t => {
+  const f = await fixture(t);
+  const { store } = f.daemon;
+  f.bind("dev", 7);
+  const message = human(store, "dev", "请立即处理");
+  await f.daemon.reconcile();
+  f.paneState(7, "running");
+  await f.daemon.reconcile();
+
+  f.panes.delete(7);
+  const missing = await f.http(`/messages/${message.id}/revoke`, { actor_id: "human" });
+  assert.equal(missing.body.result.outcomes[0].outcome, "completed");
+  assert.equal(missing.body.result.outcomes[0].detail, "pane_unavailable");
+  assert.equal(f.keys.length, 0);
+});

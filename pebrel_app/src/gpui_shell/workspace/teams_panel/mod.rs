@@ -20,6 +20,7 @@ use crate::teams::{
     Run, ScriptItem, ScriptsSummary, StartOptions, ThreadChange,
 };
 use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
+use pebrel_settings::MultiMentionDefault;
 use gpui_component::dialog::CancelDialog;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ mod chat_feed;
 mod chat_files;
 mod chat_manage;
 mod chat_mentions;
+mod chat_joint;
 mod chat_undo;
 mod command_center;
 mod create;
@@ -93,6 +95,13 @@ use format::{
     script_toggle_action, select_active_run, short_time, state_color, station_state,
     station_state_label, watchers_expanded,
 };
+
+/// Load the saved per-user "多人 @ 时默认" preference.
+pub(super) type TeamsLoadChatPreference =
+    Arc<dyn Fn() -> MultiMentionDefault + Send + Sync>;
+/// Persist one user preference change; the returned error is shown inline.
+pub(super) type TeamsSaveChatPreference =
+    Arc<dyn Fn(MultiMentionDefault) -> Result<(), String> + Send + Sync>;
 
 /// Disband one project; `Err` is a transport/HTTP failure, while a `502 partial`
 /// is an `Ok` result with `partial = true` so the panel can show closeErrors.
@@ -285,6 +294,12 @@ pub(super) struct TeamsPanel {
     /// Revoked content waiting for the user to merge or discard because the
     /// composer already holds an unsent draft.
     pub(super) undo_merge: Option<chat_undo::PendingRestore>,
+    /// Saved per-user default for messages with two or more explicit recipients.
+    pub(super) multi_mention_default: MultiMentionDefault,
+    /// Temporary choice for the current draft only; never saved.
+    pub(super) draft_joint_override: Option<MultiMentionDefault>,
+    pub(super) load_multi_mention_default_fn: TeamsLoadChatPreference,
+    pub(super) save_multi_mention_default_fn: TeamsSaveChatPreference,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
     pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
@@ -307,6 +322,11 @@ impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
 
 impl TeamsPanel {
     pub(super) fn new(_cx: &mut Context<Self>) -> Self {
+        let load_multi_mention_default_fn: TeamsLoadChatPreference =
+            Arc::new(MultiMentionDefault::load);
+        let save_multi_mention_default_fn: TeamsSaveChatPreference =
+            Arc::new(|mode| mode.persist().map_err(|error| error.to_string()));
+        let multi_mention_default = (load_multi_mention_default_fn)();
         Self {
             data: TeamsSnapshot::default(),
             endpoint: None,
@@ -405,6 +425,10 @@ impl TeamsPanel {
             revoke_message_fn: Arc::new(default_revoke_message),
             revoking_messages: Default::default(),
             undo_merge: None,
+            multi_mention_default,
+            draft_joint_override: None,
+            load_multi_mention_default_fn,
+            save_multi_mention_default_fn,
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
             switch_member_model_fn: Arc::new(default_switch_member_model),

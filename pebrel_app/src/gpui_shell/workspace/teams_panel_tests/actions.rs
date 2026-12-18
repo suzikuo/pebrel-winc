@@ -123,7 +123,7 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = recorded.clone();
     panel.update(window, |panel, _| {
-        panel.send_thread_message_fn = Arc::new(move |project_id, thread_id, body, reply, files| {
+        panel.send_thread_message_fn = Arc::new(move |project_id, thread_id, body, reply, files, _joint| {
             assert!(files.is_empty());
             assert!(reply.is_none());
             sink.lock().unwrap().push((
@@ -212,7 +212,7 @@ fn chat_failure_keeps_draft_and_shows_chat_banner(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| {
         panel.fetch = snapshot_fetch(snapshot());
-        panel.send_thread_message_fn = Arc::new(|_, _, _, _, _| Err("hub rejected chat".to_owned()));
+        panel.send_thread_message_fn = Arc::new(|_, _, _, _, _, _| Err("hub rejected chat".to_owned()));
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);

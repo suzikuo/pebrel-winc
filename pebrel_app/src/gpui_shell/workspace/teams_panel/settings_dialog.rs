@@ -6,6 +6,7 @@ use super::*;
 use crate::teams::{
     ApprovalConfigUpdate, MemberModelUpdateOutcome,
 };
+use pebrel_settings::MultiMentionDefault;
 use std::collections::HashMap;
 
 impl TeamsPanel {
@@ -154,6 +155,7 @@ impl TeamsPanel {
                 switching_models,
                 online,
                 daemon_offline,
+                multi_mention_default,
             ) = {
                 let panel = panel_entity.read(cx);
                 (
@@ -167,6 +169,7 @@ impl TeamsPanel {
                     panel.switching_models.clone(),
                     panel.online,
                     panel.data.daemon_offline,
+                    panel.multi_mention_default,
                 )
             };
 
@@ -209,6 +212,48 @@ impl TeamsPanel {
                         .child(div().text_xs().text_color(color).child(detail)),
                 );
             }
+
+            // 0. Group chat: default handling for messages that @ two or more members.
+            let mut mention_default_row = h_flex().gap_1().flex_wrap();
+            for mode in [MultiMentionDefault::Joint, MultiMentionDefault::Separate] {
+                let selected = multi_mention_default == mode;
+                let selector = match mode {
+                    MultiMentionDefault::Joint => "teams-chat-default-joint",
+                    MultiMentionDefault::Separate => "teams-chat-default-separate",
+                };
+                let click_owner = owner.clone();
+                mention_default_row = mention_default_row.child(
+                    selectors::selectable_chip(SharedString::from(selector), selected)
+                        .debug_selector(move || selector.to_owned())
+                        .label(mode.label())
+                        .disabled(saving)
+                        .on_click(move |_, _, cx| {
+                            if let Some(panel) = click_owner.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.set_multi_mention_default(mode, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            content = content.child(
+                v_flex()
+                    .gap_1()
+                    .debug_selector(|| "teams-chat-default-preference".to_owned())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("群聊 · 多人 @ 时默认"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("多人被 @ 时的默认发送方式；单条消息仍可临时切换，不会改写这里。"),
+                    )
+                    .child(mention_default_row),
+            );
 
             // 1. Approval mode buttons
             let mut mode_buttons = h_flex().flex_1().min_w_0().items_center().gap_1().flex_wrap();
@@ -629,6 +674,29 @@ impl TeamsPanel {
             });
         })
         .detach();
+    }
+
+    pub(super) fn set_multi_mention_default(
+        &mut self,
+        mode: MultiMentionDefault,
+        cx: &mut Context<Self>,
+    ) {
+        if self.multi_mention_default == mode {
+            return;
+        }
+        match (self.save_multi_mention_default_fn)(mode) {
+            Ok(()) => {
+                self.multi_mention_default = mode;
+                self.settings_feedback = Some((
+                    true,
+                    format!("多人 @ 时默认已保存为「{}」", mode.label()),
+                ));
+            }
+            Err(error) => {
+                self.settings_feedback = Some((false, format!("保存失败：{error}")));
+            }
+        }
+        cx.notify();
     }
 
     fn switch_channel(&mut self, id: String, channel: &'static str, restart: bool, cx: &mut Context<Self>) {

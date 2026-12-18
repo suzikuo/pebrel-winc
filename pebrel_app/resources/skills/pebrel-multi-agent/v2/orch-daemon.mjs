@@ -514,55 +514,65 @@ export async function startDaemon({
     const message = store.getMessage(item.item_id);
     return !message || Boolean(message.revoked_at) || message.status === 'revoked';
   };
-  // A turn is tied to the recalled message when the wake recorded it durably, or
-  // (older turns) when it is the newest delivered message in that same thread
-  // that existed before the turn started.
-  const turnConsumesMessage = (turn, message) => {
-    if (ledger.turnAssociated(turn.turn_epoch, message.id)) return true;
-    if (turn.thread_id !== message.thread_id) return false;
-    const created = Date.parse(message.created_at || '');
-    if (!Number.isFinite(created) || created > turn.started_at) return false;
-    const recipients = messageRecipients(message);
-    const delivered = message.to_id === 'all'
-      ? ['delivered', 'seen', 'acked'].includes(recipients.find((r) => r.member === turn.member_id)?.state)
-      : message.to_id === turn.member_id && ['delivered', 'seen', 'acked'].includes(message.status);
-    if (!delivered) return false;
-    return !store.listThreadMessages(message.thread_id, 200).some((other) => {
-      if (other.id === message.id) return false;
-      const at = Date.parse(other.created_at || '');
-      if (!Number.isFinite(at) || at < created || at > turn.started_at) return false;
-      if (other.to_id === 'all') {
-        return ['delivered', 'seen', 'acked'].includes(
-          messageRecipients(other).find((r) => r.member === turn.member_id)?.state);
-      }
-      return other.to_id === turn.member_id;
-    });
-  };
-  // Interrupts only the still-active turn bound to the recalled message, reusing
-  // the existing agent-session cancel for RPC seats and Escape for PTY seats.
-  const interruptMemberTurn = async (memberId, turn, message) => {
+  // A turn is tied to the recalled message only through the durable wake
+  // association; guessing from the newest delivered message in the thread can
+  // pick a later turn that already replaced the original one.
+  const turnConsumesMessage = (turn, message) => ledger.turnAssociated(turn.turn_epoch, message.id);
+  // Interrupts only the still-active turn durably bound to the recalled message
+  // after verifying the live pane/session identity. When the binding cannot be
+  // verified, no key or cancel is sent and the caller records the actual state.
+  const interruptMemberTurn = async (memberId, turn, message, panes) => {
+    const bindingFailure = (detail, outcome = 'completed') => ({ ok: false, outcome, detail });
     const member = store.getMember(memberId);
-    if (!member) return { ok: false, error: 'member_not_found' };
-    const pane = latestPaneById.get(turn.pane_id ?? member.pane_id ?? turn.member_id ?? memberId);
-    const liveSession = pane?.agent?.session_id === null ? '' : pane?.agent?.session_id;
-    if (liveSession !== undefined && liveSession !== turn.session_id) {
-      return { ok: false, error: 'stale_turn_session' };
+    if (!member) return bindingFailure('member_not_found');
+    if (turn.member_id && turn.member_id !== memberId) return bindingFailure('turn_unverified', 'stop_failed');
+    const active = ledger.active(memberId);
+    if (!active || active.turn_epoch !== turn.turn_epoch) return bindingFailure('turn_ended');
+    if (!turnConsumesMessage(turn, message)) {
+      const previous = ledger.turnForMessage(message.id);
+      return bindingFailure(previous && previous.turn_epoch !== turn.turn_epoch ? 'turn_ended' : 'unrelated_turn');
     }
-    if (rpcSessions && (pane?.rpc_session || (member.pane_id == null && store.headless.has(memberId)))) {
+    if (!panes) return bindingFailure('pane_unavailable');
+    const paneKey = turn.pane_id ?? member.pane_id ?? (member.pane_id == null ? member.id : null);
+    if (paneKey == null) return bindingFailure('pane_unavailable');
+    const pane = panes.get(paneKey);
+    if (!pane || pane.ambiguous || pane.exited || pane.task_state === 'exited') return bindingFailure('pane_unavailable');
+    if (turn.pane_id != null && (member.pane_id !== turn.pane_id || pane.pane_id !== turn.pane_id)) {
+      return bindingFailure('pane_rebound');
+    }
+    if (turn.pane_id == null && member.pane_id != null) return bindingFailure('pane_rebound');
+    const liveSession = typeof pane.agent?.session_id === 'string' ? pane.agent.session_id : null;
+    if (!turn.session_id || liveSession == null) return bindingFailure('session_unverified', 'stop_failed');
+    if (liveSession !== turn.session_id) return bindingFailure('stale_turn_session');
+    const rpc = Boolean(rpcSessions && (pane.rpc_session || (member.pane_id == null && store.headless.has(memberId))));
+    if (rpc) {
+      if (turn.pane_id == null && pane.member_id != null && pane.member_id !== memberId) {
+        return bindingFailure('pane_rebound');
+      }
       const result = await rpcSessions.command(memberId, 'cancel', {
-        id: pane?.rpc_session ?? turn.session_id, expected_seq: pane?.state_change_seq,
+        id: pane.rpc_session ?? turn.session_id, expected_seq: pane.state_change_seq,
       });
-      if (!result?.ok) return { ok: false, error: result?.error ?? 'cancel_failed' };
+      if (!result?.ok) {
+        const error = result?.error ?? 'cancel_failed';
+        if (['stale_agent_session', 'stale_pane_binding'].includes(error)) {
+          return bindingFailure('stale_turn_session');
+        }
+        return { ok: false, outcome: 'stop_failed', detail: error };
+      }
       if (result.session) projectSessionPane(memberId, result.session);
       dismissMemberAcpApprovals(memberId, 'permission_cancelled', {
-        sessionId: result.session?.id ?? pane?.rpc_session ?? turn.session_id, trigger: 'chat_undo',
+        sessionId: result.session?.id ?? pane.rpc_session ?? turn.session_id, trigger: 'chat_undo',
       });
       return { ok: true, via: 'agent_session' };
     }
-    const paneId = turn.pane_id ?? member.pane_id;
-    if (paneId == null) return { ok: false, error: 'pane_unavailable' };
-    const result = await sendKeyToPane(paneId, member.window_id, 'escape');
-    if (!result?.ok) return { ok: false, error: result?.error || 'send_key_failed' };
+    if (turn.pane_id == null) return bindingFailure('pane_unavailable');
+    const state = String(pane.task_state ?? '').toLowerCase();
+    if (!['running', 'attention', 'waiting-input'].includes(state)) {
+      return ['idle', 'finished'].includes(state)
+        ? bindingFailure('turn_ended') : bindingFailure('turn_unverified', 'stop_failed');
+    }
+    const result = await sendKeyToPane(turn.pane_id, pane.window_id ?? member.window_id, 'escape');
+    if (!result?.ok) return { ok: false, outcome: 'stop_failed', detail: result?.error || 'send_key_failed' };
     return { ok: true, via: 'pane_key' };
   };
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
@@ -4050,6 +4060,9 @@ export async function startDaemon({
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
   const deferredInjections = new Map();
   let reconciling = false;
+  // In-flight recall claims: a concurrent repeat awaits the winning request's
+  // interrupt outcomes instead of sending a second cancel.
+  const revocationsInFlight = new Map();
   // Accepted-but-unobserved session resets: Runtime may report the old session
   // for a while after accepting /new or new_session. While it does, the work
   // stays queued and an accepted request is never resent on timeout. Definite
@@ -4499,6 +4512,7 @@ export async function startDaemon({
           });
         }
         snap.protocols = protocol.list();
+        snap.joint_reviews = store.listJointReviews();
         const permission_issues = acpPermissionIssues(latestPaneById);
         return sendJson(res, 200, {
           ok: true,
@@ -5047,8 +5061,58 @@ export async function startDaemon({
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
         const message = ephemeral ? sendEphemeral(body) : body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
           thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
+        let joint_review = null;
+        if (body.joint && ['human', 'user'].includes(message.from_id) && !ephemeral) {
+          const broadcast = /@(?:all|全员|所有人)(?![\p{L}\p{N}_-])/iu.test(String(message.body));
+          const recipients = messageRecipients(message).map((entry) => entry.member).filter((id) => store.getMember(id));
+          if (!broadcast && recipients.length >= 2) {
+            const mentions = Array.from(String(message.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), (match) => match[1]);
+            const ordered = [...new Set([...mentions.filter((id) => recipients.includes(id)), ...recipients])];
+            const owner = typeof body.joint_owner === 'string' && recipients.includes(body.joint_owner)
+              ? body.joint_owner : ordered[0];
+            joint_review = store.openJointReview({
+              message_id: message.id, thread_id: message.thread_id, owner_id: owner,
+              reviewers: ordered.filter((id) => id !== owner),
+            });
+          }
+        }
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, message });
+        return sendJson(res, 200, { ok: true, message, ...(joint_review ? { joint_review } : {}) });
+      }
+      const jointListMatch = pathname.match(/^\/threads\/([^/]+)\/joint-reviews$/);
+      if (req.method === 'GET' && jointListMatch) {
+        const id = decodeURIComponent(jointListMatch[1]);
+        return sendJson(res, 200, { ok: true, reviews: store.listJointReviews(id) });
+      }
+      const jointRespondMatch = pathname.match(/^\/messages\/([^/]+)\/joint\/respond$/);
+      if (req.method === 'POST' && jointRespondMatch) {
+        const id = decodeURIComponent(jointRespondMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        try {
+          const outcome = store.respondJointReview(id, body);
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.code || error.message });
+        }
+      }
+      const jointEnqueueMatch = pathname.match(/^\/messages\/([^/]+)\/joint\/enqueue$/);
+      if (req.method === 'POST' && jointEnqueueMatch) {
+        const id = decodeURIComponent(jointEnqueueMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        try {
+          const outcome = store.enqueueJointReview(id, body);
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          return sendJson(res, error.status || 400, {
+            ok: false, error: error.code || error.message,
+            ...(error.waiting_on ? { waiting_on: error.waiting_on } : {}),
+            ...(error.dissent ? { dissent: error.dissent } : {}),
+          });
+        }
       }
       const revokeMatch = pathname.match(/^\/messages\/([^/]+)\/revoke$/);
       if (req.method === 'POST' && revokeMatch) {
@@ -5060,34 +5124,68 @@ export async function startDaemon({
         const message = store.getMessage(id);
         if (!message) return sendJson(res, 404, { ok: false, error: 'message_not_found' });
         if (!['human', 'user'].includes(message.from_id)) return sendJson(res, 403, { ok: false, error: 'revoke_forbidden' });
+        const recordedResult = (current) => {
+          try { return JSON.parse(current?.revoke_json || 'null'); } catch { return null; }
+        };
         if (message.revoked_at) {
-          let recorded = null;
-          try { recorded = JSON.parse(message.revoke_json || 'null'); } catch {}
+          const inFlight = revocationsInFlight.get(id);
+          if (inFlight) {
+            const done = await inFlight;
+            return sendJson(res, 200, { ok: true, idempotent: true, message: done.message, result: done.result });
+          }
+          const recorded = recordedResult(message);
+          const pending = (recorded?.outcomes || []).filter((entry) => entry.outcome === 'stop_pending')
+            .map((entry) => entry.member_id);
+          if (pending.length) {
+            // A claim survived a daemon restart without its interrupt loop; report
+            // truthfully instead of repeating cancels against a turn we cannot bind.
+            for (const member of pending) {
+              store.recordRevocationOutcome(id, { member_id: member, outcome: 'stop_failed', detail: 'interrupted' });
+            }
+            const saved = store.getMessage(id);
+            return sendJson(res, 200, { ok: true, idempotent: true, message: saved, result: recordedResult(saved) });
+          }
           return sendJson(res, 200, { ok: true, idempotent: true, message, result: recorded });
         }
-        const outcomes = [];
-        for (const { member, state } of messageRecipients(message)) {
-          if (['queued', 'skipped'].includes(state)) {
-            outcomes.push({ member_id: member, outcome: 'revoked' });
-            continue;
+        const claim = store.beginRevocation(id, { actor: String(actor), ts: new Date(nowFn()).toISOString() });
+        if (!claim.claimed) {
+          const inFlight = revocationsInFlight.get(id);
+          if (inFlight) {
+            const done = await inFlight;
+            return sendJson(res, 200, { ok: true, idempotent: true, message: done.message, result: done.result });
           }
-          const turn = ledger.active(member);
-          if (!turn) {
-            outcomes.push({ member_id: member, outcome: 'completed', detail: 'turn_ended' });
-            continue;
-          }
-          if (!turnConsumesMessage(turn, message)) {
-            outcomes.push({ member_id: member, outcome: 'completed', detail: 'unrelated_turn' });
-            continue;
-          }
-          const result = await interruptMemberTurn(member, turn, message);
-          outcomes.push(result.ok
-            ? { member_id: member, outcome: 'stop_requested', via: result.via }
-            : { member_id: member, outcome: 'stop_failed', detail: result.error ?? 'interrupt_failed' });
+          return sendJson(res, 200, { ok: true, idempotent: true, message: claim.message, result: recordedResult(claim.message) });
         }
-        const saved = store.applyRevocation(id, { outcomes, actor: String(actor), ts: new Date(nowFn()).toISOString() });
-        setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, message: saved, result: { outcomes } });
+        const run = (async () => {
+          if (claim.pending.length) {
+            const listed = await listPanes();
+            const panes = listed?.ok && Array.isArray(listed.result?.panes)
+              ? uniquePaneIds(listed.result.panes) : null;
+            for (const memberId of claim.pending) {
+              const active = ledger.active(memberId);
+              let entry;
+              if (!active) {
+                entry = { member_id: memberId, outcome: 'completed', detail: 'turn_ended' };
+              } else {
+                const result = await interruptMemberTurn(memberId, active, claim.message, panes);
+                entry = result.ok
+                  ? { member_id: memberId, outcome: 'stop_requested', via: result.via }
+                  : { member_id: memberId, outcome: result.outcome, detail: result.detail };
+              }
+              store.recordRevocationOutcome(id, entry);
+            }
+          }
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          const saved = store.getMessage(id);
+          return { message: saved, result: recordedResult(saved) };
+        })();
+        revocationsInFlight.set(id, run);
+        try {
+          const done = await run;
+          return sendJson(res, 200, { ok: true, message: done.message, result: done.result });
+        } finally {
+          if (revocationsInFlight.get(id) === run) revocationsInFlight.delete(id);
+        }
       }
       if (req.method === 'POST' && pathname === '/messages/ack-thread') {
         const body = await readJsonBody(req);
@@ -5775,6 +5873,28 @@ export async function startDaemon({
           } else if (tn === "team_inbox") {
             const pkg = collaboration.inbox(memberId, ta);
             resultObj = inboxPayload(memberId, pkg);
+          } else if (tn === "joint_review_respond") {
+            try {
+              resultObj = { ok: true, ...store.respondJointReview(ta.message_id, {
+                member_id: memberId, decision: ta.decision, note: ta.body ?? null,
+              }) };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code };
+            }
+          } else if (tn === "joint_review_enqueue") {
+            try {
+              resultObj = { ok: true, ...store.enqueueJointReview(ta.message_id, {
+                member_id: memberId, title: ta.title ?? null, role: ta.role || 'dev',
+                priority: ta.priority, brief_path: ta.brief_path ?? null, report_path: ta.report_path ?? null,
+              }) };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code, ...(error.waiting_on ? { waiting_on: error.waiting_on } : {}),
+                ...(error.dissent ? { dissent: error.dissent } : {}) };
+            }
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"

@@ -26,6 +26,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub recent_messages: Vec<TeamMessage>,
     pub threads: Vec<ThreadInfo>,
     pub protocols: Vec<ThreadProtocol>,
+    pub joint_reviews: Vec<crate::teams::JointReview>,
     pub thread_messages: Vec<TeamMessage>,
     pub active_thread_id: Option<String>,
     /// Self-healing counters carried by the same `/snapshot` poll.
@@ -131,7 +132,7 @@ pub(in crate::gpui_shell::workspace) type TeamsCreateThread = Arc<
 /// The created message is echoed when the daemon supports it so the composer can
 /// offer Undo immediately; `None` keeps the previous poll-only behaviour.
 pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage = Arc<
-    dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<Option<TeamMessage>, String>
+    dyn Fn(&str, &str, &str, Option<&str>, &[String], bool) -> Result<Option<TeamMessage>, String>
         + Send
         + Sync,
 >;
@@ -245,6 +246,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             recent_messages,
             mut threads,
             mut protocols,
+            joint_reviews,
             recovery_summary,
             scripts_summary,
             permission_issues,
@@ -262,6 +264,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     recent_messages,
                     threads,
                     protocols,
+                    joint_reviews,
                     recovery_summary,
                     scripts_summary,
                     permission_issues,
@@ -278,6 +281,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     recent_messages,
                     threads,
                     protocols,
+                    joint_reviews,
                     recovery_summary,
                     scripts_summary,
                     permission_issues,
@@ -288,6 +292,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     degradation,
                 ),
                 Err(_) => (
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -305,6 +310,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 ),
             },
             None => (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -364,6 +370,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             recent_messages,
             threads,
             protocols,
+            joint_reviews,
             thread_messages,
             active_thread_id,
             recovery_summary,
@@ -843,9 +850,19 @@ pub(super) fn default_send_thread_message(
     body: &str,
     reply_to: Option<&str>,
     attachments: &[String],
+    joint: bool,
 ) -> Result<Option<TeamMessage>, String> {
     default_hub_client()
-        .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to, attachments)
+        .send_thread_message_with_options(
+            project_id,
+            thread_id,
+            "all",
+            body,
+            "chat",
+            reply_to,
+            attachments,
+            joint,
+        )
         .map_err(|error| error.to_string())
 }
 

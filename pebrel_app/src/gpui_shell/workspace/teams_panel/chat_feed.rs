@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::i18n::UiLanguage;
-use crate::teams::Member;
+use crate::teams::{JointReview, Member};
 use std::collections::HashMap;
 
 #[derive(Default, PartialEq)]
@@ -17,6 +17,8 @@ pub(super) struct ChatFeedModel {
     pub(super) messages: Vec<TeamMessage>,
     /// Pre-quoted reply previews keyed by target message id.
     pub(super) replies: HashMap<String, String>,
+    /// Joint-review records keyed by source message id through `message_id`.
+    pub(super) joint_reviews: Vec<JointReview>,
 }
 
 impl ChatFeedModel {
@@ -285,6 +287,10 @@ fn chat_message_card(
         card = card.child(chat_files::file_chips_element(&files, &message.id, false, panel));
     }
 
+    if let Some(review) = model.joint_reviews.iter().find(|review| review.message_id == message.id) {
+        card = card.child(joint_review_block(review, &model.members, cx));
+    }
+
     if own {
         let id = message.id.clone();
         let mut footer = h_flex().justify_end().gap_1().items_center();
@@ -413,4 +419,84 @@ fn chat_message_card(
         })
         .child(card)
         .into_any_element()
+}
+
+fn joint_review_block(
+    review: &JointReview,
+    members: &[Member],
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let id = review.message_id.clone();
+    let state_id = id.clone();
+    let people_id = id.clone();
+    let waiting_id = id.clone();
+    let dissent_id = id.clone();
+    let enqueued_id = id.clone();
+    let mut block = v_flex()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border.opacity(0.8))
+        .bg(theme.background.opacity(0.65))
+        .debug_selector(move || format!("teams-joint-review-{id}"))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .px_1()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.15))
+                        .text_color(theme.primary)
+                        .child("联合处理"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(move || format!("teams-joint-review-state-{state_id}"))
+                        .child(chat_joint::state_label(review)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .debug_selector(move || format!("teams-joint-review-people-{people_id}"))
+                .child(chat_joint::people_line(review, members)),
+        );
+    if let Some(waiting) = chat_joint::waiting_line(review, members) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.warning)
+                .debug_selector(move || format!("teams-joint-review-waiting-{waiting_id}"))
+                .child(waiting),
+        );
+    }
+    if let Some(dissent) = chat_joint::dissent_line(review, members) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.danger)
+                .debug_selector(move || format!("teams-joint-review-dissent-{dissent_id}"))
+                .child(dissent),
+        );
+    }
+    if let Some(enqueued) = chat_joint::enqueued_line(review) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.success)
+                .debug_selector(move || format!("teams-joint-review-enqueued-{enqueued_id}"))
+                .child(enqueued),
+        );
+    }
+    block.into_any_element()
 }

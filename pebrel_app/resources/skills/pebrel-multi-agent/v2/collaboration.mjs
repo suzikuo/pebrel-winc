@@ -22,6 +22,10 @@ export const COLLABORATION_TOOLS = [
     { ...obligationFields, brief_path: text }, [...obligationRequired, "body"]),
   tool("submit_turn_artifact", "Submit a protocol contribution or job artifact in this turn.",
     { ...obligationFields, action: text, report_path: text, status: { type: "string", enum: ["review", "failed", "cancelled"] } }, obligationRequired),
+  tool("joint_review_respond", "Confirm or request changes on a multi-recipient joint review message.",
+    { message_id: text, decision: { type: "string", enum: ["approve", "request_changes"] }, body: text }, ["message_id", "decision"]),
+  tool("joint_review_enqueue", "Owner only: enqueue the single task-pool job after every joint-review participant approved.",
+    { message_id: text, title: text, role: text, priority: { type: "number" }, brief_path: text, report_path: text }, ["message_id"]),
 ];
 
 export function resolveCollaborationRoute(store, team, route) {
@@ -102,7 +106,15 @@ export class Collaboration {
     const thread = this.ledger.active(member)?.thread_id;
     const inbox = this.store.packageInbox(member, { include_acked, mark_seen: true, thread_id: thread });
     this.syncJobs();
-    return { ...inbox, ...this.pending(member, thread) };
+    const joint_reviews = (this.store.listJointReviews?.() ?? []).filter((review) =>
+      review.required.includes(member) && ['awaiting_review', 'changes_requested', 'ready'].includes(review.state));
+    const pending = this.pending(member, thread);
+    const next_allowed_actions = [...new Set([
+      ...(pending.next_allowed_actions || []),
+      ...(joint_reviews.some((review) => review.waiting_on.includes(member)) ? ['joint_review_respond'] : []),
+      ...(joint_reviews.some((review) => review.owner_id === member && review.state === 'ready') ? ['joint_review_enqueue'] : []),
+    ])];
+    return { ...inbox, ...pending, ...(joint_reviews.length ? { joint_reviews } : {}), next_allowed_actions };
   }
 
   pending(member, threadId = null) {

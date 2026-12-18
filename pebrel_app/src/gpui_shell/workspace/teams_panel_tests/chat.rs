@@ -3,7 +3,8 @@
 //! with draft-preserving failure protection.
 
 use super::*;
-use crate::teams::{CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol};
+use crate::teams::{CreateThreadOutcome, JointReview, ProtocolCurrentState, ThreadInfo, ThreadProtocol};
+use pebrel_settings::MultiMentionDefault;
 
 #[gpui::test]
 fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(
@@ -715,7 +716,7 @@ fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut Test
     let sink = sent.clone();
     panel.update(window, |panel, cx| {
         panel.fetch = snapshot_fetch(data);
-        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _, _| {
             sink.lock().unwrap().push(body.to_owned());
             Ok(None)
         });
@@ -1063,7 +1064,7 @@ fn mention_picker_groups_recipients_and_consumes_confirm_keys(cx: &mut TestAppCo
     let sink = sent.clone();
     panel.update(window, |panel, cx| {
         panel.fetch = snapshot_fetch(chat_snapshot());
-        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _, _| {
             sink.lock().unwrap().push(body.to_owned());
             Ok(None)
         });
@@ -1324,7 +1325,7 @@ fn undo_send_button_appears_immediately_after_sending(cx: &mut TestAppContext) {
     let source = state.clone();
     panel.update(window, |panel, cx| {
         panel.fetch = shared_fetch(state.clone());
-        panel.send_thread_message_fn = Arc::new(move |_, thread, body, _, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, thread, body, _, _, _| {
             let created = TeamMessage {
                 id: "msg-created".into(),
                 thread_id: thread.to_owned(),
@@ -1352,4 +1353,185 @@ fn undo_send_button_appears_immediately_after_sending(cx: &mut TestAppContext) {
     window.simulate_keystrokes("enter");
     draw(window);
     assert!(window.debug_bounds("teams-message-revoke-msg-created").is_some());
+}
+
+#[gpui::test]
+fn joint_switch_follows_saved_default_and_temporary_choice_never_changes_it(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let saved = Arc::new(std::sync::Mutex::new(None::<MultiMentionDefault>));
+    let load_saved = saved.clone();
+    let save_saved = saved.clone();
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = sent.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(chat_snapshot());
+        panel.load_multi_mention_default_fn = Arc::new(move || {
+            load_saved.lock().unwrap().unwrap_or(MultiMentionDefault::Joint)
+        });
+        panel.save_multi_mention_default_fn = Arc::new(move |mode| {
+            *save_saved.lock().unwrap() = Some(mode);
+            Ok(())
+        });
+        panel.reload_multi_mention_default();
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _, joint| {
+            sink.lock().unwrap().push((body.to_owned(), joint));
+            Ok(None)
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("@pm 单人消息");
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-joint-switch").is_none(),
+        "one explicit recipient keeps the original send flow"
+    );
+    window.simulate_input(" @dev 一起审查");
+    draw(window);
+    assert!(window.debug_bounds("teams-joint-switch").is_some());
+    assert!(
+        window.debug_bounds("teams-joint-joint-checked").is_some(),
+        "unset preference defaults to joint handling"
+    );
+    click_control(window, "teams-joint-separate");
+    draw(window);
+    assert!(window.debug_bounds("teams-joint-separate-checked").is_some());
+    assert_eq!(*saved.lock().unwrap(), None, "temporary switch never rewrites the preference");
+    click_control(window, "teams-chat-send");
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(sent.lock().unwrap()[0].1, false);
+    assert_eq!(*saved.lock().unwrap(), None);
+
+    click_control(window, "teams-chat-input");
+    window.simulate_input("@pm @dev 下一件事");
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-joint-joint-checked").is_some(),
+        "the next message returns to the saved default"
+    );
+    click_control(window, "teams-chat-send");
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(sent.lock().unwrap()[1].1, true);
+}
+
+#[gpui::test]
+fn chat_preference_dialog_saves_separate_and_reopen_reads_it_back(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let saved = Arc::new(std::sync::Mutex::new(None::<MultiMentionDefault>));
+    let load_saved = saved.clone();
+    let save_saved = saved.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(snapshot());
+        panel.load_multi_mention_default_fn = Arc::new(move || {
+            load_saved.lock().unwrap().unwrap_or(MultiMentionDefault::Joint)
+        });
+        panel.save_multi_mention_default_fn = Arc::new(move |mode| {
+            *save_saved.lock().unwrap() = Some(mode);
+            Ok(())
+        });
+        panel.reload_multi_mention_default();
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-settings-button");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-default-preference").is_some());
+    assert!(window.debug_bounds("teams-chat-default-joint-checked").is_some());
+    panel.update(window, |panel, cx| {
+        panel.set_multi_mention_default(MultiMentionDefault::Separate, cx);
+    });
+    draw(window);
+    assert_eq!(*saved.lock().unwrap(), Some(MultiMentionDefault::Separate));
+    assert!(window.debug_bounds("teams-chat-default-separate-checked").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.multi_mention_default, MultiMentionDefault::Separate);
+        assert!(panel
+            .settings_feedback
+            .as_ref()
+            .is_some_and(|(ok, detail)| *ok && detail.contains("分别通知")));
+    });
+    panel.update(window, |panel, _| {
+        panel.multi_mention_default = MultiMentionDefault::Joint;
+        panel.reload_multi_mention_default();
+    });
+    panel.read_with(window, |panel, _| {
+        assert_eq!(
+            panel.multi_mention_default,
+            MultiMentionDefault::Separate,
+            "reopening the client reads the saved per-user value"
+        );
+    });
+}
+
+#[gpui::test]
+fn joint_review_block_tracks_waiting_dissent_and_enqueued_states(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let state = Arc::new(std::sync::Mutex::new(chat_snapshot()));
+    {
+        let mut data = state.lock().unwrap();
+        data.members[0].state = "running".into();
+        data.members[1].state = "offline".into();
+        data.joint_reviews = vec![JointReview {
+            message_id: "msg-general-1".into(),
+            thread_id: "general".into(),
+            owner_id: "pm".into(),
+            reviewers: vec!["dev".into()],
+            state: "awaiting_review".into(),
+            waiting_on: vec!["pm".into(), "dev".into()],
+            required: vec!["pm".into(), "dev".into()],
+            ..JointReview::default()
+        }];
+    }
+    panel.update(window, |panel, cx| {
+        panel.fetch = shared_fetch(state.clone());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    assert!(window.debug_bounds("teams-joint-review-msg-general-1").is_some());
+    assert!(window.debug_bounds("teams-joint-review-people-msg-general-1").is_some());
+    assert!(window.debug_bounds("teams-joint-review-waiting-msg-general-1").is_some());
+
+    panel.update(window, |panel, cx| {
+        {
+            let mut data = state.lock().unwrap();
+            let review = &mut data.joint_reviews[0];
+            review.state = "changes_requested".into();
+            review.dissent = vec!["dev".into()];
+            review.waiting_on = vec!["dev".into()];
+        }
+        panel.data = state.lock().unwrap().clone();
+        panel.sync_chat_feed(cx);
+        cx.notify();
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-joint-review-dissent-msg-general-1").is_some());
+    assert!(window.debug_bounds("teams-joint-review-waiting-msg-general-1").is_some());
+
+    panel.update(window, |panel, cx| {
+        {
+            let mut data = state.lock().unwrap();
+            let review = &mut data.joint_reviews[0];
+            review.state = "enqueued".into();
+            review.job_id = Some("job_joint_msg-general-1".into());
+            review.waiting_on.clear();
+            review.dissent.clear();
+        }
+        panel.data = state.lock().unwrap().clone();
+        panel.sync_chat_feed(cx);
+        cx.notify();
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-joint-review-enqueued-msg-general-1").is_some());
+    assert!(window.debug_bounds("teams-joint-review-waiting-msg-general-1").is_none());
 }

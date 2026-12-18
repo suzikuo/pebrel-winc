@@ -149,6 +149,11 @@ impl TeamsPanel {
         let thread_id = self.active_thread_id();
         let reply = self.reply.clone();
         let reply_id = reply.as_ref().map(|r| r.0.clone());
+        let joint = chat_joint::sends_joint(
+            self.multi_mention_default,
+            self.draft_joint_override,
+            &self.draft_state(cx).mentioned,
+        );
         if self.feedback.is_some() {
             self.feedback = None;
         }
@@ -160,7 +165,7 @@ impl TeamsPanel {
         let sent_files = attachments.clone();
         let task = cx.background_executor().spawn(async move {
             let body = if body.is_empty() { "请查看附件" } else { &body };
-            (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments)
+            (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments, joint)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -184,6 +189,7 @@ impl TeamsPanel {
                             panel.chat_draft = Default::default();
                             panel.mention_index = 0;
                             panel.mention_dismissed = None;
+                            panel.draft_joint_override = None;
                         }
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);

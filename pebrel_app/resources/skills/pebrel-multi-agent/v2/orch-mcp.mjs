@@ -367,6 +367,8 @@ async function executeTool(name, args = {}) {
     case "approve_review":
     case "request_rework":
     case "submit_turn_artifact":
+    case "joint_review_respond":
+    case "joint_review_enqueue":
     case "job_complete":
     case "job_rework": {
       const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {

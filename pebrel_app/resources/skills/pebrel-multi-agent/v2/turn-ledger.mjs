@@ -124,6 +124,14 @@ export class TurnLedger {
       .get(epoch, String(messageId)));
   }
 
+  /// Latest turn durably associated with a message (active or already ended).
+  turnForMessage(messageId) {
+    if (!messageId) return null;
+    return this.db.prepare(`SELECT t.* FROM turns t
+      JOIN turn_wake_messages w ON w.turn_epoch = t.turn_epoch
+      WHERE w.message_id = ? ORDER BY t.turn_epoch DESC LIMIT 1`).get(String(messageId)) ?? null;
+  }
+
   observe(panes, { completeSnapshot = false, skipMember = () => false } = {}) {
     for (const turn of this.db.prepare("SELECT * FROM turns WHERE ended_at IS NULL").all()) {
       if (skipMember(turn.member_id)) continue;
