@@ -14,7 +14,7 @@ use crate::teams::{
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
 
 /// One registry poll plus details for the explicit selection or pane match.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub all_projects: Vec<ProjectSummary>,
     pub project: Option<ProjectSummary>,
@@ -45,8 +45,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
 impl TeamsSnapshot {
     pub(super) fn sort_projects(&mut self) {
         self.all_projects.sort_by(|a, b| {
-            (a.state != "running", &a.name, &a.id)
-                .cmp(&(b.state != "running", &b.name, &b.id))
+            (a.state != "running", &a.name, &a.id).cmp(&(b.state != "running", &b.name, &b.id))
         });
     }
 }
@@ -112,8 +111,11 @@ pub(in crate::gpui_shell::workspace) type TeamsBindMember =
 pub(in crate::gpui_shell::workspace) type TeamsBindCurrentMember =
     Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 /// Create a new discussion group (`POST /api/projects/:id/threads`).
-pub(in crate::gpui_shell::workspace) type TeamsCreateThread =
-    Arc<dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String> + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsCreateThread = Arc<
+    dyn Fn(&str, CreateThreadRequest, Vec<Member>) -> Result<CreateThreadOutcome, String>
+        + Send
+        + Sync,
+>;
 /// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
 pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
     Arc<dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<(), String> + Send + Sync>;
@@ -121,8 +123,9 @@ pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
 /// Switch or save a member's model (`switch-agent` when live, `PUT /team` when offline).
-pub(in crate::gpui_shell::workspace) type TeamsSwitchMemberModel =
-    Arc<dyn Fn(&str, &str, &str, &str, bool) -> Result<MemberModelUpdateOutcome, String> + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsSwitchMemberModel = Arc<
+    dyn Fn(&str, &str, &str, &str, bool) -> Result<MemberModelUpdateOutcome, String> + Send + Sync,
+>;
 /// Fetch available CLI/model catalog (`GET /api/templates`).
 pub(in crate::gpui_shell::workspace) type TeamsTemplates =
     Arc<dyn Fn() -> Result<TeamTemplateCatalog, String> + Send + Sync>;
@@ -179,10 +182,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
     let mut matches = Vec::new();
     if query.resolve {
         if let Some(root) = query.cwd.as_deref() {
-            matches = client
-                .resolve_project(root)
-                .map(|resolved| resolved.matches)
-                .unwrap_or_default();
+            matches =
+                client.resolve_project(root).map(|resolved| resolved.matches).unwrap_or_default();
         }
     }
     let snapshot = (|| {
@@ -307,7 +308,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             }
         }
         normalize_discussions(&mut threads, &mut protocols);
-        let active_thread_id = query.thread_id.clone().filter(|id| threads.iter().any(|t| t.id == *id));
+        let active_thread_id =
+            query.thread_id.clone().filter(|id| threads.iter().any(|t| t.id == *id));
         let thread_messages = match (&project, active_thread_id.as_deref()) {
             (Some(project), Some(tid)) => {
                 if daemon_offline {
@@ -317,7 +319,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                         .list_thread_messages(&project.id, tid)
                         .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid))
                 }
-            }
+            },
             _ => Vec::new(),
         };
         let approval_config = project
@@ -371,9 +373,8 @@ fn prefix_matches(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Vec<Projec
             })
         })
         .collect();
-    matches.sort_by(|left, right| {
-        right.0.cmp(&left.0).then_with(|| left.1.name.cmp(&right.1.name))
-    });
+    matches
+        .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.name.cmp(&right.1.name)));
     matches.into_iter().map(|(_, matched)| matched).collect()
 }
 
@@ -509,14 +510,17 @@ fn canonical_posix(path: &str) -> String {
 /// the two runtimes must never share a team.
 pub(super) fn signature_contains(parent: &PathSignature, child: &PathSignature) -> bool {
     match (&parent.kind, &child.kind) {
-        (PathKind::Windows, PathKind::Windows) => canonical_contains(&parent.canonical, &child.canonical),
+        (PathKind::Windows, PathKind::Windows) => {
+            canonical_contains(&parent.canonical, &child.canonical)
+        },
         (PathKind::Wsl, PathKind::Wsl) => {
-            parent.distro == child.distro
-                && canonical_contains(&parent.canonical, &child.canonical)
+            parent.distro == child.distro && canonical_contains(&parent.canonical, &child.canonical)
         },
         // A distro-less POSIX path is the only ambiguous pairing; the hub keeps
         // `distro` on both sides in the normal chain, so this stays a fallback.
-        (PathKind::Posix, PathKind::Posix) => canonical_contains(&parent.canonical, &child.canonical),
+        (PathKind::Posix, PathKind::Posix) => {
+            canonical_contains(&parent.canonical, &child.canonical)
+        },
         (PathKind::Wsl, PathKind::Posix) | (PathKind::Posix, PathKind::Wsl) => {
             canonical_contains(&parent.canonical, &child.canonical)
         },
@@ -558,11 +562,8 @@ fn worktree_main_canonical(canonical: &str) -> Option<String> {
 /// `[project.root]` when the hub sends no `roots` (older hubs, single-root
 /// workspace).
 fn project_root_signatures(project: &ProjectSummary) -> Vec<(String, PathSignature)> {
-    let roots: Vec<&String> = if project.roots.is_empty() {
-        vec![&project.root]
-    } else {
-        project.roots.iter().collect()
-    };
+    let roots: Vec<&String> =
+        if project.roots.is_empty() { vec![&project.root] } else { project.roots.iter().collect() };
     roots
         .into_iter()
         .filter(|root| !root.trim().is_empty())
@@ -572,10 +573,7 @@ fn project_root_signatures(project: &ProjectSummary) -> Vec<(String, PathSignatu
 
 /// Longest registry root of `project` containing `cwd`, plus that root's
 /// canonical length for the longest-prefix ordering.
-pub(super) fn match_project_roots(
-    cwd: &Path,
-    project: &ProjectSummary,
-) -> Option<(String, usize)> {
+pub(super) fn match_project_roots(cwd: &Path, project: &ProjectSummary) -> Option<(String, usize)> {
     let child = path_signature(&cwd.to_string_lossy())?;
     let roots = project_root_signatures(project);
     if roots.is_empty() {
@@ -621,9 +619,7 @@ pub(super) fn default_start(
 }
 
 pub(super) fn default_stop(endpoint: &HubEndpoint, project_id: &str) -> Result<(), String> {
-    HubClient::new(endpoint.clone())
-        .stop_project(project_id)
-        .map_err(|error| error.to_string())
+    HubClient::new(endpoint.clone()).stop_project(project_id).map_err(|error| error.to_string())
 }
 
 pub(super) fn default_restart_member(project_id: &str, member_id: &str) -> Result<(), String> {
@@ -645,9 +641,7 @@ pub(super) fn retry_member_quota(project_id: &str, member_id: &str) -> Result<()
 pub(super) fn default_stop_member(project_id: &str, member_id: &str) -> Result<(), String> {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
-    HubClient::new(endpoint)
-        .stop_member(project_id, member_id)
-        .map_err(|error| error.to_string())
+    HubClient::new(endpoint).stop_member(project_id, member_id).map_err(|error| error.to_string())
 }
 
 pub(super) fn default_bind_member(
@@ -663,10 +657,7 @@ pub(super) fn default_bind_member(
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn default_bind_member_current(
-    project_id: &str,
-    member_id: &str,
-) -> Result<(), String> {
+pub(super) fn default_bind_member_current(project_id: &str, member_id: &str) -> Result<(), String> {
     default_hub_client()
         .bind_member_current(project_id, member_id)
         .map_err(|error| error.to_string())
@@ -694,7 +685,8 @@ pub(super) fn default_send_thread_message(
         .map_err(|error| error.to_string())
 }
 
-pub(super) type TeamsPatchThread = Arc<dyn Fn(&str, &str, &crate::teams::ThreadPatch) -> Result<ThreadInfo, String> + Send + Sync>;
+pub(super) type TeamsPatchThread =
+    Arc<dyn Fn(&str, &str, &crate::teams::ThreadPatch) -> Result<ThreadInfo, String> + Send + Sync>;
 
 pub(super) fn default_patch_thread(
     project: &str,
@@ -741,7 +733,10 @@ pub(super) fn default_templates() -> Result<TeamTemplateCatalog, String> {
 
 /// Only explicit discussions and protocol projections belong to the chat directory.
 /// Recent job messages remain available to the activity views.
-pub(super) fn normalize_discussions(threads: &mut Vec<ThreadInfo>, protocols: &mut Vec<ThreadProtocol>) {
+pub(super) fn normalize_discussions(
+    threads: &mut Vec<ThreadInfo>,
+    protocols: &mut Vec<ThreadProtocol>,
+) {
     let visible = |id: &str| !id.trim().is_empty() && !id.trim().starts_with("run:");
     let discussion = |thread: &ThreadInfo| {
         visible(&thread.id)
@@ -751,9 +746,12 @@ pub(super) fn normalize_discussions(threads: &mut Vec<ThreadInfo>, protocols: &m
         visible(&protocol.thread_id)
             && !threads.iter().any(|t| t.id == protocol.thread_id && !discussion(t))
     });
-    threads.retain(|thread| discussion(thread) && !protocols.iter().any(|p| {
-        p.thread_id == thread.id && matches!(p.state.as_str(), "aborted" | "archived")
-    }));
+    threads.retain(|thread| {
+        discussion(thread)
+            && !protocols.iter().any(|p| {
+                p.thread_id == thread.id && matches!(p.state.as_str(), "aborted" | "archived")
+            })
+    });
     protocols.retain(|p| !matches!(p.state.as_str(), "aborted" | "archived"));
     ensure_general_thread(threads);
     for proto in protocols {
@@ -797,18 +795,11 @@ pub(super) fn default_update_approval(
     project_id: &str,
     update: ApprovalConfigUpdate,
 ) -> Result<ApprovalConfig, String> {
-    default_hub_client()
-        .set_approval_config(project_id, &update)
-        .map_err(|error| error.to_string())
+    default_hub_client().set_approval_config(project_id, &update).map_err(|error| error.to_string())
 }
 
-pub(super) fn default_add_member(
-    project_id: &str,
-    member: NewTeamMember,
-) -> Result<(), String> {
-    default_hub_client()
-        .add_team_member(project_id, &member)
-        .map_err(|error| error.to_string())
+pub(super) fn default_add_member(project_id: &str, member: NewTeamMember) -> Result<(), String> {
+    default_hub_client().add_team_member(project_id, &member).map_err(|error| error.to_string())
 }
 
 fn default_hub_client() -> HubClient {
@@ -833,10 +824,7 @@ pub(super) fn default_toggle_script(
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn default_toggle_recovery(
-    project_id: &str,
-    enabled: bool,
-) -> Result<(), String> {
+pub(super) fn default_toggle_recovery(project_id: &str, enabled: bool) -> Result<(), String> {
     default_hub_client().toggle_recovery(project_id, enabled).map_err(|error| error.to_string())
 }
 
@@ -844,7 +832,8 @@ pub(super) fn default_reset_recovery(project_id: &str) -> Result<(), String> {
     default_hub_client().reset_recovery(project_id).map_err(|error| error.to_string())
 }
 
-pub(super) fn default_reports(project_id: &str) -> Result<Vec<ReportRun>, String> {    let endpoint = discover_hub(crate::teams::default_home().as_deref())
+pub(super) fn default_reports(project_id: &str) -> Result<Vec<ReportRun>, String> {
+    let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     HubClient::new(endpoint).list_reports(project_id).map_err(|error| error.to_string())
 }
@@ -863,13 +852,23 @@ pub(super) fn default_report_content(
 
 /// Prefer explicit member ownership over unrelated registry roots. Older hubs
 /// can still identify the current project's panes through its last snapshot.
-pub(super) fn follow_project<'a>(query: &TeamsFetchQuery, projects: &'a [ProjectSummary]) -> Option<&'a str> {
+pub(super) fn follow_project<'a>(
+    query: &TeamsFetchQuery,
+    projects: &'a [ProjectSummary],
+) -> Option<&'a str> {
     if let Some(pane) = query.pane_id.filter(|id| *id > 0) {
-        if let Some(owner) = projects.iter().find(|project| {
-            project.member_bindings.iter().flatten().any(|member| member.pane_id == Some(pane))
-        }).or_else(|| projects.iter().find(|project| {
-            project.member_bindings.is_none() && query.previous_owner.as_ref() == Some(&project.id)
-        })) {
+        if let Some(owner) = projects
+            .iter()
+            .find(|project| {
+                project.member_bindings.iter().flatten().any(|member| member.pane_id == Some(pane))
+            })
+            .or_else(|| {
+                projects.iter().find(|project| {
+                    project.member_bindings.is_none()
+                        && query.previous_owner.as_ref() == Some(&project.id)
+                })
+            })
+        {
             return Some(&owner.id);
         }
     }
@@ -877,7 +876,9 @@ pub(super) fn follow_project<'a>(query: &TeamsFetchQuery, projects: &'a [Project
         let mut best = None;
         for project in projects {
             for member in project.member_bindings.iter().flatten() {
-                let Some(root) = member.worktree.as_deref().and_then(path_signature) else { continue };
+                let Some(root) = member.worktree.as_deref().and_then(path_signature) else {
+                    continue;
+                };
                 let length = root.canonical.len();
                 if signature_contains(&root, &cwd) && best.is_none_or(|(_, size)| length > size) {
                     best = Some((project.id.as_str(), length));
@@ -889,16 +890,15 @@ pub(super) fn follow_project<'a>(query: &TeamsFetchQuery, projects: &'a [Project
         }
     }
     let group = query.group.as_deref()?.trim();
-    projects.iter().find(|project| !group.is_empty() && project.group.as_deref() == Some(group))
+    projects
+        .iter()
+        .find(|project| !group.is_empty() && project.group.as_deref() == Some(group))
         .map(|project| project.id.as_str())
 }
 
 /// Longest root prefix wins. No project means the cwd is unbound: the panel then
 /// shows an empty state instead of picking an arbitrary registry entry.
-pub(super) fn select_project(
-    cwd: Option<&Path>,
-    projects: &[ProjectSummary],
-) -> Option<usize> {
+pub(super) fn select_project(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Option<usize> {
     let cwd = cwd?;
     let mut best: Option<(usize, usize)> = None;
     for (index, project) in projects.iter().enumerate() {

@@ -945,6 +945,46 @@ fn pending_completion_cannot_restore_hints_after_input_or_cancellation(cx: &mut 
 }
 
 #[gpui::test]
+fn equivalent_async_completion_result_skips_redundant_notify(cx: &mut TestAppContext) {
+    use futures::{FutureExt as _, StreamExt as _};
+    let (view, window, _) = open(cx);
+    let mut notifications = window.notifications(&view);
+    view.update(window, |view, cx| {
+        view.ghost_enabled = true;
+        view.completion_style = crate::display::CompletionStyle::Inline;
+        view.refresh_suggestion_from_snapshot(Some("systemc".into()), Some((0, 7)), cx);
+    });
+    window.run_until_parked();
+    view.update(window, |view, _| assert_eq!(view.suggest.suggestion, "tl"));
+    while notifications.next().now_or_never().is_some() {}
+
+    // History revision changes the query key without changing the completion it yields.
+    crate::completion::record_command(
+        &crate::nebula_history::HistoryScope::Local,
+        "echo completion-notify-fixture",
+        "",
+    );
+    view.update(window, |view, cx| {
+        view.refresh_suggestion_from_snapshot(Some("systemc".into()), Some((0, 7)), cx);
+    });
+    window.run_until_parked();
+    view.update(window, |view, _| assert_eq!(view.suggest.suggestion, "tl"));
+    assert!(
+        notifications.next().now_or_never().is_none(),
+        "an equivalent async completion result must not notify again"
+    );
+
+    view.update(window, |view, cx| {
+        view.refresh_suggestion_from_snapshot(Some("gre".into()), Some((0, 3)), cx);
+    });
+    window.run_until_parked();
+    assert!(
+        notifications.next().now_or_never().is_some(),
+        "a changed async completion result must notify"
+    );
+}
+
+#[gpui::test]
 fn ended_command_does_not_leave_osc_progress_running(cx: &mut TestAppContext) {
     let (view, window, _) = open(cx);
     view.update(window, |view, cx| {

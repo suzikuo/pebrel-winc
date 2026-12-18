@@ -3,12 +3,12 @@
 //! with draft-preserving failure protection.
 
 use super::*;
-use crate::teams::{
-    CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol,
-};
+use crate::teams::{CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol};
 
 #[gpui::test]
-fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(cx: &mut TestAppContext) {
+fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(
+    cx: &mut TestAppContext,
+) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| {
         panel.data = chat_snapshot();
@@ -16,14 +16,20 @@ fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(cx: 
         let ids = ["dev", "pm", "lead", "mod", "qa", "ops"];
         panel.data.members = ids.iter().map(|id| member(id, "idle", false, Some(7))).collect();
         panel.data.members[2].role = "CEO".into();
-        panel.data.protocols[0].participants = ids.iter().map(|id| (id.to_string(), "member".into())).collect();
+        panel.data.protocols[0].participants =
+            ids.iter().map(|id| (id.to_string(), "member".into())).collect();
         panel.data.protocols[0].moderator = Some("mod".into());
         panel.data.threads[1].members = ids.iter().rev().map(|id| id.to_string()).collect();
         panel.data.threads[1].default_target_id = Some("lead".into());
         panel.data.thread_messages.clear();
-        panel.data.recent_messages = ["dev", "qa", "human"].into_iter().map(|from| TeamMessage {
-            thread_id: "review-arch".into(), from_id: from.into(), ..message()
-        }).collect();
+        panel.data.recent_messages = ["dev", "qa", "human"]
+            .into_iter()
+            .map(|from| TeamMessage {
+                thread_id: "review-arch".into(),
+                from_id: from.into(),
+                ..message()
+            })
+            .collect();
         panel.data.recent_messages.push(message());
         assert_eq!(panel.chat_placeholder(), "发给 CEO · lead（输入 @ 切换对象或 @全员）");
         panel.data.threads[1].pinned_target_id = Some("dev".into());
@@ -119,11 +125,17 @@ fn chat_snapshot() -> TeamsSnapshot {
             ..Default::default()
         },
         TeamMessage {
-            id: "user".into(), thread_id: "general".into(), from_id: "user".into(), body: "hi".into(),
+            id: "user".into(),
+            thread_id: "general".into(),
+            from_id: "user".into(),
+            body: "hi".into(),
             ..Default::default()
         },
         TeamMessage {
-            id: "lead".into(), thread_id: "general".into(), from_id: "lead".into(), body: "ok".into(),
+            id: "lead".into(),
+            thread_id: "general".into(),
+            from_id: "lead".into(),
+            body: "ok".into(),
             ..Default::default()
         },
         TeamMessage {
@@ -228,7 +240,9 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
     draw(window);
     click_control(window, "teams-mention-pm");
     draw(window);
-    panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@dev @pm "));
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@dev @pm ")
+    });
 }
 
 #[gpui::test]
@@ -270,17 +284,31 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
     let base = data.recent_messages.iter().find(|m| m.id == "msg-general-1").unwrap().clone();
     data.recent_messages = vec![
         TeamMessage {
-            id: "short".into(), from_id: "human".into(), to_id: "lead".into(),
-            body: "hi".into(), status: "seen".into(), ..base.clone()
+            id: "short".into(),
+            from_id: "human".into(),
+            to_id: "lead".into(),
+            body: "hi".into(),
+            status: "seen".into(),
+            ..base.clone()
         },
         TeamMessage {
-            id: "reply".into(), kind: "reply".into(), to_id: "human".into(), reply_to: Some("short".into()),
-            body: format!("**进展**\n\n- {}\n\n```rust\nlet ready = true;\n```", base.body.repeat(5)),
-            attachments: vec!["report.md".into()], ..base.clone()
+            id: "reply".into(),
+            kind: "reply".into(),
+            to_id: "human".into(),
+            reply_to: Some("short".into()),
+            body: format!(
+                "**进展**\n\n- {}\n\n```rust\nlet ready = true;\n```",
+                base.body.repeat(5)
+            ),
+            attachments: vec!["report.md".into()],
+            ..base.clone()
         },
         TeamMessage {
-            id: "line".into(), from_id: "user".into(), to_id: "pm".into(),
-            body: format!("[文档](https://example.org) {}", "GPUI 折行测试 mixed text ".repeat(22)), ..base.clone()
+            id: "line".into(),
+            from_id: "user".into(),
+            to_id: "pm".into(),
+            body: format!("[文档](https://example.org) {}", "GPUI 折行测试 mixed text ".repeat(22)),
+            ..base.clone()
         },
         TeamMessage { id: "ack".into(), to_id: "user".into(), body: "收到".into(), ..base },
     ];
@@ -300,7 +328,8 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
         });
         draw(window);
         assert_eq!(window.debug_bounds("teams-chat-wide").is_some(), wide);
-        let mut bounds = |id: &'static str| window.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        let mut bounds =
+            |id: &'static str| window.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
         let stream = bounds("teams-chat-stream");
         let reply = bounds("teams-message-reply");
         let line = bounds("teams-message-line");
@@ -317,9 +346,14 @@ fn chat_bubbles_fit_conversation_across_main_tab_and_sidebar(cx: &mut TestAppCon
         assert!(short.size.width < stream.size.width * 0.6);
         assert_eq!(short.right(), line.right());
         assert!(short.right() <= stream.right() && short.left() > reply.left());
-        for (bubble, body) in [(reply, bounds("teams-message-full-reply")), (line, bounds("teams-message-full-line"))] {
+        for (bubble, body) in
+            [(reply, bounds("teams-message-full-reply")), (line, bounds("teams-message-full-line"))]
+        {
             assert!(bubble.left() >= stream.left() && bubble.right() <= stream.right());
-            assert!(bubble.size.width > stream.size.width * 0.7 && bubble.size.width <= stream.size.width * 0.8);
+            assert!(
+                bubble.size.width > stream.size.width * 0.7
+                    && bubble.size.width <= stream.size.width * 0.8
+            );
             assert!(body.size.width > bubble.size.width * 0.85 && body.right() <= bubble.right());
             assert!(body.bottom() <= bubble.bottom());
         }
@@ -412,7 +446,9 @@ fn member_reply_uses_id_while_picker_includes_role(cx: &mut TestAppContext) {
     open_member_menu(window, "teams-message-msg-general-1");
     click_control(window, "teams-chat-reply");
     draw(window);
-    panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm "));
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm ")
+    });
     click_control(window, "teams-avatar-msg-general-1");
     draw(window);
     assert!(window.debug_bounds("teams-member-output").is_some());
@@ -481,17 +517,28 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
         window.debug_bounds("teams-message-mine").unwrap().origin.x
             > window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x
     );
-    assert!(window.debug_bounds("teams-message-user").unwrap().origin.x > window.debug_bounds("teams-message-lead").unwrap().origin.x);
-    assert_eq!(window.debug_bounds("teams-message-lead").unwrap().origin.x, window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x);
+    assert!(
+        window.debug_bounds("teams-message-user").unwrap().origin.x
+            > window.debug_bounds("teams-message-lead").unwrap().origin.x
+    );
+    assert_eq!(
+        window.debug_bounds("teams-message-lead").unwrap().origin.x,
+        window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x
+    );
     assert!(window.debug_bounds("teams-message-full-mine").is_some());
     assert!(window.debug_bounds("teams-message-target-mine").is_some());
     assert!(window.debug_bounds("teams-message-receipt-mine").is_some());
     assert!(window.debug_bounds("teams-chat-processing").is_some());
     panel.update(window, |panel, cx| {
-        panel.data.members.push(Member { id: "qa".into(), state: "running".into(), ..Default::default() });
+        panel.data.members.push(Member {
+            id: "qa".into(),
+            state: "running".into(),
+            ..Default::default()
+        });
         assert_eq!(panel.processing_label().as_deref(), Some("【pm、qa】正在处理中..."));
         cx.notify();
     });
+    draw(window);
     assert!(window.debug_bounds("teams-message-receipt-msg-general-1").is_none());
     assert!(window.debug_bounds("teams-message-msg-general-1").is_some());
     assert!(
@@ -515,7 +562,11 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     assert!(window.debug_bounds("teams-message-kind-msg-arch-1").is_some());
     assert!(window.debug_bounds("teams-message-target-msg-arch-1").is_some());
     panel.update(window, |panel, cx| {
-        panel.data.members.push(Member { id: "outside".into(), state: "running".into(), ..Default::default() });
+        panel.data.members.push(Member {
+            id: "outside".into(),
+            state: "running".into(),
+            ..Default::default()
+        });
         assert_eq!(panel.processing_label().as_deref(), Some("【pm】正在处理中..."));
         panel.data.members[0].state = "idle".into();
         assert_eq!(panel.processing_label(), None);
@@ -590,7 +641,9 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
             assert_eq!(id, "review-arch");
             let mut data = source.lock().unwrap();
             let thread = &mut data.threads[1];
-            if let Some(title) = &patch.title { thread.title.clone_from(title); }
+            if let Some(title) = &patch.title {
+                thread.title.clone_from(title);
+            }
             thread.pinned_target_id = patch.pinned_target_id.clone().unwrap();
             Ok(thread.clone())
         });
@@ -614,7 +667,14 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
     draw(window);
     panel.read_with(window, |p, _| {
         let thread = p.data.threads.iter().find(|t| t.id == "review-arch").unwrap();
-        assert_eq!(super::super::chat::thread_display_title(crate::i18n::UiLanguage::ZhCn, thread, p.protocol_for_thread(&thread.id)), "新名称");
+        assert_eq!(
+            super::super::chat::thread_display_title(
+                crate::i18n::UiLanguage::ZhCn,
+                thread,
+                p.protocol_for_thread(&thread.id)
+            ),
+            "新名称"
+        );
         assert!(p.chat_placeholder().contains("已固定"));
     });
     click_control(window, "teams-chat-manage");
@@ -638,7 +698,9 @@ fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut Test
     let mut data = chat_snapshot();
     data.members[0].context_limit_tokens = Some(32_000);
     for msg in &mut data.recent_messages {
-        if matches!(msg.id.as_str(), "msg-general-1" | "mine") { msg.sender_ctx_tokens = Some(28_000); }
+        if matches!(msg.id.as_str(), "msg-general-1" | "mine") {
+            msg.sender_ctx_tokens = Some(28_000);
+        }
     }
     let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = sent.clone();
@@ -660,7 +722,10 @@ fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut Test
     assert!(window.debug_bounds("teams-message-ctx-lead").is_none());
     for (width, wide, distance, height) in [(360., false, -350., 280.), (1100., true, 300., 56.)] {
         window.simulate_resize(size(px(width), px(1000.)));
-        panel.update(window, |p, cx| { p.wide_chat = wide; cx.notify(); });
+        panel.update(window, |p, cx| {
+            p.wide_chat = wide;
+            cx.notify();
+        });
         draw(window);
         let from = window.debug_bounds("teams-chat-resize").unwrap().center();
         let mut to = from;
@@ -680,7 +745,9 @@ fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut Test
         window.simulate_keystrokes("shift-enter");
         window.simulate_input("第二行");
         draw(window);
-        panel.read_with(window, |p, cx| assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "第一行\n第二行"));
+        panel.read_with(window, |p, cx| {
+            assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "第一行\n第二行")
+        });
         window.simulate_keystrokes("enter");
         draw(window);
     }
@@ -728,7 +795,9 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-group-menu-dissolve").is_some());
     let opened = Rc::new(std::cell::Cell::new(false));
     let signal = opened.clone();
-    let _sub = window.update(|_, cx| cx.subscribe(&panel, move |_, _: &OpenChatTabRequested, _| signal.set(true)));
+    let _sub = window.update(|_, cx| {
+        cx.subscribe(&panel, move |_, _: &OpenChatTabRequested, _| signal.set(true))
+    });
     click_control(window, "teams-group-menu-open");
     draw(window);
     assert!(opened.get());
@@ -859,4 +928,121 @@ fn group_chat_decide_previews_and_preserves_draft_on_failure(cx: &mut TestAppCon
     assert_eq!(recorded.lock().unwrap().len(), 2);
     assert_eq!(recorded.lock().unwrap()[1].3, "approved");
     assert_eq!(recorded.lock().unwrap()[1].4.as_deref(), Some("拍板采用方案 A"));
+}
+
+#[gpui::test]
+fn equivalent_poll_results_skip_notify_while_changes_and_loading_notify(cx: &mut TestAppContext) {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone)]
+    struct PollState {
+        online: bool,
+        snapshot: Result<TeamsSnapshot, String>,
+    }
+
+    let state =
+        Arc::new(Mutex::new(PollState { online: true, snapshot: Ok(TeamsSnapshot::default()) }));
+    let source = state.clone();
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| {
+        panel.fetch = Arc::new(move |_query: TeamsFetchQuery| {
+            let state = source.lock().unwrap();
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: state.online,
+                snapshot: state.snapshot.clone(),
+                matches: Vec::new(),
+            }
+        });
+    });
+    let notifies = Rc::new(Cell::new(0usize));
+    let watched = notifies.clone();
+    let _watch =
+        window.update(|_, cx| cx.observe(&panel, move |_, _| watched.set(watched.get() + 1)));
+
+    let mut data = snapshot();
+    data.all_projects = vec![project("alpha", "/work/alpha"), project("beta", "/work/beta")];
+    *state.lock().unwrap() = PollState { online: true, snapshot: Ok(data.clone()) };
+    panel.update(window, |panel, cx| {
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.online);
+        assert_eq!(panel.data.all_projects.len(), 2);
+        assert_eq!(panel.matches.len(), 1, "first snapshot seeds the matched project");
+    });
+
+    notifies.set(0);
+    let mut reversed = data.clone();
+    reversed.all_projects.reverse();
+    *state.lock().unwrap() = PollState { online: true, snapshot: Ok(reversed) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 0, "equivalent normalized poll must not notify");
+
+    notifies.set(0);
+    let mut with_message = data.clone();
+    with_message.recent_messages.push(TeamMessage {
+        id: "msg-new".into(),
+        thread_id: "general".into(),
+        from_id: "dev".into(),
+        to_id: "all".into(),
+        body: "新消息".into(),
+        ..TeamMessage::default()
+    });
+    *state.lock().unwrap() = PollState { online: true, snapshot: Ok(with_message) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 1, "new message must notify");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.recent_messages.last().unwrap().id, "msg-new");
+    });
+
+    notifies.set(0);
+    *state.lock().unwrap() = PollState { online: false, snapshot: Ok(data.clone()) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 1, "online change must notify");
+    panel.read_with(window, |panel, _| assert!(!panel.online));
+
+    notifies.set(0);
+    *state.lock().unwrap() = PollState { online: true, snapshot: Err("hub down".into()) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 1, "first snapshot error must notify");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.feedback.as_ref().unwrap().detail, "hub down");
+    });
+    notifies.set(0);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 0, "identical snapshot error must not notify again");
+
+    notifies.set(0);
+    *state.lock().unwrap() = PollState { online: true, snapshot: Err("hub timeout".into()) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 1, "changed snapshot error must notify");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.feedback.as_ref().unwrap().detail, "hub timeout");
+    });
+
+    *state.lock().unwrap() = PollState { online: true, snapshot: Ok(data) };
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.loading = true;
+        cx.notify();
+    });
+    draw(window);
+    notifies.set(0);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert_eq!(notifies.get(), 1, "painted loading state must repaint when the poll finishes");
+    panel.read_with(window, |panel, _| assert!(!panel.loading));
 }

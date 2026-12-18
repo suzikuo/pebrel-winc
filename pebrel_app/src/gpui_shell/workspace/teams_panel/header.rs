@@ -27,13 +27,11 @@ impl TeamsPanel {
             .px_2()
             .pt_2()
             .debug_selector(|| "teams-status-bar".to_owned())
-            .child(
-                div()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .rounded_full()
-                    .bg(if self.online { theme.success } else { theme.muted_foreground }),
-            )
+            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(if self.online {
+                theme.success
+            } else {
+                theme.muted_foreground
+            }))
             .child(
                 div()
                     .flex_1()
@@ -48,17 +46,23 @@ impl TeamsPanel {
                     }),
             )
             .when(can_switch, |row| {
-                row.child(Button::new("teams-switch")
-                    .small()
-                    .ghost()
-                    .selected(self.project_picker_open)
-                    .disabled(self.disbanding.is_some() || self.controlling.is_some())
-                    .label(if self.project_picker_open { "返回团队" } else { "切换团队 ▾" })
-                    .debug_selector(|| "teams-switch".into())
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.project_picker_open = !panel.project_picker_open;
-                        cx.notify();
-                    })))
+                row.child(
+                    Button::new("teams-switch")
+                        .small()
+                        .ghost()
+                        .selected(self.project_picker_open)
+                        .disabled(self.disbanding.is_some() || self.controlling.is_some())
+                        .label(if self.project_picker_open {
+                            "返回团队"
+                        } else {
+                            "切换团队 ▾"
+                        })
+                        .debug_selector(|| "teams-switch".into())
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.project_picker_open = !panel.project_picker_open;
+                            cx.notify();
+                        })),
+                )
             })
             .when(has_team && !self.project_picker_open, |row| {
                 row.child(self.create_team_button("teams-create-header", cx))
@@ -92,44 +96,88 @@ impl TeamsPanel {
                 .primary()
                 .label(if running { "进入" } else { "▶ 启动" })
                 .debug_selector(move || debug)
-                .disabled(self.controlling.is_some() || self.disbanding.is_some() || self.hub_starting)
+                .disabled(
+                    self.controlling.is_some() || self.disbanding.is_some() || self.hub_starting,
+                )
                 .on_click(cx.listener({
                     let id = id.clone();
                     move |panel, _, _, cx| {
                         panel.switch_project(id.clone(), cx);
-                        if !running && panel.data.project.as_ref()
-                            .is_some_and(|p| p.id == id && p.state != "running")
+                        if !running
+                            && panel
+                                .data
+                                .project
+                                .as_ref()
+                                .is_some_and(|p| p.id == id && p.state != "running")
                         {
                             panel.start_team(cx);
                         }
                     }
                 }));
             list = list.child(
-                h_flex().w_full().items_center().gap_2().py_1()
-                    .child(div().flex_shrink_0().w(px(7.)).h(px(7.)).rounded_full()
-                        .bg(if running { success } else { muted }))
-                    .child(v_flex().flex_1().min_w_0()
-                        .id(SharedString::from(format!("team-name-{id}")))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .active(move |style| style.bg(pressed))
-                        .on_click(cx.listener(move |panel, _, _, cx| panel.switch_project(id.clone(), cx)))
-                        .child(div().truncate().child(if selected {
-                            format!("{name} · 当前")
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(
+                        div().flex_shrink_0().w(px(7.)).h(px(7.)).rounded_full().bg(if running {
+                            success
                         } else {
-                            name
-                        }))
-                        .child(div().truncate().text_xs().text_color(muted).child(project.root.clone())))
-                    .when(project.ephemeral, |row| row.child(
-                        div().flex_shrink_0().rounded_md().px_1().text_xs()
-                            .bg(pressed).text_color(cx.theme().primary).child("⚡ 临时")))
-                    .child(div().flex_shrink_0().text_xs().text_color(muted)
-                        .child(format!("{}/{}", project.members_online, project.members_total)))
+                            muted
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .id(SharedString::from(format!("team-name-{id}")))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .active(move |style| style.bg(pressed))
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.switch_project(id.clone(), cx)
+                            }))
+                            .child(div().truncate().child(if selected {
+                                format!("{name} · 当前")
+                            } else {
+                                name
+                            }))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(project.root.clone()),
+                            ),
+                    )
+                    .when(project.ephemeral, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .px_1()
+                                .text_xs()
+                                .bg(pressed)
+                                .text_color(cx.theme().primary)
+                                .child("⚡ 临时"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{}/{}", project.members_online, project.members_total)),
+                    )
                     .child(action),
             );
         }
-        v_flex().flex_1().min_h_0().gap_2()
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
             .debug_selector(|| "teams-project-list".into())
             .child(div().px_2().child("全部团队"))
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
@@ -279,9 +327,7 @@ impl TeamsPanel {
                             .small()
                             .debug_selector(move || control_id.to_owned())
                             .label(language.text(control_label))
-                            .disabled(
-                                self.controlling.is_some() || self.hub_starting || disbanding,
-                            )
+                            .disabled(self.controlling.is_some() || self.hub_starting || disbanding)
                             .on_click(cx.listener(move |panel, _, _, cx| {
                                 if running {
                                     panel.stop_team(cx);
@@ -388,9 +434,8 @@ impl TeamsPanel {
                     })
                     .on_click(move |_, window, cx| {
                         if let Some(entity) = disband_entity.upgrade() {
-                            let _ = entity.update(cx, |panel, cx| {
-                                panel.open_disband_dialog(window, cx)
-                            });
+                            let _ = entity
+                                .update(cx, |panel, cx| panel.open_disband_dialog(window, cx));
                         }
                     })
                     .disabled(disband_disabled),
@@ -406,7 +451,9 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let feedback = self.feedback.as_ref()?;
-        if matches!(feedback.notice, Some(Message::WorkspaceTeamsChatSent)) { return None; }
+        if matches!(feedback.notice, Some(Message::WorkspaceTeamsChatSent)) {
+            return None;
+        }
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let (icon, color) = match feedback.kind {
@@ -539,26 +586,26 @@ impl TeamsPanel {
         } else {
             let first = approvals[0].clone();
             let hidden = total - 1;
-            strip = strip
-                .child(self.render_approval(first, cx))
-                .child(
-                    Button::new("teams-approvals-more")
-                        .xsmall()
-                        .ghost()
-                        .debug_selector(|| "teams-approvals-more".to_owned())
-                        .label(language.format(
-                            Message::WorkspaceTeamsApprovalsMore,
-                            &[("count", &hidden.to_string())],
-                        ))
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.toggle_approvals_expanded(cx)
-                        })),
-                );
+            strip = strip.child(self.render_approval(first, cx)).child(
+                Button::new("teams-approvals-more")
+                    .xsmall()
+                    .ghost()
+                    .debug_selector(|| "teams-approvals-more".to_owned())
+                    .label(language.format(
+                        Message::WorkspaceTeamsApprovalsMore,
+                        &[("count", &hidden.to_string())],
+                    ))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_approvals_expanded(cx))),
+            );
         }
         Some(strip.into_any_element())
     }
 
-    pub(super) fn render_approval(&self, approval: Approval, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_approval(
+        &self,
+        approval: Approval,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let busy = self.deciding.contains(&(approval.project_id.clone(), approval.id.clone()));
@@ -574,15 +621,12 @@ impl TeamsPanel {
                 .icon(IconName::ExternalLink)
                 .tooltip(language.text(Message::WorkspaceTeamsLocate))
                 .debug_selector(move || debug.clone())
-                .on_click(cx.listener(move |panel, _, _, cx| {
-                    panel.request_focus(pane_id, None, cx)
-                }))
+                .on_click(
+                    cx.listener(move |panel, _, _, cx| panel.request_focus(pane_id, None, cx)),
+                )
         });
-        let command = approval
-            .command
-            .clone()
-            .or_else(|| approval.summary_zh.clone())
-            .unwrap_or_default();
+        let command =
+            approval.command.clone().or_else(|| approval.summary_zh.clone()).unwrap_or_default();
         v_flex()
             .debug_selector({
                 let id = approval.id.clone();
@@ -600,15 +644,13 @@ impl TeamsPanel {
                     .text_color(theme.muted_foreground)
                     .child(approval.project_name.clone())
                     .when_some(approval.member_id.clone(), |row, member| row.child(member))
-                    .child(
-                        div()
-                            .text_color(state_color(theme, risk_state(&approval.risk)))
-                            .child(format!(
-                                "{}: {}",
-                                language.text(Message::WorkspaceTeamsRisk),
-                                approval.risk
-                            )),
-                    ),
+                    .child(div().text_color(state_color(theme, risk_state(&approval.risk))).child(
+                        format!(
+                            "{}: {}",
+                            language.text(Message::WorkspaceTeamsRisk),
+                            approval.risk
+                        ),
+                    )),
             )
             .when(!command.is_empty(), |row| {
                 row.child(
@@ -696,7 +738,8 @@ impl TeamsPanel {
         let mut row = h_flex().w_full().gap_1();
         for (segment, id, label, full) in segments {
             row = row.child(
-                selectors::selectable_chip(id, self.segment == segment).flex_1()
+                selectors::selectable_chip(id, self.segment == segment)
+                    .flex_1()
                     .debug_selector(move || id.to_owned())
                     .label(language.text(label))
                     .tooltip(language.text(full))
@@ -705,18 +748,15 @@ impl TeamsPanel {
                     })),
             );
         }
-        div()
-            .px_2()
-            .debug_selector(|| "teams-segments".to_owned())
-            .child(
-                crate::gpui_shell::widgets::segmented::SegmentedRow::new(
-                    "teams-segments",
-                    self.segment.index(),
-                    row,
-                    div().rounded(cx.theme().radius).bg(cx.theme().tokens.secondary_active),
-                )
-                .w_full(),
+        div().px_2().debug_selector(|| "teams-segments".to_owned()).child(
+            crate::gpui_shell::widgets::segmented::SegmentedRow::new(
+                "teams-segments",
+                self.segment.index(),
+                row,
+                div().rounded(cx.theme().radius).bg(cx.theme().tokens.secondary_active),
             )
+            .w_full(),
+        )
     }
 
     /// Danger action behind the overflow menu: a modal that explains what will
@@ -731,10 +771,8 @@ impl TeamsPanel {
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         let project_id = project.id.clone();
-        let name =
-            if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
-        let title =
-            language.format(Message::WorkspaceTeamsDisbandTitle, &[("name", &name)]);
+        let name = if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
+        let title = language.format(Message::WorkspaceTeamsDisbandTitle, &[("name", &name)]);
         let body = language.format(
             Message::WorkspaceTeamsDisbandBody,
             &[("count", &project.members_total.to_string())],
@@ -751,8 +789,7 @@ impl TeamsPanel {
         let delete_bus_label = language.text(Message::WorkspaceTeamsDisbandDeleteBus).to_owned();
         let input_hint =
             language.format(Message::WorkspaceTeamsDisbandInputHint, &[("id", &project_id)]);
-        let placeholder =
-            language.text(Message::WorkspaceTeamsDisbandInputPlaceholder).to_owned();
+        let placeholder = language.text(Message::WorkspaceTeamsDisbandInputPlaceholder).to_owned();
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label = language.text(Message::WorkspaceTeamsDisbandConfirm).to_owned();
         let confirm_delete_label =
@@ -788,9 +825,7 @@ impl TeamsPanel {
                 .gap_2()
                 .child(div().text_sm().child(body.clone()))
                 .when_some(warning.clone(), |column, warning| {
-                    column.child(
-                        div().text_sm().text_color(cx.theme().danger).child(warning),
-                    )
+                    column.child(div().text_sm().text_color(cx.theme().danger).child(warning))
                 })
                 .child(
                     Checkbox::new("teams-disband-delete-bus")
@@ -803,12 +838,8 @@ impl TeamsPanel {
                         }),
                 );
             if let Some(bus_hint) = bus_hint.clone() {
-                content = content.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(bus_hint),
-                );
+                content = content
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(bus_hint));
             }
             content = content.child(
                 v_flex()
@@ -821,14 +852,9 @@ impl TeamsPanel {
                             .child(input_hint.clone()),
                     )
                     .child(
-                        div()
-                            .debug_selector(|| "teams-disband-input".to_owned())
-                            .w_full()
-                            .child(
-                                Input::new(&dialog_input)
-                                    .w_full()
-                                    .accessibility_id("teams-disband-id"),
-                            ),
+                        div().debug_selector(|| "teams-disband-input".to_owned()).w_full().child(
+                            Input::new(&dialog_input).w_full().accessibility_id("teams-disband-id"),
+                        ),
                     ),
             );
 
@@ -895,28 +921,45 @@ impl TeamsPanel {
 
 impl Render for TeamsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "gpui-test-support"))]
+        {
+            self.test_render_count += 1;
+        }
+        self.loading_painted = self.loading;
         let language = crate::gpui_shell::config::ui_language(cx);
         self.ephemeral.bounds.set(None);
         if self.local_preview.is_some() && self.report_preview.is_some() && self.wide_chat {
             return v_flex().size_full().child(self.render_report_preview(cx)).into_any_element();
         }
         if self.agent_stream.is_some() {
-            return v_flex().id("teams-panel").size_full().gap_2().text_sm()
+            return v_flex()
+                .id("teams-panel")
+                .size_full()
+                .gap_2()
+                .text_sm()
                 .children(self.render_feedback_banner(cx))
-                .child(self.render_agent_stream(cx)).into_any_element();
+                .child(self.render_agent_stream(cx))
+                .into_any_element();
         }
         if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
             self.ensure_chat_input(_window, cx);
         }
-        if !self.project_picker_open && self.data.project.is_some()
-            && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation)) {
+        if !self.project_picker_open
+            && self.data.project.is_some()
+            && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation))
+        {
             let chat = self.render_group_chat_view(cx);
-            return v_flex().size_full().p_2().gap_2().text_sm()
+            return v_flex()
+                .size_full()
+                .p_2()
+                .gap_2()
+                .text_sm()
                 .when(self.wide_chat, |view| view.child(self.render_status_bar(cx)))
                 .child(self.ephemeral_bar(cx))
                 .children(self.render_feedback_banner(cx))
                 .child(chat)
-                .children(self.render_member_menu()).into_any_element();
+                .children(self.render_member_menu())
+                .into_any_element();
         }
         // A hub-proxied report takes over the body until it is closed; the
         // chrome (status bar) stays so the user can still see the endpoint.
@@ -978,7 +1021,11 @@ impl Render for TeamsPanel {
 
         root = root.child(self.ephemeral_bar(cx));
         if !self.online {
-            let hub_label = if self.hub_starting { "正在启动团队服务…" } else { "▶ 启动团队服务" };
+            let hub_label = if self.hub_starting {
+                "正在启动团队服务…"
+            } else {
+                "▶ 启动团队服务"
+            };
             return root
                 .child(
                     div()
@@ -988,23 +1035,21 @@ impl Render for TeamsPanel {
                         .child("团队服务未连接"),
                 )
                 .child(
-                    h_flex()
-                        .px_2()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Button::new("teams-start-hub")
-                                .small()
-                                .debug_selector(|| "teams-start-hub".to_owned())
-                                .label(hub_label)
-                                .disabled(self.hub_starting)
-                                .on_click(cx.listener(|panel, _, _, cx| panel.start_hub(cx))),
-                        ),
+                    h_flex().px_2().flex_wrap().gap_1().child(
+                        Button::new("teams-start-hub")
+                            .small()
+                            .debug_selector(|| "teams-start-hub".to_owned())
+                            .label(hub_label)
+                            .disabled(self.hub_starting)
+                            .on_click(cx.listener(|panel, _, _, cx| panel.start_hub(cx))),
+                    ),
                 )
                 .into_any_element();
         }
 
-        if !self.data.all_projects.is_empty() && (self.project_picker_open || self.data.project.is_none()) {
+        if !self.data.all_projects.is_empty()
+            && (self.project_picker_open || self.data.project.is_none())
+        {
             return root.child(self.render_project_list(cx)).into_any_element();
         }
 
@@ -1023,7 +1068,8 @@ impl Render for TeamsPanel {
                     .text_color(muted)
                     .child(language.text(Message::WorkspaceTeamsNotConfigured))
             };
-            return root.child(hint)
+            return root
+                .child(hint)
                 .child(div().px_2().child(self.create_team_button("teams-create-empty", cx)))
                 .into_any_element();
         };

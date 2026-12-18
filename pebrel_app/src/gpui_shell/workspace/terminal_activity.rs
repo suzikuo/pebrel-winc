@@ -209,6 +209,7 @@ mod tests {
     use super::*;
     use crate::gpui_shell::terminal::element::snapshot_probe::{self, PaintedSnapshot};
     use crate::gpui_shell::terminal::view::TerminalLaunch;
+    use crate::gpui_shell::workspace::agents::ACTIVITY_SPINNER_INTERVAL;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use pebrel_terminal::event::Event;
     use pebrel_terminal::event_loop::Msg;
@@ -329,6 +330,26 @@ mod tests {
         (workspace.unwrap(), terminals, receivers, window)
     }
 
+    /// 推进假时钟并统计一次工作区通知与显式 next-frame 回调数；可见徽章
+    /// 应改由定时器驱动，不再每帧挂 `on_next_frame`。
+    fn advance_spinner(
+        workspace: &Entity<NebulaWorkspace>,
+        cx: &mut VisualTestContext,
+        duration: Duration,
+    ) -> (usize, usize) {
+        let notified = Rc::new(Cell::new(0usize));
+        let observer = {
+            let notified = notified.clone();
+            cx.update(|_, cx| cx.observe(workspace, move |_, _| notified.set(notified.get() + 1)))
+        };
+        cx.executor().advance_clock(duration);
+        cx.run_until_parked();
+        let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        drop(observer);
+        (notified.get(), callbacks)
+    }
+
     fn assert_spinner_reuses_terminal_paint(
         workspace: &Entity<NebulaWorkspace>,
         terminals: &[Entity<TerminalView>],
@@ -339,20 +360,29 @@ mod tests {
             assert!(workspace.spinner_visible.get(), "a real running badge must be painted");
             workspace.spinner_phase
         });
-        for _ in 0..8 {
-            cx.executor().advance_clock(Duration::from_millis(16));
-            cx.update(|window, cx| {
-                assert!(window.simulate_next_frame(cx) > 0);
-            });
-            draw(cx);
-        }
+        assert_eq!(
+            advance_spinner(workspace, cx, Duration::from_millis(16)),
+            (0, 0),
+            "one high-refresh frame must not commit the spinner"
+        );
+        assert_eq!(workspace.read_with(cx, |workspace, _| workspace.spinner_phase), phase);
+        assert_eq!(
+            advance_spinner(
+                workspace,
+                cx,
+                ACTIVITY_SPINNER_INTERVAL.saturating_sub(Duration::from_millis(16))
+            ),
+            (1, 0),
+            "the spinner commits once at its ~15 FPS interval without frame callbacks"
+        );
+        assert_eq!(advance_spinner(workspace, cx, ACTIVITY_SPINNER_INTERVAL), (1, 0));
         assert_ne!(workspace.read_with(cx, |workspace, _| workspace.spinner_phase), phase);
         let after: Vec<_> = terminals.iter().map(|terminal| painted(terminal, cx).count).collect();
         assert_eq!(after, before, "spinner frames must reuse actual terminal paint");
     }
 
     fn spinner_tick(cx: &mut VisualTestContext) -> usize {
-        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.executor().advance_clock(ACTIVITY_SPINNER_INTERVAL);
         let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
         draw(cx);
         callbacks
@@ -360,13 +390,46 @@ mod tests {
 
     #[track_caller]
     fn assert_spinner_running(workspace: &Entity<NebulaWorkspace>, cx: &mut VisualTestContext) {
+        // 先把假时钟对齐到下一次相位提交的落点：draw 后定时器到期时间由
+        // `spinner_last + interval` 决定，而通用 helper 调用点可能停在周期的
+        // 任意位置（例如侧栏折叠动画推进了 250 ms）。
+        let now = cx.executor().now();
+        let elapsed = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.spinner_visible.get());
+            now.saturating_duration_since(workspace.spinner_last)
+        });
+        let remaining = ACTIVITY_SPINNER_INTERVAL.saturating_sub(elapsed);
+        let align = if remaining.is_zero() { ACTIVITY_SPINNER_INTERVAL } else { remaining };
+        assert_eq!(advance_spinner(workspace, cx, align).1, 0);
         let phase = workspace.read_with(cx, |workspace, _| {
             assert!(workspace.spinner_visible.get());
             workspace.spinner_phase
         });
-        assert_eq!(spinner_tick(cx), 1, "visible badges share one workspace frame callback");
-        assert_ne!(workspace.read_with(cx, |workspace, _| workspace.spinner_phase), phase);
-        assert_eq!(spinner_tick(cx), 1, "actual paint must renew frame demand");
+        // 侧栏折叠等无关定时器也可能通知工作区，这里只以相位变化判断
+        // spinner 自身是否在本拍提交；精确的提交频率由高刷限频测试覆盖。
+        assert_eq!(advance_spinner(workspace, cx, Duration::from_millis(16)).1, 0);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.spinner_phase),
+            phase,
+            "a 16 ms frame must leave the spinner untouched"
+        );
+        assert_eq!(
+            advance_spinner(
+                workspace,
+                cx,
+                ACTIVITY_SPINNER_INTERVAL.saturating_sub(Duration::from_millis(16))
+            )
+            .1,
+            0
+        );
+        let next = workspace.read_with(cx, |workspace, _| workspace.spinner_phase);
+        assert_ne!(next, phase, "visible badges share one workspace timer tick");
+        assert_eq!(advance_spinner(workspace, cx, ACTIVITY_SPINNER_INTERVAL).1, 0);
+        assert_ne!(
+            workspace.read_with(cx, |workspace, _| workspace.spinner_phase),
+            next,
+            "actual paint must renew timer demand"
+        );
     }
 
     #[track_caller]
@@ -375,11 +438,19 @@ mod tests {
             assert!(!workspace.spinner_visible.get());
             workspace.spinner_phase
         });
-        // The last visible paint may already have queued one callback. It must
+        // The last visible paint may already have queued one timer. It must
         // expire without advancing phase or renewing itself after the hide.
-        assert!(spinner_tick(cx) <= 1);
+        let (_, callbacks) = advance_spinner(workspace, cx, ACTIVITY_SPINNER_INTERVAL);
+        assert_eq!(callbacks, 0);
         assert_eq!(workspace.read_with(cx, |workspace, _| workspace.spinner_phase), phase);
-        assert_eq!(spinner_tick(cx), 0, "hidden badges must leave no frame demand");
+        let (_, callbacks) = advance_spinner(workspace, cx, ACTIVITY_SPINNER_INTERVAL);
+        assert_eq!(callbacks, 0);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.spinner_phase),
+            phase,
+            "hidden badges must leave no timer or frame demand"
+        );
+        assert_eq!(spinner_tick(cx), 0);
     }
 
     fn click_tabs_toggle(cx: &mut VisualTestContext) {
@@ -411,6 +482,22 @@ mod tests {
     fn spinner_frames_reuse_single_terminal_snapshot(cx: &mut TestAppContext) {
         let (workspace, terminals, _receivers, mut window) = open_painted_workspace(&[1], cx);
         assert_spinner_reuses_terminal_paint(&workspace, &terminals, &mut window);
+    }
+
+    #[gpui::test]
+    fn activity_spinner_rate_is_bounded_under_high_refresh(cx: &mut TestAppContext) {
+        let (workspace, _terminals, _receivers, mut window) = open_painted_workspace(&[1], cx);
+        assert!(workspace.read_with(&window, |workspace, _| workspace.spinner_visible.get()));
+        let mut commits = 0;
+        for _ in 0..60 {
+            let (notified, callbacks) =
+                advance_spinner(&workspace, &mut window, Duration::from_millis(16));
+            commits += notified;
+            assert_eq!(callbacks, 0, "spinner must not request raw display frames");
+        }
+        // 960 ms at ~66 ms is 14-15 commits; the old frame callback ran ~60 times
+        // and each commit is one workspace/window refresh.
+        assert!((10..=16).contains(&commits), "unexpected spinner commit count: {commits}");
     }
 
     #[gpui::test]

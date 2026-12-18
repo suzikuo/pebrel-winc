@@ -399,6 +399,15 @@ impl TerminalView {
                     result.suggestion.clear();
                     result.suggestion_edit = None;
                 }
+                // A re-applied query can finish after the same state is already
+                // displayed; only an actual visual change needs a repaint.
+                let previous = (
+                    view.suggest.suggestion.clone(),
+                    view.suggest.suggestion_edit.clone(),
+                    view.suggest.completion_items.clone(),
+                    view.suggest.completion_selected,
+                    view.suggest.pending_remote_dir.clone(),
+                );
                 view.suggest.suggestion = result.suggestion;
                 view.suggest.suggestion_edit = result.suggestion_edit;
                 let selected = view
@@ -426,7 +435,14 @@ impl TerminalView {
                 if !awaiting_directory || !view.suggest.completion_items.is_empty() {
                     view.finish_editor_action(cx);
                 }
-                cx.notify();
+                let unchanged = previous.0 == view.suggest.suggestion
+                    && previous.1 == view.suggest.suggestion_edit
+                    && previous.2 == view.suggest.completion_items
+                    && previous.3 == view.suggest.completion_selected
+                    && previous.4 == view.suggest.pending_remote_dir;
+                if !unchanged {
+                    cx.notify();
+                }
             });
         });
         self.suggestion_task = Some(suggest::Pending::new(task, cancellation, context));
@@ -466,11 +482,15 @@ impl TerminalView {
                     crate::remote_dirs::finish_fetch(&env, &dir, entries);
                     let _ = this.update(cx, |view, cx| {
                         if view.suggest.suggest_env == env {
-                            if !available && view.completion_editor.take_action(revision).is_some()
-                            {
+                            let took_action = !available
+                                && view.completion_editor.take_action(revision).is_some();
+                            if took_action {
                                 view.fallback_completion_tab(cx);
                             }
-                            cx.notify();
+                            // A failed fetch without a queued Tab changes nothing on screen.
+                            if available || took_action {
+                                cx.notify();
+                            }
                         }
                     });
                 })
@@ -499,11 +519,15 @@ impl TerminalView {
                     crate::remote_dirs::finish_fetch(&env, &dir, entries);
                     let _ = this.update(cx, |view, cx| {
                         if view.suggest.suggest_env == env {
-                            if !available && view.completion_editor.take_action(revision).is_some()
-                            {
+                            let took_action = !available
+                                && view.completion_editor.take_action(revision).is_some();
+                            if took_action {
                                 view.fallback_completion_tab(cx);
                             }
-                            cx.notify();
+                            // A failed fetch without a queued Tab changes nothing on screen.
+                            if available || took_action {
+                                cx.notify();
+                            }
                         }
                     });
                 })

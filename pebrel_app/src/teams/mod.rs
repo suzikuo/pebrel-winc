@@ -21,7 +21,8 @@ pub use create::{
 };
 pub use threads::{
     CreateThreadOutcome, CreateThreadRequest, MemberModelUpdateOutcome, ProtocolCurrentState,
-    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol, build_protocol_participants,
+    ThreadChange, ThreadInfo, ThreadPatch, ThreadPreset, ThreadProtocol,
+    build_protocol_participants,
 };
 
 const HUB_FILE_DIR: &str = ".pebrel-orch";
@@ -40,7 +41,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const DECIDED_BY: &str = "pebrel-app";
 
 /// Where the local orch-hub answers; the UI supplies the fallback URL.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubEndpoint {
     pub url: String,
 }
@@ -94,7 +95,7 @@ fn is_loopback_url(url: &str) -> bool {
         match authority.rsplit_once(':') {
             Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
                 host
-            }
+            },
             _ => authority,
         }
     };
@@ -116,17 +117,14 @@ pub(crate) struct HttpResponse {
 
 /// HTTP seam so URL/method/body assertions never touch the network in tests.
 pub(crate) trait Transport: Send + Sync {
-    fn execute(&self, method: &str, url: &str, body: Option<&[u8]>) -> Result<HttpResponse, String>;
+    fn execute(&self, method: &str, url: &str, body: Option<&[u8]>)
+    -> Result<HttpResponse, String>;
 }
 
 /// `(connect, io)` deadlines for one request: writes carry the spawn budget,
 /// reads stay on the poll deadline.
 pub(crate) fn timeouts_for(method: &str) -> (Duration, Duration) {
-    if method == "GET" {
-        (CONNECT_TIMEOUT, READ_TIMEOUT)
-    } else {
-        (CONNECT_TIMEOUT, WRITE_TIMEOUT)
-    }
+    if method == "GET" { (CONNECT_TIMEOUT, READ_TIMEOUT) } else { (CONNECT_TIMEOUT, WRITE_TIMEOUT) }
 }
 
 struct UreqTransport {
@@ -136,18 +134,11 @@ struct UreqTransport {
 
 impl UreqTransport {
     fn new() -> Self {
-        Self {
-            read: agent_with(timeouts_for("GET").1),
-            write: agent_with(timeouts_for("POST").1),
-        }
+        Self { read: agent_with(timeouts_for("GET").1), write: agent_with(timeouts_for("POST").1) }
     }
 
     fn agent(&self, method: &str) -> &ureq::Agent {
-        if method == "GET" {
-            &self.read
-        } else {
-            &self.write
-        }
+        if method == "GET" { &self.read } else { &self.write }
     }
 }
 
@@ -162,26 +153,37 @@ fn agent_with(io_timeout: Duration) -> ureq::Agent {
 }
 
 impl Transport for UreqTransport {
-    fn execute(&self, method: &str, url: &str, body: Option<&[u8]>) -> Result<HttpResponse, String> {
+    fn execute(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
         let agent = self.agent(method);
         let response = match (method, body) {
             ("GET", _) => agent.get(url).call(),
             ("POST", Some(payload)) => {
                 let req = agent.post(url).header("content-type", "application/json");
-                if url.ends_with("/api/projects/init") || url.ends_with("/threads")
-                    || (url.contains("/threads/") && url.ends_with("/members")) || url.ends_with("/channel") {
+                if url.ends_with("/api/projects/init")
+                    || url.ends_with("/threads")
+                    || (url.contains("/threads/") && url.ends_with("/members"))
+                    || url.ends_with("/channel")
+                {
                     // Creation, invitations and channel switches can wait on seat startup.
-                    req.config().timeout_recv_response(Some(Duration::from_secs(600))).build().send(payload)
+                    req.config()
+                        .timeout_recv_response(Some(Duration::from_secs(600)))
+                        .build()
+                        .send(payload)
                 } else {
                     req.send(payload)
                 }
-            }
+            },
             ("PATCH", Some(payload)) => {
                 agent.patch(url).header("content-type", "application/json").send(payload)
-            }
+            },
             ("PUT", Some(payload)) => {
                 agent.put(url).header("content-type", "application/json").send(payload)
-            }
+            },
             ("DELETE", None) => agent.delete(url).call(),
             ("PUT", None) => agent.put(url).send_empty(),
             _ => return Err(format!("unsupported request {method}")),
@@ -228,8 +230,7 @@ impl HubClient {
         url: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, HubError> {
-        let response =
-            self.transport.execute(method, url, body).map_err(HubError::Unavailable)?;
+        let response = self.transport.execute(method, url, body).map_err(HubError::Unavailable)?;
         if !(200..300).contains(&response.status) {
             return Err(HubError::Http(response.status));
         }
@@ -242,8 +243,7 @@ impl HubClient {
         url: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, HubError> {
-        let response =
-            self.transport.execute(method, url, body).map_err(HubError::Unavailable)?;
+        let response = self.transport.execute(method, url, body).map_err(HubError::Unavailable)?;
         if !(200..300).contains(&response.status) {
             #[derive(serde::Deserialize)]
             struct Rejection {
@@ -264,39 +264,66 @@ impl HubClient {
         Ok(response)
     }
 
-    pub fn rpc_session(&self, project: &str, member: &str, command: Option<serde_json::Value>) -> Result<RpcSession, HubError> {
-        let path = format!("/api/projects/{}/agent-sessions/{}", encode_path_segment(project), encode_path_segment(member));
+    pub fn rpc_session(
+        &self,
+        project: &str,
+        member: &str,
+        command: Option<serde_json::Value>,
+    ) -> Result<RpcSession, HubError> {
+        let path = format!(
+            "/api/projects/{}/agent-sessions/{}",
+            encode_path_segment(project),
+            encode_path_segment(member)
+        );
         #[derive(serde::Deserialize)]
-        struct Response { session: RpcSession }
+        struct Response {
+            session: RpcSession,
+        }
         let response: Response = match command {
             None => self.get_json(&path)?,
             Some(body) => {
                 let body = body.to_string();
                 let response = self.execute("POST", &self.url(&path), Some(body.as_bytes()))?;
-                serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))?
-            }
+                serde_json::from_slice(&response.body)
+                    .map_err(|error| HubError::Decode(error.to_string()))?
+            },
         };
         Ok(response.session)
     }
 
-    pub fn member_stream(&self, project: &str, member: &str, since: u64) -> Result<StreamPage, HubError> {
+    pub fn member_stream(
+        &self,
+        project: &str,
+        member: &str,
+        since: u64,
+    ) -> Result<StreamPage, HubError> {
         let window = if since == 0 { "limit=200&tail=1" } else { "limit=50" };
-        let path = format!("/api/projects/{}/members/{}/stream?since_seq={since}&{window}",
-            encode_path_segment(project), encode_path_segment(member));
+        let path = format!(
+            "/api/projects/{}/members/{}/stream?since_seq={since}&{window}",
+            encode_path_segment(project),
+            encode_path_segment(member)
+        );
         let page: StreamPage = self.get_json(&path)?;
         if (!page.member_id.is_empty() && page.member_id != member)
-            || page.events.iter().any(|e| !e.member_id.is_empty() && e.member_id != member) {
+            || page.events.iter().any(|e| !e.member_id.is_empty() && e.member_id != member)
+        {
             return Err(HubError::Decode("成员不匹配".into()));
         }
         Ok(page)
     }
 
     pub fn reset_session(&self, project: &str, member: &str) -> Result<(), HubError> {
-        let path = format!("/api/projects/{}/members/{}/reset-session",
-            encode_path_segment(project), encode_path_segment(member));
+        let path = format!(
+            "/api/projects/{}/members/{}/reset-session",
+            encode_path_segment(project),
+            encode_path_segment(member)
+        );
         let response = self.execute_with_rejection("POST", &self.url(&path), Some(b"{}"))?;
         #[derive(serde::Deserialize)]
-        struct Reset { ok: bool, member_id: String }
+        struct Reset {
+            ok: bool,
+            member_id: String,
+        }
         let reset: Reset = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;
         if !reset.ok || reset.member_id != member {
@@ -328,10 +355,7 @@ impl HubClient {
 
     /// Effective approval settings are available offline too (`daemon_offline`).
     pub fn approval_config(&self, project_id: &str) -> Result<ApprovalConfig, HubError> {
-        self.get_json(&format!(
-            "/api/projects/{}/approval/config",
-            encode_path_segment(project_id)
-        ))
+        self.get_json(&format!("/api/projects/{}/approval/config", encode_path_segment(project_id)))
     }
 
     /// Update approval mode/escalation settings (`PUT /approval/config`). The
@@ -363,10 +387,8 @@ impl HubClient {
         }
         let body = serde_json::to_vec(&serde_json::Value::Object(payload))
             .map_err(|error| HubError::Decode(error.to_string()))?;
-        let url = self.url(&format!(
-            "/api/projects/{}/approval/config",
-            encode_path_segment(project_id)
-        ));
+        let url =
+            self.url(&format!("/api/projects/{}/approval/config", encode_path_segment(project_id)));
         let response = self.execute_with_rejection("PUT", &url, Some(&body))?;
         serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
     }
@@ -408,10 +430,7 @@ impl HubClient {
             });
         }
         if member.pane_id.is_some_and(|pane_id| pane_id <= 0) {
-            return Err(HubError::Rejected {
-                status: 400,
-                message: "invalid pane id".to_owned(),
-            });
+            return Err(HubError::Rejected { status: 400, message: "invalid pane id".to_owned() });
         }
         #[derive(serde::Deserialize)]
         struct TeamResponse {
@@ -468,11 +487,7 @@ impl HubClient {
 
     /// Bind one member to the pane the user is looking at. The hub resolves the
     /// focused pane server-side; the Runtime verifies it before the binding lands.
-    pub fn bind_member_current(
-        &self,
-        project_id: &str,
-        member_id: &str,
-    ) -> Result<(), HubError> {
+    pub fn bind_member_current(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
         let url = self.url(&format!(
             "/api/projects/{}/members/{}/bind",
             encode_path_segment(project_id),
@@ -484,8 +499,8 @@ impl HubClient {
 
     /// Markdown reports under `<bus>/v2/runs/<run>/`, grouped by run.
     pub fn list_reports(&self, project_id: &str) -> Result<Vec<ReportRun>, HubError> {
-        let response: ReportsResponse = self
-            .get_json(&format!("/api/projects/{}/reports", encode_path_segment(project_id)))?;
+        let response: ReportsResponse =
+            self.get_json(&format!("/api/projects/{}/reports", encode_path_segment(project_id)))?;
         Ok(response.runs)
     }
 
@@ -525,8 +540,8 @@ impl HubClient {
             "reason": reason,
             "decided_by": DECIDED_BY,
         });
-        let body = serde_json::to_vec(&payload)
-            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let body =
+            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!(
             "/api/approvals/{}/{}/decide",
             encode_path_segment(project_id),
@@ -550,23 +565,31 @@ impl HubClient {
         }
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
-        let url =
-            self.url(&format!("/api/projects/{}/start", encode_path_segment(project_id)));
+        let url = self.url(&format!("/api/projects/{}/start", encode_path_segment(project_id)));
         self.execute("POST", &url, Some(&body))?;
         Ok(())
     }
 
     /// Stop a project's daemon (`POST /api/projects/:id/stop`).
     pub fn stop_project(&self, project_id: &str) -> Result<(), HubError> {
-        let url =
-            self.url(&format!("/api/projects/{}/stop", encode_path_segment(project_id)));
+        let url = self.url(&format!("/api/projects/{}/stop", encode_path_segment(project_id)));
         self.execute("POST", &url, Some(b"{}"))?;
         Ok(())
     }
 
     /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
-    pub fn set_member_channel(&self, project: &str, member: &str, channel: &str, restart: bool) -> Result<(), HubError> {
-        let url = self.url(&format!("/api/projects/{}/members/{}/channel", encode_path_segment(project), encode_path_segment(member)));
+    pub fn set_member_channel(
+        &self,
+        project: &str,
+        member: &str,
+        channel: &str,
+        restart: bool,
+    ) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}/channel",
+            encode_path_segment(project),
+            encode_path_segment(member)
+        ));
         let body = serde_json::json!({"channel": channel, "restart": restart}).to_string();
         self.execute_with_rejection("POST", &url, Some(body.as_bytes()))?;
         Ok(())
@@ -661,20 +684,16 @@ impl HubClient {
     pub fn toggle_recovery(&self, project_id: &str, enabled: bool) -> Result<(), HubError> {
         let body = serde_json::to_vec(&serde_json::json!({ "enabled": enabled }))
             .map_err(|error| HubError::Decode(error.to_string()))?;
-        let url = self.url(&format!(
-            "/api/projects/{}/recovery/toggle",
-            encode_path_segment(project_id)
-        ));
+        let url =
+            self.url(&format!("/api/projects/{}/recovery/toggle", encode_path_segment(project_id)));
         self.execute("POST", &url, Some(&body))?;
         Ok(())
     }
 
     /// Clear every open recovery circuit (`POST /api/projects/:id/recovery/reset`).
     pub fn reset_recovery(&self, project_id: &str) -> Result<(), HubError> {
-        let url = self.url(&format!(
-            "/api/projects/{}/recovery/reset",
-            encode_path_segment(project_id)
-        ));
+        let url =
+            self.url(&format!("/api/projects/{}/recovery/reset", encode_path_segment(project_id)));
         self.execute("POST", &url, Some(b"{\"all\":true}"))?;
         Ok(())
     }
@@ -733,15 +752,13 @@ impl HubClient {
         }
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
-        let url =
-            self.url(&format!("/api/projects/{}/disband", encode_path_segment(project_id)));
+        let url = self.url(&format!("/api/projects/{}/disband", encode_path_segment(project_id)));
         let response =
             self.transport.execute("POST", &url, Some(&body)).map_err(HubError::Unavailable)?;
         if !(200..300).contains(&response.status) && response.status != 502 {
             return Err(HubError::Http(response.status));
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|error| HubError::Decode(error.to_string()))
+        serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
     }
 
     /// Ask the hub to map one active-pane cwd to registered projects
@@ -753,8 +770,7 @@ impl HubClient {
         let payload = serde_json::json!({ "root": root.to_string_lossy() });
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
-        let response =
-            self.execute("POST", &self.url("/api/projects/resolve"), Some(&body))?;
+        let response = self.execute("POST", &self.url("/api/projects/resolve"), Some(&body))?;
         let parsed: ResolveResponse = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;
         let mut matches = parsed.matches;
@@ -820,12 +836,8 @@ fn orch_script(home: Option<&Path>) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let home = home.map(Path::to_path_buf).or_else(default_home)?;
-    let script = home
-        .join(".agents")
-        .join("skills")
-        .join("pebrel-multi-agent")
-        .join("v2")
-        .join("orch.mjs");
+    let script =
+        home.join(".agents").join("skills").join("pebrel-multi-agent").join("v2").join("orch.mjs");
     script.is_file().then_some(script)
 }
 
@@ -888,12 +900,8 @@ fn board_script(home: Option<&Path>) -> Option<PathBuf> {
         return candidate.is_file().then_some(candidate);
     }
     let home = home.map(Path::to_path_buf).or_else(default_home)?;
-    let script = home
-        .join(".agents")
-        .join("skills")
-        .join("pebrel-multi-agent")
-        .join("v2")
-        .join("board.mjs");
+    let script =
+        home.join(".agents").join("skills").join("pebrel-multi-agent").join("v2").join("board.mjs");
     script.is_file().then_some(script)
 }
 
@@ -1020,12 +1028,8 @@ fn board_script(home: Option<&Path>) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let home = home.map(Path::to_path_buf).or_else(default_home)?;
-    let script = home
-        .join(".agents")
-        .join("skills")
-        .join("pebrel-multi-agent")
-        .join("v2")
-        .join("board.mjs");
+    let script =
+        home.join(".agents").join("skills").join("pebrel-multi-agent").join("v2").join("board.mjs");
     script.is_file().then_some(script)
 }
 
@@ -1045,10 +1049,10 @@ pub(crate) fn encode_path_segment(segment: &str) -> String {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 encoded.push(char::from(byte));
-            }
+            },
             _ => {
                 let _ = write!(encoded, "%{byte:02X}");
-            }
+            },
         }
     }
     encoded
@@ -1222,7 +1226,7 @@ pub struct DisbandSkippedPane {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ProjectSummary {
     #[serde(default)]
     pub ephemeral: bool,
@@ -1272,13 +1276,13 @@ pub struct ProjectSummary {
     pub wsl_distro: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct MemberBinding {
     pub pane_id: Option<i64>,
     pub worktree: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DaemonInfo {
     #[serde(default)]
     pub online: bool,
@@ -1286,7 +1290,7 @@ pub struct DaemonInfo {
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Approval {
     #[serde(default)]
     pub id: String,
@@ -1312,7 +1316,7 @@ pub struct Approval {
     pub created_at: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct TeamSnapshot {
     #[serde(default)]
     pub members: Vec<Member>,
@@ -1350,7 +1354,7 @@ pub struct TeamSnapshot {
 }
 
 /// Self-healing counters shown in the overview watcher strip (spec §5.2).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct RecoverySummary {
     #[serde(default)]
     pub enabled: bool,
@@ -1365,7 +1369,7 @@ pub struct RecoverySummary {
 }
 
 /// One job whose self-healing circuit is open.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct RecoveryTrippedItem {
     #[serde(default)]
     pub job_id: String,
@@ -1382,7 +1386,7 @@ pub struct RecoveryTrippedItem {
 }
 
 /// Managed-script counters shown in the overview watcher strip (spec §5.2).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ScriptsSummary {
     #[serde(default)]
     pub total: u32,
@@ -1397,7 +1401,7 @@ pub struct ScriptsSummary {
 }
 
 /// One supervised script row (`scripts_summary.items[]`).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ScriptItem {
     #[serde(default)]
     pub id: String,
@@ -1449,7 +1453,7 @@ pub fn valid_member_id(id: &str) -> bool {
         && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Member {
     #[serde(default)]
     pub last_input_tokens: Option<u64>,
@@ -1496,7 +1500,7 @@ impl Member {
 }
 
 /// Effective approval settings returned by the hub (`GET /approval/config`).
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ApprovalConfig {
     #[serde(default)]
     pub mode: String,
@@ -1515,7 +1519,7 @@ pub struct ApprovalConfig {
 }
 
 /// Effective escalation settings of the approval engine.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ApprovalEscalation {
     #[serde(default)]
     pub timeout_sec: u64,
@@ -1528,7 +1532,7 @@ pub struct ApprovalEscalation {
 }
 
 /// State of the daemon's built-in approval engine.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ApprovalEngine {
     #[serde(default)]
     pub state: String,
@@ -1578,7 +1582,7 @@ pub struct RpcEvent {
     pub truncated: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Job {
     #[serde(default)]
     pub id: String,
@@ -1613,7 +1617,7 @@ pub struct Job {
     pub historical: bool,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Run {
     #[serde(default)]
     pub id: String,
@@ -1623,7 +1627,7 @@ pub struct Run {
     pub state: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Message {
     #[serde(default)]
     pub sender_ctx_tokens: Option<u64>,

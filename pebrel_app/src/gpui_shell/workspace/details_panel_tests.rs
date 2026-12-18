@@ -699,15 +699,17 @@ fn chat_uses_last_terminal_while_drawer_is_closed(cx: &mut TestAppContext) {
     let (workspace, mut cx) = open(Default::default(), cx);
     let panel = open_fixture_team(&workspace, &mut cx);
     cx.run_until_parked();
-    cx.update(|window, cx| workspace.update(cx, |view, cx| {
-        view.side_panel.open = false;
-        for (pane, path) in [(1, "F:/work/a"), (2, "F:/work/b")] {
-            let terminal = (pane, Some(path.into()), Some(path.to_owned()));
-            view.sync_teams_context(false, Some(terminal), window, cx);
-            assert!(!panel.read(cx).active);
-        }
-        view.open_chat_tab(window, cx);
-    }));
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.side_panel.open = false;
+            for (pane, path) in [(1, "F:/work/a"), (2, "F:/work/b")] {
+                let terminal = (pane, Some(path.into()), Some(path.to_owned()));
+                view.sync_teams_context(false, Some(terminal), window, cx);
+                assert!(!panel.read(cx).active);
+            }
+            view.open_chat_tab(window, cx);
+        })
+    });
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     panel.read_with(&cx, |panel, _| {
@@ -755,4 +757,281 @@ fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
             );
         });
     }
+}
+
+fn draw_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn cached_chat_tab_keeps_focus_draft_and_updates_on_notify_theme_and_resize(
+    cx: &mut TestAppContext,
+) {
+    use gpui_component::{Theme, ThemeMode};
+    use std::sync::{Arc, Mutex};
+
+    let (workspace, mut cx) = open(Default::default(), cx);
+    let panel = open_fixture_team(&workspace, &mut cx);
+    panel.update(&mut cx, |panel, _| {
+        panel.fetch = Arc::new(move |_| super::super::teams_panel::TeamsFetchResult {
+            endpoint: None,
+            online: true,
+            snapshot: Ok(super::super::teams_panel::TeamsSnapshot {
+                project: Some(crate::teams::ProjectSummary {
+                    id: "fixture".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            matches: vec![],
+        });
+    });
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sink = sent.clone();
+    panel.update(&mut cx, |panel, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+            sink.lock().unwrap().push(body.to_owned());
+            Ok(())
+        });
+    });
+    draw_frame(&mut cx);
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+    draw_frame(&mut cx);
+    draw_frame(&mut cx);
+    let input = cx.debug_bounds("teams-chat-input").expect("wide chat composer");
+
+    // Let focus/scrollbar/IME effects settle before measuring cache reuse; the
+    // transcript must then stay untouched across subsequent paints.
+    let mut feed_baseline = None;
+    for _ in 0..6 {
+        let before = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+        draw_frame(&mut cx);
+        let after = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+        if after == before {
+            feed_baseline = Some(after);
+            break;
+        }
+    }
+    let feed_baseline = feed_baseline.expect("transcript rendering must settle");
+    let baseline = panel.read_with(&cx, |panel, _| panel.test_render_count);
+    draw_frame(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)),
+        feed_baseline,
+        "plain draw without notify must reuse the cached transcript"
+    );
+
+    workspace.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)),
+        feed_baseline,
+        "workspace-only notify must reuse the cached transcript"
+    );
+
+    panel.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    let after_panel_notify = panel.read_with(&cx, |panel, _| panel.test_render_count);
+    assert!(after_panel_notify > baseline, "panel notify must repaint the chat panel");
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)),
+        feed_baseline,
+        "composer repaints must not rebuild the transcript"
+    );
+
+    cx.simulate_click(input.center(), Modifiers::default());
+    cx.simulate_input("你好，世界");
+    cx.simulate_input(" hello");
+    draw_frame(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel
+            .chat_input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()),
+        "你好，世界 hello"
+    );
+    assert!(cx.update(|window, cx| {
+        panel.read(cx).chat_input.as_ref().unwrap().read(cx).focus_handle(cx).is_focused(window)
+    }));
+
+    let before_reuse = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+    workspace.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)),
+        before_reuse,
+        "workspace repaint must reuse the cached transcript"
+    );
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel
+            .chat_input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()),
+        "你好，世界 hello"
+    );
+    assert!(cx.update(|window, cx| {
+        panel.read(cx).chat_input.as_ref().unwrap().read(cx).focus_handle(cx).is_focused(window)
+    }));
+
+    let before_theme = panel.read_with(&cx, |panel, _| panel.test_render_count);
+    let before_theme_feed = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+    cx.update(|window, cx| Theme::change(ThemeMode::Light, Some(window), cx));
+    draw_frame(&mut cx);
+    let after_theme = panel.read_with(&cx, |panel, _| panel.test_render_count);
+    assert!(after_theme > before_theme, "theme refresh must invalidate the cached chat panel");
+    assert!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)) > before_theme_feed,
+        "theme refresh must rebuild the cached transcript"
+    );
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel
+            .chat_input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()),
+        "你好，世界 hello"
+    );
+
+    let old_bounds = cx.debug_bounds("teams-chat-input").expect("composer before resize");
+    let before_resize_feed = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+    cx.simulate_resize(gpui::size(px(980.), px(900.)));
+    draw_frame(&mut cx);
+    let after_resize = panel.read_with(&cx, |panel, _| panel.test_render_count);
+    assert!(after_resize > after_theme, "resize must relayout the cached chat panel");
+    assert!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)) > before_resize_feed,
+        "resize must relayout the cached transcript"
+    );
+    let new_bounds = cx.debug_bounds("teams-chat-input").expect("composer after resize");
+    assert!(new_bounds.size.width < old_bounds.size.width);
+    assert!(cx.update(|window, cx| {
+        panel.read(cx).chat_input.as_ref().unwrap().read(cx).focus_handle(cx).is_focused(window)
+    }));
+
+    cx.simulate_keystrokes("enter");
+    draw_frame(&mut cx);
+    assert_eq!(*sent.lock().unwrap(), ["你好，世界 hello"]);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel
+            .chat_input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+}
+
+#[gpui::test]
+fn cached_chat_tab_preserves_scroll_across_workspace_frames_and_new_messages(
+    cx: &mut TestAppContext,
+) {
+    use crate::gpui_shell::workspace::teams_panel::{TeamsFetchResult, TeamsSnapshot};
+    use crate::teams::{Member, Message as TeamMessage, ProjectSummary, ThreadInfo};
+    use std::sync::{Arc, Mutex};
+
+    let (workspace, mut cx) = open(Default::default(), cx);
+    let panel = open_fixture_team(&workspace, &mut cx);
+    let message = |index: usize| TeamMessage {
+        id: format!("history-{index}"),
+        from_id: "pm".into(),
+        thread_id: "general".into(),
+        body: format!("第 {index} 条消息 {}", "连续的长段落，英文 mixed text。".repeat(8)),
+        ..Default::default()
+    };
+    let mut data = TeamsSnapshot {
+        project: Some(ProjectSummary {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            ..Default::default()
+        }),
+        members: vec![Member {
+            id: "pm".into(),
+            role: "产研主管".into(),
+            state: "running".into(),
+            is_coordinator: true,
+            ..Member::default()
+        }],
+        threads: vec![ThreadInfo {
+            id: "general".into(),
+            title: "general".into(),
+            kind: "team".into(),
+            ..ThreadInfo::default()
+        }],
+        recent_messages: (20..40).map(message).collect(),
+        active_thread_id: Some("general".into()),
+        ..Default::default()
+    };
+    let state = Arc::new(Mutex::new(data.clone()));
+    let source = state.clone();
+    panel.update(&mut cx, |panel, _| {
+        panel.fetch = Arc::new(move |_| TeamsFetchResult {
+            endpoint: None,
+            online: true,
+            snapshot: Ok(source.lock().unwrap().clone()),
+            matches: Vec::new(),
+        });
+    });
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+    panel.update(&mut cx, |panel, cx| panel.refresh(cx));
+    draw_frame(&mut cx);
+    // A cached panel does not re-register debug bounds or re-layout its
+    // transcript, so force one explicit repaint before measuring the viewport.
+    panel.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    panel.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    let scroll = panel.read_with(&cx, |panel, _| panel.chat_scroll.clone());
+    let initial = scroll.max_offset().y;
+    assert!(initial > px(120.));
+    assert_eq!(scroll.offset().y, -initial);
+
+    let history = point(px(0.), -scroll.max_offset().y + px(120.));
+    scroll.set_offset(history);
+    let count = panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx));
+    workspace.update(&mut cx, |_, cx| cx.notify());
+    draw_frame(&mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, cx| panel.feed_render_count(cx)),
+        count,
+        "workspace repaint must reuse the cached transcript"
+    );
+    assert_eq!(scroll.offset(), history, "workspace repaint keeps chat scroll");
+
+    data.thread_messages = (0..40).map(message).collect();
+    state.lock().unwrap().thread_messages = data.thread_messages.clone();
+    panel.update(&mut cx, |panel, cx| panel.refresh(cx));
+    draw_frame(&mut cx);
+    assert_eq!(
+        scroll.offset(),
+        history,
+        "equivalent history growth while scrolled up keeps offset"
+    );
+
+    data.thread_messages.push(message(40));
+    state.lock().unwrap().thread_messages = data.thread_messages.clone();
+    panel.update(&mut cx, |panel, cx| panel.refresh(cx));
+    draw_frame(&mut cx);
+    assert_eq!(scroll.offset(), history, "new message while scrolled up must not yank to bottom");
+    assert!(cx.debug_bounds("teams-message-history-40").is_some());
+
+    scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+    data.thread_messages.push(message(41));
+    state.lock().unwrap().thread_messages = data.thread_messages.clone();
+    panel.update(&mut cx, |panel, cx| panel.refresh(cx));
+    draw_frame(&mut cx);
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y, "following the tail stays at bottom");
+    assert!(cx.debug_bounds("teams-message-history-41").is_some());
 }

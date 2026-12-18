@@ -15,8 +15,9 @@ use crate::gpui_shell::theme::{card_divider_color, settings_panel_bg};
 use crate::i18n::Message;
 use crate::teams::{
     Approval, ApprovalConfig, ApprovalDecision, DisbandOptions, DisbandResult, HubClient,
-    HubEndpoint, Job, Member, Message as TeamMessage, ProjectMatch, ProjectSummary, ReportFile,
-    ReportRun, RecoverySummary, Run, ScriptItem, ScriptsSummary, StartOptions, ThreadChange,
+    HubEndpoint, Job, Member, Message as TeamMessage, ProjectMatch, ProjectSummary,
+    RecoverySummary, ReportFile, ReportRun, Run, ScriptItem, ScriptsSummary, StartOptions,
+    ThreadChange,
 };
 use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
 use gpui_component::dialog::CancelDialog;
@@ -25,20 +26,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Listener for elements built outside this entity's render pass (the cached
+/// chat feed). Behaviour matches `Context::listener`, which needs a
+/// `Context<Self>` that a sibling view cannot borrow.
+pub(super) fn chat_listener<E: ?Sized>(
+    panel: &gpui::WeakEntity<TeamsPanel>,
+    f: impl Fn(&mut TeamsPanel, &E, &mut Window, &mut Context<'_, TeamsPanel>) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let panel = panel.clone();
+    move |event, window, cx| {
+        panel.update(cx, |panel, cx| f(panel, event, window, cx)).ok();
+    }
+}
+
+mod actions;
+mod agent_stream;
+mod chat;
+mod chat_dialogs;
+mod chat_feed;
+mod chat_files;
+mod chat_manage;
+mod command_center;
+mod create;
+mod dialog;
 #[cfg(all(test, feature = "gpui-test-support"))]
 #[path = "../teams_panel_tests/mod.rs"]
 mod tests;
 #[path = "../teams_views.rs"]
 mod views;
-mod actions;
-mod agent_stream;
-mod chat;
-mod chat_files;
-mod chat_dialogs;
-mod chat_manage;
-mod command_center;
-mod create;
-mod dialog;
 use dialog::teams_dialog;
 mod ephemeral;
 mod feedback;
@@ -55,23 +70,23 @@ pub(super) use fetch::{
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
-    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery,
-    TeamsToggleScript, TeamsUpdateApproval,
+    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery, TeamsToggleScript,
+    TeamsUpdateApproval,
 };
 use fetch::{
     default_add_member, default_bind_member, default_bind_member_current, default_create_thread,
     default_decide, default_fetch, default_override_thread, default_report_content,
-    default_reports, default_reset_recovery, default_restart_member,
-    default_send_thread_message, default_start, default_stop, default_stop_member,
-    default_switch_member_model, default_templates, default_toggle_recovery,
-    default_toggle_script, default_update_approval, is_wsl_unc,
+    default_reports, default_reset_recovery, default_restart_member, default_send_thread_message,
+    default_start, default_stop, default_stop_member, default_switch_member_model,
+    default_templates, default_toggle_recovery, default_toggle_script, default_update_approval,
+    is_wsl_unc,
 };
 use format::{
-    approval_mode_label, disband_partial_detail, disband_success_detail, is_active_state,
-    is_terminal_state, member_channel_label, message_kind_label, participant_label,
-    progress_summary, risk_state, sanitize_message_body, script_state_key,
+    StationState, approval_mode_label, disband_partial_detail, disband_success_detail,
+    is_active_state, is_terminal_state, member_channel_label, message_kind_label,
+    participant_label, progress_summary, risk_state, sanitize_message_body, script_state_key,
     script_toggle_action, select_active_run, short_time, state_color, station_state,
-    station_state_label, watchers_expanded, StationState,
+    station_state_label, watchers_expanded,
 };
 
 /// Disband one project; `Err` is a transport/HTTP failure, while a `502 partial`
@@ -133,6 +148,11 @@ pub(super) struct TeamsPanel {
     agent_stream: Option<agent_stream::AgentStream>,
     command_center: Option<command_center::CommandCenter>,
     pub(super) loading: bool,
+    /// Whether the last rendered frame showed `loading`; completion must notify
+    /// when it changes the refresh button/loading hint back to idle.
+    loading_painted: bool,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(super) test_render_count: u64,
     pub(super) active: bool,
     pub(super) generation: u64,
     pub(super) cwd: Option<PathBuf>,
@@ -225,6 +245,12 @@ pub(super) struct TeamsPanel {
     pub(super) chat_scroll: gpui::ScrollHandle,
     pub(super) pending_chat_bottom: bool,
     rendered_chat_tail: Option<String>,
+    /// Message stream cached independently of the composer so composer
+    /// repaints do not rebuild the transcript.
+    chat_feed: Option<gpui::Entity<chat_feed::ChatFeed>>,
+    /// A feed model change is pending the next transcript prepaint; the scroll
+    /// handle can only consume a scroll-to-bottom request on that frame.
+    chat_feed_dirty: bool,
     /// New discussion group creation in flight.
     pub(super) creating_thread: bool,
     /// Protocol human_override request in flight.
@@ -272,6 +298,9 @@ impl TeamsPanel {
             agent_stream: None,
             command_center: None,
             loading: false,
+            loading_painted: false,
+            #[cfg(all(test, feature = "gpui-test-support"))]
+            test_render_count: 0,
             active: false,
             generation: 0,
             cwd: None,
@@ -341,6 +370,8 @@ impl TeamsPanel {
             chat_scroll: gpui::ScrollHandle::new(),
             pending_chat_bottom: true,
             rendered_chat_tail: None,
+            chat_feed: None,
+            chat_feed_dirty: false,
             creating_thread: false,
             overriding_thread: false,
             decide_dialog_error: None,
@@ -387,9 +418,14 @@ impl TeamsPanel {
             let moved = std::mem::take(&mut self.group_changed) || cwd != self.cwd;
             let context_changed = moved || (self.resolve_pending && self.command_center.is_none());
             if context_changed {
-                if moved && self.project_pinned && let Some(path) = cwd.as_deref() {
-                    self.project_pinned = self.data.project.as_ref()
-                        .is_some_and(|project| fetch::match_project_roots(path, project).is_some());
+                if moved
+                    && self.project_pinned
+                    && let Some(path) = cwd.as_deref()
+                {
+                    self.project_pinned =
+                        self.data.project.as_ref().is_some_and(|project| {
+                            fetch::match_project_roots(path, project).is_some()
+                        });
                 }
                 self.cwd = cwd;
                 self.resolve_pending = true;
@@ -416,29 +452,34 @@ impl TeamsPanel {
             self.reports_task = None;
             self.reports_loading = false;
             self.loading = false;
+            self.loading_painted = false;
             self.member_menu = None;
             self.create_team = None;
             self.project_picker_open = false;
-            if let Some(center) = &mut self.command_center { center.fetching = false; }
+            if let Some(center) = &mut self.command_center {
+                center.fetching = false;
+            }
         }
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.poll_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_INTERVAL).await;
-            let keep = this
-                .update(cx, |panel, cx| {
-                    if !panel.active || panel.generation != generation {
-                        return false;
-                    }
-                    panel.start_fetch(cx);
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let keep = this
+                    .update(cx, |panel, cx| {
+                        if !panel.active || panel.generation != generation {
+                            return false;
+                        }
+                        panel.start_fetch(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
             }
         }));
     }
@@ -462,7 +503,10 @@ impl TeamsPanel {
             group: self.active_group.clone(),
             previous_owner: self.data.project.as_ref().and_then(|project| {
                 let pane = self.active_pane_id?;
-                self.data.members.iter().any(|member| member.pane_id == Some(pane))
+                self.data
+                    .members
+                    .iter()
+                    .any(|member| member.pane_id == Some(pane))
                     .then(|| project.id.clone())
             }),
             resolve: std::mem::take(&mut self.resolve_pending),
@@ -471,39 +515,57 @@ impl TeamsPanel {
         };
         let generation = self.generation;
         self.loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (fetch)(query) });
+        let task = cx.background_executor().spawn(async move { (fetch)(query) });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |panel, cx| {
+                let loading_painted = panel.loading_painted;
                 panel.loading = false;
+                panel.loading_painted = false;
                 if panel.generation != generation {
                     return;
                 }
-                panel.apply(outcome);
+                let changed = panel.apply(outcome);
+                panel.sync_chat_feed(cx);
                 panel.resume_ephemeral(cx);
-                cx.notify();
+                if changed || loading_painted {
+                    cx.notify();
+                }
             });
         }));
     }
 
-    pub(super) fn apply(&mut self, outcome: TeamsFetchResult) {
-        if outcome.endpoint.is_some() {
-            self.endpoint = outcome.endpoint;
+    /// Applies one poll result and reports whether any visible state changed.
+    /// Equivalent polls leave the panel untouched so the cached chat subtree can
+    /// skip repaint; task/request lifecycle fields stay here for all callers.
+    pub(super) fn apply(&mut self, outcome: TeamsFetchResult) -> bool {
+        let mut changed = false;
+        if let Some(endpoint) = outcome.endpoint {
+            if self.endpoint.as_ref() != Some(&endpoint) {
+                self.endpoint = Some(endpoint);
+                changed = true;
+            }
         }
-        self.online = outcome.online;
+        if self.online != outcome.online {
+            self.online = outcome.online;
+            changed = true;
+        }
         match outcome.snapshot {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
-                self.data = snapshot;
-                self.data.sort_projects();
-                fetch::normalize_discussions(&mut self.data.threads, &mut self.data.protocols);
+                snapshot.sort_projects();
+                fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
+                if self.data != snapshot {
+                    self.data = snapshot;
+                    changed = true;
+                }
+                let next = self.data.project.as_ref().map(|project| project.id.clone());
                 if self.selected_thread_id != self.active_thread_id() {
                     self.selected_thread_id = self.active_thread_id();
                     self.pending_chat_bottom = true;
                     self.chat_files.clear();
                     self.reply = None;
+                    changed = true;
                 }
                 if self
                     .feedback
@@ -511,12 +573,16 @@ impl TeamsPanel {
                     .is_some_and(|feedback| feedback.source == FeedbackSource::Snapshot)
                 {
                     self.feedback = None;
+                    changed = true;
                 }
                 // A resolve result is authoritative; polls between resolves keep
                 // the cached list (the hub may match by group, which a local
                 // prefix scan cannot reproduce).
                 if !outcome.matches.is_empty() {
-                    self.matches = outcome.matches;
+                    if self.matches != outcome.matches {
+                        self.matches = outcome.matches;
+                        changed = true;
+                    }
                 } else if self.matches.is_empty() {
                     if let Some(project) = &self.data.project {
                         self.matches.push(ProjectMatch {
@@ -525,19 +591,30 @@ impl TeamsPanel {
                             root: project.root.clone(),
                             matched_root: None,
                         });
+                        changed = true;
                     }
                 }
                 // An offline response has no registry and cannot revoke a manual selection.
                 if self.online || !self.project_pinned {
-                    self.selected_project = self.data.project.as_ref().map(|p| p.id.clone());
+                    let selected = self.data.project.as_ref().map(|p| p.id.clone());
+                    if self.selected_project != selected {
+                        self.selected_project = selected;
+                        changed = true;
+                    }
                     if self.selected_project.is_none() {
-                        self.project_pinned = false;
-                        self.project_picker_open = false;
+                        if self.project_pinned {
+                            self.project_pinned = false;
+                            changed = true;
+                        }
+                        if self.project_picker_open {
+                            self.project_picker_open = false;
+                            changed = true;
+                        }
                     }
                 }
                 // Reports and expanded details belong to one project; drop them
                 // when the bound team changes so no stale report is shown.
-                if self.data.project.as_ref().map(|project| project.id.clone()) != previous {
+                if next != previous {
                     self.reports.clear();
                     self.reports_error = None;
                     self.reports_loading = false;
@@ -560,6 +637,7 @@ impl TeamsPanel {
                     self.report_run_toggled.clear();
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
+                    changed = true;
                 }
             },
             Err(message) => {
@@ -572,17 +650,28 @@ impl TeamsPanel {
                         .is_some_and(|feedback| feedback.source == FeedbackSource::Snapshot)
                     {
                         self.feedback = None;
+                        changed = true;
                     }
                 } else {
-                    self.feedback = Some(self.new_feedback(
-                        FeedbackKind::Error,
-                        FeedbackSource::Snapshot,
-                        message,
-                        None,
-                    ));
+                    let same = self.feedback.as_ref().is_some_and(|feedback| {
+                        feedback.kind == FeedbackKind::Error
+                            && feedback.source == FeedbackSource::Snapshot
+                            && feedback.notice.is_none()
+                            && feedback.detail == message
+                    });
+                    if !same {
+                        self.feedback = Some(self.new_feedback(
+                            FeedbackKind::Error,
+                            FeedbackSource::Snapshot,
+                            message,
+                            None,
+                        ));
+                        changed = true;
+                    }
                 }
             },
         }
+        changed
     }
 
     fn request_focus(&mut self, pane_id: i64, window_id: Option<i64>, cx: &mut Context<Self>) {
@@ -622,7 +711,11 @@ impl TeamsPanel {
         });
         let quota_paused = member.quota_paused();
         let restart_label = language.text(if quota_paused {
-            if restarting { Message::WorkspaceTeamsQuotaRetrying } else { Message::WorkspaceTeamsQuotaRetry }
+            if restarting {
+                Message::WorkspaceTeamsQuotaRetrying
+            } else {
+                Message::WorkspaceTeamsQuotaRetry
+            }
         } else if restarting {
             Message::WorkspaceTeamsRestarting
         } else {
@@ -633,8 +726,7 @@ impl TeamsPanel {
         } else {
             Message::WorkspaceTeamsBindCurrentPane
         });
-        let bind_specified_label =
-            language.text(Message::WorkspaceTeamsBindSpecifiedPane);
+        let bind_specified_label = language.text(Message::WorkspaceTeamsBindSpecifiedPane);
         let on_leave = member.on_leave;
         let engine_note = language.text(Message::WorkspaceTeamsApprovalEngineNote);
         let leave_label = language.text(Message::WorkspaceTeamsFreezeMember);
@@ -733,7 +825,9 @@ impl TeamsPanel {
                                 let id = dismiss_id.clone();
                                 div()
                                     .text_color(cx.theme().danger)
-                                    .debug_selector(move || format!("teams-member-menu-dismiss-{id}"))
+                                    .debug_selector(move || {
+                                        format!("teams-member-menu-dismiss-{id}")
+                                    })
                                     .child(dismiss_label)
                             })
                             .disabled(stopping)
@@ -772,9 +866,18 @@ impl TeamsPanel {
                                     let _ = panel.update(cx, |panel, cx| {
                                         panel.member_menu = None;
                                         if quota_paused {
-                                            panel.resume_member(project_id.clone(), action_member.clone(), true, cx);
+                                            panel.resume_member(
+                                                project_id.clone(),
+                                                action_member.clone(),
+                                                true,
+                                                cx,
+                                            );
                                         } else {
-                                            panel.restart_member(project_id.clone(), action_member.clone(), cx);
+                                            panel.restart_member(
+                                                project_id.clone(),
+                                                action_member.clone(),
+                                                cx,
+                                            );
                                         }
                                     });
                                 }
@@ -859,15 +962,20 @@ impl TeamsPanel {
         self.show_context_menu(menu, position, window, cx);
     }
 
-    fn show_context_menu(&mut self, menu: Entity<PopupMenu>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_context_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         menu.focus_handle(cx).focus(window, cx);
         let subscription =
             cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _window, cx| {
                 this.member_menu = None;
                 cx.notify();
             });
-        self.member_menu =
-            Some(MemberContextMenu { menu, position, _subscription: subscription });
+        self.member_menu = Some(MemberContextMenu { menu, position, _subscription: subscription });
         cx.notify();
     }
 
@@ -883,10 +991,8 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let title = language.format(
-            Message::WorkspaceTeamsStopConfirmTitle,
-            &[("name", &member_name)],
-        );
+        let title =
+            language.format(Message::WorkspaceTeamsStopConfirmTitle, &[("name", &member_name)]);
         let body = language.text(Message::WorkspaceTeamsStopConfirmBody).to_owned();
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label = language.text(Message::WorkspaceTeamsStopConfirmAction).to_owned();
@@ -984,9 +1090,9 @@ impl TeamsPanel {
         }
         let decide_fn = self.decide_fn.clone();
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move {
-            (decide_fn)(&endpoint, &project_id, &approval_id, decision)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { (decide_fn)(&endpoint, &project_id, &approval_id, decision) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -996,12 +1102,13 @@ impl TeamsPanel {
                 }
                 match result {
                     Ok(()) => {
-                        panel.data.approvals.retain(|a| a.project_id != lookup.0 || a.id != lookup.1);
+                        panel
+                            .data
+                            .approvals
+                            .retain(|a| a.project_id != lookup.0 || a.id != lookup.1);
                         panel.start_fetch(cx);
-                    }
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Decision, message)
                     },
+                    Err(message) => panel.feedback_error(FeedbackSource::Decision, message),
                 }
                 cx.notify();
             });
@@ -1025,7 +1132,11 @@ impl TeamsPanel {
         // bind that team's coordinator to the unrelated foreground terminal.
         let separate = self.project_pinned
             && (self.active_pane_id.is_none()
-                || self.cwd.as_deref().and_then(|cwd| fetch::match_project_roots(cwd, project)).is_none());
+                || self
+                    .cwd
+                    .as_deref()
+                    .and_then(|cwd| fetch::match_project_roots(cwd, project))
+                    .is_none());
         if !separate && self.active_pane_id.is_none() {
             let detail = crate::gpui_shell::config::ui_language(cx)
                 .text(Message::WorkspaceTeamsBindNoPane)
@@ -1049,16 +1160,17 @@ impl TeamsPanel {
         let start = self.start_fn.clone();
         let generation = self.generation;
         let lookup = project_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (start)(&endpoint, &project_id, options) });
+        let task =
+            cx.background_executor().spawn(async move { (start)(&endpoint, &project_id, options) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
                 if panel.controlling.as_deref() == Some(lookup.as_str()) {
                     panel.controlling = None;
                 }
-                if panel.generation != generation || panel.selected_project.as_ref() != Some(&lookup) {
+                if panel.generation != generation
+                    || panel.selected_project.as_ref() != Some(&lookup)
+                {
                     return;
                 }
                 match result {
@@ -1067,9 +1179,7 @@ impl TeamsPanel {
                         panel.feedback_success(Message::WorkspaceTeamsStarted, cx);
                         panel.start_fetch(cx);
                     },
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Control, message)
-                    },
+                    Err(message) => panel.feedback_error(FeedbackSource::Control, message),
                 }
                 cx.notify();
             });
@@ -1101,9 +1211,7 @@ impl TeamsPanel {
         let stop = self.stop_fn.clone();
         let generation = self.generation;
         let lookup = project_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (stop)(&endpoint, &project_id) });
+        let task = cx.background_executor().spawn(async move { (stop)(&endpoint, &project_id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -1118,9 +1226,7 @@ impl TeamsPanel {
                         panel.feedback_success(Message::WorkspaceTeamsStopped, cx);
                         panel.start_fetch(cx);
                     },
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Control, message)
-                    },
+                    Err(message) => panel.feedback_error(FeedbackSource::Control, message),
                 }
                 cx.notify();
             });
@@ -1149,8 +1255,7 @@ impl TeamsPanel {
         self.disbanding = Some(project_id.clone());
         self.feedback = None;
         let disband = self.disband_fn.clone();
-        let options =
-            DisbandOptions { delete_bus, origin_pane_id: self.active_pane_id };
+        let options = DisbandOptions { delete_bus, origin_pane_id: self.active_pane_id };
         let generation = self.generation;
         let lookup = project_id.clone();
         let task = cx
@@ -1166,9 +1271,7 @@ impl TeamsPanel {
                     return;
                 }
                 let language = crate::gpui_shell::config::ui_language(cx);
-                let name = panel
-                    .disbanded_project_name(&lookup)
-                    .unwrap_or_else(|| lookup.clone());
+                let name = panel.disbanded_project_name(&lookup).unwrap_or_else(|| lookup.clone());
                 match result {
                     Ok(report) if report.disbanded => {
                         let detail = disband_success_detail(language, &name, &report);
@@ -1190,8 +1293,8 @@ impl TeamsPanel {
                         panel.start_fetch(cx);
                     },
                     Err(message) => {
-                        let detail =
-                            language.format(Message::WorkspaceTeamsDisbandFailed, &[("error", &message)]);
+                        let detail = language
+                            .format(Message::WorkspaceTeamsDisbandFailed, &[("error", &message)]);
                         panel.feedback_error(FeedbackSource::Notice, detail);
                     },
                 }
@@ -1291,11 +1394,8 @@ impl TeamsPanel {
     pub(super) fn open_task_board(&mut self, project: &ProjectSummary, cx: &mut Context<Self>) {
         match crate::teams::board_tab_launch(project, crate::teams::default_home().as_deref()) {
             Ok(launch) => {
-                let label = if project.name.is_empty() {
-                    project.id.clone()
-                } else {
-                    project.name.clone()
-                };
+                let label =
+                    if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
                 cx.emit(OpenBoardTabRequested { launch, name: format!("board/{label}") });
             },
             Err(message) => {
@@ -1332,17 +1432,14 @@ impl TeamsPanel {
         match segment {
             Segment::Reports => self.load_reports(cx),
             Segment::Messages => self.ensure_chat_input(window, cx),
-            _ => {}
+            _ => {},
         }
         cx.notify();
     }
 
     fn toggle_job(&mut self, job_id: String, cx: &mut Context<Self>) {
-        self.expanded_job = if self.expanded_job.as_deref() == Some(job_id.as_str()) {
-            None
-        } else {
-            Some(job_id)
-        };
+        self.expanded_job =
+            if self.expanded_job.as_deref() == Some(job_id.as_str()) { None } else { Some(job_id) };
         cx.notify();
     }
 
@@ -1419,9 +1516,7 @@ impl TeamsPanel {
         }
         let toggle = self.toggle_recovery_fn.clone();
         let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (toggle)(&project_id, enabled) });
+        let task = cx.background_executor().spawn(async move { (toggle)(&project_id, enabled) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -1539,6 +1634,7 @@ impl TeamsPanel {
         self.approvals_expanded = false;
         self.watchers_toggled = false;
         self.feedback = None;
+        self.sync_chat_feed(cx);
         self.start_fetch(cx);
     }
 
@@ -1583,12 +1679,7 @@ impl TeamsPanel {
     /// Open one report row. A plain Windows path keeps the existing native tab;
     /// a `\\wsl.localhost\` path is probed off the UI thread and falls back to a
     /// hub-proxied read-only preview when 9P is unreachable (spec §3.6.4).
-    pub(super) fn open_report(
-        &mut self,
-        run_id: &str,
-        file: &ReportFile,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_report(&mut self, run_id: &str, file: &ReportFile, cx: &mut Context<Self>) {
         self.report_preview = None;
         self.report_loading = None;
         let Some(path) = report_host_path(file) else {
@@ -1631,7 +1722,12 @@ impl TeamsPanel {
         let probe_label = label.clone();
         let task = cx.background_executor().spawn(async move {
             if host_path.is_file() {
-                return ReportRead { label: probe_label, path: Some(host_path), body: None, error: None };
+                return ReportRead {
+                    label: probe_label,
+                    path: Some(host_path),
+                    body: None,
+                    error: None,
+                };
             }
             match (content)(&project_id, &run_id, &name) {
                 Ok(body) => {
@@ -1689,10 +1785,8 @@ impl TeamsPanel {
         let danger = theme.danger;
         let mono = theme.mono_font_family.clone();
 
-        let mut lines = v_flex()
-            .w_full()
-            .gap_1()
-            .debug_selector(|| "teams-report-preview-body".to_owned());
+        let mut lines =
+            v_flex().w_full().gap_1().debug_selector(|| "teams-report-preview-body".to_owned());
         if let Some(media) = &self.preview_media {
             lines = lines.child(media.clone());
         } else if body.is_empty() && error.is_none() {
@@ -1704,9 +1798,7 @@ impl TeamsPanel {
             );
         }
         for line in body.lines() {
-            lines = lines.child(
-                div().text_xs().font_family(mono.clone()).child(line.to_owned()),
-            );
+            lines = lines.child(div().text_xs().font_family(mono.clone()).child(line.to_owned()));
         }
 
         v_flex()
@@ -1744,7 +1836,11 @@ impl TeamsPanel {
                             .text_xs()
                             .text_color(muted)
                             .debug_selector(|| "teams-report-preview-proxy".to_owned())
-                            .child(if self.local_preview.is_some() { "本地只读预览" } else { "Hub 代理只读加载" }),
+                            .child(if self.local_preview.is_some() {
+                                "本地只读预览"
+                            } else {
+                                "Hub 代理只读加载"
+                            }),
                     )
                     .child(
                         Button::new("teams-report-preview-close")
