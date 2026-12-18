@@ -41,6 +41,7 @@ pub(super) fn chat_listener<E: ?Sized>(
 
 mod actions;
 mod agent_stream;
+mod cards;
 mod chat;
 pub(in crate::gpui_shell::workspace) mod chat_details;
 mod chat_dialogs;
@@ -72,8 +73,8 @@ pub(super) use fetch::{
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
-    TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery, TeamsToggleScript,
-    TeamsUpdateApproval,
+    TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery,
+    TeamsToggleScript, TeamsUpdateApproval,
 };
 use fetch::{
     TeamsMarkThreadRead, default_add_member, default_bind_member, default_bind_member_current,
@@ -285,6 +286,7 @@ pub(super) struct TeamsPanel {
     pub(super) switching_models: std::collections::HashSet<String>,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) card_ui: cards::CardUiStore,
     pub(super) mark_thread_read_fn: TeamsMarkThreadRead,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
@@ -410,6 +412,7 @@ impl TeamsPanel {
             switching_models: std::collections::HashSet::new(),
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
+            card_ui: Default::default(),
             mark_thread_read_fn: Arc::new(default_mark_thread_read),
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
@@ -670,6 +673,7 @@ impl TeamsPanel {
                     self.report_preview = None;
                     self.report_task = None;
                     self.reply = None;
+                    self.card_ui = Default::default();
                     self.agent_stream = None;
                     self.finish_team_switch(next.is_some());
                     self.pending_chat_bottom = true;

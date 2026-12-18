@@ -1,5 +1,6 @@
 import { collaborationError, TurnLedger } from "./turn-ledger.mjs";
 import { ProtocolEngine } from "./protocol-engine.mjs";
+import { normalizeCardDefinition } from "./cards.mjs";
 
 export const COMPOUND_ACTIONS = ["reply_ask", "approve_review", "request_rework", "submit_turn_artifact"];
 
@@ -22,6 +23,39 @@ export const COLLABORATION_TOOLS = [
     { ...obligationFields, brief_path: text }, [...obligationRequired, "body"]),
   tool("submit_turn_artifact", "Submit a protocol contribution or job artifact in this turn.",
     { ...obligationFields, action: text, report_path: text, status: { type: "string", enum: ["review", "failed", "cancelled"] } }, obligationRequired),
+  tool("team_card_send", "Send an interactive question card into the current group chat. Responders answer once; the structured result is delivered to you in the original thread.",
+    {
+      thread_id: text,
+      title: text,
+      description: text,
+      questions: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: text,
+            type: { type: "string", enum: ["single", "multi", "text"] },
+            prompt: text,
+            required: { type: "boolean" },
+            options: { type: "array", items: { type: "object", properties: { id: text, label: text, description: text } } },
+            min: { type: "integer" },
+            max: { type: "integer" },
+            max_length: { type: "integer" },
+            placeholder: text,
+          },
+        },
+      },
+      quick_submit: { type: "boolean" },
+      submit_label: text,
+      visibility: { type: "string", enum: ["author", "shared"] },
+      responders: { type: "array", items: text },
+      expires_in_sec: { type: "integer" },
+      expires_at: text,
+    }, ["title", "questions"]),
+  tool("team_card_submit", "Submit one answer to an interactive card as this member (only allowed when this member is a responder).",
+    { message_id: text, card_id: text, answers: { type: "array", items: { type: "object" } } }, ["answers"]),
+  tool("team_card_close", "Close an interactive card created by this member so no more answers are accepted.",
+    { message_id: text, card_id: text, reason: text }, []),
 ];
 
 export function resolveCollaborationRoute(store, team, route) {
@@ -180,6 +214,35 @@ export class Collaboration {
     const wake = this.ledger.wakes.get(turn?.turn_epoch);
     if (wake && threadId === active) wake.replied = true;
     return message;
+  }
+
+  sendCard(actor, input, senderContext) {
+    const active = this.ledger.active(actor);
+    const threadId = String(input?.thread_id || active?.thread_id || "general").trim() || "general";
+    if (active && threadId !== active.thread_id && threadId !== "general") throw collaborationError("cross_thread_forbidden", 403);
+    const roster = this.store.listMembers()
+      .filter((member) => member && member.id && member.id !== "approver" && !member.is_approver)
+      .map((member) => member.id);
+    const definition = normalizeCardDefinition(input ?? {}, { roster, nowMs: this.store._now() });
+    const memberResponders = definition.responders.filter((id) => id !== "human");
+    this.checkThread(threadId, actor, ...memberResponders);
+    return this.store.sendCard({ thread_id: threadId, from_id: actor, card: definition }, senderContext);
+  }
+
+  submitCard(actor, input = {}) {
+    const messageId = String(input.message_id || input.card_id || input.id || "").trim();
+    if (!messageId) throw collaborationError("card_message_id_required", 400);
+    const response = input.answers !== undefined ? { answers: input.answers } : (input.response ?? input);
+    return { ok: true, ...this.store.submitCard({ messageId, responder: actor, response }) };
+  }
+
+  closeCard(actor, input = {}) {
+    const messageId = String(input.message_id || input.card_id || input.id || "").trim();
+    if (!messageId) throw collaborationError("card_message_id_required", 400);
+    const message = this.store.getMessage(messageId);
+    if (!message?.card) throw collaborationError("card_not_found", 404);
+    if (message.from_id !== actor) throw collaborationError("card_not_closable", 403);
+    return { ok: true, ...this.store.closeCard({ messageId, actor, reason: input.reason ?? "" }) };
   }
 
   syncJobs() {

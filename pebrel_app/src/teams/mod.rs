@@ -13,7 +13,13 @@ mod command_center;
 mod create;
 mod ephemeral;
 pub use ephemeral::EphemeralPaneInput;
+mod cards;
 mod threads;
+pub use cards::{
+    CardAnswer, CardDraft, CardOption, CardQuestion, CardResponse, CardResult, CardResultAnswer,
+    CardState, CardSubmitError, CardSubmitOutcome, CardValidationIssue, CardValidationKind,
+    MessageCard, response_summary_pairs,
+};
 pub use command_center::{InboxMessage, InboxPage};
 pub use create::{
     InitProjectOptions, InitProjectResult, TeamCli, TeamMemberOverride, TeamTemplateCatalog,
@@ -1655,6 +1661,15 @@ pub struct Message {
     pub reply_to: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Versioned interactive card definition attached to a card message.
+    #[serde(default)]
+    pub card: Option<MessageCard>,
+    /// Server-derived state for the current viewer (open/answered/expired/closed).
+    #[serde(default)]
+    pub card_state: Option<CardState>,
+    /// Structured result carried by the reply message delivered to the initiator.
+    #[serde(default)]
+    pub card_result: Option<CardResult>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

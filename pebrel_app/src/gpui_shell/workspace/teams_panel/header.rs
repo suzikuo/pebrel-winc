@@ -955,6 +955,7 @@ impl Render for TeamsPanel {
         }
         if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
             self.ensure_chat_input(window, cx);
+            self.ensure_card_inputs(window, cx);
         }
         if !self.project_picker_open
             && self.data.project.is_some()

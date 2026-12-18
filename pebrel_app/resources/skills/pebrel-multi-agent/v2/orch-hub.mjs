@@ -4400,6 +4400,11 @@ export async function startHub({
 
       const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(.*))?$/);
       if (projectMatch) {
+        // Local project routes act as the signed-in human user; overwrite any
+        // client-supplied identity so card responses are bound server-side.
+        req.headers["x-orch-principal"] = "human";
+        delete req.headers["x-orch-member"];
+        delete req.headers["x-orch-member-session"];
         const rest = projectMatch[2] || "";
         const project = findProject(decodeURIComponent(projectMatch[1]));
         if (project?.ephemeral && (rest.startsWith('panes/') || (method !== 'GET' &&
@@ -5018,6 +5023,7 @@ export async function startHub({
               method,
               headers: {
                 Authorization: `Bearer ${meta.token}`,
+                "X-Orch-Principal": "human",
                 ...(rawBody && rawBody.length > 0 ? { "Content-Type": req.headers["content-type"] || "application/json" } : {}),
               },
               body: rawBody && rawBody.length > 0 ? rawBody : undefined,

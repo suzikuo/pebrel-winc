@@ -3348,6 +3348,15 @@ export async function startDaemon({
         throw memberOperationError("stale_or_paused_member_session", 403);
       }
     };
+    // The Hub stamps the authenticated local user on proxied requests; direct
+    // calls fall back to the trusted loopback human. MCP routes use their own
+    // member identity instead of this helper.
+    const requestPrincipal = (fallback = "human") => {
+      const raw = req.headers["x-orch-principal"] ?? req.headers["x-orch-member"];
+      const value = Array.isArray(raw) ? raw[0] : raw;
+      const text = String(value ?? "").trim();
+      return text || fallback;
+    };
     try {
       if (req.method === "POST" && pathname === "/member-session/ready") {
         if (!scopedMember || !sessionKey || !memberQuota.acknowledgeMcp(scopedMember, sessionKey)) {
@@ -3380,7 +3389,7 @@ export async function startDaemon({
         return sendJson(res, 200, queryConfig(pathname.split("/").pop(), url.searchParams.get("cli")));
       }
       if (req.method === "GET" && pathname === "/snapshot") {
-        const snap = store.snapshot(url.searchParams.get("run_id"));
+        const snap = store.snapshot(url.searchParams.get("run_id"), requestPrincipal());
         const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
         snap.members = snap.members.map(member => memberView(member, seeds.get(member.id)));
         snap.protocols = protocol.list();
@@ -3756,7 +3765,7 @@ export async function startDaemon({
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
         const id = decodeURIComponent(thrMsgMatch[1]);
-        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id), pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
+        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id, 100, requestPrincipal()), pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
       }
       const inboxMatch = pathname.match(/^\/inbox\/([^/]+)$/);
       if (req.method === "GET" && inboxMatch) {
@@ -3791,7 +3800,7 @@ export async function startDaemon({
           return sendJson(res, 400, { ok: false, error: "invalid_pagination" });
         }
         const limit = rawLimit === null ? 50 : Math.min(Number(rawLimit), 200);
-        const page = store.listMessagePage({ limit, beforeId });
+        const page = store.listMessagePage({ limit, beforeId, viewer: requestPrincipal() });
         if (!page) return sendJson(res, 404, { ok: false, error: "message_cursor_not_found" });
         return sendJson(res, 200, { ok: true, ...page });
       }
@@ -3814,6 +3823,52 @@ export async function startDaemon({
           thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message });
+      }
+      const cardSubmitMatch = pathname.match(/^\/messages\/([^/]+)\/card\/submit$/);
+      if (req.method === 'POST' && cardSubmitMatch) {
+        const messageId = decodeURIComponent(cardSubmitMatch[1]);
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+        }
+        const responder = requestPrincipal();
+        try {
+          const outcome = ephemeral
+            ? (() => { throw collaborationError('ephemeral_chat_only', 409); })()
+            : store.submitCard({ messageId, responder, response: body?.response ?? body });
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          if (!error?.code) throw error;
+          const failure = { ok: false, error: error.code };
+          for (const key of ['field', 'detail', 'card_state']) {
+            if (error[key] !== undefined) failure[key] = error[key];
+          }
+          return sendJson(res, Number(error.status) || 400, failure);
+        }
+      }
+      const cardCloseMatch = pathname.match(/^\/messages\/([^/]+)\/card\/close$/);
+      if (req.method === 'POST' && cardCloseMatch) {
+        const messageId = decodeURIComponent(cardCloseMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        const actor = requestPrincipal();
+        try {
+          const message = store.getMessage(messageId);
+          if (!message?.card) return sendJson(res, 404, { ok: false, error: 'card_not_found' });
+          if (message.from_id !== actor && !isCurator(actor)) {
+            return sendJson(res, 403, { ok: false, error: 'card_not_closable' });
+          }
+          const outcome = store.closeCard({ messageId, actor, reason: body?.reason ?? '' });
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          if (!error?.code) throw error;
+          const failure = { ok: false, error: error.code };
+          if (error.card_state !== undefined) failure.card_state = error.card_state;
+          return sendJson(res, Number(error.status) || 400, failure);
+        }
       }
       if (req.method === 'POST' && pathname === '/messages/ack-thread') {
         const body = await readJsonBody(req);
@@ -4439,6 +4494,23 @@ export async function startDaemon({
           } else if (tn === "team_inbox") {
             const pkg = collaboration.inbox(memberId, ta);
             resultObj = inboxPayload(memberId, pkg);
+          } else if (tn === "team_card_send" || tn === "team_card_submit" || tn === "team_card_close") {
+            try {
+              const outcome = tn === "team_card_send"
+                ? { ok: true, message: collaboration.sendCard(memberId, ta, await liveSenderContext(memberId)) }
+                : tn === "team_card_submit"
+                  ? collaboration.submitCard(memberId, ta)
+                  : collaboration.closeCard(memberId, ta);
+              resultObj = outcome;
+              if (tn !== "team_card_send") setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              const failure = { ok: false, error: error.code };
+              for (const key of ['field', 'detail', 'card_state']) {
+                if (error[key] !== undefined) failure[key] = error[key];
+              }
+              resultObj = failure;
+            }
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"
@@ -4616,7 +4688,7 @@ export async function startDaemon({
     } catch (err) {
       const status = Number(err?.status) || 400;
       const body = { ok: false, error: err?.code || String(err?.message || err) };
-      for (const key of ["state", "field", "pattern", "line_count", "byte_length", "max_lines", "max_bytes", "limit", "action", "files", "file_count", "merge_skipped"]) {
+      for (const key of ["state", "field", "pattern", "line_count", "byte_length", "max_lines", "max_bytes", "limit", "action", "files", "file_count", "merge_skipped", "detail", "card_state"]) {
         if (err?.[key] !== undefined) body[key] = err[key];
       }
       return sendJson(res, status, body);

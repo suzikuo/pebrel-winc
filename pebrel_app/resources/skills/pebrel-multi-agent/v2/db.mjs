@@ -15,6 +15,15 @@ import { DELIVERY_SCHEMA, dispatchMessage } from "./delivery.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
+import {
+  CardError,
+  buildCardResult,
+  decorateCardState,
+  formatCardResultBody,
+  formatCardSummary,
+  resultMessageId,
+  validateCardResponse,
+} from "./cards.mjs";
 import { readJobs, readRuns } from "./orch-history.mjs";
 import {
   MAX_SKELETON_LINES,
@@ -563,6 +572,24 @@ export class OrchStore {
     if (!messageCols.has('receipts_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN receipts_json TEXT');
     }
+    if (!messageCols.has('card_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN card_json TEXT');
+    }
+    if (!messageCols.has('card_result_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN card_result_json TEXT');
+    }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS card_states (
+      message_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      closed_at TEXT,
+      closed_by TEXT,
+      close_reason TEXT,
+      answered_by TEXT,
+      answered_at TEXT,
+      response_json TEXT,
+      result_message_id TEXT,
+      updated_at TEXT NOT NULL
+    );`);
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
@@ -1082,6 +1109,121 @@ export class OrchStore {
   // Durable dedupe for system notices: the message id is derived from the key,
   // so re-submitting the same event (or replaying it after a restart) cannot
   // enqueue a second wake. An existing row is returned with sent=false.
+  sendCard({ thread_id = "general", from_id, card, ts = null }, senderContext) {
+    if (!from_id) throw new CardError("invalid_card", 400, { field: "from_id" });
+    const msgId = newId("msg");
+    const createdAt = ts || this._nowIso();
+    return this.withTx((emit) => {
+      this._insertMessage(emit, {
+        msgId, thread_id, from_id, to_id: "all", kind: "card", body: formatCardSummary(card),
+        attachments: [], reply_to: null, ts: createdAt, card_json: JSON.stringify(card),
+      }, senderContext);
+      this.db.prepare(`INSERT INTO card_states (message_id, thread_id, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(message_id) DO UPDATE SET updated_at = excluded.updated_at`)
+        .run(msgId, thread_id, createdAt);
+      emit("card.created", "message", msgId, { message_id: msgId, thread_id, title: card.title });
+      return this.getMessage(msgId, from_id);
+    }).result;
+  }
+
+  submitCard({ messageId, responder, response, nowMs = null }) {
+    const id = String(messageId || "").trim();
+    const actor = String(responder || "").trim();
+    const now = nowMs == null ? this._now() : nowMs;
+    const answeredAt = this._nowIso(now);
+    return this.withTx((emit) => {
+      const raw = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id);
+      const def = raw?.card_json ? safeJsonParse(raw.card_json, null) : null;
+      if (!raw || !def) throw new CardError("card_not_found", 404);
+      const stateQuery = () => this.db.prepare("SELECT * FROM card_states WHERE message_id = ?").get(id);
+      this.db.prepare(`INSERT OR IGNORE INTO card_states (message_id, thread_id, updated_at) VALUES (?, ?, ?)`)
+        .run(id, raw.thread_id, answeredAt);
+      const state = stateQuery();
+      const publicState = (viewer, row = state) => decorateCardState(def, raw, row, viewer, now);
+      if (!actor) throw new CardError("responder_not_allowed", 403, { card_state: publicState(null) });
+      if (state.answered_at) {
+        if (state.answered_by === actor) {
+          const stored = state.response_json ? safeJsonParse(state.response_json, { answers: [] }) : { answers: [] };
+          return {
+            card_state: publicState(actor), response: stored, idempotent: true,
+            message: this.getMessage(id, actor),
+            result_message: state.result_message_id ? this.getMessage(state.result_message_id, actor) : null,
+          };
+        }
+        throw new CardError("card_already_answered", 409, { card_state: publicState(actor) });
+      }
+      if (state.closed_at) throw new CardError("card_closed", 409, { card_state: publicState(actor) });
+      if (def.expires_at && Date.parse(def.expires_at) <= now) {
+        throw new CardError("card_expired", 410, { card_state: publicState(actor) });
+      }
+      if (!Array.isArray(def.responders) || !def.responders.includes(actor)) {
+        throw new CardError("responder_not_allowed", 403, { card_state: publicState(actor) });
+      }
+      const normalized = validateCardResponse(def, response);
+      const resultId = resultMessageId(id, (value) => crypto.createHash("sha256").update(value).digest("hex"));
+      const existingResult = state.result_message_id ? this.getMessage(state.result_message_id, actor) : null;
+      const storedResult = existingResult ?? this.getMessage(resultId, actor);
+      const storedResultId = storedResult?.id ?? resultId;
+      const changed = this.db.prepare(`UPDATE card_states SET answered_by = ?, answered_at = ?, response_json = ?,
+        result_message_id = ?, updated_at = ? WHERE message_id = ? AND answered_at IS NULL AND closed_at IS NULL`)
+        .run(actor, answeredAt, JSON.stringify(normalized), storedResultId, answeredAt, id);
+      if (!changed.changes) {
+        const latest = stateQuery();
+        if (latest?.answered_by === actor) {
+          const stored = latest.response_json ? safeJsonParse(latest.response_json, { answers: [] }) : { answers: [] };
+          return {
+            card_state: publicState(actor, latest), response: stored, idempotent: true,
+            message: this.getMessage(id, actor),
+            result_message: latest.result_message_id ? this.getMessage(latest.result_message_id, actor) : null,
+          };
+        }
+        throw new CardError(latest?.answered_at ? "card_already_answered" : "card_closed", 409,
+          { card_state: publicState(actor, latest) });
+      }
+      if (!storedResult) {
+        this._insertMessage(emit, {
+          msgId: resultId, thread_id: raw.thread_id, from_id: actor, to_id: raw.from_id, kind: "reply",
+          body: formatCardResultBody(def, normalized), attachments: [], reply_to: id, ts: answeredAt,
+          card_result_json: JSON.stringify(buildCardResult(def, {
+            cardId: id, threadId: raw.thread_id, responder: actor, submittedAt: answeredAt, response: normalized,
+          })),
+        });
+      }
+      const latest = stateQuery();
+      emit("card.answered", "message", id, {
+        message_id: id, thread_id: raw.thread_id, answered_by: actor, answered_at: answeredAt, idempotent: false,
+      });
+      return {
+        card_state: publicState(actor, latest), response: normalized, idempotent: false,
+        message: this.getMessage(id, actor),
+        result_message: latest?.result_message_id ? this.getMessage(latest.result_message_id, actor) : null,
+      };
+    }).result;
+  }
+
+  closeCard({ messageId, actor, reason = "" }) {
+    const id = String(messageId || "").trim();
+    const closedAt = this._nowIso();
+    return this.withTx((emit) => {
+      const raw = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id);
+      const def = raw?.card_json ? safeJsonParse(raw.card_json, null) : null;
+      if (!raw || !def) throw new CardError("card_not_found", 404);
+      this.db.prepare(`INSERT OR IGNORE INTO card_states (message_id, thread_id, updated_at) VALUES (?, ?, ?)`)
+        .run(id, raw.thread_id, closedAt);
+      const stateQuery = () => this.db.prepare("SELECT * FROM card_states WHERE message_id = ?").get(id);
+      const state = stateQuery();
+      if (state.answered_at || state.closed_at) {
+        return { card_state: decorateCardState(def, raw, state, actor, this._now()), idempotent: true };
+      }
+      const cleanReason = String(reason ?? "").trim().slice(0, 200) || "closed";
+      this.db.prepare(`UPDATE card_states SET closed_at = ?, closed_by = ?, close_reason = ?, updated_at = ? WHERE message_id = ?`)
+        .run(closedAt, String(actor || "human"), cleanReason, closedAt, id);
+      const latest = stateQuery();
+      emit("card.closed", "message", id, { message_id: id, thread_id: raw.thread_id, closed_by: actor, reason: cleanReason });
+      return { card_state: decorateCardState(def, raw, latest, actor, this._now()), idempotent: false };
+    }).result;
+  }
+
   sendNotice({ dedupe_key, thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null }) {
     const key = String(dedupe_key || "").trim();
     if (!key) throw new Error("dedupe_key is required");
@@ -1098,7 +1240,7 @@ export class OrchStore {
     }).result;
   }
 
-  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts, recipients }, senderContext) {
+  _insertMessage(emit, { msgId, thread_id, from_id, to_id, kind, body, attachments = [], reply_to = null, ts, recipients, card_json = null, card_result_json = null }, senderContext) {
     if (!this.getThread(thread_id)) {
       this.db
         .prepare("INSERT INTO threads (id, title, kind, run_id, created_by, created_at, updated_at) VALUES (?, ?, 'team', NULL, ?, ?, ?)")
@@ -1118,10 +1260,10 @@ export class OrchStore {
     this.db
       .prepare(
         `INSERT INTO messages (id, thread_id, from_id, to_id, kind, body, attachments_json, reply_to, status, retry_count, created_at,
-          sender_ctx_tokens, sender_ctx_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
+          sender_ctx_tokens, sender_ctx_limit, card_json, card_result_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)`,
       )
       .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, ts,
-        ctx?.last_input_tokens ?? null, ctx?.context_limit_tokens ?? null);
+        ctx?.last_input_tokens ?? null, ctx?.context_limit_tokens ?? null, card_json, card_result_json);
     if (to_id === 'all' && recipients) {
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
         .run(JSON.stringify(Object.fromEntries(recipients.map(id => [id, 'queued']))), msgId);
@@ -1135,9 +1277,33 @@ export class OrchStore {
     return saved;
   }
 
-  getMessage(id) {
+  getMessage(id, viewer = null) {
     const r = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(String(id));
-    return r ? { ...r, attachments: safeJsonParse(r.attachments_json, []) } : null;
+    return r ? this._messageView(r, viewer) : null;
+  }
+
+  _messageView(row, viewer = null) {
+    if (!row) return null;
+    const view = { ...row, attachments: safeJsonParse(row.attachments_json, []) };
+    if (row.card_json) {
+      const card = safeJsonParse(row.card_json, null);
+      if (card) {
+        view.card = card;
+        view.card_state = this.cardStateFor(row, card, viewer);
+      }
+    }
+    if (row.card_result_json) {
+      const result = safeJsonParse(row.card_result_json, null);
+      if (result) view.card_result = result;
+    }
+    return view;
+  }
+
+  cardStateFor(messageRow, cardDef = null, viewer = null) {
+    const def = cardDef ?? safeJsonParse(messageRow?.card_json, null);
+    if (!def) return null;
+    const state = this.db.prepare("SELECT * FROM card_states WHERE message_id = ?").get(String(messageRow.id));
+    return decorateCardState(def, messageRow, state, viewer, this._now());
   }
 
   listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null } = {}) {
@@ -1151,7 +1317,7 @@ export class OrchStore {
          ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, m.id ASC LIMIT ?`,
       )
       .all(String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
-    return rows.map(({ inbox_status, ...r }) => ({ ...r, status: inbox_status, attachments: safeJsonParse(r.attachments_json, []) }));
+    return rows.map(({ inbox_status, ...r }) => ({ ...this._messageView(r, memberId), status: inbox_status }));
   }
 
   skipOldBroadcasts(now, starts = new Map()) {
@@ -1188,19 +1354,19 @@ export class OrchStore {
     return { thread_id: thread, messages, omitted_count: (rows[0]?.total ?? 0) - messages.length };
   }
 
-  listThreadMessages(threadId, limit = 100) {
+  listThreadMessages(threadId, limit = 100, viewer = null) {
     return this.db
       .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
       .all(String(threadId), limit)
       .reverse()
-      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+      .map((r) => this._messageView(r, viewer));
   }
 
-  listRecentMessages(limit = 50) {
-    return this.listMessagePage({ limit }).messages;
+  listRecentMessages(limit = 50, viewer = null) {
+    return this.listMessagePage({ limit, viewer }).messages;
   }
 
-  listMessagePage({ limit = 50, beforeId = null } = {}) {
+  listMessagePage({ limit = 50, beforeId = null, viewer = null } = {}) {
     const cursor = beforeId === null
       ? null
       : this.db.prepare("SELECT created_at, id FROM messages WHERE id = ?").get(beforeId);
@@ -1212,15 +1378,15 @@ export class OrchStore {
       .all(...params, limit + 1);
     const has_more = rows.length > limit;
     if (has_more) rows.pop();
-    const messages = rows.reverse().map((row) => ({ ...row, attachments: safeJsonParse(row.attachments_json, []) }));
+    const messages = rows.reverse().map((row) => this._messageView(row, viewer));
     return { messages, has_more, next_before_id: has_more ? messages[0]?.id ?? null : null };
   }
 
-  listRepliesTo(msgId) {
+  listRepliesTo(msgId, viewer = null) {
     return this.db
       .prepare("SELECT * FROM messages WHERE reply_to = ? ORDER BY created_at ASC")
       .all(String(msgId))
-      .map((r) => ({ ...r, attachments: safeJsonParse(r.attachments_json, []) }));
+      .map((r) => this._messageView(r, viewer));
   }
 
   markMessageDelivered(msgId) {
@@ -3174,12 +3340,12 @@ export class OrchStore {
     };
   }
 
-  snapshot(runId = null) {
+  snapshot(runId = null, viewer = "human") {
     return {
       seq: this.latestSeq(),
       members: this.listMembers(),
       threads: this.listThreads(30),
-      recent_messages: this.listRecentMessages(40),
+      recent_messages: this.listRecentMessages(40, viewer),
       runs: this.listRuns(50),
       jobs: this.listJobs(runId),
       merge_queue: this.listMergeQueue(runId),

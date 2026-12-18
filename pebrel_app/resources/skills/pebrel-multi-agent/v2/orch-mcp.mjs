@@ -367,11 +367,14 @@ async function executeTool(name, args = {}) {
     case "approve_review":
     case "request_rework":
     case "submit_turn_artifact":
+    case "team_card_send":
+    case "team_card_submit":
+    case "team_card_close":
     case "job_complete":
     case "job_rework": {
       const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
         jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-      }, { retry: COMPOUND_ACTIONS.includes(name) });
+      }, { retry: COMPOUND_ACTIONS.includes(name) || name === "team_card_submit" });
       return JSON.parse(rpc.result.content[0].text);
     }
     case "job_enqueue":

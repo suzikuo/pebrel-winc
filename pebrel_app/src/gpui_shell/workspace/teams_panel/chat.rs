@@ -103,7 +103,7 @@ fn mention_prefix(text: &str, cursor: usize) -> Option<&str> {
 
 #[derive(Default, PartialEq)]
 pub(super) struct DraftState {
-    has_text: bool,
+    pub(super) has_text: bool,
     candidates: Vec<String>,
     mentioned: Vec<String>,
 }
@@ -444,7 +444,13 @@ impl TeamsPanel {
                 );
             }
         }
-        super::chat_feed::ChatFeedModel { members: self.data.members.clone(), messages, replies }
+        super::chat_feed::ChatFeedModel {
+            members: self.data.members.clone(),
+            messages,
+            replies,
+            card_entries: self.card_ui.entries.clone(),
+            card_inputs: self.card_ui.inputs.clone(),
+        }
     }
 
     fn ensure_chat_feed(

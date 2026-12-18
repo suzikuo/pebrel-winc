@@ -48,9 +48,6 @@ fn job(id: &str, title: &str, state: &str) -> Job {
 fn message() -> TeamMessage {
     TeamMessage {
         id: "msg1".to_owned(),
-        sender_ctx_tokens: None,
-        sender_ctx_limit: None,
-        attachments: vec![],
         thread_id: "general".to_owned(),
         from_id: "pm".to_owned(),
         to_id: "fe".to_owned(),
@@ -60,6 +57,7 @@ fn message() -> TeamMessage {
         reply_to: None,
         receipts_json: None,
         created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+        ..Default::default()
     }
 }
 
@@ -1846,10 +1844,7 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
     data.approvals.clear();
     data.recent_messages = (0..55)
         .map(|index| TeamMessage {
-            attachments: vec![],
             id: format!("msg-{index:02}"),
-            sender_ctx_tokens: None,
-            sender_ctx_limit: None,
             thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "fe".to_owned(),
@@ -1861,6 +1856,7 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
             reply_to: None,
             receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+            ..Default::default()
         })
         .collect();
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));

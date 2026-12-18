@@ -411,6 +411,7 @@ pub(super) fn message_kind_label(language: UiLanguage, kind: &str) -> String {
         "report" => Message::WorkspaceTeamsMessageKindReport,
         "review" => Message::WorkspaceTeamsMessageKindReview,
         "decision" | "override" => Message::WorkspaceTeamsMessageKindDecision,
+        "card" => Message::WorkspaceTeamsMessageKindCard,
         "done" | "complete" | "completed" => Message::WorkspaceTeamsMessageKindDone,
         "failed" | "error" | "blocked" => Message::WorkspaceTeamsMessageKindFailed,
         "handoff" => Message::WorkspaceTeamsMessageKindHandoff,

@@ -5,6 +5,8 @@
 use super::*;
 use crate::teams::{CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, ThreadProtocol};
 
+#[path = "cards.rs"]
+mod cards;
 #[path = "chat_details.rs"]
 mod chat_details;
 
@@ -155,6 +157,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:00:00.000Z".to_owned()),
+            ..Default::default()
         },
         TeamMessage {
             id: "msg-orch-noise".to_owned(),
@@ -170,6 +173,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:01:00.000Z".to_owned()),
+            ..Default::default()
         },
         TeamMessage {
             id: "msg-arch-1".to_owned(),
@@ -185,6 +189,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:05:00.000Z".to_owned()),
+            ..Default::default()
         },
     ];
     data

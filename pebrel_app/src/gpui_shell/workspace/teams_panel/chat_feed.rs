@@ -17,6 +17,10 @@ pub(super) struct ChatFeedModel {
     pub(super) messages: Vec<TeamMessage>,
     /// Pre-quoted reply previews keyed by target message id.
     pub(super) replies: HashMap<String, String>,
+    /// Per-card local drafts/errors/submit overrides mirrored from the panel.
+    pub(super) card_entries: HashMap<String, cards::CardEntry>,
+    /// Native text inputs for card feedback keyed by (message id, question id).
+    pub(super) card_inputs: HashMap<(String, String), Entity<InputState>>,
 }
 
 impl ChatFeedModel {
@@ -54,7 +58,7 @@ impl ChatFeed {
 }
 
 impl Render for ChatFeed {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(test, feature = "gpui-test-support"))]
         {
             self.render_count += 1;
@@ -73,8 +77,14 @@ impl Render for ChatFeed {
             );
         } else {
             for message in &self.model.messages {
-                feed =
-                    feed.child(chat_message_card(message, &self.model, &self.panel, language, cx));
+                feed = feed.child(chat_message_card(
+                    message,
+                    &self.model,
+                    &self.panel,
+                    language,
+                    window,
+                    cx,
+                ));
             }
         }
         div()
@@ -107,9 +117,10 @@ fn chat_message_card(
     model: &ChatFeedModel,
     panel: &gpui::WeakEntity<TeamsPanel>,
     language: UiLanguage,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<ChatFeed>,
 ) -> gpui::AnyElement {
-    let theme = cx.theme();
+    let theme = cx.theme().clone();
     let from = participant_label(language, &model.members, &message.from_id);
     let to_trimmed = message.to_id.trim();
     let target_tag = (!matches!(to_trimmed, "" | "all" | "human" | "user")).then(|| {
@@ -129,7 +140,7 @@ fn chat_message_card(
     let kind_color = if kind_lower == "decision" || kind_lower == "override" {
         theme.primary
     } else {
-        super::views::message_kind_color(theme, &message.kind)
+        super::views::message_kind_color(&theme, &message.kind)
     };
     let body = sanitize_message_body(&message.body, language);
     let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
@@ -140,14 +151,15 @@ fn chat_message_card(
     let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
     // Only tiny plain replies can use the header's intrinsic width. Never
     // give Markdown a preferred width larger than its padded content box.
-    let compact = body.chars().take(5).count() <= 4 && body.chars().all(char::is_alphanumeric);
+    let card_message = message.card.is_some();
+    let compact = !card_message && body.chars().take(5).count() <= 4 && body.chars().all(char::is_alphanumeric);
     let mut card = v_flex()
         .id(SharedString::from(format!("teams-message-row-{}", message.id)))
         .gap_1()
         .px_3()
         .py_2()
         .rounded_lg()
-        .max_w(gpui::relative(0.78))
+        .max_w(if card_message { gpui::relative(0.9) } else { gpui::relative(0.78) })
         .when(!compact, |card| card.flex_1())
         .min_w_0()
         .bg(bubble)
@@ -220,7 +232,7 @@ fn chat_message_card(
                         .sender_ctx_limit
                         .filter(|n| *n > 0)
                         .or_else(|| member.and_then(|m| m.context_limit_tokens));
-                    let (label, _) = agent_stream::context_badge(tokens, limit, theme);
+                    let (label, _) = agent_stream::context_badge(tokens, limit, &theme);
                     let id = message.id.clone();
                     row.child(
                         div()
@@ -246,35 +258,59 @@ fn chat_message_card(
     let id = message.id.clone();
     let owner = panel.clone();
     let links = chat_files::bare_paths(&body);
-    card = card.child(
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .text_sm()
-            .text_color(fg)
-            .id(SharedString::from(format!("chat-body-{id}")))
-            .debug_selector(move || format!("teams-message-full-{id}"))
-            .child(
-                gpui_component::text::TextView::markdown(
-                    SharedString::from(format!("chat-markdown-{}", message.id)),
-                    body,
-                )
-                .selectable(true)
+    if let Some(card_def) = &message.card {
+        let entry = model.card_entries.get(&message.id).cloned().unwrap_or_default();
+        card = card.child(
+            div()
                 .w_full()
                 .min_w_0()
-                .on_link_click(move |url, _, _, cx| {
-                    if url.starts_with("https://")
-                        || url.starts_with("http://")
-                        || url.starts_with("mailto:")
-                    {
-                        cx.open_url(url);
-                    } else if let Some(panel) = owner.upgrade() {
-                        panel.update(cx, |panel, cx| panel.open_chat_path(url, cx));
-                    }
-                }),
-            ),
-    );
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(fg)
+                .id(SharedString::from(format!("chat-body-{id}")))
+                .debug_selector(move || format!("teams-message-full-{id}"))
+                .child(cards::render_card_body(
+                    message,
+                    card_def,
+                    &entry,
+                    &model.card_inputs,
+                    panel,
+                    language,
+                    window,
+                    cx,
+                )),
+        );
+    } else {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(fg)
+                .id(SharedString::from(format!("chat-body-{id}")))
+                .debug_selector(move || format!("teams-message-full-{id}"))
+                .child(
+                    gpui_component::text::TextView::markdown(
+                        SharedString::from(format!("chat-markdown-{}", message.id)),
+                        body,
+                    )
+                    .selectable(true)
+                    .w_full()
+                    .min_w_0()
+                    .on_link_click(move |url, _, _, cx| {
+                        if url.starts_with("https://")
+                            || url.starts_with("http://")
+                            || url.starts_with("mailto:")
+                        {
+                            cx.open_url(url);
+                        } else if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| panel.open_chat_path(url, cx));
+                        }
+                    }),
+                ),
+        );
+    }
     let mut files = message.attachments.clone();
     for path in links {
         if !files.contains(&path) {

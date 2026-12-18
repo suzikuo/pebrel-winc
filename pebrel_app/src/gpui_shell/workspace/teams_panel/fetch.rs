@@ -119,6 +119,13 @@ pub(in crate::gpui_shell::workspace) type TeamsCreateThread = Arc<
 /// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
 pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
     Arc<dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<(), String> + Send + Sync>;
+/// Submit one interactive card response through the Hub (`POST .../messages/:mid/card/submit`).
+pub(in crate::gpui_shell::workspace) type TeamsSubmitCard = Arc<
+    dyn Fn(&str, &str, &crate::teams::CardResponse)
+            -> Result<crate::teams::CardSubmitOutcome, crate::teams::CardSubmitError>
+        + Send
+        + Sync,
+>;
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
@@ -683,6 +690,14 @@ pub(super) fn default_send_thread_message(
     default_hub_client()
         .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to, attachments)
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_submit_card(
+    project_id: &str,
+    message_id: &str,
+    response: &crate::teams::CardResponse,
+) -> Result<crate::teams::CardSubmitOutcome, crate::teams::CardSubmitError> {
+    default_hub_client().submit_card(project_id, message_id, response)
 }
 
 pub(super) type TeamsMarkThreadRead = Arc<
