@@ -104,10 +104,10 @@ impl TeamsPanel {
                     cx.notify();
                 }
             } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                let candidates = panel.mentions(cx);
-                if let Some(id) = candidates.get(panel.mention_index) {
-                    panel.insert_mention(id, window, cx);
-                } else {
+                // An open picker (even with zero matches) owns Enter: confirm the
+                // highlighted candidate or consume the key, never send a half-typed
+                // `@term`. Closed pickers keep the plain send path.
+                if !panel.accept_mention_candidate(window, cx) {
                     panel.send_chat(window, cx);
                 }
             }
@@ -183,6 +183,7 @@ impl TeamsPanel {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                             panel.chat_draft = Default::default();
                             panel.mention_index = 0;
+                            panel.mention_dismissed = None;
                         }
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);

@@ -47,6 +47,7 @@ mod chat_dialogs;
 mod chat_feed;
 mod chat_files;
 mod chat_manage;
+mod chat_mentions;
 mod command_center;
 mod create;
 mod dialog;
@@ -232,6 +233,9 @@ pub(super) struct TeamsPanel {
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
     pub(super) reply: Option<(String, String)>,
     pub(super) mention_index: usize,
+    /// `@term` the user explicitly closed with Esc; the picker stays closed
+    /// until that token changes or the caret enters a different one.
+    pub(super) mention_dismissed: Option<(usize, String)>,
     /// Direct chat send request in flight (re-entry guard).
     chat_files: Vec<String>,
     local_preview: Option<PathBuf>,
@@ -363,6 +367,7 @@ impl TeamsPanel {
             chat_input: None,
             reply: None,
             mention_index: 0,
+            mention_dismissed: None,
             chat_files: Vec::new(),
             local_preview: None,
             preview_media: None,

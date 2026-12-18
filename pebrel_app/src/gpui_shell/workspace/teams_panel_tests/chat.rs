@@ -232,6 +232,9 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
     panel.read_with(window, |p, _| assert!(p.reply.is_none()));
     window.simulate_input("@");
     draw(window);
+    // 首行「所有人」，两次下移到 dev。
+    window.simulate_keystrokes("down");
+    draw(window);
     window.simulate_keystrokes("down");
     draw(window);
     window.simulate_keystrokes("enter");
@@ -1045,4 +1048,115 @@ fn equivalent_poll_results_skip_notify_while_changes_and_loading_notify(cx: &mut
     draw(window);
     assert_eq!(notifies.get(), 1, "painted loading state must repaint when the poll finishes");
     panel.read_with(window, |panel, _| assert!(!panel.loading));
+}
+
+#[gpui::test]
+fn mention_picker_groups_recipients_and_consumes_confirm_keys(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = sent.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(chat_snapshot());
+        panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
+            sink.lock().unwrap().push(body.to_owned());
+            Ok(())
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("@");
+    draw(window);
+    // 首行「所有人」，下面按会话内成员分组；第一行默认高亮。
+    assert!(window.debug_bounds("teams-mention-all").is_some());
+    assert!(window.debug_bounds("teams-mention-pm").is_some());
+    assert!(window.debug_bounds("teams-mention-dev").is_some());
+    assert!(window.debug_bounds("teams-mention-all-checked").is_some());
+    let input = window.debug_bounds("teams-chat-input").unwrap();
+    let list = window.debug_bounds("teams-mention-list").unwrap();
+    assert!(list.bottom() <= input.top(), "picker attaches above the input top edge");
+    assert_eq!(list.left(), input.left());
+    assert_eq!(list.size.width, input.size.width);
+    window.simulate_keystrokes("down");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-pm-checked").is_some());
+    assert!(window.debug_bounds("teams-mention-all-checked").is_none());
+    // Enter 确认高亮候选并消费按键：不发送。
+    window.simulate_keystrokes("enter");
+    draw(window);
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm ");
+    });
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(window.debug_bounds("teams-mention-list").is_none());
+    // Tab 同样确认高亮候选并回到输入框。
+    window.simulate_input("@d");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-dev-checked").is_some());
+    window.simulate_keystrokes("tab");
+    draw(window);
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm @dev ");
+    });
+    assert!(sent.lock().unwrap().is_empty());
+    // 零候选：Enter 与 Tab 都被消费，不得发送半截消息。
+    window.simulate_input("请 @zzz");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-empty").is_some());
+    window.simulate_keystrokes("enter");
+    draw(window);
+    window.simulate_keystrokes("tab");
+    draw(window);
+    assert!(sent.lock().unwrap().is_empty());
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm @dev 请 @zzz");
+    });
+    // Esc 关闭候选但保留草稿；再次 Enter 才走正常发送。
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-list").is_none());
+    panel.read_with(window, |p, cx| {
+        assert_eq!(p.chat_input.as_ref().unwrap().read(cx).value().as_str(), "@pm @dev 请 @zzz");
+    });
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert_eq!(*sent.lock().unwrap(), ["@pm @dev 请 @zzz"]);
+}
+
+#[gpui::test]
+fn mention_picker_offers_members_by_role_and_hides_all_for_direct_threads(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.threads.push(ThreadInfo {
+        id: "solo".into(),
+        title: "单聊".into(),
+        kind: "team".into(),
+        members: vec!["pm".into()],
+        ..ThreadInfo::default()
+    });
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-solo");
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("@");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-all").is_none());
+    assert!(window.debug_bounds("teams-mention-pm").is_some());
+    // 按角色过滤：产研主管 → pm。
+    window.simulate_input("主管");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-pm").is_some());
+    assert!(window.debug_bounds("teams-mention-dev").is_none());
 }
