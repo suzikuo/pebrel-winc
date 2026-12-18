@@ -92,8 +92,10 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
     if (!persisted.changes) continue;
     if (sent && kind === "message") {
       if (item.wake_key !== id) {
-        store.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'delivered')) WHERE id = ?`)
-          .run(memberId, id);
+        // Never resurrect a receipt the human already recalled while the send was in flight.
+        store.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'delivered'))
+          WHERE id = ? AND json_extract(receipts_json, ?) = 'queued'`)
+          .run(memberId, id, `$."${String(memberId).replaceAll('"', '\\"')}"`);
       }
       if (item.status === "queued") store.markMessageDelivered(id);
       else store.bumpMessageRetry(id);

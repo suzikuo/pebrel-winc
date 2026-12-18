@@ -60,6 +60,8 @@ fn message() -> TeamMessage {
         reply_to: None,
         receipts_json: None,
         created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+        revoked_at: None,
+        revoke_json: None,
     }
 }
 
@@ -1861,6 +1863,8 @@ fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext)
             reply_to: None,
             receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+            revoked_at: None,
+            revoke_json: None,
         })
         .collect();
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));

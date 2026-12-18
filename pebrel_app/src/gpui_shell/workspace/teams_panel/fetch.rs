@@ -128,8 +128,16 @@ pub(in crate::gpui_shell::workspace) type TeamsCreateThread = Arc<
         + Sync,
 >;
 /// Send one message into a specific discussion thread (`POST /api/projects/:id/messages`).
-pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage =
-    Arc<dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<(), String> + Send + Sync>;
+/// The created message is echoed when the daemon supports it so the composer can
+/// offer Undo immediately; `None` keeps the previous poll-only behaviour.
+pub(in crate::gpui_shell::workspace) type TeamsSendThreadMessage = Arc<
+    dyn Fn(&str, &str, &str, Option<&str>, &[String]) -> Result<Option<TeamMessage>, String>
+        + Send
+        + Sync,
+>;
+/// Recall one own message (`POST /api/projects/:id/messages/:mid/revoke`).
+pub(in crate::gpui_shell::workspace) type TeamsRevokeMessage =
+    Arc<dyn Fn(&str, &str) -> Result<TeamMessage, String> + Send + Sync>;
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
@@ -835,10 +843,17 @@ pub(super) fn default_send_thread_message(
     body: &str,
     reply_to: Option<&str>,
     attachments: &[String],
-) -> Result<(), String> {
+) -> Result<Option<TeamMessage>, String> {
     default_hub_client()
         .send_thread_message(project_id, thread_id, "all", body, "chat", reply_to, attachments)
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_revoke_message(
+    project_id: &str,
+    message_id: &str,
+) -> Result<TeamMessage, String> {
+    default_hub_client().revoke_message(project_id, message_id).map_err(|error| error.to_string())
 }
 
 pub(super) type TeamsPatchThread =

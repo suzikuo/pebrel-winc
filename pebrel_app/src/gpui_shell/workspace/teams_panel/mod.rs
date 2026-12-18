@@ -48,6 +48,7 @@ mod chat_feed;
 mod chat_files;
 mod chat_manage;
 mod chat_mentions;
+mod chat_undo;
 mod command_center;
 mod create;
 mod dialog;
@@ -71,7 +72,8 @@ pub(super) use fetch::{
     ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsRecover, TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
-    TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
+    TeamsRevokeMessage, TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop,
+    TeamsStopMember,
     TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery, TeamsToggleScript,
     TeamsUpdateApproval,
 };
@@ -79,7 +81,8 @@ use fetch::{
     default_add_member, default_bind_member, default_bind_member_current, default_create_thread,
     default_decide, default_fetch, default_override_thread, default_recover,
     default_report_content, default_reports, default_reset_recovery, default_restart_member,
-    default_send_thread_message, default_start, default_stop, default_stop_member,
+    default_revoke_message, default_send_thread_message, default_start, default_stop,
+    default_stop_member,
     default_switch_member_model, default_templates, default_toggle_recovery,
     default_toggle_script, default_update_approval, is_wsl_unc,
 };
@@ -276,6 +279,12 @@ pub(super) struct TeamsPanel {
     pub(super) switching_models: std::collections::HashSet<String>,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) revoke_message_fn: TeamsRevokeMessage,
+    /// Own message ids whose recall request is in flight (re-entry guard).
+    pub(super) revoking_messages: std::collections::HashSet<String>,
+    /// Revoked content waiting for the user to merge or discard because the
+    /// composer already holds an unsent draft.
+    pub(super) undo_merge: Option<chat_undo::PendingRestore>,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
     pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
@@ -393,6 +402,9 @@ impl TeamsPanel {
             switching_models: std::collections::HashSet::new(),
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
+            revoke_message_fn: Arc::new(default_revoke_message),
+            revoking_messages: Default::default(),
+            undo_merge: None,
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
             switch_member_model_fn: Arc::new(default_switch_member_model),

@@ -152,6 +152,8 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:00:00.000Z".to_owned()),
+            revoked_at: None,
+            revoke_json: None,
         },
         TeamMessage {
             id: "msg-orch-noise".to_owned(),
@@ -167,6 +169,8 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:01:00.000Z".to_owned()),
+            revoked_at: None,
+            revoke_json: None,
         },
         TeamMessage {
             id: "msg-arch-1".to_owned(),
@@ -182,6 +186,8 @@ fn chat_snapshot() -> TeamsSnapshot {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-15T09:05:00.000Z".to_owned()),
+            revoked_at: None,
+            revoke_json: None,
         },
     ];
     data
@@ -711,7 +717,7 @@ fn message_usage_and_resizable_multiline_composer_on_both_surfaces(cx: &mut Test
         panel.fetch = snapshot_fetch(data);
         panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
             sink.lock().unwrap().push(body.to_owned());
-            Ok(())
+            Ok(None)
         });
         panel.set_active(true, None, cx);
     });
@@ -1059,7 +1065,7 @@ fn mention_picker_groups_recipients_and_consumes_confirm_keys(cx: &mut TestAppCo
         panel.fetch = snapshot_fetch(chat_snapshot());
         panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
             sink.lock().unwrap().push(body.to_owned());
-            Ok(())
+            Ok(None)
         });
         panel.set_active(true, None, cx);
     });
@@ -1159,4 +1165,191 @@ fn mention_picker_offers_members_by_role_and_hides_all_for_direct_threads(
     draw(window);
     assert!(window.debug_bounds("teams-mention-pm").is_some());
     assert!(window.debug_bounds("teams-mention-dev").is_none());
+}
+
+#[gpui::test]
+fn undo_send_revokes_own_message_and_reports_recipient_outcomes(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    data.recent_messages.iter_mut().find(|m| m.id == "mine").unwrap().to_id = "all".into();
+    let state = Arc::new(std::sync::Mutex::new(data));
+    let revoked_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = revoked_ids.clone();
+    let source = state.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = shared_fetch(state.clone());
+        panel.revoke_message_fn = Arc::new(move |project, id| {
+            sink.lock().unwrap().push((project.to_owned(), id.to_owned()));
+            let mut guard = source.lock().unwrap();
+            let message =
+                guard.recent_messages.iter_mut().find(|m| m.id == id).unwrap();
+            message.revoked_at = Some("2026-12-18T10:00:00Z".into());
+            message.revoke_json = Some(
+                r#"{"actor":"human","outcomes":[
+                    {"member_id":"pm","outcome":"stop_requested"},
+                    {"member_id":"dev","outcome":"revoked"}]}"#
+                    .into(),
+            );
+            Ok(message.clone())
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    // Own message offers Undo; other people's messages do not.
+    assert!(window.debug_bounds("teams-message-revoke-mine").is_some());
+    assert!(window.debug_bounds("teams-message-revoke-msg-general-1").is_none());
+    click_control(window, "teams-message-revoke-mine");
+    draw(window);
+    assert_eq!(*revoked_ids.lock().unwrap(), [("proj".to_owned(), "mine".to_owned())]);
+    assert!(window.debug_bounds("teams-message-revoked-mine").is_some());
+    assert!(window.debug_bounds("teams-message-revoke-mine").is_none());
+    assert!(window.debug_bounds("teams-message-restore-mine").is_some());
+    let summary = window.debug_bounds("teams-message-revoke-summary-mine").unwrap();
+    assert!(summary.size.width > px(10.));
+    panel.read_with(window, |panel, _| {
+        let message = panel.data.recent_messages.iter().find(|m| m.id == "mine").unwrap();
+        let summary = super::super::chat_undo::revoke_summary(message).unwrap();
+        assert_eq!(summary, "已请求停止：pm · 已撤销：dev");
+        assert!(panel.feedback.is_some(), "recall result is reported to the user");
+    });
+}
+
+#[gpui::test]
+fn undo_send_failure_keeps_message_revocable_and_reports_error(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(chat_snapshot());
+        panel.revoke_message_fn = Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err("hub unreachable".to_owned())
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    click_control(window, "teams-message-revoke-mine");
+    draw(window);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(window.debug_bounds("teams-message-revoke-mine").is_some());
+    assert!(window.debug_bounds("teams-message-revoked-mine").is_none());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.feedback.as_ref().unwrap().detail, "hub unreachable");
+    });
+    // Retry is allowed once the first attempt finished.
+    click_control(window, "teams-message-revoke-mine");
+    draw(window);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
+fn undo_restore_fills_empty_draft_and_merges_without_overwriting(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let mut data = chat_snapshot();
+    let mine = data.recent_messages.iter_mut().find(|m| m.id == "mine").unwrap();
+    mine.body = "请复核改动".into();
+    mine.to_id = "pm".into();
+    mine.attachments = vec!["report.md".into()];
+    mine.reply_to = Some("msg-general-1".into());
+    mine.status = "revoked".into();
+    mine.revoked_at = Some("2026-12-18T10:00:00Z".into());
+    mine.revoke_json =
+        Some(r#"{"actor":"human","outcomes":[{"member_id":"pm","outcome":"revoked"}]}"#.into());
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    // Right-click menu keeps the same restore action.
+    open_member_menu(window, "teams-message-mine");
+    assert!(window.debug_bounds("teams-chat-restore").is_some());
+    assert!(window.debug_bounds("teams-chat-revoke").is_none());
+    click_control(window, "teams-chat-restore");
+    draw(window);
+    panel.read_with(window, |panel, cx| {
+        let input = panel.chat_input.as_ref().unwrap().read(cx);
+        assert_eq!(input.value().as_str(), "@pm 请复核改动");
+        assert_eq!(panel.chat_files, vec!["report.md".to_owned()]);
+        assert!(panel.reply.as_ref().unwrap().1.contains("回复"));
+        assert!(panel.undo_merge.is_none());
+    });
+
+    // With an existing draft the recalled text never overwrites it.
+    click_control(window, "teams-chat-input");
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("我的草稿");
+    draw(window);
+    click_control(window, "teams-message-restore-mine");
+    draw(window);
+    assert!(window.debug_bounds("teams-undo-merge").is_some());
+    panel.read_with(window, |panel, cx| {
+        let input = panel.chat_input.as_ref().unwrap().read(cx);
+        assert_eq!(input.value().as_str(), "我的草稿");
+        assert!(panel.undo_merge.is_some());
+    });
+    click_control(window, "teams-undo-merge-keep");
+    draw(window);
+    assert!(window.debug_bounds("teams-undo-merge").is_none());
+    panel.read_with(window, |panel, cx| {
+        assert_eq!(panel.chat_input.as_ref().unwrap().read(cx).value().as_str(), "我的草稿");
+    });
+
+    click_control(window, "teams-message-restore-mine");
+    draw(window);
+    click_control(window, "teams-undo-merge-apply");
+    draw(window);
+    panel.read_with(window, |panel, cx| {
+        let input = panel.chat_input.as_ref().unwrap().read(cx);
+        assert_eq!(input.value().as_str(), "我的草稿\n@pm 请复核改动");
+        assert!(panel.undo_merge.is_none());
+    });
+}
+
+#[gpui::test]
+fn undo_send_button_appears_immediately_after_sending(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let state = Arc::new(std::sync::Mutex::new(chat_snapshot()));
+    let source = state.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = shared_fetch(state.clone());
+        panel.send_thread_message_fn = Arc::new(move |_, thread, body, _, _| {
+            let created = TeamMessage {
+                id: "msg-created".into(),
+                thread_id: thread.to_owned(),
+                from_id: "human".into(),
+                to_id: "pm".into(),
+                kind: "chat".into(),
+                body: body.to_owned(),
+                status: "queued".into(),
+                created_at: Some("2026-12-18T10:10:00Z".into()),
+                ..TeamMessage::default()
+            };
+            source.lock().unwrap().recent_messages.push(created.clone());
+            Ok(Some(created))
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    click_control(window, "teams-chat-input");
+    window.simulate_input("新消息");
+    draw(window);
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert!(window.debug_bounds("teams-message-revoke-msg-created").is_some());
 }

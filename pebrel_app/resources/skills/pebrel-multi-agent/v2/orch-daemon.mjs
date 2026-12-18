@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
+import { OrchStore, newId, appendAuditMirror, messageRecipients } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { headlessGuard } from './headless-guard.mjs';
@@ -507,6 +507,64 @@ export async function startDaemon({
   if (paneOwnership && ipc) ipc.on("instance", (instance) => paneOwnership.observe(instance));
   const maxWakeDelay = wakeBackoff(wakeMaxDelayMs);
   const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit, excludePaused: true });
+  // Human recall removes the message/receipt from the delivery view; this guard
+  // also covers a wake snapshot taken just before the recall was recorded.
+  const isRecalledMessage = (store, item) => {
+    if (item?.kind !== 'message') return false;
+    const message = store.getMessage(item.item_id);
+    return !message || Boolean(message.revoked_at) || message.status === 'revoked';
+  };
+  // A turn is tied to the recalled message when the wake recorded it durably, or
+  // (older turns) when it is the newest delivered message in that same thread
+  // that existed before the turn started.
+  const turnConsumesMessage = (turn, message) => {
+    if (ledger.turnAssociated(turn.turn_epoch, message.id)) return true;
+    if (turn.thread_id !== message.thread_id) return false;
+    const created = Date.parse(message.created_at || '');
+    if (!Number.isFinite(created) || created > turn.started_at) return false;
+    const recipients = messageRecipients(message);
+    const delivered = message.to_id === 'all'
+      ? ['delivered', 'seen', 'acked'].includes(recipients.find((r) => r.member === turn.member_id)?.state)
+      : message.to_id === turn.member_id && ['delivered', 'seen', 'acked'].includes(message.status);
+    if (!delivered) return false;
+    return !store.listThreadMessages(message.thread_id, 200).some((other) => {
+      if (other.id === message.id) return false;
+      const at = Date.parse(other.created_at || '');
+      if (!Number.isFinite(at) || at < created || at > turn.started_at) return false;
+      if (other.to_id === 'all') {
+        return ['delivered', 'seen', 'acked'].includes(
+          messageRecipients(other).find((r) => r.member === turn.member_id)?.state);
+      }
+      return other.to_id === turn.member_id;
+    });
+  };
+  // Interrupts only the still-active turn bound to the recalled message, reusing
+  // the existing agent-session cancel for RPC seats and Escape for PTY seats.
+  const interruptMemberTurn = async (memberId, turn, message) => {
+    const member = store.getMember(memberId);
+    if (!member) return { ok: false, error: 'member_not_found' };
+    const pane = latestPaneById.get(turn.pane_id ?? member.pane_id ?? turn.member_id ?? memberId);
+    const liveSession = pane?.agent?.session_id === null ? '' : pane?.agent?.session_id;
+    if (liveSession !== undefined && liveSession !== turn.session_id) {
+      return { ok: false, error: 'stale_turn_session' };
+    }
+    if (rpcSessions && (pane?.rpc_session || (member.pane_id == null && store.headless.has(memberId)))) {
+      const result = await rpcSessions.command(memberId, 'cancel', {
+        id: pane?.rpc_session ?? turn.session_id, expected_seq: pane?.state_change_seq,
+      });
+      if (!result?.ok) return { ok: false, error: result?.error ?? 'cancel_failed' };
+      if (result.session) projectSessionPane(memberId, result.session);
+      dismissMemberAcpApprovals(memberId, 'permission_cancelled', {
+        sessionId: result.session?.id ?? pane?.rpc_session ?? turn.session_id, trigger: 'chat_undo',
+      });
+      return { ok: true, via: 'agent_session' };
+    }
+    const paneId = turn.pane_id ?? member.pane_id;
+    if (paneId == null) return { ok: false, error: 'pane_unavailable' };
+    const result = await sendKeyToPane(paneId, member.window_id, 'escape');
+    if (!result?.ok) return { ok: false, error: result?.error || 'send_key_failed' };
+    return { ok: true, via: 'pane_key' };
+  };
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
@@ -4304,7 +4362,8 @@ export async function startDaemon({
         const items = pendingForSeat();
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
-        const work = items.filter((item) => item.thread_id === threadId);
+        // A recall that landed after the wake snapshot must not be delivered.
+        const work = items.filter((item) => item.thread_id === threadId && !isRecalledMessage(store, item));
         if (!work.length) continue;
         if (!ephemeral && enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
           const screen = await liveScreen(expectedPane).catch(() => null);
@@ -4315,6 +4374,7 @@ export async function startDaemon({
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
         store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
         const epoch = enablePebrel ? ledger.start(toId, threadId, expectedPane, pending) : null;
+        if (epoch) ledger.recordTurnMessages(epoch, work);
         if (protectedWork && !epoch) {
           if (enablePebrel) {
             store.recordAudit({ actor: "scheduler", action: "turn_lifecycle_unavailable", target: toId,
@@ -4989,6 +5049,45 @@ export async function startDaemon({
           thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message });
+      }
+      const revokeMatch = pathname.match(/^\/messages\/([^/]+)\/revoke$/);
+      if (req.method === 'POST' && revokeMatch) {
+        const id = decodeURIComponent(revokeMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        const actor = body?.actor_id || body?.actor || 'human';
+        if (!['human', 'user'].includes(String(actor))) return sendJson(res, 403, { ok: false, error: 'revoke_forbidden' });
+        const message = store.getMessage(id);
+        if (!message) return sendJson(res, 404, { ok: false, error: 'message_not_found' });
+        if (!['human', 'user'].includes(message.from_id)) return sendJson(res, 403, { ok: false, error: 'revoke_forbidden' });
+        if (message.revoked_at) {
+          let recorded = null;
+          try { recorded = JSON.parse(message.revoke_json || 'null'); } catch {}
+          return sendJson(res, 200, { ok: true, idempotent: true, message, result: recorded });
+        }
+        const outcomes = [];
+        for (const { member, state } of messageRecipients(message)) {
+          if (['queued', 'skipped'].includes(state)) {
+            outcomes.push({ member_id: member, outcome: 'revoked' });
+            continue;
+          }
+          const turn = ledger.active(member);
+          if (!turn) {
+            outcomes.push({ member_id: member, outcome: 'completed', detail: 'turn_ended' });
+            continue;
+          }
+          if (!turnConsumesMessage(turn, message)) {
+            outcomes.push({ member_id: member, outcome: 'completed', detail: 'unrelated_turn' });
+            continue;
+          }
+          const result = await interruptMemberTurn(member, turn, message);
+          outcomes.push(result.ok
+            ? { member_id: member, outcome: 'stop_requested', via: result.via }
+            : { member_id: member, outcome: 'stop_failed', detail: result.error ?? 'interrupt_failed' });
+        }
+        const saved = store.applyRevocation(id, { outcomes, actor: String(actor), ts: new Date(nowFn()).toISOString() });
+        setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+        return sendJson(res, 200, { ok: true, message: saved, result: { outcomes } });
       }
       if (req.method === 'POST' && pathname === '/messages/ack-thread') {
         const body = await readJsonBody(req);

@@ -794,7 +794,7 @@ fn cached_chat_tab_keeps_focus_draft_and_updates_on_notify_theme_and_resize(
     panel.update(&mut cx, |panel, _| {
         panel.send_thread_message_fn = Arc::new(move |_, _, body, _, _| {
             sink.lock().unwrap().push(body.to_owned());
-            Ok(())
+            Ok(None)
         });
     });
     draw_frame(&mut cx);

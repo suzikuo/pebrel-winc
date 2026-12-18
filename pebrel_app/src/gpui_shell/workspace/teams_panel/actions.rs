@@ -171,7 +171,7 @@ impl TeamsPanel {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(created) => {
                         if panel.active_thread_id() != sent_thread {
                             panel.start_fetch(cx);
                             cx.notify();
@@ -187,6 +187,11 @@ impl TeamsPanel {
                         }
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
+                        // Show the created message at once so Undo is reachable
+                        // before the next poll confirms it.
+                        if let Some(created) = created {
+                            panel.merge_message(created);
+                        }
                         panel.start_fetch(cx);
                     }
                     Err(detail) => {

@@ -431,6 +431,7 @@ impl HubClient {
         body: &str,
     ) -> Result<(), HubError> {
         self.send_thread_message(project_id, "general", to_id, body, "chat", None, &[])
+            .map(|_| ())
     }
 
     /// Append a member to the project roster and optionally bind it to a pane.
@@ -1705,6 +1706,13 @@ pub struct Message {
     pub reply_to: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// Set once the human recalled this own message; the message row stays
+    /// visible with its revoked state and restore payload.
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    /// JSON `{ actor, outcomes: [{ member_id, outcome, detail?, via? }] }`.
+    #[serde(default)]
+    pub revoke_json: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

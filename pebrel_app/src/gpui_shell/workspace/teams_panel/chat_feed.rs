@@ -285,23 +285,93 @@ fn chat_message_card(
         card = card.child(chat_files::file_chips_element(&files, &message.id, false, panel));
     }
 
-    if own && let Some((label, read, details)) = chat::receipt(message, language) {
+    if own {
         let id = message.id.clone();
-        let mark = div()
-            .id(SharedString::from(format!("receipt-{id}")))
-            .debug_selector(move || format!("teams-message-receipt-{id}"))
-            .text_xs()
-            .text_color(fg.opacity(0.85))
-            .when(read, |mark| {
-                mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground)
-            })
-            .when_some(details, |mark, text| {
-                mark.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                })
-            })
-            .child(label);
-        card = card.child(h_flex().justify_end().child(mark));
+        let mut footer = h_flex().justify_end().gap_1().items_center();
+        if chat_undo::is_revoked(message) {
+            footer = footer.child(
+                div()
+                    .text_xs()
+                    .px_1()
+                    .rounded_md()
+                    .bg(theme.muted_foreground.opacity(0.18))
+                    .text_color(fg)
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-revoked-{id}")
+                    })
+                    .child("已撤销"),
+            );
+            if let Some(summary) = chat_undo::revoke_summary(message) {
+                footer = footer.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("teams-message-revoke-summary-{id}")
+                        })
+                        .child(summary),
+                );
+            }
+            let target = message.clone();
+            footer = footer.child(
+                Button::new(SharedString::from(format!("restore-{id}")))
+                    .xsmall()
+                    .label("继续编辑")
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-restore-{id}")
+                    })
+                    .on_click(chat_listener(
+                        panel,
+                        move |panel, _: &gpui::ClickEvent, window, cx| {
+                            panel.restore_revoked_draft(target.clone(), window, cx);
+                        },
+                    )),
+            );
+        } else {
+            if let Some((label, read, details)) = chat::receipt(message, language) {
+                let mark = div()
+                    .id(SharedString::from(format!("receipt-{id}")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-receipt-{id}")
+                    })
+                    .text_xs()
+                    .text_color(fg.opacity(0.85))
+                    .when(read, |mark| {
+                        mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground)
+                    })
+                    .when_some(details, |mark, text| {
+                        mark.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                        })
+                    })
+                    .child(label);
+                footer = footer.child(mark);
+            }
+            if chat_undo::can_revoke(message) {
+                let target = message.clone();
+                footer = footer.child(
+                    Button::new(SharedString::from(format!("revoke-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("撤销")
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("teams-message-revoke-{id}")
+                        })
+                        .on_click(chat_listener(
+                            panel,
+                            move |panel, _: &gpui::ClickEvent, _, cx| {
+                                panel.revoke_chat_message(target.clone(), cx);
+                            },
+                        )),
+                );
+            }
+        }
+        card = card.child(footer);
     }
 
     h_flex()

@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS obligations (
 );
 CREATE INDEX IF NOT EXISTS idx_obligations_open ON obligations(member_id, thread_id, created_at) WHERE state = 'open';
 CREATE INDEX IF NOT EXISTS idx_obligations_turn ON obligations(turn_epoch) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS turn_wake_messages (
+  turn_epoch INTEGER NOT NULL,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY (turn_epoch, message_id)
+);
 `;
 
 export function collaborationError(code, status = 409) {
@@ -99,6 +104,24 @@ export class TurnLedger {
       if (item.from_id === 'human' && ['chat', 'reply', 'steer'].includes(item.message_kind)) wake.human = item.item_id;
     }
     this.wakes.set(epoch, wake);
+    this.recordTurnMessages(epoch, items);
+  }
+
+  /// Durable association between a running turn and the messages that woke it,
+  /// so a later recall can tell whether the turn still belongs to that message
+  /// even after the in-memory wake map is gone.
+  recordTurnMessages(epoch, items) {
+    if (!epoch) return;
+    const insert = this.db.prepare('INSERT OR IGNORE INTO turn_wake_messages (turn_epoch, message_id) VALUES (?, ?)');
+    for (const item of items ?? []) {
+      if (item?.kind === 'message' && item.item_id) insert.run(epoch, String(item.item_id));
+    }
+  }
+
+  turnAssociated(epoch, messageId) {
+    if (!epoch || !messageId) return false;
+    return Boolean(this.db.prepare('SELECT 1 FROM turn_wake_messages WHERE turn_epoch = ? AND message_id = ?')
+      .get(epoch, String(messageId)));
   }
 
   observe(panes, { completeSnapshot = false, skipMember = () => false } = {}) {

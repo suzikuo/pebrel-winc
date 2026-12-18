@@ -398,7 +398,7 @@ impl HubClient {
         kind: &str,
         reply_to: Option<&str>,
         attachments: &[String],
-    ) -> Result<(), HubError> {
+    ) -> Result<Option<Message>, HubError> {
         let thread_id = thread_id.trim();
         let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
         let to_id = to_id.trim();
@@ -425,8 +425,36 @@ impl HubClient {
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!("/api/projects/{}/messages", encode_path_segment(project_id)));
-        self.execute_with_rejection("POST", &url, Some(&body))?;
-        Ok(())
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        #[derive(serde::Deserialize)]
+        struct Created {
+            #[serde(default)]
+            message: Option<Message>,
+        }
+        Ok(serde_json::from_slice::<Created>(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?
+            .message)
+    }
+
+    /// Recall one own chat message (`POST /messages/:id/revoke`). The daemon
+    /// withdraws still-queued recipients and interrupts only the active turn
+    /// bound to this message; repeating the call returns the recorded outcome.
+    pub fn revoke_message(&self, project_id: &str, message_id: &str) -> Result<Message, HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/messages/{}/revoke",
+            encode_path_segment(project_id),
+            encode_path_segment(message_id)
+        ));
+        let body = serde_json::to_vec(&serde_json::json!({ "actor_id": "human" }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            message: Message,
+        }
+        let revoked: Revoked = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        Ok(revoked.message)
     }
 
     /// Finalize/override a protocol discussion via `POST /threads/:tid/human_override`.

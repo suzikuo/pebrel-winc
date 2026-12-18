@@ -131,7 +131,7 @@ fn chat_composer_sends_interjection_clears_draft_and_refetches(cx: &mut TestAppC
                 thread_id.to_owned(),
                 body.to_owned(),
             ));
-            Ok(())
+            Ok(None)
         });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));

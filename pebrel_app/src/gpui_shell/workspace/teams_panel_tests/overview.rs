@@ -578,6 +578,8 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-07T14:34:12.248Z".into()),
+            revoked_at: None,
+            revoke_json: None,
         },
         TeamMessage {
             id: "msg-internal".into(),
@@ -593,6 +595,8 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-07T14:35:12.248Z".into()),
+            revoked_at: None,
+            revoke_json: None,
         },
         TeamMessage {
             id: "msg-merge".into(),
@@ -608,6 +612,8 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             receipts_json: None,
             reply_to: None,
             created_at: Some("2026-12-07T14:36:12.248Z".into()),
+            revoked_at: None,
+            revoke_json: None,
         },
     ];
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));

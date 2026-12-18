@@ -215,6 +215,8 @@ impl TeamsPanel {
             &message.from_id,
         );
         let recipient = self.chat_targets().find(|m| m.id == message.from_id).map(|m| m.id.clone());
+        let revocable = chat_undo::can_revoke(&message);
+        let restorable = chat_undo::can_restore(&message);
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             for (action, label) in [("reply", "引用回复"), ("copy", "复制内容")] {
                 let owner = owner.clone();
@@ -252,6 +254,40 @@ impl TeamsPanel {
                                     ));
                                 }
                                 cx.notify();
+                            });
+                        }
+                    }),
+                );
+            }
+            if revocable {
+                let owner = owner.clone();
+                let target = message.clone();
+                menu = menu.item(
+                    PopupMenuItem::element(|_, _| {
+                        div().debug_selector(|| "teams-chat-revoke".into()).child("撤销")
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                panel.revoke_chat_message(target.clone(), cx);
+                            });
+                        }
+                    }),
+                );
+            }
+            if restorable {
+                let owner = owner.clone();
+                let target = message.clone();
+                menu = menu.item(
+                    PopupMenuItem::element(|_, _| {
+                        div().debug_selector(|| "teams-chat-restore".into()).child("继续编辑")
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                panel.restore_revoked_draft(target.clone(), window, cx);
                             });
                         }
                     }),
@@ -994,7 +1030,44 @@ impl TeamsPanel {
                 .child(Button::new("cancel-reply").small().ghost().label("×").on_click(cx.listener(|panel, _, _, cx| {
                     panel.reply = None;
                     cx.notify();
-                })))));
+                })))))
+            // A recalled message never overwrites an unsent draft: the user picks
+            // between merging the recovered text or keeping the current draft.
+            .when_some(self.undo_merge.as_ref(), |column, pending| column.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .debug_selector(|| "teams-undo-merge".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!(
+                                "草稿已有内容，撤销的内容不会覆盖：{}",
+                                single_line_preview(&pending.text)
+                            )),
+                    )
+                    .child(
+                        Button::new("undo-merge-keep")
+                            .small()
+                            .ghost()
+                            .label("保留当前草稿")
+                            .debug_selector(|| "teams-undo-merge-keep".to_owned())
+                            .on_click(cx.listener(|panel, _, _, cx| panel.dismiss_pending_restore(cx))),
+                    )
+                    .child(
+                        Button::new("undo-merge-apply")
+                            .small()
+                            .label("合并到草稿")
+                            .debug_selector(|| "teams-undo-merge-apply".to_owned())
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.merge_pending_restore(window, cx)
+                            })),
+                    ),
+            ));
         if !self.chat_files.is_empty() {
             composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx));
         }

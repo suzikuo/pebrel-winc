@@ -290,6 +290,8 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_at TEXT,
   acked_at TEXT,
   created_at TEXT NOT NULL,
+  revoked_at TEXT,
+  revoke_json TEXT,
   FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_status ON messages(to_id, status, created_at);
@@ -528,6 +530,18 @@ CREATE INDEX IF NOT EXISTS idx_script_runs_script ON script_runs(script_id, star
 CREATE INDEX IF NOT EXISTS idx_script_runs_status ON script_runs(status);
 `;
 
+/// Recipients of one message with the receipt/status the human's recall must
+/// act on: queued recipients are withdrawn, delivered ones may need an interrupt.
+export function messageRecipients(message) {
+  if (!message) return [];
+  if (message.to_id === 'all' && message.receipts_json) {
+    return Object.entries(safeJsonParse(message.receipts_json, {}))
+      .map(([member, state]) => ({ member, state }));
+  }
+  if (['all', 'human', 'user', 'system'].includes(message.to_id)) return [];
+  return [{ member: message.to_id, state: message.status }];
+}
+
 export class OrchStore {
   constructor(dbPath, { leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || DEFAULT_JOB_LEASE_MS, nowFn = Date.now } = {}) {
     this.dbPath = dbPath;
@@ -550,6 +564,12 @@ export class OrchStore {
     }
     if (!messageCols.has('receipts_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN receipts_json TEXT');
+    }
+    if (!messageCols.has('revoked_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN revoked_at TEXT');
+    }
+    if (!messageCols.has('revoke_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN revoke_json TEXT');
     }
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
@@ -1244,6 +1264,48 @@ export class OrchStore {
         emit("messages.acked_all", "message", to_id || "*", { to_id: to_id || null, acked_count, acked_by: actor_id });
       }
       return { acked_count };
+    }).result;
+  }
+
+  /// Records the human's recall of one own message: recipients that were still
+  /// queued are withdrawn from the delivery queue, delivered recipients keep
+  /// their receipt plus the interrupt outcome reported by the daemon. Idempotent:
+  /// a repeat returns the already-recorded state without touching receipts.
+  applyRevocation(msgId, { outcomes = [], actor = 'human', ts = this._nowIso() } = {}) {
+    return this.withTx((emit) => {
+      const original = this.getMessage(msgId);
+      if (!original) throw new Error('message_not_found');
+      if (original.revoked_at) return original;
+      const byMember = new Map(outcomes.map((entry) => [entry.member_id, entry.outcome]));
+      const revokeJson = JSON.stringify({ actor, outcomes });
+      if (original.to_id === 'all' && original.receipts_json) {
+        const receipts = safeJsonParse(original.receipts_json, {});
+        let allWithdrawn = Object.keys(receipts).length > 0;
+        for (const member of Object.keys(receipts)) {
+          const outcome = byMember.get(member);
+          if (outcome === 'revoked' || receipts[member] === 'queued') {
+            receipts[member] = 'revoked';
+          } else {
+            allWithdrawn = false;
+          }
+        }
+        this.db.prepare('UPDATE messages SET receipts_json = ?, status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
+          .run(JSON.stringify(receipts), allWithdrawn ? 'revoked' : original.status, ts, revokeJson, msgId);
+      } else {
+        const outcome = byMember.get(original.to_id);
+        const withdrawn = outcome === 'revoked' || ['queued', 'skipped'].includes(original.status);
+        this.db.prepare('UPDATE messages SET status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
+          .run(withdrawn ? 'revoked' : original.status, ts, revokeJson, msgId);
+      }
+      try {
+        this.db.prepare("DELETE FROM delivery_wakes WHERE kind = 'message' AND (item_id = ? OR item_id LIKE ?)")
+          .run(msgId, `${msgId}:%`);
+      } catch {}
+      this.db.prepare("UPDATE obligations SET state = 'cancelled' WHERE subject_id = ? AND state IN ('open','escalated')")
+        .run(msgId);
+      const saved = this.getMessage(msgId);
+      emit('message.revoked', 'message', msgId, saved);
+      return saved;
     }).result;
   }
 
