@@ -41,7 +41,7 @@ function isTransientNetError(err) {
   return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg);
 }
 
-async function callDaemon(method, apiPath, body = null, { allowInvalid = false, retry = true } = {}) {
+async function callDaemon(method, apiPath, body = null, { allowInvalid = false, retry = true, headers: extraHeaders = null, onHeaders = null } = {}) {
   // Retry once on connection-level failures: the daemon may have restarted with a new
   // port/token, so re-read daemon.json and replay the same request.
   for (let attempt = 0; ; attempt += 1) {
@@ -57,11 +57,13 @@ async function callDaemon(method, apiPath, body = null, { allowInvalid = false, 
           "Content-Type": "application/json",
           "X-Orch-Member": DEFAULT_MEMBER,
           ...(MEMBER_SESSION_KEY ? { "X-Orch-Member-Session": MEMBER_SESSION_KEY } : {}),
+          ...(extraHeaders || {}),
         },
       };
       if (body != null) opts.body = JSON.stringify(body);
       const res = await fetch(`${meta.url}${apiPath}`, opts);
       const data = await res.json();
+      if (onHeaders) onHeaders(res.headers);
       if (!res.ok || (!allowInvalid && data?.ok === false)) {
         const err = new Error(data?.error || `HTTP ${res.status}`);
         err.status = res.status;
@@ -78,6 +80,15 @@ async function callDaemon(method, apiPath, body = null, { allowInvalid = false, 
       throw err;
     }
   }
+}
+
+const pendingDeliveryConfirms = new WeakMap();
+
+async function confirmDelivery(token) {
+  if (!token) return;
+  try {
+    await callDaemon("POST", "/mcp/delivery-confirm", { token, member_id: DEFAULT_MEMBER }, { retry: false, allowInvalid: true });
+  } catch {}
 }
 
 const TOOLS = [
@@ -100,6 +111,7 @@ const TOOLS = [
         thread_id: { type: "string", description: "Optional thread id (defaults to 'general')" },
         kind: { type: "string", enum: ["chat", "dispatch", "reply", "wake"], description: "Message kind" },
         reply_to: { type: "string", description: "Optional message id being replied to" },
+        ack_delivery_id: { type: "string", description: "Optional idempotent direct-reply delivery id from the wake prompt" },
         attachments: { type: "array", items: { type: "string" }, description: "Optional file paths" },
       },
     },
@@ -360,8 +372,20 @@ async function executeTool(name, args = {}) {
       return callDaemon("GET", "/config/validate", null, { allowInvalid: true });
     case "team_members":
       return callDaemon("GET", "/members");
+    case "team_inbox": {
+      let token = null;
+      const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      }, {
+        retry: false,
+        headers: { "X-Orch-Confirm-Delivery": "1" },
+        onHeaders: (headers) => { token = headers.get("x-orch-delivery-token"); },
+      });
+      const out = JSON.parse(rpc.result.content[0].text);
+      if (token && out && typeof out === "object") pendingDeliveryConfirms.set(out, token);
+      return out;
+    }
     case "team_send":
-    case "team_inbox":
     case "team_ask":
     case "reply_ask":
     case "approve_review":
@@ -374,7 +398,7 @@ async function executeTool(name, args = {}) {
     case "job_rework": {
       const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
         jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-      }, { retry: COMPOUND_ACTIONS.includes(name) || name === "team_card_submit" });
+      }, { retry: COMPOUND_ACTIONS.includes(name) || name === "team_card_submit" || (name === "team_send" && Boolean(args.ack_delivery_id)) });
       return JSON.parse(rpc.result.content[0].text);
     }
     case "job_enqueue":
@@ -463,8 +487,8 @@ async function executeTool(name, args = {}) {
   }
 }
 
-function writeResponse(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+function writeResponse(obj, callback = undefined) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`, callback);
 }
 
 async function handleRequest(msg) {
@@ -497,14 +521,22 @@ async function handleRequest(msg) {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
       const out = await executeTool(toolName, toolArgs);
-      return writeResponse({
+      const deliveryToken = out && typeof out === "object" ? pendingDeliveryConfirms.get(out) : null;
+      if (deliveryToken) pendingDeliveryConfirms.delete(out);
+      const response = {
         jsonrpc: "2.0",
         id,
         result: {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
           isError: out?.ok === false,
         },
-      });
+      };
+      if (deliveryToken) {
+        return writeResponse(response, (err) => {
+          if (!err) confirmDelivery(deliveryToken).catch(() => {});
+        });
+      }
+      return writeResponse(response);
     }
     return writeResponse({
       jsonrpc: "2.0",
