@@ -70,19 +70,32 @@ export class ProjectAgentSessions {
       && member?.pebrel_process_id === target.pebrel_process_id && member?.pebrel_generation === target.pebrel_generation;
   }
 
-  async list() {
-    if (!this.store.headless?.size && !this.readTeam()?.members?.some(member => this.wantsRpc(member.id))) return [];
+  async listResult() {
+    this.sessionListOk = true;
+    if (!this.store.headless?.size && !this.readTeam()?.members?.some(member => this.wantsRpc(member.id))) return { ok: true, sessions: [] };
     const bindings = Object.fromEntries(this.store.db.prepare('SELECT member_id, active_key FROM member_quota WHERE active_key IS NOT NULL').all()
       .map(row => [row.member_id, row.active_key]));
     const active = this.store.db.prepare('SELECT member_id FROM turns WHERE ended_at IS NULL AND pane_id IS NULL').all().map(row => row.member_id);
-    const { sessions = [] } = await this.client.command("list", { bindings, active });
-    return sessions.filter((session) => this.valid(session));
+    const reply = await this.client.command("list", { bindings, active });
+    if (!reply?.ok) {
+      this.sessionListOk = false;
+      return { ok: false, error: reply?.error ?? 'agent_runtime_host_unavailable', sessions: [] };
+    }
+    return { ok: true, sessions: (reply.sessions ?? []).filter((session) => this.valid(session)) };
+  }
+
+  async list() {
+    return (await this.listResult()).sessions;
   }
 
   async decorate(panes) {
-    const sessions = await this.list();
+    const listed = await this.listResult();
+    const sessions = listed.sessions;
+    if (listed.ok) {
+      const active = sessions.filter(s => s.target.pane_id === null && !s.pane.exited);
+      this.store.headless = new Set(active.map(s => s.target.member_id));
+    }
     const active = sessions.filter(s => s.target.pane_id === null && !s.pane.exited);
-    this.store.headless = new Set(active.map(s => s.target.member_id));
     const decorate = (session) => ({ ...session.pane, rpc_session: session.id, rpc_paused: session.paused,
       rpc_pending_permissions: session.pending_permissions });
     const byPane = new Map(sessions.filter(s => s.target.pane_id != null).map(s => [s.target.pane_id, s]));

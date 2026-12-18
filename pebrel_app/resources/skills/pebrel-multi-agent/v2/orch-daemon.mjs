@@ -1274,35 +1274,366 @@ export async function startDaemon({
     return { approval_id: pending.id, denied: false, pending, redline_id: redlineId, suggestion_zh: suggestion };
   }
 
-  const acpPermissionInFlight = new Set();
+  const acpPermissions = new Map();
   const acpApprovalBindings = new Map();
-  async function resolveAcpApproval(approvalId, status) {
-    const binding = acpApprovalBindings.get(approvalId);
-    if (!binding) return;
-    acpApprovalBindings.delete(approvalId);
-    // Keep the request claimed until a later host snapshot confirms it disappeared.
-    const decision = status === "allowed" ? "allow" : "deny";
-    const result = await rpcSessions?.command(binding.memberId, "permission", {
-      id: binding.sessionId,
-      permission_id: binding.permissionId,
-      decision, status,
-    }).catch(() => null);
-    if (!result?.ok) acpPermissionInFlight.delete(binding.key);
+  const acpPermissionKey = (sessionId, permissionId) => `${sessionId}:${permissionId}`;
+  const acpErrorText = (error) => String(error?.message || error || "unknown_error").replace(/\s+/g, " ").slice(0, 240);
+  const acpStatusFor = (status) => status === "allowed" ? "allowed" : status === "denied" ? "denied" : "dismissed";
+  const acpDecisionForStatus = (status) => status === "allowed" ? "allow" : status === "dismissed" || status === "cancelled" ? "cancel" : "deny";
+  const acpKeyFromFingerprint = (fingerprint) => {
+    const match = /^[0-9a-f]{16}:(.+)$/.exec(String(fingerprint || ""));
+    return match ? match[1] : null;
+  };
+  const acpTouch = (state) => { state.updatedAt = new Date(nowFn()).toISOString(); return state; };
+
+  function auditAcpEvent(action, state, decision, detail, extra = {}) {
+    auditApprovalDecision({
+      actor: extra.actor || "acp:delivery",
+      action,
+      target: state?.memberId || "",
+      member_id: state?.memberId,
+      pane_id: state?.paneId ?? null,
+      kind: state?.evalReq?.kind || "command",
+      command: state?.evalReq?.command || "",
+      target_path: state?.evalReq?.target_path || "",
+      decision,
+      rule: extra.rule || action,
+      layer: extra.layer || "L2-acp-approval",
+      risk: extra.risk || "medium",
+      source: "acp",
+      detail,
+      meta: {
+        approval_id: state?.approvalId ?? null,
+        session_id: state?.sessionId,
+        permission_id: state?.permissionId,
+        ...(extra.meta || {}),
+      },
+    });
   }
-  async function evaluateAcpPermission(pane, perm) {
-    const key = `${pane.rpc_session}:${perm.id}`;
-    if (acpPermissionInFlight.has(key)) return;
-    const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
-    if (!member) return;
-    acpPermissionInFlight.add(key);
+
+  function acpRecoveryActions(state, row = null) {
+    if (!state?.memberId) return [];
+    const base = {
+      session_id: state.sessionId,
+      permission_id: state.permissionId,
+      ...(state.approvalId ? { approval_id: state.approvalId } : {}),
+      ...(row?.id ? { approval_id: row.id } : {}),
+    };
+    const actions = [
+      {
+        action: "recover",
+        method: "POST",
+        path: `/members/${encodeURIComponent(state.memberId)}/permissions/recover`,
+        label_zh: "重试恢复：保留工作区与任务归属并投递原权限请求",
+        body: base,
+      },
+    ];
+    if (row?.id) {
+      actions.push({
+        action: "recover_approval",
+        method: "POST",
+        path: `/approvals/${encodeURIComponent(row.id)}/recover`,
+        label_zh: "重试此审批的投递",
+        body: {},
+      });
+      if (row.status === "pending") {
+        actions.push({
+          action: "allow",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/decide`,
+          label_zh: "允许并投递原请求",
+          body: { status: "allowed" },
+        });
+        actions.push({
+          action: "deny",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/decide`,
+          label_zh: "拒绝并投递原请求",
+          body: { status: "denied" },
+        });
+      }
+    }
+    actions.push({
+      action: "cancel_permission",
+      method: "POST",
+      path: `/members/${encodeURIComponent(state.memberId)}/permissions/recover`,
+      label_zh: "取消该权限请求（保留工作区与任务归属）",
+      body: { ...base, status: "dismissed", reason: "permission_cancelled_by_recovery" },
+    });
+    return actions;
+  }
+
+  function acpStateForRow(row) {
+    if (!row || row.source !== "acp") return null;
+    const bound = acpApprovalBindings.get(row.id);
+    if (bound) return bound;
+    const key = acpKeyFromFingerprint(row.fingerprint);
+    return key ? acpPermissions.get(key) ?? null : null;
+  }
+
+  function acpDeliveryView(row, explicitState = null) {
+    const state = explicitState || acpStateForRow(row);
+    if (!row && !state) return null;
+    if (!state) {
+      if (row?.source !== "acp") {
+        return { state: "not_applicable", bound: false, delivered: false, error: null, reason_zh: null, recovery_actions: [] };
+      }
+      return {
+        state: row.status === "pending" ? "awaiting_binding" : "no_delivery_target",
+        bound: false,
+        delivered: false,
+        decision: row.status === "allowed" ? "allow" : row.status === "pending" ? null : "deny",
+        status: row.status,
+        attempts: 0,
+        bind_attempts: 0,
+        error: null,
+        reason_zh: row.status === "pending" ? "审批请求尚未关联到工位权限请求" : null,
+        recovery_actions: row.member_id ? [{
+          action: "recover_approval",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/recover`,
+          label_zh: "恢复并投递此审批",
+          body: {},
+        }] : [],
+      };
+    }
+    let deliveryState = "awaiting_decision";
+    let reasonZh = null;
+    let error = null;
+    if (state.evaluationError) {
+      deliveryState = "evaluation_failed";
+      error = state.evaluationError;
+      reasonZh = `权限评估异常，审批卡片未能建立：${error}`;
+    } else if (state.bindingError) {
+      deliveryState = "bind_failed";
+      error = state.bindingError;
+      reasonZh = `审批卡片无法关联原权限请求：${error}`;
+    } else if (state.delivery?.state === "failed") {
+      deliveryState = "delivery_failed";
+      error = state.delivery.error || state.lastError;
+      reasonZh = `权限决定未能交付原请求：${error}`;
+    } else if (state.delivery?.state === "delivered") {
+      deliveryState = "delivered";
+    } else if (state.converged || state.delivery?.state === "gone") {
+      deliveryState = "converged";
+      reasonZh = "原权限请求或会话已结束，决定无需再交付";
+    } else if (state.decision) {
+      deliveryState = "delivering";
+    } else if (state.approvalId && state.bound) {
+      deliveryState = "awaiting_decision";
+    } else if (state.approvalId) {
+      deliveryState = "awaiting_binding";
+      reasonZh = "审批卡片已建立，等待关联原权限请求";
+    } else if (!state.approvalId && !state.phase?.startsWith("evaluation")) {
+      deliveryState = "unmanaged";
+      reasonZh = "等待中的权限请求尚未建立审批卡片";
+    } else {
+      deliveryState = "evaluating";
+    }
+    const blocked = ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding", "unmanaged"].includes(deliveryState)
+      || Boolean(row?.status === "pending" && state.approvalId && !state.bound && !state.bindingError);
+    return {
+      state: deliveryState,
+      bound: Boolean(state.bound),
+      delivered: state.delivery?.state === "delivered",
+      decision: state.decision || null,
+      status: state.status || null,
+      attempts: state.delivery?.attempts ?? 0,
+      bind_attempts: state.bindingAttempts ?? 0,
+      error,
+      last_error: error,
+      reason_zh: reasonZh,
+      updated_at: state.updatedAt ?? null,
+      recovery_actions: blocked ? acpRecoveryActions(state, row) : [],
+    };
+  }
+
+  function dismissAcpApprovalRow(approvalId, { reason = "acp_session_ended", actor = "daemon:auto-clear", trigger = "reconcile", status = "dismissed" } = {}) {
+    if (!approvalId) return null;
     try {
+      const changed = store.decideApprovalIfPending(approvalId, { status, decided_by: actor, reason });
+      const row = changed?.row || store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
+      if (changed?.ok && row) {
+        auditApprovalDecision({
+          actor,
+          action: "approval_auto_dismiss",
+          target: row.member_id || "",
+          member_id: row.member_id,
+          pane_id: row.pane_id,
+          kind: row.kind,
+          command: row.command,
+          target_path: row.target_path,
+          decision: row.status,
+          rule: row.redline_id || "",
+          layer: "L0-auto-clear",
+          risk: row.risk || "medium",
+          source: row.source || "acp",
+          detail: `approval=${approvalId} reason=${reason} trigger=${trigger}`,
+        });
+      }
+      return row;
+    } catch {
+      return null;
+    }
+  }
+
+  function projectSessionPane(memberId, session) {
+    if (!session?.pane) return;
+    const member = store.getMember(memberId);
+    const pane = {
+      ...session.pane,
+      rpc_session: session.id,
+      rpc_paused: session.paused,
+      rpc_pending_permissions: session.pending_permissions ?? [],
+      member_id: member?.id ?? memberId,
+    };
+    if (member?.pane_id != null) {
+      const existing = latestPaneById.get(member.pane_id) || {};
+      latestPaneById.set(member.pane_id, { ...existing, ...pane, pane_id: member.pane_id, window_id: existing.window_id ?? member.window_id });
+    } else {
+      latestPaneById.set(memberId, pane);
+    }
+  }
+
+  async function attemptBindAcpApproval(state) {
+    if (!state?.approvalId) return { ok: false, error: "approval_missing", retryable: false };
+    if (state.bound) return { ok: true };
+    const command = state.evalReq?.command || state.evalReq?.target_path || state.evalReq?.tool_name || "";
+    const result = await rpcSessions?.command?.(state.memberId, "bind_approval", {
+      id: state.sessionId,
+      permission_id: state.permissionId,
+      approval_id: state.approvalId,
+      command,
+    }).catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    state.bindingAttempts = (state.bindingAttempts ?? 0) + 1;
+    acpTouch(state);
+    if (result?.ok) {
+      if (result.session) projectSessionPane(state.memberId, result.session);
+      state.bound = true;
+      state.bindingError = null;
+      state.lastAuditedBindError = null;
+      if (state.bindingAttempts > 1) {
+        auditAcpEvent("acp_permission_bind_recovered", state, "recovered", `approval=${state.approvalId} attempts=${state.bindingAttempts}`);
+      }
+      if (state.phase === "binding" || state.phase === "bind_failed") state.phase = state.decision ? "delivering" : "awaiting_decision";
+      return { ok: true };
+    }
+    const error = acpErrorText(result?.error || "agent_runtime_host_unavailable");
+    const terminal = ["unknown_permission_request", "stale_agent_session", "rpc_session_not_found"].includes(result?.error);
+    state.bindingError = error;
+    state.lastError = error;
+    state.phase = terminal ? "converged" : "bind_failed";
+    if (terminal) state.converged = true;
+    if (state.lastAuditedBindError !== error) {
+      state.lastAuditedBindError = error;
+      auditAcpEvent("acp_permission_bind_failed", state, "error", `approval=${state.approvalId} error=${error}`);
+    }
+    if (terminal && state.approvalId) {
+      dismissAcpApprovalRow(state.approvalId, { reason: "acp_permission_unavailable", trigger: "bind_failed" });
+    }
+    return { ok: false, error, retryable: !terminal, terminal };
+  }
+
+  async function attemptDeliverAcpPermission(state, { force = false } = {}) {
+    if (!state?.decision) return { ok: false, delivered: false, error: "no_decision", retryable: false };
+    if (state.delivery?.state === "delivered" && !state.converged) return { ok: true, delivered: true, attempts: state.delivery.attempts };
+    if (state.converged && !force) return { ok: false, delivered: false, error: state.lastError || "permission_gone", retryable: false, terminal: true };
+    const result = await rpcSessions?.command?.(state.memberId, "permission", {
+      id: state.sessionId,
+      permission_id: state.permissionId,
+      decision: state.decision,
+      status: state.status === "dismissed" ? "cancelled" : state.status || undefined,
+    }).catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    const attempts = (state.delivery?.attempts ?? 0) + 1;
+    state.deliveryAttempts = attempts;
+    acpTouch(state);
+    if (result?.ok) {
+      const recovered = state.delivery?.state === "failed" || state.delivery?.state === "gone";
+      state.delivery = { state: "delivered", attempts, error: null, delivered_at: state.updatedAt };
+      state.phase = "delivered";
+      state.converged = false;
+      state.deliveryError = null;
+      state.bindingError = null;
+      state.lastAuditedDeliveryError = null;
+      if (result.session) projectSessionPane(state.memberId, result.session);
+      if (recovered) {
+        auditAcpEvent("acp_permission_delivery_recovered", state, state.status || "delivered", `approval=${state.approvalId || "-"} attempts=${attempts}`);
+      }
+      return { ok: true, delivered: true, attempts };
+    }
+    const error = acpErrorText(result?.error || "agent_runtime_host_unavailable");
+    const terminal = ["unknown_permission_request", "stale_agent_session", "rpc_session_not_found"].includes(result?.error);
+    state.delivery = { state: terminal ? "gone" : "failed", attempts, error, retryable: !terminal, failed_at: state.updatedAt };
+    state.deliveryError = error;
+    state.phase = terminal ? "converged" : "delivery_failed";
+    state.converged = terminal;
+    if (terminal) {
+      state.lastError = error;
+      auditAcpEvent("acp_permission_delivery_converged", state, "converged", `approval=${state.approvalId || "-"} status=${state.status || "-"} error=${error}`);
+      if (state.approvalId) dismissAcpApprovalRow(state.approvalId, { reason: "acp_permission_unavailable", trigger: "delivery_converged" });
+    } else if (state.lastAuditedDeliveryError !== error) {
+      state.lastAuditedDeliveryError = error;
+      auditAcpEvent("acp_permission_delivery_failed", state, "error", `approval=${state.approvalId || "-"} status=${state.status || "-"} error=${error}`);
+    }
+    return { ok: false, delivered: false, error, retryable: !terminal, terminal, attempts };
+  }
+
+  async function driveAcpPermissionState(state) {
+    if (!state || state.phase === "evaluating" || state.phase === "evaluation_failed" || state.phase === "converged") return;
+    if (state.approvalId && !state.bound && !state.decision) {
+      const bound = await attemptBindAcpApproval(state);
+      if (!bound.ok) return;
+    }
+    if (state.approvalId && !state.decision) {
+      const row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId);
+      if (row && row.status !== "pending") {
+        state.status = row.status;
+        state.decision = acpDecisionForStatus(row.status);
+        state.phase = "delivering";
+      }
+    }
+    if (state.decision) {
+      if (state.delivery?.state === "delivered") return;
+      await attemptDeliverAcpPermission(state);
+    }
+  }
+
+  async function evaluateAcpPermissionState(pane, perm, state) {
+    state.phase = "evaluating";
+    state.lastPerm = perm;
+    state.lastPane = pane;
+    try {
+      const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
+      if (!member) throw new Error("member_not_found");
       const seed = memberSeed(member.id);
       const evalReq = acpToolCallToEvalRequest(
         perm.tool_call ?? { title: perm.message },
         { ...member, approve: seed?.approve },
         member.id === reviewRoute(),
       );
+      state.evalReq = evalReq;
+      state.paneId = pane.pane_id ?? null;
+      state.fingerprint = `${computeFingerprint(evalReq)}:${state.key}`;
+      const existing = store.db.prepare("SELECT * FROM approvals WHERE fingerprint = ? ORDER BY created_at DESC LIMIT 1").get(state.fingerprint);
+      if (existing) {
+        state.approvalId = existing.id;
+        acpApprovalBindings.set(existing.id, state);
+        if (existing.status === "pending") {
+          state.phase = "binding";
+          const bound = await attemptBindAcpApproval(state);
+          if (bound.ok) state.phase = "awaiting_decision";
+          auditAcpEvent("acp_permission_reused_pending", state, "pending", `approval=${existing.id}`);
+          return;
+        }
+        state.status = existing.status;
+        state.decision = acpDecisionForStatus(existing.status);
+        state.phase = "delivering";
+        auditAcpEvent("acp_permission_reused_decision", state, existing.status, `approval=${existing.id}`);
+        await attemptDeliverAcpPermission(state, { force: true });
+        return;
+      }
       const evalRes = await evaluateRequest(evalReq);
+      state.evalRes = evalRes;
       if (evalRes.decision === "allow") {
         resetDenyStreak(evalReq.member_id);
         auditApprovalDecision({
@@ -1322,69 +1653,774 @@ export async function startDaemon({
           detail: evalReq.command || evalReq.target_path || evalReq.tool_name,
           meta: cleanupAuditMeta(evalRes.cleanup_targets),
         });
-        const result = await rpcSessions.command(member.id, "permission", {
-          id: pane.rpc_session,
-          permission_id: perm.id,
-          decision: "allow",
-        });
-        if (!result.ok) acpPermissionInFlight.delete(key);
+        state.decision = "allow";
+        state.status = "allowed";
+        state.phase = "delivering";
+        await attemptDeliverAcpPermission(state);
         return;
       }
-      if (!acpPermissionInFlight.has(key)) return;
       const escalation = escalateVerdict({
         req: evalReq,
         evalRes,
-        fingerprint: `${computeFingerprint(evalReq)}:${key}`,
+        fingerprint: state.fingerprint,
         source: "acp",
       });
       if (escalation.denied) {
-        const result = await rpcSessions.command(member.id, "permission", {
-          id: pane.rpc_session,
-          permission_id: perm.id,
-          decision: "deny",
-        });
-        if (!result.ok) acpPermissionInFlight.delete(key);
+        state.decision = "deny";
+        state.status = "denied";
+        state.phase = "delivering";
+        await attemptDeliverAcpPermission(state);
         return;
       }
       if (escalation.approval_id) {
-        acpApprovalBindings.set(escalation.approval_id, {
-          memberId: member.id,
-          sessionId: pane.rpc_session,
-          permissionId: perm.id,
-          key,
-        });
-        const result = await rpcSessions.command(member.id, 'bind_approval', {
-          id: pane.rpc_session, permission_id: perm.id, approval_id: escalation.approval_id,
-          command: evalReq.command || evalReq.target_path || evalReq.tool_name,
-        });
-        if (!result.ok) acpPermissionInFlight.delete(key);
-      } else {
-        acpPermissionInFlight.delete(key);
+        state.approvalId = escalation.approval_id;
+        acpApprovalBindings.set(state.approvalId, state);
+        state.phase = "binding";
+        const bound = await attemptBindAcpApproval(state);
+        if (bound.ok) state.phase = "awaiting_decision";
+        return;
       }
-    } catch {
-      acpPermissionInFlight.delete(key);
+      throw new Error("approval_not_escalated");
+    } catch (error) {
+      const errorText = acpErrorText(error);
+      auditAcpEvent("acp_permission_evaluation_error", state, "error", `error=${errorText} fingerprint=${state.fingerprint || ""}`, {
+        rule: "evaluator_exception",
+        layer: "L2-fail-closed",
+        risk: "high",
+      });
+      if (state.approvalId) {
+        state.phase = state.bound ? "awaiting_decision" : "bind_failed";
+        return;
+      }
+      if (state.decision) {
+        state.phase = state.delivery?.state === "delivered" ? "delivered" : "delivery_failed";
+        return;
+      }
+      try {
+        const evalReq = state.evalReq || {
+          pane_id: pane?.pane_id ?? null,
+          window_id: pane?.window_id ?? null,
+          member_id: pane?.member_id || "unknown",
+          member_role: "worker",
+          kind: "command",
+          tool_name: perm?.tool_call?.name || "tool",
+          command: String(perm?.tool_call?.rawInput?.command || perm?.tool_call?.rawInput?.CommandLine || perm?.message || ""),
+          target_path: "",
+          worktree: null,
+          policy: "mailbox",
+          is_pm: false,
+        };
+        const fingerprint = state.fingerprint || `${computeFingerprint(evalReq)}:${state.key}`;
+        state.evalReq = evalReq;
+        state.fingerprint = fingerprint;
+        const fallback = escalateVerdict({
+          req: evalReq,
+          evalRes: {
+            decision: "escalate",
+            layer: "L2-fail-closed",
+            rule: "acp_evaluator_exception",
+            redline_id: "acp_evaluator_exception",
+            risk: "high",
+            summary_zh: `权限评估异常，已转人工确认：${errorText}`,
+            hard_deny: false,
+          },
+          fingerprint,
+          source: "acp",
+        });
+        if (fallback.denied) {
+          state.decision = "deny";
+          state.status = "denied";
+          state.phase = "delivering";
+          await attemptDeliverAcpPermission(state);
+          return;
+        }
+        if (fallback.approval_id) {
+          state.approvalId = fallback.approval_id;
+          acpApprovalBindings.set(state.approvalId, state);
+          state.phase = "binding";
+          const bound = await attemptBindAcpApproval(state);
+          if (bound.ok) {
+            state.phase = "awaiting_decision";
+            state.evaluationError = null;
+            state.fallbackReason = errorText;
+          }
+          return;
+        }
+      } catch (fallbackError) {
+        state.evaluationError = `${errorText}; fallback=${acpErrorText(fallbackError)}`;
+      }
+      state.phase = "evaluation_failed";
+      state.evaluationError = state.evaluationError || errorText;
+      state.retryAt = nowFn() + 5000;
+      acpTouch(state);
     }
   }
+
+  async function handleAcpPermission(pane, perm) {
+    const key = acpPermissionKey(pane.rpc_session, perm.id);
+    let state = acpPermissions.get(key);
+    if (!state) {
+      const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
+      if (!member) return null;
+      state = {
+        key,
+        memberId: member.id,
+        sessionId: pane.rpc_session,
+        permissionId: String(perm.id),
+        paneId: pane.pane_id ?? null,
+        phase: "evaluating",
+        createdAt: new Date(nowFn()).toISOString(),
+        updatedAt: new Date(nowFn()).toISOString(),
+        delivery: null,
+        bindingAttempts: 0,
+      };
+      acpPermissions.set(key, state);
+      await evaluateAcpPermissionState(pane, perm, state);
+      return state;
+    }
+    if (state.phase === "evaluating") return state;
+    if (state.phase === "evaluation_failed" && nowFn() >= (state.retryAt ?? 0)) {
+      await evaluateAcpPermissionState(pane, perm, state);
+      return state;
+    }
+    if (state.phase === "delivered" || state.phase === "converged") return state;
+    await driveAcpPermissionState(state);
+    return state;
+  }
+
+  function acpPermissionDiagnostic(pane, perm, fallbackMemberId = null) {
+    const key = acpPermissionKey(pane.rpc_session, perm.id);
+    const state = acpPermissions.get(key) ?? null;
+    const memberId = state?.memberId || pane.member_id || fallbackMemberId || (pane.pane_id != null ? store.getMemberByPane(pane.pane_id)?.id : null) || null;
+    const approvalId = state?.approvalId || null;
+    const row = approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(approvalId) : null;
+    const delivery = state ? acpDeliveryView(row, state) : {
+      state: "unmanaged",
+      bound: false,
+      delivered: false,
+      decision: null,
+      status: null,
+      attempts: 0,
+      bind_attempts: 0,
+      error: "pending_permission_unmanaged",
+      reason_zh: "检测到等待中的权限请求，但审批卡片尚未建立或已丢失",
+      recovery_actions: memberId ? acpRecoveryActions({
+        memberId,
+        sessionId: pane.rpc_session,
+        permissionId: String(perm.id),
+        approvalId: null,
+        evalReq: { command: perm.tool_call?.rawInput?.command || perm.message || "", kind: "command" },
+      }, null) : [],
+    };
+    const blocked = delivery.state === "unmanaged"
+      || ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding"].includes(delivery.state);
+    return {
+      member_id: memberId,
+      session_id: pane.rpc_session,
+      permission_id: String(perm.id),
+      key,
+      approval_id: approvalId,
+      approval_status: row?.status ?? null,
+      waiting_permission: true,
+      blocked,
+      state: delivery.state,
+      error: delivery.error,
+      reason: delivery.error,
+      reason_zh: delivery.reason_zh,
+      delivery,
+      recovery_actions: blocked ? delivery.recovery_actions : [],
+      tool_name: perm.tool_call?.name || "",
+      title: perm.message || perm.tool_call?.title || perm.tool_call?.name || "",
+      command: state?.evalReq?.command || "",
+      thread: "command",
+    };
+  }
+
+  function acpPermissionDiagnosticsForPane(pane, fallbackMemberId = null) {
+    if (!pane?.rpc_session) return [];
+    return (pane.rpc_pending_permissions ?? []).map((perm) => acpPermissionDiagnostic(pane, perm, fallbackMemberId));
+  }
+
+  function acpStateDiagnostic(state, fallbackMemberId = null) {
+    if (!state) return null;
+    const memberId = state.memberId || fallbackMemberId;
+    const row = state.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+    const delivery = acpDeliveryView(row, state);
+    const blocked = delivery.state === "unmanaged"
+      || ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding"].includes(delivery.state);
+    return {
+      member_id: memberId,
+      session_id: state.sessionId,
+      permission_id: String(state.permissionId),
+      key: state.key,
+      approval_id: state.approvalId ?? null,
+      approval_status: row?.status ?? null,
+      waiting_permission: !["delivered", "converged"].includes(state.phase),
+      blocked,
+      state: delivery.state,
+      error: delivery.error,
+      reason: delivery.error,
+      reason_zh: delivery.reason_zh,
+      delivery,
+      recovery_actions: blocked ? delivery.recovery_actions : [],
+      tool_name: state.lastPerm?.tool_call?.name || state.evalReq?.tool_name || "",
+      title: state.lastPerm?.message || state.lastPerm?.tool_call?.title || state.lastPerm?.tool_call?.name || "",
+      command: state.evalReq?.command || "",
+      thread: "command",
+    };
+  }
+
+  function acpMemberPermissionView(memberId, pane) {
+    const items = acpPermissionDiagnosticsForPane(pane, memberId);
+    const seen = new Set(items.map((item) => item.key));
+    for (const [key, state] of acpPermissions) {
+      if (state.memberId !== memberId || seen.has(key)) continue;
+      if (state.phase === "delivered" || state.phase === "converged") continue;
+      const item = acpStateDiagnostic(state, memberId);
+      if (item) {
+        items.push(item);
+        seen.add(key);
+      }
+    }
+    const issues = items.filter((item) => item.blocked);
+    const waiting = Boolean(pane?.waiting_permission || pane?.rpc_waiting_input || pane?.rpc_pending_permissions?.length || items.some((item) => item.waiting_permission));
+    const recovery = waiting && issues.length
+      ? issues.flatMap((item) => item.recovery_actions ?? [])
+      : waiting && !items.length
+        ? [{
+            action: "recover",
+            method: "POST",
+            path: `/members/${encodeURIComponent(memberId)}/permissions/recover`,
+            label_zh: "检查并恢复该工位的权限请求（保留工作区与任务归属）",
+            body: {},
+          }]
+        : [];
+    return {
+      waiting_permission: waiting,
+      permission_issues: issues,
+      recovery_actions: recovery,
+      acp_permissions: items,
+    };
+  }
+
+  function acpPermissionIssues(panesMap = latestPaneById) {
+    const items = [];
+    const seen = new Set();
+    if (panesMap?.values) {
+      for (const pane of panesMap.values()) {
+        for (const item of acpPermissionDiagnosticsForPane(pane)) {
+          seen.add(item.key);
+          if (item.blocked || item.approval_status === "pending") items.push(item);
+        }
+      }
+    }
+    for (const [key, state] of acpPermissions) {
+      if (seen.has(key) || state.phase === "delivered" || state.phase === "converged") continue;
+      const item = acpStateDiagnostic(state);
+      if (item && (item.blocked || item.approval_status === "pending")) items.push(item);
+    }
+    return items;
+  }
+
+  async function resolveAcpApproval(approvalId, status) {
+    const row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
+    let state = acpApprovalBindings.get(approvalId) || acpStateForRow(row);
+    if (!state) {
+      return {
+        ok: false,
+        delivered: false,
+        state: "no_delivery_target",
+        error: null,
+        reason_zh: "该审批没有关联的 ACP 权限请求（可能为 PTY hook 审批）",
+        recovery_actions: [],
+      };
+    }
+    const normalized = acpStatusFor(status);
+    state.status = normalized;
+    state.decision = acpDecisionForStatus(status);
+    state.converged = false;
+    state.deliveryError = null;
+    state.phase = "delivering";
+    acpTouch(state);
+    const delivery = await attemptDeliverAcpPermission(state, { force: true });
+    const latestRow = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || row;
+    const view = acpDeliveryView(latestRow, state);
+    return {
+      ...delivery,
+      ...view,
+      ok: Boolean(delivery.ok),
+      delivered: Boolean(delivery.delivered),
+      error: view?.error ?? delivery.error ?? null,
+      retryable: delivery.retryable ?? false,
+      terminal: delivery.terminal ?? false,
+      status: normalized,
+      decision: state.decision,
+    };
+  }
+
   function reconcileAcpPermissions(panesMap) {
     if (!rpcSessions || !panesMap) return;
-    const pending = new Set();
+    const reliable = rpcSessions.sessionListOk !== false;
+    const pending = new Map();
     for (const pane of panesMap.values()) {
       if (!pane?.rpc_session) continue;
       for (const perm of pane.rpc_pending_permissions ?? []) {
-        pending.add(`${pane.rpc_session}:${perm.id}`);
-        void evaluateAcpPermission(pane, perm);
+        const key = acpPermissionKey(pane.rpc_session, perm.id);
+        pending.set(key, { pane, perm });
+        void handleAcpPermission(pane, perm).catch((error) => {
+          const state = acpPermissions.get(key);
+          if (state) {
+            state.lastError = acpErrorText(error);
+            acpTouch(state);
+          }
+        });
       }
     }
-    for (const key of acpPermissionInFlight) if (!pending.has(key)) acpPermissionInFlight.delete(key);
-    for (const [approvalId, binding] of acpApprovalBindings.entries()) {
-      if (!pending.has(binding.key)) {
-        acpApprovalBindings.delete(approvalId);
-        acpPermissionInFlight.delete(binding.key);
-        try {
-          store.decideApprovalIfPending(approvalId, { status: "dismissed", decided_by: "daemon:auto-clear", reason: "acp_session_ended" });
-        } catch {}
+    if (!reliable) return;
+    const gone = [];
+    for (const [key, state] of [...acpPermissions.entries()]) {
+      if (pending.has(key)) continue;
+      gone.push([key, state]);
+      acpPermissions.delete(key);
+      if (state.approvalId) acpApprovalBindings.delete(state.approvalId);
+    }
+    for (const [approvalId, state] of [...acpApprovalBindings.entries()]) {
+      if (!acpPermissions.has(state.key)) acpApprovalBindings.delete(approvalId);
+    }
+    for (const [key, state] of gone) {
+      if (state.approvalId) {
+        const row = dismissAcpApprovalRow(state.approvalId, {
+          reason: "acp_session_ended",
+          actor: "daemon:auto-clear",
+          trigger: state.delivery?.state === "failed" ? "session_ended_after_delivery_failure" : "session_ended",
+        });
+        if (!row || row.status !== "dismissed") {
+          if (state.delivery?.state === "failed" || state.bindingError || state.evaluationError) {
+            auditAcpEvent("acp_permission_converged", state, "converged", `approval=${state.approvalId} reason=acp_session_ended error=${state.delivery?.error || state.bindingError || state.evaluationError}`);
+          }
+        }
+      } else if (state.lastError || state.evaluationError) {
+        auditAcpEvent("acp_permission_converged", state, "converged", `key=${key} reason=acp_session_ended error=${state.lastError || state.evaluationError}`);
       }
     }
+    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp")) {
+      const key = acpKeyFromFingerprint(row.fingerprint);
+      if (!key) continue;
+      if (pending.has(key) || acpPermissions.has(key)) continue;
+      const bound = acpApprovalBindings.get(row.id);
+      if (bound) acpApprovalBindings.delete(row.id);
+      dismissAcpApprovalRow(row.id, {
+        reason: "acp_session_ended",
+        actor: "daemon:auto-clear",
+        trigger: "reconcile_missing_permission",
+      });
+    }
+  }
+
+  function dismissMemberAcpApprovals(memberId, reason, { sessionId = null, trigger = null } = {}) {
+    let dismissed = 0;
+    for (const [key, state] of [...acpPermissions.entries()]) {
+      if (state.memberId !== memberId) continue;
+      if (sessionId && state.sessionId !== sessionId) continue;
+      acpPermissions.delete(key);
+      if (state.approvalId) {
+        acpApprovalBindings.delete(state.approvalId);
+        const row = dismissAcpApprovalRow(state.approvalId, { reason, trigger: trigger || reason });
+        if (row?.status === "dismissed") dismissed += 1;
+      } else if (state.lastError || state.evaluationError) {
+        auditAcpEvent("acp_permission_converged", state, "converged", `reason=${reason}`);
+      }
+    }
+    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp" && item.member_id === memberId)) {
+      const key = acpKeyFromFingerprint(row.fingerprint);
+      if (sessionId && key && !key.startsWith(`${sessionId}:`)) continue;
+      if (acpApprovalBindings.has(row.id)) continue;
+      const changed = dismissAcpApprovalRow(row.id, { reason, trigger: trigger || reason });
+      if (changed?.status === "dismissed") dismissed += 1;
+    }
+    return dismissed;
+  }
+
+  async function liveMemberSnapshot(memberId) {
+    if (!rpcSessions) return { ok: false, error: "agent_session_unavailable" };
+    const result = await rpcSessions.command(memberId, "snapshot", { since: Number.MAX_SAFE_INTEGER })
+      .catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    return result?.ok ? result : { ok: false, error: result?.error || "agent_session_unavailable" };
+  }
+
+  async function recoverAcpApproval(approvalId, body = {}) {
+    let row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId));
+    if (!row) return { status: 404, body: { ok: false, error: "approval_not_found" } };
+    if (row.source !== "acp") {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          approval: row,
+          outcome: "not_applicable",
+          recovered: false,
+          delivery: acpDeliveryView(row),
+          reason_zh: "该审批不需要 ACP 投递恢复",
+          recovery_actions: [],
+          workspace_preserved: true,
+        },
+      };
+    }
+    const actor = body.decided_by || "human:recovery";
+    const key = acpKeyFromFingerprint(row.fingerprint);
+    let state = acpApprovalBindings.get(row.id) || (key ? acpPermissions.get(key) : null) || acpStateForRow(row);
+    let outcome = "pending";
+    let delivery = null;
+    if (state) {
+      if (row.status === "pending" && body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+        const status = acpStatusFor(body.status);
+        const changed = store.decideApprovalIfPending(row.id, {
+          status,
+          decided_by: actor,
+          reason: body.reason || "approval_recovered",
+        });
+        if (changed?.ok && changed.row) {
+          row = changed.row;
+          auditApprovalDecision({
+            actor,
+            action: "approval_decide",
+            target: row.member_id || "",
+            member_id: row.member_id,
+            pane_id: row.pane_id,
+            kind: row.kind,
+            command: row.command,
+            target_path: row.target_path,
+            decision: status,
+            rule: row.redline_id || "",
+            layer: "L0-recovery",
+            risk: row.risk || "medium",
+            source: "acp",
+            detail: `approval=${row.id} status=${status} reason=${body.reason || "approval_recovered"}`,
+          });
+        }
+      }
+      if (row.status === "pending") {
+        if (!state.bound) await attemptBindAcpApproval(state);
+        if (state.phase === "evaluation_failed" && state.lastPerm) {
+          await evaluateAcpPermissionState(state.lastPane || { rpc_session: state.sessionId, pane_id: state.paneId, member_id: state.memberId }, state.lastPerm, state);
+          row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+        } else if (state.decision) {
+          await attemptDeliverAcpPermission(state, { force: true });
+        } else if (state.bound) {
+          state.phase = "awaiting_decision";
+        }
+        delivery = acpDeliveryView(row, state);
+        outcome = delivery.state;
+      } else {
+        const rowStatus = acpStatusFor(row.status);
+        const rowDecision = acpDecisionForStatus(rowStatus);
+        state.status = rowStatus;
+        state.decision = rowDecision;
+        state.converged = false;
+        state.phase = "delivering";
+        acpTouch(state);
+        if (!state.bound) await attemptBindAcpApproval(state);
+        await attemptDeliverAcpPermission(state, { force: true });
+        row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+        delivery = acpDeliveryView(row, state);
+        outcome = delivery.state;
+      }
+    } else {
+      const snap = await liveMemberSnapshot(row.member_id);
+      const fallbackSession = key ? key.split(":")[0] : null;
+      const fallbackPermission = key ? key.slice(key.indexOf(":") + 1) : null;
+      if (!snap.ok) {
+        delivery = {
+          state: "delivery_failed",
+          bound: false,
+          delivered: false,
+          error: snap.error,
+          reason_zh: `无法读取工位会话快照：${snap.error}`,
+          recovery_actions: fallbackSession ? acpRecoveryActions({
+            memberId: row.member_id,
+            sessionId: fallbackSession,
+            permissionId: fallbackPermission,
+            approvalId: row.id,
+            evalReq: { kind: row.kind, command: row.command, target_path: row.target_path, tool_name: row.tool_name },
+          }, row) : [],
+        };
+        outcome = "unavailable";
+      } else {
+        const session = snap.session;
+        const live = (session.pending_permissions ?? []).find((item) => String(item.id) === String(fallbackPermission));
+        if (!session || (fallbackSession && session.id !== fallbackSession) || !live) {
+          if (row.status === "pending") {
+            const closed = dismissAcpApprovalRow(row.id, {
+              reason: fallbackSession && session?.id && session.id !== fallbackSession ? "acp_session_replaced" : "acp_permission_gone",
+              actor,
+              trigger: "approval_recover",
+            });
+            if (closed) row = closed;
+          }
+          delivery = {
+            state: "converged",
+            bound: false,
+            delivered: false,
+            error: "permission_gone",
+            reason_zh: fallbackSession && session?.id && session.id !== fallbackSession ? "原会话已被替换，权限请求已结束" : "原权限请求已不再等待",
+            recovery_actions: [],
+          };
+          outcome = row.status === "pending" ? "dismissed" : "converged";
+        } else {
+          const pane = {
+            rpc_session: session.id,
+            pane_id: latestPaneById.get(row.member_id)?.pane_id ?? null,
+            window_id: latestPaneById.get(row.member_id)?.window_id ?? null,
+            member_id: row.member_id,
+            rpc_pending_permissions: session.pending_permissions,
+          };
+          state = {
+            key: acpPermissionKey(session.id, live.id),
+            memberId: row.member_id,
+            sessionId: session.id,
+            permissionId: String(live.id),
+            paneId: pane.pane_id,
+            approvalId: row.id,
+            bound: false,
+            decision: row.status === "pending" ? null : acpDecisionForStatus(row.status),
+            status: row.status === "pending" ? null : row.status,
+            evalReq: { kind: row.kind, command: row.command, target_path: row.target_path, tool_name: row.tool_name },
+            phase: row.status === "pending" ? "binding" : "delivering",
+            createdAt: new Date(nowFn()).toISOString(),
+            updatedAt: new Date(nowFn()).toISOString(),
+            delivery: null,
+            bindingAttempts: 0,
+            lastPerm: live,
+            lastPane: pane,
+          };
+          acpPermissions.set(state.key, state);
+          acpApprovalBindings.set(row.id, state);
+          if (row.status === "pending") {
+            if (body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+              const status = acpStatusFor(body.status);
+              const changed = store.decideApprovalIfPending(row.id, { status, decided_by: actor, reason: body.reason || "approval_recovered" });
+              if (changed?.ok && changed.row) {
+                row = changed.row;
+                auditApprovalDecision({
+                  actor,
+                  action: "approval_decide",
+                  target: row.member_id || "",
+                  member_id: row.member_id,
+                  pane_id: row.pane_id,
+                  kind: row.kind,
+                  command: row.command,
+                  target_path: row.target_path,
+                  decision: status,
+                  rule: row.redline_id || "",
+                  layer: "L0-recovery",
+                  risk: row.risk || "medium",
+                  source: "acp",
+                  detail: `approval=${row.id} status=${status} reason=${body.reason || "approval_recovered"}`,
+                });
+              }
+            }
+            if (row.status === "pending") {
+              const bound = await attemptBindAcpApproval(state);
+              if (bound.ok) state.phase = "awaiting_decision";
+              delivery = acpDeliveryView(row, state);
+              outcome = bound.ok ? "awaiting_decision" : delivery.state;
+            } else {
+              state.status = acpStatusFor(row.status);
+              state.decision = acpDecisionForStatus(state.status);
+              state.phase = "delivering";
+              await attemptBindAcpApproval(state);
+              await attemptDeliverAcpPermission(state, { force: true });
+              delivery = acpDeliveryView(row, state);
+              outcome = delivery.state;
+            }
+          } else {
+            await attemptBindAcpApproval(state);
+            await attemptDeliverAcpPermission(state, { force: true });
+            delivery = acpDeliveryView(row, state);
+            outcome = delivery.state;
+          }
+        }
+      }
+    }
+    row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+    delivery = delivery || acpDeliveryView(row, state);
+    const member = row.member_id ? store.getMember(row.member_id) : null;
+    const recovered = Boolean(delivery?.delivered || outcome === "awaiting_decision");
+    auditApprovalDecision({
+      actor,
+      action: "approval_recover",
+      target: row.member_id || "",
+      member_id: row.member_id,
+      pane_id: row.pane_id,
+      kind: row.kind,
+      command: row.command,
+      target_path: row.target_path,
+      decision: outcome,
+      rule: row.redline_id || "",
+      layer: "L0-recovery",
+      risk: row.risk || "medium",
+      source: "acp",
+      detail: `approval=${row.id} status=${row.status} outcome=${outcome} delivery=${delivery?.state || "unknown"}${delivery?.error ? ` error=${delivery.error}` : ""}`,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        approval: row,
+        recovered,
+        outcome,
+        delivery,
+        recovery_actions: delivery?.recovery_actions ?? [],
+        workspace_preserved: true,
+        member_id: row.member_id,
+        current_job_id: member?.current_job_id ?? null,
+        member_state: member?.state ?? null,
+      },
+    };
+  }
+
+  async function recoverMemberPermissions(memberId, body = {}) {
+    const member = store.getMember(memberId);
+    if (!member) return { status: 404, body: { ok: false, error: "member_not_found" } };
+    const snap = await liveMemberSnapshot(memberId);
+    if (!snap.ok) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: snap.error,
+          member_id: memberId,
+          workspace_preserved: true,
+          current_job_id: member.current_job_id ?? null,
+          member_state: member.state ?? null,
+        },
+      };
+    }
+    const session = snap.session;
+    const pane = {
+      ...(session.pane || {}),
+      rpc_session: session.id,
+      member_id: memberId,
+      pane_id: latestPaneById.get(memberId)?.pane_id ?? member.pane_id ?? null,
+      window_id: latestPaneById.get(memberId)?.window_id ?? member.window_id ?? null,
+      rpc_pending_permissions: session.pending_permissions ?? [],
+    };
+    const permissions = (session.pending_permissions ?? []).filter((perm) =>
+      !body.permission_id || String(perm.id) === String(body.permission_id));
+    const actor = body.decided_by || "human:recovery";
+    const results = [];
+    for (const perm of permissions) {
+      const key = acpPermissionKey(session.id, perm.id);
+      let state = acpPermissions.get(key);
+      if (!state) {
+        state = {
+          key,
+          memberId,
+          sessionId: session.id,
+          permissionId: String(perm.id),
+          paneId: pane.pane_id,
+          phase: "evaluating",
+          createdAt: new Date(nowFn()).toISOString(),
+          updatedAt: new Date(nowFn()).toISOString(),
+          delivery: null,
+          bindingAttempts: 0,
+        };
+        acpPermissions.set(key, state);
+        await evaluateAcpPermissionState(pane, perm, state);
+      } else if (state.phase !== "awaiting_decision" && state.phase !== "delivered") {
+        await driveAcpPermissionState(state);
+      }
+      if (body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+        const status = acpStatusFor(body.status);
+        const decision = acpDecisionForStatus(body.status);
+        if (state.decision && state.decision !== decision) {
+          results.push({ ...acpPermissionDiagnostic(pane, perm, memberId), conflict: true, error: "permission_already_decided" });
+          continue;
+        }
+        let row = state.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+        if (row?.status === "pending") {
+          const changed = store.decideApprovalIfPending(row.id, {
+            status,
+            decided_by: actor,
+            reason: body.reason || "member_permission_recovered",
+          });
+          if (changed?.ok && changed.row) {
+            row = changed.row;
+            auditApprovalDecision({
+              actor,
+              action: "approval_decide",
+              target: memberId,
+              member_id: memberId,
+              pane_id: row.pane_id,
+              kind: row.kind,
+              command: row.command,
+              target_path: row.target_path,
+              decision: status,
+              rule: row.redline_id || "",
+              layer: "L0-recovery",
+              risk: row.risk || "medium",
+              source: "acp",
+              detail: `approval=${row.id} status=${status} reason=${body.reason || "member_permission_recovered"}`,
+            });
+          }
+        } else if (!row) {
+          auditApprovalDecision({
+            actor,
+            action: "agent_session_permission",
+            target: memberId,
+            member_id: memberId,
+            pane_id: pane.pane_id,
+            kind: state.evalReq?.kind || "command",
+            command: state.evalReq?.command || perm.tool_call?.rawInput?.command || perm.message || "",
+            target_path: state.evalReq?.target_path || "",
+            decision: status,
+            rule: "direct_permission_recovery",
+            layer: "L0-recovery",
+            risk: "medium",
+            source: "acp",
+            detail: `permission=${perm.id} session=${session.id} reason=${body.reason || "member_permission_recovered"}`,
+          });
+        }
+        state.status = status;
+        state.decision = decision;
+        state.phase = "delivering";
+        state.converged = false;
+        acpTouch(state);
+        await attemptDeliverAcpPermission(state, { force: true });
+      }
+      results.push(acpPermissionDiagnostic(pane, perm, memberId));
+    }
+    const issues = results.filter((item) => item.blocked);
+    auditApprovalDecision({
+      actor,
+      action: "permission_recover",
+      target: memberId,
+      member_id: memberId,
+      pane_id: pane.pane_id,
+      kind: "command",
+      command: body.command || "",
+      target_path: "",
+      decision: body.status ? acpStatusFor(body.status) : "checked",
+      rule: "member_permission_recover",
+      layer: "L0-recovery",
+      risk: "medium",
+      source: "acp",
+      detail: `session=${session.id} permissions=${results.length} issues=${issues.length}`,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        member_id: memberId,
+        session_id: session.id,
+        permissions: results,
+        issues,
+        recovery_actions: issues.flatMap((item) => item.recovery_actions ?? []),
+        workspace_preserved: true,
+        current_job_id: member.current_job_id ?? null,
+        member_state: member.state ?? null,
+      },
+    };
   }
 
   async function sweepApprovals() {
@@ -1645,8 +2681,14 @@ export async function startDaemon({
       is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
   }
   function memberView(member, seed = memberSeed(member.id)) {
-    return { ...memberQuota.view(member), ...guard.view(latestPaneById.get(member.pane_id ?? member.id), seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
-      on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id) };
+    const pane = latestPaneById.get(member.pane_id ?? member.id);
+    const permissions = acpMemberPermissionView(member.id, pane);
+    return { ...memberQuota.view(member), ...guard.view(pane, seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
+      on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id),
+      waiting_permission: permissions.waiting_permission,
+      permission_issues: permissions.permission_issues,
+      recovery_actions: permissions.recovery_actions,
+      acp_permissions: permissions.acp_permissions };
   }
   function protectedMember(member) {
     const seed = memberSeed(member.id);
@@ -2075,6 +3117,7 @@ export async function startDaemon({
       } catch {}
     }
     try {
+      reconcileAcpPermissions(latestPaneById);
       engine?.tick(latestPaneById);
       tickResidentRecovery();
     } catch {}
@@ -3383,8 +4426,27 @@ export async function startDaemon({
         const snap = store.snapshot(url.searchParams.get("run_id"));
         const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
         snap.members = snap.members.map(member => memberView(member, seeds.get(member.id)));
+        if (Array.isArray(snap.pending_approvals)) {
+          snap.pending_approvals = snap.pending_approvals.map((row) => {
+            const delivery = acpDeliveryView(row);
+            return {
+              ...row,
+              delivery,
+              delivered: Boolean(delivery?.delivered),
+              delivery_error: delivery?.error ?? null,
+              recovery_actions: delivery?.recovery_actions ?? [],
+            };
+          });
+        }
         snap.protocols = protocol.list();
-        return sendJson(res, 200, { ok: true, ...snap, approval_config: approvalConfigPayload() });
+        const permission_issues = acpPermissionIssues(latestPaneById);
+        return sendJson(res, 200, {
+          ok: true,
+          ...snap,
+          approval_config: approvalConfigPayload(),
+          permission_issues,
+          waiting_permissions: permission_issues.filter((item) => item.waiting_permission),
+        });
       }
       if (req.method === "GET" && pathname === "/events") {
         const since = Number(url.searchParams.get("since") || 0);
@@ -3412,8 +4474,18 @@ export async function startDaemon({
         if (!current?.ok) return sendJson(res, 409, { ok: false, error: 'agent_session_unavailable' });
         const pane = { ...current.session.pane, rpc_session: current.session.id, rpc_paused: current.session.paused };
         const result = await guard.reset(id, pane);
-        if (result.ok) latestPaneById.set(id, pane);
+        if (result.ok) {
+          latestPaneById.set(id, pane);
+          dismissMemberAcpApprovals(id, "session_reset", { sessionId: pane.rpc_session, trigger: "reset_session" });
+        }
         return sendJson(res, result.ok ? 200 : 409, result);
+      }
+      const recoverMemberPermissionsRoute = pathname.match(/^\/members\/([^/]+)\/permissions\/recover$/);
+      if (req.method === 'POST' && recoverMemberPermissionsRoute) {
+        const id = decodeURIComponent(recoverMemberPermissionsRoute[1]);
+        const body = await readJsonBody(req);
+        const outcome = await recoverMemberPermissions(id, body);
+        return sendJson(res, outcome.status, outcome.body);
       }
       const streamRoute = pathname.match(/^\/members\/([^/]+)\/stream$/);
       if (req.method === 'GET' && streamRoute) {
@@ -3424,7 +4496,21 @@ export async function startDaemon({
         const result = await rpcSessions?.command(member_id, 'snapshot', options);
         if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
         const { last_seq: seq, events } = result.session;
-        return sendJson(res, 200, { ok: true, member_id, seq, events, ...guard.view(result.session.pane, memberSeed(member_id) ?? store.getMember(member_id) ?? undefined) });
+        const pane = result.session.pane;
+        const permissions = acpMemberPermissionView(member_id, { ...pane, rpc_session: result.session.id,
+          member_id, rpc_pending_permissions: result.session.pending_permissions });
+        const permissionFields = permissions.waiting_permission || permissions.permission_issues.length || permissions.recovery_actions.length
+          ? {
+              waiting_permission: permissions.waiting_permission,
+              pending_permissions: result.session.pending_permissions ?? [],
+              permission_issues: permissions.permission_issues,
+              recovery_actions: permissions.recovery_actions,
+              acp_permissions: permissions.acp_permissions,
+            }
+          : {};
+        return sendJson(res, 200, { ok: true, member_id, seq, events,
+          ...guard.view(pane, memberSeed(member_id) ?? store.getMember(member_id) ?? undefined),
+          ...permissionFields });
       }
       const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
       if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
@@ -3434,9 +4520,115 @@ export async function startDaemon({
         if (!["snapshot", "pause", "resume", "inject", "permission", "cancel"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
         const sessionId = input.session_id ?? (action === "permission" && input.permission_id == null ? undefined : input.id);
         const permissionId = input.permission_id ?? (action === "permission" && input.session_id ? input.id : undefined);
+        if (action === "permission") {
+          const rawStatus = input.status ?? input.decision ?? (input.confirmed === true ? "allow" : input.confirmed === false ? "deny" : null);
+          const normalizedStatus = ["allowed", "allow", "approved", "confirmed"].includes(String(rawStatus)) ? "allowed"
+            : ["denied", "deny", "denied_once", "rejected"].includes(String(rawStatus)) ? "denied"
+              : ["dismissed", "cancelled", "canceled", "cancel"].includes(String(rawStatus)) ? "dismissed"
+                : null;
+          const decision = normalizedStatus === "allowed" ? "allow" : normalizedStatus === "dismissed" ? "cancel" : "deny";
+          const current = await rpcSessions.command(memberId, "snapshot", { since: Number.MAX_SAFE_INTEGER });
+          if (!current.ok) return sendJson(res, 409, current);
+          const liveSession = current.session;
+          const effectiveSession = sessionId ?? liveSession.id;
+          const effectivePermission = permissionId ?? (liveSession.pending_permissions?.length === 1 ? liveSession.pending_permissions[0].id : undefined);
+          if (effectiveSession !== liveSession.id) {
+            return sendJson(res, 409, { ok: false, error: "stale_agent_session" });
+          }
+          const key = effectivePermission != null ? acpPermissionKey(effectiveSession, effectivePermission) : null;
+          const state = key ? acpPermissions.get(key) : null;
+          const livePerm = (liveSession.pending_permissions ?? []).find((perm) => String(perm.id) === String(effectivePermission));
+          if (state?.decision && normalizedStatus && state.decision !== decision) {
+            return sendJson(res, 409, { ok: false, error: "permission_already_decided", approval_id: state.approvalId ?? null,
+              existing_decision: state.decision, existing_status: state.status ?? null });
+          }
+          if (!livePerm) {
+            if (state?.delivery?.state === "delivered") {
+              return sendJson(res, 200, { ok: true, idempotent: true, delivered: true, status: state.status, decision: state.decision });
+            }
+            if (state?.decision && normalizedStatus && state.decision === decision) {
+              return sendJson(res, 200, { ok: true, idempotent: true, delivered: false, status: state.status, decision: state.decision });
+            }
+            return sendJson(res, 409, { ok: false, error: "unknown_permission_request" });
+          }
+          const result = await rpcSessions.command(memberId, "permission", {
+            id: effectiveSession,
+            permission_id: effectivePermission,
+            status: normalizedStatus === "dismissed" ? "cancelled" : normalizedStatus ?? undefined,
+            decision: input.decision ?? decision,
+            confirmed: input.confirmed,
+            optionId: input.optionId,
+          });
+          if (result.ok && livePerm) {
+            if (result.session) projectSessionPane(memberId, result.session);
+            const row = state?.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+            const decidedStatus = normalizedStatus;
+            if (state && normalizedStatus && row?.status === "pending") {
+              const changed = store.decideApprovalIfPending(row.id, {
+                status: decidedStatus,
+                decided_by: input.decided_by || "human:agent-session",
+                reason: input.reason || "agent_session_permission",
+              });
+              if (changed?.ok && changed.row) {
+                auditApprovalDecision({
+                  actor: input.decided_by || "human:agent-session",
+                  action: "approval_decide",
+                  target: memberId,
+                  member_id: memberId,
+                  pane_id: changed.row.pane_id,
+                  kind: changed.row.kind,
+                  command: changed.row.command,
+                  target_path: changed.row.target_path,
+                  decision: changed.row.status,
+                  rule: changed.row.redline_id || "",
+                  layer: "L0-human",
+                  risk: changed.row.risk || "medium",
+                  source: changed.row.source || "acp",
+                  detail: `approval=${changed.row.id} via=agent_session status=${changed.row.status}`,
+                });
+              }
+            } else if (normalizedStatus) {
+              auditApprovalDecision({
+                actor: input.decided_by || "human:agent-session",
+                action: "agent_session_permission",
+                target: memberId,
+                member_id: memberId,
+                pane_id: liveSession.pane?.pane_id ?? null,
+                kind: state?.evalReq?.kind || "command",
+                command: state?.evalReq?.command || livePerm.tool_call?.rawInput?.command || livePerm.message || "",
+                target_path: state?.evalReq?.target_path || "",
+                decision: normalizedStatus,
+                rule: "agent_session_permission",
+                layer: "L0-human",
+                risk: "medium",
+                source: "acp",
+                detail: `permission=${effectivePermission} session=${effectiveSession} approval=${row?.id ?? "-"}`,
+              });
+            }
+            if (state && normalizedStatus) {
+              state.status = normalizedStatus;
+              state.decision = decision;
+              state.phase = "delivered";
+              state.delivery = { state: "delivered", attempts: (state.delivery?.attempts ?? 0) + 1, error: null, delivered_at: new Date(nowFn()).toISOString(), via: "agent_session" };
+              acpTouch(state);
+            }
+          }
+          const delivery = state ? acpDeliveryView(store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) || null, state) : null;
+          return sendJson(res, result.ok ? 200 : 409, {
+            ...result,
+            ...(normalizedStatus ? { status: normalizedStatus } : {}),
+            ...(delivery ? { delivery, delivered: delivery.delivered, delivery_error: delivery.error, recovery_actions: delivery.recovery_actions } : {}),
+          });
+        }
         const result = await rpcSessions.command(memberId, action, { since: input.since, id: sessionId,
           permission_id: permissionId, text: input.text, method: input.method, confirmed: input.confirmed,
           decision: input.decision, optionId: input.optionId });
+        if (result.ok && action === "cancel") {
+          if (result.session) projectSessionPane(memberId, result.session);
+          const current = await liveMemberSnapshot(memberId);
+          const session = current.ok ? current.session.id : sessionId;
+          dismissMemberAcpApprovals(memberId, "permission_cancelled", { sessionId: session, trigger: "agent_session_cancel" });
+        }
         return sendJson(res, result.ok ? 200 : 409, result);
       }
 
@@ -3525,6 +4717,7 @@ export async function startDaemon({
             continue;
           }
           if (store.headless.has(member.id)) await rpcSessions.close(member.id);
+          dismissMemberAcpApprovals(member.id, "member_stopped", { trigger: "stop_team" });
           memberQuota.cancel(member.id);
           requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
         }
@@ -3547,6 +4740,7 @@ export async function startDaemon({
         }
         memberQuota.cancel(mid);
         await rpcSessions?.close(mid);
+        dismissMemberAcpApprovals(mid, "member_stopped", { trigger: "member_stop" });
         const result = store.stopMember(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, {
@@ -4204,9 +5398,19 @@ export async function startDaemon({
               reason_if_disabled: derived?.reason_if_disabled || "",
             };
           } catch {}
-          return { ...base, cleanup_targets, hard_deny: Number(row.hard_deny) === 1, suggested_rule };
+          const delivery = acpDeliveryView(row);
+          return {
+            ...base,
+            cleanup_targets,
+            hard_deny: Number(row.hard_deny) === 1,
+            suggested_rule,
+            delivery,
+            delivered: Boolean(delivery?.delivered),
+            delivery_error: delivery?.error ?? null,
+            recovery_actions: delivery?.recovery_actions ?? [],
+          };
         });
-        return sendJson(res, 200, { ok: true, approvals: rows });
+        return sendJson(res, 200, { ok: true, approvals: rows, permission_issues: acpPermissionIssues(latestPaneById) });
       }
       if (req.method === "POST" && pathname === "/hook/pre-tool-use") {
         const body = await readJsonBody(req);
@@ -4272,12 +5476,55 @@ export async function startDaemon({
           suggestion_zh: escalation.suggestion_zh,
         });
       }
+      const aprRecoverMatch = pathname.match(/^\/approvals\/([^/]+)\/(recover|retry|retry-delivery)$/);
+      if (req.method === "POST" && aprRecoverMatch) {
+        const body = await readJsonBody(req);
+        const outcome = await recoverAcpApproval(decodeURIComponent(aprRecoverMatch[1]), body);
+        return sendJson(res, outcome.status, outcome.body);
+      }
       const aprDecideMatch = pathname.match(/^\/approvals\/([^/]+)\/decide$/);
       if (req.method === "POST" && aprDecideMatch) {
         const body = await readJsonBody(req);
         const aid = decodeURIComponent(aprDecideMatch[1]);
         const rowBefore = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(aid);
         if (!rowBefore) return sendJson(res, 404, { ok: false, error: "approval_not_found" });
+        const requestedStatus = body.status || "allowed";
+        const status = requestedStatus === "cancelled" ? "dismissed" : String(requestedStatus);
+        if (!["allowed", "denied", "dismissed"].includes(status)) {
+          return sendJson(res, 400, { ok: false, error: "invalid_approval_status" });
+        }
+        if (rowBefore.status !== "pending") {
+          if (rowBefore.status !== status) {
+            return sendJson(res, 409, { ok: false, error: "approval_already_decided", approval: rowBefore });
+          }
+          const delivery = rowBefore.source === "acp" ? await resolveAcpApproval(rowBefore.id, rowBefore.status) : acpDeliveryView(rowBefore);
+          auditApprovalDecision({
+            actor: `human:${body.decided_by || "human"}`,
+            action: "approval_decide_retry",
+            target: rowBefore.member_id || "",
+            member_id: rowBefore.member_id,
+            pane_id: rowBefore.pane_id,
+            kind: rowBefore.kind,
+            command: rowBefore.command,
+            target_path: rowBefore.target_path,
+            decision: rowBefore.status,
+            rule: rowBefore.redline_id || "",
+            layer: "L0-human",
+            risk: rowBefore.risk || "",
+            source: rowBefore.source || "",
+            detail: body.reason || "idempotent_retry",
+            meta: cleanupAuditMeta(parseCleanupTargets(rowBefore.cleanup_json)),
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            approval: rowBefore,
+            retried: true,
+            delivered: Boolean(delivery?.delivered),
+            delivery,
+            delivery_error: delivery?.error ?? null,
+            recovery_actions: delivery?.recovery_actions ?? [],
+          });
+        }
         let insertedRule = null;
         let cascadedIds = [];
         if (body.allow_similar) {
@@ -4296,7 +5543,7 @@ export async function startDaemon({
           insertedRule = derived;
         }
         const row = store.decideApproval(aid, {
-          status: body.status || "allowed",
+          status,
           decided_by: body.decided_by || "human",
           reason: body.reason || "",
         });
@@ -4318,8 +5565,11 @@ export async function startDaemon({
           meta: cleanupAuditMeta(parseCleanupTargets(row?.cleanup_json)),
         });
         if (row?.status === "allowed") resetDenyStreak(row.member_id);
-        if (row && (row.status === "allowed" || row.status === "denied" || row.status === "dismissed")) {
-          await resolveAcpApproval(row.id, row.status);
+        let delivery = null;
+        if (row && row.source === "acp") {
+          delivery = await resolveAcpApproval(row.id, row.status);
+        } else if (row) {
+          delivery = acpDeliveryView(row);
         }
         if (insertedRule) {
           try {
@@ -4339,6 +5589,12 @@ export async function startDaemon({
         return sendJson(res, 200, {
           ok: true,
           approval: row,
+          ...(delivery ? {
+            delivered: Boolean(delivery.delivered),
+            delivery,
+            delivery_error: delivery.error ?? null,
+            recovery_actions: delivery.recovery_actions ?? [],
+          } : {}),
           ...(insertedRule ? { rule: insertedRule, cascaded_ids: cascadedIds } : {}),
         });
       }

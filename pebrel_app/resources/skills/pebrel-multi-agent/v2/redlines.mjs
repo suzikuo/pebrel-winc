@@ -577,8 +577,9 @@ function checkPipeline(raw) {
 // ---- R4: privilege / system damage / dynamic eval -------------------------
 
 function checkR4(st, env, toks) {
-  const h = st.head;
+  const h = String(st.head ?? "");
   const args = toks.slice(1);
+  if (!h) return null;
   if (PRIV_HEADS.has(h)) return hit("R4", "privilege-escalation", st.raw);
   if (SYSTEM_HEADS.has(h)) return hit("R4", "system-destructive-command", st.raw);
   if (h.startsWith("mkfs")) return hit("R4", "filesystem-format", st.raw);
@@ -736,8 +737,11 @@ function checkR5ForStatement(st, env) {
 function checkStatement(st, env, skipR2 = false) {
   const toks = words(st.raw);
   if (toks.length === 0) return null;
-  // Backtick-obfuscated heads (gi`t, Re`move-Item) re-normalize here.
-  st.head = normHead(toks[0]) || st.head;
+  // Backtick-obfuscated heads (gi`t, Re`move-Item) re-normalize here. A
+  // fragment whose first token is only punctuation/quotes has no executable
+  // head; skipping it must not crash the degraded scanner.
+  st.head = normHead(toks[0]) || st.head || "";
+  if (!st.head) return null;
   if (st.head === "git") {
     const r1 = checkGit(st, env, toks);
     if (r1) return r1;

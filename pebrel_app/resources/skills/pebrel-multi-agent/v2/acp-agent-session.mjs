@@ -172,8 +172,10 @@ export class AcpProviderAdapter {
     this.#client.closed.then(({ code, signal }) => {
       this.#state = "exited";
       this.#exit = { code, signal };
+      const pending = [...this.#pendingPermissions.keys()];
       this.#pendingPermissions.clear();
       this.#activeTools.clear();
+      for (const id of pending) this.#emit({ kind: "permission_resolved", id, status: "cancelled", reason: "process_exit" });
       this.#emit({ kind: "process_exit", code, signal });
     });
   }
@@ -313,14 +315,23 @@ export class AcpProviderAdapter {
     this.#state = "idle";
     this.#stopReason = null;
     this.#quota = null;
+    const pending = [...this.#pendingPermissions.keys()];
     this.#pendingPermissions.clear();
     this.#activeTools.clear();
+    for (const id of pending) this.#emit({ kind: "permission_resolved", id, status: "cancelled", reason: "session_replaced" });
     await this.#applyConfig(created);
     return { contextId: this.#contextId };
   }
 
   async cancel() {
     if (this.#sessionId) await this.#client.cancel(this.#sessionId);
+    const pending = [...this.#pendingPermissions.entries()];
+    if (!pending.length) return;
+    this.#pendingPermissions.clear();
+    for (const [id, entry] of pending) {
+      try { await this.#client.respond(entry.rpcId, { outcome: { outcome: "cancelled" } }); } catch {}
+      this.#emit({ kind: "permission_resolved", id, status: "cancelled", reason: "cancelled" });
+    }
   }
 
   async respondPermission(id, decision = {}) {
