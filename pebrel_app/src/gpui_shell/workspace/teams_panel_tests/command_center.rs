@@ -1,4 +1,5 @@
 use super::*;
+use crate::teams::ApprovalDecisionOutcome;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -103,7 +104,7 @@ fn command_center_routes_global_actions_and_opens_an_unrelated_project(cx: &mut 
         });
         panel.decide_fn = Arc::new(move |_, project, approval, decision| {
             decisions.send((project.to_owned(), approval.to_owned(), decision)).unwrap();
-            Ok(())
+            Ok(ApprovalDecisionOutcome::default())
         });
         panel.set_active(true, Some(PathBuf::from("/current/unregistered")), cx);
     });

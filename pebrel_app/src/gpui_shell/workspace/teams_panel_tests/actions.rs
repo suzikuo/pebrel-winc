@@ -2,7 +2,11 @@
 //! one-click approval decision guard.
 
 use super::*;
-use crate::teams::{ApprovalConfig, ApprovalConfigUpdate, ApprovalEscalation, NewTeamMember};
+use crate::teams::{
+    ApprovalConfig, ApprovalConfigUpdate, ApprovalDecisionOutcome, ApprovalDelivery,
+    ApprovalEscalation, ApprovalRecoveryAction, ApprovalRecoveryOutcome, NewTeamMember,
+    PermissionIssue,
+};
 use super::super::actions::{parse_member_pane, parse_timeout_sec, suggest_member_id};
 
 type UpdateCall = (String, ApprovalConfigUpdate);
@@ -759,7 +763,7 @@ fn approval_decision_reentry_guard_sends_one_wire_decision(cx: &mut TestAppConte
     panel.update(window, |panel, _| {
         panel.decide_fn = Arc::new(move |_, project, approval, decision| {
             sink.lock().unwrap().push((project.to_owned(), approval.to_owned(), decision));
-            Ok(())
+            Ok(ApprovalDecisionOutcome::default())
         });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
@@ -807,4 +811,602 @@ fn settings_scrolls_on_short_windows_and_keeps_close_visible(cx: &mut TestAppCon
     window.simulate_click(close.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-settings-dialog").is_none());
+}
+
+fn recovery_action_fixture() -> ApprovalRecoveryAction {
+    ApprovalRecoveryAction {
+        action: "recover_approval".to_owned(),
+        method: "POST".to_owned(),
+        path: "/api/approvals/proj/ap1/recover".to_owned(),
+        label_zh: "重投决定".to_owned(),
+    }
+}
+
+fn delivery_failure(state: &str, error: &str, reason_zh: Option<&str>) -> ApprovalDelivery {
+    ApprovalDelivery {
+        state: state.to_owned(),
+        bound: true,
+        delivered: false,
+        error: Some(error.to_owned()),
+        reason_zh: reason_zh.map(str::to_owned),
+        attempts: 1,
+        bind_attempts: 1,
+        recovery_actions: vec![recovery_action_fixture()],
+        ..Default::default()
+    }
+}
+
+fn failed_delivery_snapshot() -> TeamsSnapshot {
+    let mut data = snapshot();
+    let delivery = delivery_failure("delivery_failed", "ACP state missing", Some("权限交付失败"));
+    let issue = PermissionIssue {
+        member_id: Some("m1".to_owned()),
+        permission_id: Some("perm1".to_owned()),
+        approval_id: Some("ap1".to_owned()),
+        approval_status: Some("allowed".to_owned()),
+        waiting_permission: true,
+        blocked: true,
+        state: "delivery_failed".to_owned(),
+        error: Some("ACP state missing".to_owned()),
+        reason_zh: Some("权限交付失败".to_owned()),
+        delivery: Some(delivery.clone()),
+        recovery_actions: vec![recovery_action_fixture()],
+        command: "git push".to_owned(),
+        ..PermissionIssue::default()
+    };
+    let mut approval = data.approvals[0].clone();
+    approval.status = "allowed".to_owned();
+    approval.delivered = false;
+    approval.delivery = Some(delivery);
+    approval.delivery_error = Some("ACP state missing".to_owned());
+    approval.recovery_actions = vec![recovery_action_fixture()];
+    approval.permission_issue = Some(issue.clone());
+    data.approvals = vec![approval];
+    data.members[0].waiting_permission = true;
+    data.members[0].permission_issues = vec![issue];
+    data.members[0].recovery_actions = vec![recovery_action_fixture()];
+    data
+}
+
+fn failed_delivery_outcome() -> ApprovalDecisionOutcome {
+    let delivery = delivery_failure("delivery_failed", "ACP state missing", Some("权限交付失败"));
+    ApprovalDecisionOutcome {
+        ok: true,
+        approval: Some(Approval {
+            id: "ap1".to_owned(),
+            project_id: "proj".to_owned(),
+            member_id: Some("m1".to_owned()),
+            status: "allowed".to_owned(),
+            delivered: false,
+            delivery: Some(delivery.clone()),
+            delivery_error: Some("ACP state missing".to_owned()),
+            recovery_actions: vec![recovery_action_fixture()],
+            ..Approval::default()
+        }),
+        delivered: false,
+        delivery: Some(delivery),
+        delivery_error: Some("ACP state missing".to_owned()),
+        recovery_actions: vec![recovery_action_fixture()],
+        retried: false,
+    }
+}
+
+fn live_fetch(
+    state: Arc<std::sync::Mutex<TeamsSnapshot>>,
+    calls: Arc<AtomicUsize>,
+) -> TeamsFetch {
+    Arc::new(move |_query: TeamsFetchQuery| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok(state.lock().unwrap().clone()),
+            matches: Vec::new(),
+        }
+    })
+}
+
+fn recovered_worker_snapshot() -> TeamsSnapshot {
+    let mut data = failed_delivery_snapshot();
+    data.approvals.clear();
+    data.members[0].waiting_permission = false;
+    data.members[0].permission_issues.clear();
+    data.members[0].recovery_actions.clear();
+    data
+}
+
+#[gpui::test]
+fn approval_delivery_failure_survives_refresh_and_retry_syncs_worker(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let server = Arc::new(std::sync::Mutex::new(snapshot()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| panel.fetch = live_fetch(server.clone(), calls.clone()));
+    let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let decision_sink = decisions.clone();
+    panel.update(window, |panel, _| {
+        panel.decide_fn = Arc::new(move |_, project, approval, decision| {
+            decision_sink
+                .lock()
+                .unwrap()
+                .push((project.to_owned(), approval.to_owned(), decision));
+            Ok(failed_delivery_outcome())
+        });
+    });
+    let recovered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recover_sink = recovered.clone();
+    let recover_server = server.clone();
+    panel.update(window, |panel, _| {
+        panel.recover_fn = Arc::new(move |_, project, approval| {
+            recover_sink.lock().unwrap().push((project.to_owned(), approval.clone()));
+            *recover_server.lock().unwrap() = recovered_worker_snapshot();
+            Ok(ApprovalRecoveryOutcome {
+                ok: true,
+                recovered: true,
+                outcome: Some("delivered".to_owned()),
+                delivery: Some(ApprovalDelivery {
+                    state: "delivered".to_owned(),
+                    delivered: true,
+                    ..ApprovalDelivery::default()
+                }),
+                workspace_preserved: true,
+                member_id: Some("m1".to_owned()),
+                current_job_id: Some("job1".to_owned()),
+                member_state: Some("running".to_owned()),
+                ..ApprovalRecoveryOutcome::default()
+            })
+        });
+    });
+    let stop_member_calls = Arc::new(AtomicUsize::new(0));
+    let restart_calls = Arc::new(AtomicUsize::new(0));
+    let stop_sink = stop_member_calls.clone();
+    let restart_sink = restart_calls.clone();
+    panel.update(window, |panel, _| {
+        panel.stop_member_fn = Arc::new(move |_, _| {
+            stop_sink.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        panel.restart_member_fn = Arc::new(move |_, _| {
+            restart_sink.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-approve-ap1").is_some());
+    assert!(window.debug_bounds("teams-member-waiting-permission-m1").is_none());
+
+    let before_decide = calls.load(Ordering::SeqCst);
+    click_control(window, "teams-approve-ap1");
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        vec![("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow)]
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before_decide,
+        "failed delivery must keep the card instead of refetching it away"
+    );
+    assert!(window.debug_bounds("teams-approval-ap1").is_some());
+    assert!(window.debug_bounds("teams-approve-ap1").is_none());
+    assert!(window.debug_bounds("teams-deny-ap1").is_none());
+    assert!(window.debug_bounds("teams-approval-state-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-reason-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-retry-ap1").is_some());
+    assert!(panel.read_with(window, |panel, _| panel.deciding.is_empty()));
+    let stored = panel.read_with(window, |panel, _| panel.data.approvals.clone());
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].status, "allowed");
+    assert_eq!(stored[0].member_id.as_deref(), Some("m1"));
+    assert_eq!(stored[0].pane_id, Some(7));
+    assert_eq!(stored[0].command.as_deref(), Some("git push"));
+    assert_eq!(stored[0].delivery.as_ref().map(|delivery| delivery.state.as_str()), Some("delivery_failed"));
+    assert_eq!(stored[0].delivery_error.as_deref(), Some("ACP state missing"));
+    assert_eq!(stored[0].recovery_actions, vec![recovery_action_fixture()]);
+    let waiting_member = panel.read_with(window, |panel, _| panel.data.members[0].clone());
+    assert_eq!(
+        format::station_state(&waiting_member, &panel.read_with(window, |panel, _| panel.data.approval_config.clone())),
+        format::StationState::Working,
+        "the failed decision has not touched the member yet"
+    );
+
+    *server.lock().unwrap() = failed_delivery_snapshot();
+    panel.update(window, |panel, cx| {
+        panel.set_active(false, None, cx);
+        panel.set_active(true, None, cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(calls.load(Ordering::SeqCst), before_decide + 1);
+    assert!(window.debug_bounds("teams-approval-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-state-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-reason-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-retry-ap1").is_some());
+    assert!(window.debug_bounds("teams-approve-ap1").is_none());
+    assert!(window.debug_bounds("teams-member-waiting-permission-m1").is_some());
+    let waiting_member = panel.read_with(window, |panel, _| panel.data.members[0].clone());
+    assert_eq!(
+        format::station_state(&waiting_member, &panel.read_with(window, |panel, _| panel.data.approval_config.clone())),
+        format::StationState::Pending
+    );
+
+    let before_retry = calls.load(Ordering::SeqCst);
+    click_control(window, "teams-approval-retry-ap1");
+    window.run_until_parked();
+    draw(window);
+    {
+        let recovered = recovered.lock().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, "proj");
+        assert_eq!(recovered[0].1.id, "ap1");
+        assert_eq!(recovered[0].1.status, "allowed");
+        assert_eq!(recovered[0].1.command.as_deref(), Some("git push"));
+        assert_eq!(recovered[0].1.member_id.as_deref(), Some("m1"));
+    }
+    assert_eq!(stop_member_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), before_retry + 1);
+    assert!(window.debug_bounds("teams-approval-ap1").is_none());
+    assert!(window.debug_bounds("teams-member-waiting-permission-m1").is_none());
+    let after = panel.read_with(window, |panel, _| {
+        (
+            panel.data.members[0].clone(),
+            panel.data.jobs.clone(),
+            panel.feedback.as_ref().map(|feedback| (feedback.kind, feedback.source, feedback.notice)),
+            panel.recovering.is_empty(),
+        )
+    });
+    assert_eq!(after.0.current_job_id.as_deref(), Some("job1"));
+    assert_eq!(after.0.state, "running");
+    assert!(!after.0.waiting_permission);
+    assert!(after.1.iter().any(|job| job.id == "job1" && job.state == "running"));
+    assert_eq!(after.2, Some((FeedbackKind::Success, FeedbackSource::Notice, Some(Message::WorkspaceTeamsApprovalRecovered))));
+    assert!(after.3);
+    let config = panel.read_with(window, |panel, _| panel.data.approval_config.clone());
+    assert_eq!(format::station_state(&after.0, &config), format::StationState::Working);
+}
+
+#[gpui::test]
+fn blocked_recovery_keeps_card_with_reason_and_guards_reentry(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let server = Arc::new(std::sync::Mutex::new(failed_delivery_snapshot()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| panel.fetch = live_fetch(server.clone(), calls.clone()));
+    let recovered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recover_sink = recovered.clone();
+    panel.update(window, |panel, _| {
+        panel.recover_fn = Arc::new(move |_, project, approval| {
+            recover_sink.lock().unwrap().push((project.to_owned(), approval.id.clone()));
+            Ok(ApprovalRecoveryOutcome {
+                ok: true,
+                outcome: Some("blocked".to_owned()),
+                delivery: Some(ApprovalDelivery {
+                    state: "bind_failed".to_owned(),
+                    bound: false,
+                    delivered: false,
+                    error: Some("session state unavailable".to_owned()),
+                    recovery_actions: vec![recovery_action_fixture()],
+                    ..ApprovalDelivery::default()
+                }),
+                recovery_actions: vec![recovery_action_fixture()],
+                workspace_preserved: true,
+                member_id: Some("m1".to_owned()),
+                current_job_id: Some("job1".to_owned()),
+                member_state: Some("running".to_owned()),
+                ..ApprovalRecoveryOutcome::default()
+            })
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-retry-ap1").is_some());
+    panel.update(window, |panel, cx| {
+        panel.recover_approval("proj".to_owned(), "ap1".to_owned(), cx);
+        assert!(panel.recovering.contains(&("proj".to_owned(), "ap1".to_owned())));
+        panel.recover_approval("proj".to_owned(), "ap1".to_owned(), cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(*recovered.lock().unwrap(), vec![("proj".to_owned(), "ap1".to_owned())]);
+    assert!(window.debug_bounds("teams-approval-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-reason-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-retry-ap1").is_some());
+    assert!(window.debug_bounds("teams-approval-recover-error").is_some());
+    let state = panel.read_with(window, |panel, _| {
+        (
+            panel.data.approvals[0].clone(),
+            panel.feedback.as_ref().map(|feedback| (feedback.source, feedback.detail.clone())),
+            panel.recovering.is_empty(),
+        )
+    });
+    assert_eq!(state.0.delivery.as_ref().map(|delivery| delivery.state.as_str()), Some("bind_failed"));
+    assert_eq!(state.0.delivery_error.as_deref(), Some("session state unavailable"));
+    assert_eq!(state.0.recovery_actions, vec![recovery_action_fixture()]);
+    assert_eq!(state.0.command.as_deref(), Some("git push"));
+    assert_eq!(state.0.status, "allowed");
+    assert_eq!(state.1, Some((FeedbackSource::ApprovalRecovery, "session state unavailable".to_owned())));
+    assert!(state.2);
+    assert_eq!(
+        panel.read_with(window, |panel, _| panel.data.members[0].current_job_id.clone()),
+        Some("job1".to_owned())
+    );
+}
+
+#[gpui::test]
+fn synthetic_permission_issue_recovers_member_permission_and_converges(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (panel, window) = open(cx);
+    let mut initial = snapshot();
+    initial.approvals.clear();
+    let delivery = delivery_failure("delivery_failed", "permission state lost", None);
+    let issue = PermissionIssue {
+        member_id: Some("m1".to_owned()),
+        permission_id: Some("perm1".to_owned()),
+        waiting_permission: true,
+        blocked: true,
+        state: "delivery_failed".to_owned(),
+        error: Some("permission state lost".to_owned()),
+        delivery: Some(delivery.clone()),
+        recovery_actions: vec![recovery_action_fixture()],
+        command: "git push".to_owned(),
+        title: "git push".to_owned(),
+        ..PermissionIssue::default()
+    };
+    initial.members[0].waiting_permission = true;
+    initial.members[0].permission_issues = vec![issue.clone()];
+    initial.members[0].recovery_actions = vec![recovery_action_fixture()];
+    initial.approvals.push(Approval {
+        id: "issue:m1:perm1".to_owned(),
+        project_id: "proj".to_owned(),
+        project_name: "proj".to_owned(),
+        member_id: Some("m1".to_owned()),
+        pane_id: Some(7),
+        command: Some("git push".to_owned()),
+        summary_zh: Some("permission state lost".to_owned()),
+        risk: "high".to_owned(),
+        status: "blocked".to_owned(),
+        source: Some("acp".to_owned()),
+        delivered: false,
+        delivery_error: Some("permission state lost".to_owned()),
+        delivery: Some(delivery),
+        recovery_actions: vec![recovery_action_fixture()],
+        permission_issue: Some(issue),
+        ..Approval::default()
+    });
+    let server = Arc::new(std::sync::Mutex::new(initial));
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| panel.fetch = live_fetch(server.clone(), calls.clone()));
+    let recovered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recover_sink = recovered.clone();
+    let recover_server = server.clone();
+    panel.update(window, |panel, _| {
+        panel.recover_fn = Arc::new(move |_, project, approval| {
+            recover_sink.lock().unwrap().push((project.to_owned(), approval.clone()));
+            *recover_server.lock().unwrap() = recovered_worker_snapshot();
+            Ok(ApprovalRecoveryOutcome {
+                ok: true,
+                outcome: Some("converged".to_owned()),
+                delivery: Some(ApprovalDelivery {
+                    state: "converged".to_owned(),
+                    delivered: false,
+                    ..ApprovalDelivery::default()
+                }),
+                permissions: vec![PermissionIssue {
+                    member_id: Some("m1".to_owned()),
+                    permission_id: Some("perm1".to_owned()),
+                    state: "converged".to_owned(),
+                    delivery: Some(ApprovalDelivery {
+                        state: "converged".to_owned(),
+                        ..ApprovalDelivery::default()
+                    }),
+                    ..PermissionIssue::default()
+                }],
+                workspace_preserved: true,
+                member_id: Some("m1".to_owned()),
+                current_job_id: Some("job1".to_owned()),
+                member_state: Some("running".to_owned()),
+                ..ApprovalRecoveryOutcome::default()
+            })
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-issue:m1:perm1").is_some());
+    assert!(window.debug_bounds("teams-approval-state-issue:m1:perm1").is_none());
+    assert!(window.debug_bounds("teams-approval-reason-issue:m1:perm1").is_some());
+    assert!(window.debug_bounds("teams-approval-retry-issue:m1:perm1").is_some());
+    assert!(window.debug_bounds("teams-member-waiting-permission-m1").is_some());
+    let before_retry = calls.load(Ordering::SeqCst);
+    click_control(window, "teams-approval-retry-issue:m1:perm1");
+    window.run_until_parked();
+    draw(window);
+    {
+        let recovered = recovered.lock().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, "proj");
+        assert_eq!(recovered[0].1.id, "issue:m1:perm1");
+        assert_eq!(recovered[0].1.member_id.as_deref(), Some("m1"));
+        assert_eq!(
+            recovered[0].1.permission_issue.as_ref().and_then(|issue| issue.permission_id.as_deref()),
+            Some("perm1")
+        );
+        assert_eq!(recovered[0].1.permission_issue.as_ref().and_then(|issue| issue.approval_id.as_deref()), None);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), before_retry + 1);
+    assert!(window.debug_bounds("teams-approval-issue:m1:perm1").is_none());
+    assert!(window.debug_bounds("teams-member-waiting-permission-m1").is_none());
+    let after = panel.read_with(window, |panel, _| {
+        (
+            panel.data.members[0].clone(),
+            panel.data.jobs.clone(),
+            panel.feedback.as_ref().map(|feedback| (feedback.kind, feedback.source, feedback.notice)),
+        )
+    });
+    assert_eq!(after.0.current_job_id.as_deref(), Some("job1"));
+    assert_eq!(after.0.state, "running");
+    assert!(!after.0.waiting_permission);
+    assert!(after.1.iter().any(|job| job.id == "job1" && job.state == "running"));
+    assert_eq!(after.2, Some((FeedbackKind::Success, FeedbackSource::Notice, Some(Message::WorkspaceTeamsApprovalConverged))));
+}
+
+#[gpui::test]
+fn permission_issues_enrich_or_synthesize_recoverable_cards(cx: &mut TestAppContext) {
+    let mut approvals = vec![Approval {
+        id: "ap1".to_owned(),
+        project_id: "proj".to_owned(),
+        status: "allowed".to_owned(),
+        ..Approval::default()
+    }];
+    let project = project("proj", "/work/orch");
+    let members = vec![Member {
+        id: "m1".to_owned(),
+        pane_id: Some(9),
+        ..Member::default()
+    }];
+    let issues = vec![
+        PermissionIssue {
+            member_id: Some("m1".to_owned()),
+            permission_id: Some("perm1".to_owned()),
+            approval_id: Some("ap1".to_owned()),
+            blocked: true,
+            state: "delivery_failed".to_owned(),
+            command: "git push".to_owned(),
+            delivery: Some(delivery_failure("delivery_failed", "send failed", None)),
+            recovery_actions: vec![recovery_action_fixture()],
+            ..PermissionIssue::default()
+        },
+        PermissionIssue {
+            member_id: Some("m1".to_owned()),
+            key: Some("perm-key".to_owned()),
+            permission_id: Some("perm2".to_owned()),
+            blocked: true,
+            state: "unmanaged".to_owned(),
+            error: Some("no approval card".to_owned()),
+            command: String::new(),
+            title: "Bash tool".to_owned(),
+            ..PermissionIssue::default()
+        },
+        PermissionIssue {
+            member_id: Some("m1".to_owned()),
+            permission_id: Some("perm3".to_owned()),
+            blocked: false,
+            state: "awaiting_decision".to_owned(),
+            ..PermissionIssue::default()
+        },
+    ];
+    fetch::merge_permission_issues(&mut approvals, &issues, &project, &members);
+    assert_eq!(approvals.len(), 2);
+    let enriched = &approvals[0];
+    assert_eq!(enriched.member_id.as_deref(), Some("m1"));
+    assert_eq!(enriched.command.as_deref(), Some("git push"));
+    assert!(enriched.delivery.is_some());
+    assert_eq!(enriched.delivery_error.as_deref(), Some("send failed"));
+    assert_eq!(enriched.recovery_actions, vec![recovery_action_fixture()]);
+    assert_eq!(
+        enriched.permission_issue.as_ref().and_then(|issue| issue.permission_id.as_deref()),
+        Some("perm1")
+    );
+    let synthetic = &approvals[1];
+    assert_eq!(synthetic.id, "issue:perm-key");
+    assert_eq!(synthetic.status, "blocked");
+    assert_eq!(synthetic.project_id, "proj");
+    assert_eq!(synthetic.member_id.as_deref(), Some("m1"));
+    assert_eq!(synthetic.pane_id, Some(9));
+    assert_eq!(synthetic.command.as_deref(), Some("Bash tool"));
+    assert_eq!(synthetic.risk, "high");
+    assert_eq!(synthetic.source.as_deref(), Some("acp"));
+    assert!(synthetic.is_recoverable());
+    assert!(synthetic.needs_retry());
+    assert_eq!(synthetic.delivery_reason().as_deref(), Some("no approval card"));
+    assert_eq!(synthetic.delivery.as_ref().map(|delivery| delivery.state.as_str()), Some("unmanaged"));
+    assert!(synthetic.permission_issue.is_some());
+}
+
+#[test]
+fn default_recover_routes_synthetic_issue_and_decided_approval_to_their_endpoints() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn serve_one() -> (HubEndpoint, mpsc::Receiver<(String, serde_json::Value)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = HubEndpoint { url: format!("http://{}", listener.local_addr().unwrap()) };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let route = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            tx.send((route, serde_json::from_slice(&body).unwrap())).unwrap();
+            let reply = r#"{"ok":true,"recovered":true,"outcome":"delivered","workspace_preserved":true}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+        (endpoint, rx)
+    }
+
+    let (endpoint, requests) = serve_one();
+    let synthetic = Approval {
+        id: "issue:m1:perm1".to_owned(),
+        project_id: "proj".to_owned(),
+        member_id: Some("m1".to_owned()),
+        permission_issue: Some(PermissionIssue {
+            member_id: Some("m1".to_owned()),
+            permission_id: Some("perm1".to_owned()),
+            ..PermissionIssue::default()
+        }),
+        ..Approval::default()
+    };
+    let outcome = fetch::default_recover(&endpoint, "proj", &synthetic).unwrap();
+    assert_eq!(outcome.resolution(), ApprovalRecoveryResolution::Delivered);
+    let (route, body) = requests.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(route, "/api/projects/proj/members/m1/permissions/recover");
+    assert_eq!(
+        body,
+        serde_json::json!({"decided_by":"pebrel-app:recovery","permission_id":"perm1"})
+    );
+
+    let (endpoint, requests) = serve_one();
+    let decided = Approval {
+        id: "ap1".to_owned(),
+        project_id: "proj".to_owned(),
+        member_id: Some("m1".to_owned()),
+        permission_issue: Some(PermissionIssue {
+            member_id: Some("m1".to_owned()),
+            permission_id: Some("perm1".to_owned()),
+            approval_id: Some("ap1".to_owned()),
+            ..PermissionIssue::default()
+        }),
+        ..Approval::default()
+    };
+    fetch::default_recover(&endpoint, "proj", &decided).unwrap();
+    let (route, body) = requests.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(route, "/api/approvals/proj/ap1/recover");
+    assert_eq!(body, serde_json::json!({"decided_by":"pebrel-app:recovery"}));
+
+    let missing_member = Approval {
+        id: "issue:perm".to_owned(),
+        ..Approval::default()
+    };
+    assert!(fetch::default_recover(&endpoint, "proj", &missing_member).is_err());
 }

@@ -834,6 +834,39 @@ impl TeamsPanel {
                     .when_some(member.agent_action_error.as_ref(), |column, error| {
                         column.child(div().text_xs().text_color(theme.danger).truncate()
                             .child(language.format(Message::WorkspaceTeamsAgentActionError, &[("detail", error)])))
+                    })
+                    .when(member.waiting_permission, |column| {
+                        let id = member.id.clone();
+                        let reason = member
+                            .permission_issues
+                            .first()
+                            .and_then(|issue| issue.failure_reason())
+                            .or_else(|| {
+                                member
+                                    .permission_issues
+                                    .first()
+                                    .map(|issue| issue.title.clone())
+                                    .filter(|title| !title.trim().is_empty())
+                            });
+                        let text = match reason {
+                            Some(reason) => language.format(
+                                Message::WorkspaceTeamsPermissionWaitingDetail,
+                                &[("detail", &reason)],
+                            ),
+                            None => language
+                                .text(Message::WorkspaceTeamsPermissionWaiting)
+                                .to_owned(),
+                        };
+                        column.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .truncate()
+                                .debug_selector(move || {
+                                    format!("teams-member-waiting-permission-{id}")
+                                })
+                                .child(text),
+                        )
                     }),
             )
             .when(offline, |row| {

@@ -9,12 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod approval_recovery;
 mod command_center;
 mod create;
 mod ephemeral;
 pub use ephemeral::EphemeralPaneInput;
 mod threads;
 pub use command_center::{InboxMessage, InboxPage};
+pub use approval_recovery::{
+    ApprovalDecisionOutcome, ApprovalDelivery, ApprovalRecoveryAction, ApprovalRecoveryOutcome,
+    ApprovalRecoveryResolution, PermissionIssue,
+};
 pub use create::{
     InitProjectOptions, InitProjectResult, TeamCli, TeamMemberOverride, TeamTemplateCatalog,
     TeamTemplateMember,
@@ -39,6 +44,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const DECIDED_BY: &str = "pebrel-app";
+const RECOVERY_DECIDED_BY: &str = "pebrel-app:recovery";
 
 /// Where the local orch-hub answers; the UI supplies the fallback URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,6 +355,29 @@ impl HubClient {
         Ok(response.approvals)
     }
 
+    /// Decided approvals whose ACP delivery is still blocked or whose permission
+    /// request has no live approval card yet.
+    pub fn list_recoverable_approvals(&self) -> Result<Vec<Approval>, HubError> {
+        let response: ApprovalsResponse = self.get_json("/api/approvals?status=all")?;
+        Ok(response.approvals.into_iter().filter(Approval::is_recoverable).collect())
+    }
+
+    /// Pending cards plus recoverable decided/blocked rows for the global
+    /// approval surface, de-duplicated by project and approval id.
+    pub fn list_actionable_approvals(&self) -> Result<Vec<Approval>, HubError> {
+        let mut approvals = self.list_pending_approvals()?;
+        let recoverable = self.list_recoverable_approvals().unwrap_or_default();
+        for approval in recoverable {
+            let duplicate = approvals.iter().any(|existing| {
+                existing.project_id == approval.project_id && existing.id == approval.id
+            });
+            if !duplicate {
+                approvals.push(approval);
+            }
+        }
+        Ok(approvals)
+    }
+
     pub fn snapshot(&self, project_id: &str) -> Result<TeamSnapshot, HubError> {
         self.get_json(&format!("/api/projects/{}/snapshot", encode_path_segment(project_id)))
     }
@@ -522,33 +551,6 @@ impl HubClient {
         ));
         let response = self.execute("GET", &url, None)?;
         String::from_utf8(response.body).map_err(|error| HubError::Decode(error.to_string()))
-    }
-
-    pub fn decide(
-        &self,
-        project_id: &str,
-        approval_id: &str,
-        decision: ApprovalDecision,
-        reason: &str,
-    ) -> Result<(), HubError> {
-        let status = match decision {
-            ApprovalDecision::Allow => "allowed",
-            ApprovalDecision::Deny => "denied",
-        };
-        let payload = serde_json::json!({
-            "status": status,
-            "reason": reason,
-            "decided_by": DECIDED_BY,
-        });
-        let body =
-            serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
-        let url = self.url(&format!(
-            "/api/approvals/{}/{}/decide",
-            encode_path_segment(project_id),
-            encode_path_segment(approval_id)
-        ));
-        self.execute("POST", &url, Some(&body))?;
-        Ok(())
     }
 
     /// Start (or resume) a project's team; reuses the current pane as CEO unless
@@ -1290,7 +1292,7 @@ pub struct DaemonInfo {
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Approval {
     #[serde(default)]
     pub id: String,
@@ -1314,6 +1316,22 @@ pub struct Approval {
     pub status: String,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub delivery_error: Option<String>,
+    #[serde(default)]
+    pub delivery: Option<ApprovalDelivery>,
+    #[serde(default)]
+    pub recovery_actions: Vec<ApprovalRecoveryAction>,
+    #[serde(default)]
+    pub permission_issue: Option<PermissionIssue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -1337,6 +1355,10 @@ pub struct TeamSnapshot {
     /// Managed-script counters and rows from `/snapshot`; optional like above.
     #[serde(default)]
     pub scripts_summary: ScriptsSummary,
+    #[serde(default)]
+    pub permission_issues: Vec<PermissionIssue>,
+    #[serde(default)]
+    pub waiting_permissions: Vec<PermissionIssue>,
     /// `daemon` for a live snapshot, `local` when the hub answered from
     /// `team.json` plus the read-only history database.
     #[serde(default)]
@@ -1351,6 +1373,28 @@ pub struct TeamSnapshot {
     /// Degradation codes (`history_missing`, `roster_invalid`, …).
     #[serde(default)]
     pub degradation: Vec<String>,
+}
+
+impl Default for TeamSnapshot {
+    fn default() -> Self {
+        Self {
+            members: Vec::new(),
+            jobs: Vec::new(),
+            runs: Vec::new(),
+            recent_messages: Vec::new(),
+            threads: Vec::new(),
+            protocols: Vec::new(),
+            recovery_summary: RecoverySummary::default(),
+            scripts_summary: ScriptsSummary::default(),
+            permission_issues: Vec::new(),
+            waiting_permissions: Vec::new(),
+            source: String::new(),
+            daemon_offline: false,
+            daemon_status: String::new(),
+            degraded: false,
+            degradation: Vec::new(),
+        }
+    }
 }
 
 /// Self-healing counters shown in the overview watcher strip (spec §5.2).
@@ -1491,6 +1535,12 @@ pub struct Member {
     pub resume_at: Option<String>,
     #[serde(default)]
     pub agent_action_error: Option<String>,
+    #[serde(default)]
+    pub waiting_permission: bool,
+    #[serde(default)]
+    pub permission_issues: Vec<PermissionIssue>,
+    #[serde(default)]
+    pub recovery_actions: Vec<ApprovalRecoveryAction>,
 }
 
 impl Member {

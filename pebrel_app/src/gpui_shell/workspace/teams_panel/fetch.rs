@@ -6,9 +6,10 @@
 
 use super::*;
 use crate::teams::{
-    ApprovalConfig, ApprovalConfigUpdate, CreateThreadOutcome, CreateThreadRequest, HubClient,
-    MemberModelUpdateOutcome, NewTeamMember, RecoverySummary, ScriptsSummary, TeamSnapshot,
-    TeamTemplateCatalog, ThreadInfo, ThreadProtocol, discover_hub,
+    Approval, ApprovalConfig, ApprovalConfigUpdate, ApprovalDecisionOutcome, ApprovalDelivery,
+    ApprovalRecoveryOutcome, CreateThreadOutcome, CreateThreadRequest, HubClient,
+    MemberModelUpdateOutcome, NewTeamMember, PermissionIssue, RecoverySummary, ScriptsSummary,
+    TeamSnapshot, TeamTemplateCatalog, ThreadInfo, ThreadProtocol, discover_hub,
 };
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
@@ -87,8 +88,18 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
 
 pub(in crate::gpui_shell::workspace) type TeamsFetch =
     Arc<dyn Fn(TeamsFetchQuery) -> TeamsFetchResult + Send + Sync>;
-pub(in crate::gpui_shell::workspace) type TeamsDecide =
-    Arc<dyn Fn(&HubEndpoint, &str, &str, ApprovalDecision) -> Result<(), String> + Send + Sync>;
+pub(in crate::gpui_shell::workspace) type TeamsDecide = Arc<
+    dyn Fn(&HubEndpoint, &str, &str, ApprovalDecision) -> Result<ApprovalDecisionOutcome, String>
+        + Send
+        + Sync,
+>;
+/// Retry delivering one recorded decision (or recover a member permission
+/// request) without restarting the workspace or reassigning the task.
+pub(in crate::gpui_shell::workspace) type TeamsRecover = Arc<
+    dyn Fn(&HubEndpoint, &str, &Approval) -> Result<ApprovalRecoveryOutcome, String>
+        + Send
+        + Sync,
+>;
 pub(in crate::gpui_shell::workspace) type TeamsStart =
     Arc<dyn Fn(&HubEndpoint, &str, StartOptions) -> Result<(), String> + Send + Sync>;
 pub(in crate::gpui_shell::workspace) type TeamsStop =
@@ -214,10 +225,10 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 });
             }
         }
-        let mut approvals = client.list_pending_approvals().unwrap_or_default();
+        let mut approvals = client.list_actionable_approvals().unwrap_or_default();
         approvals.retain(|approval| {
             let current = project.as_ref().map(|project| project.id.as_str());
-            Some(approval.project_id.as_str()) == current
+            Some(approval.project_id.as_str()) == current && approval.is_actionable()
         });
         let (
             members,
@@ -228,6 +239,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             mut protocols,
             recovery_summary,
             scripts_summary,
+            permission_issues,
             source,
             daemon_offline,
             daemon_status,
@@ -244,6 +256,8 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     protocols,
                     recovery_summary,
                     scripts_summary,
+                    permission_issues,
+                    waiting_permissions: _,
                     source,
                     daemon_offline,
                     daemon_status,
@@ -258,6 +272,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     protocols,
                     recovery_summary,
                     scripts_summary,
+                    permission_issues,
                     source,
                     daemon_offline,
                     daemon_status,
@@ -273,6 +288,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                     Vec::new(),
                     RecoverySummary::default(),
                     ScriptsSummary::default(),
+                    Vec::new(),
                     String::new(),
                     false,
                     String::new(),
@@ -289,6 +305,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 Vec::new(),
                 RecoverySummary::default(),
                 ScriptsSummary::default(),
+                Vec::new(),
                 String::new(),
                 false,
                 String::new(),
@@ -296,6 +313,9 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
                 Vec::new(),
             ),
         };
+        if let Some(project) = &project {
+            merge_permission_issues(&mut approvals, &permission_issues, project, &members);
+        }
         if let Some(project) = &project {
             if !daemon_offline {
                 if let Ok(extra_threads) = client.list_threads(&project.id) {
@@ -349,6 +369,114 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
         })
     })();
     TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
+}
+
+pub(super) fn merge_permission_issues(
+    approvals: &mut Vec<Approval>,
+    issues: &[PermissionIssue],
+    project: &ProjectSummary,
+    members: &[Member],
+) {
+    for issue in issues {
+        let blocked = issue.blocked
+            || matches!(issue.state.as_str(), "evaluation_failed" | "bind_failed" | "delivery_failed" | "awaiting_binding" | "unmanaged" | "no_delivery_target")
+            || matches!(issue.delivery.as_ref().map(|delivery| delivery.state.as_str()), Some("evaluation_failed" | "bind_failed" | "delivery_failed" | "awaiting_binding" | "unmanaged" | "no_delivery_target"));
+        if let Some(approval_id) = issue
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(existing) = approvals.iter_mut().find(|approval| approval.id == approval_id) {
+                existing.permission_issue = Some(issue.clone());
+                if existing.delivery.is_none() {
+                    existing.delivery = issue.delivery.clone();
+                }
+                if existing.delivery_error.is_none() {
+                    existing.delivery_error = issue.failure_reason();
+                }
+                if existing.recovery_actions.is_empty() {
+                    existing.recovery_actions = issue.recovery_actions.clone();
+                }
+                if existing.command.is_none() && !issue.command.trim().is_empty() {
+                    existing.command = Some(issue.command.clone());
+                }
+                if existing.member_id.is_none() {
+                    existing.member_id = issue.member_id.clone();
+                }
+                continue;
+            }
+        }
+        if !blocked {
+            continue;
+        }
+        let id = issue.identifier();
+        if approvals.iter().any(|approval| approval.id == id) {
+            continue;
+        }
+        let member_id = issue
+            .member_id
+            .clone()
+            .map(|member| member.trim().to_owned())
+            .filter(|member| !member.is_empty());
+        let pane_id = member_id.as_deref().and_then(|member_id| {
+            members.iter().find(|member| member.id == member_id).and_then(|member| member.pane_id)
+        });
+        let reason = issue
+            .failure_reason()
+            .unwrap_or_else(|| "等待中的权限请求尚未建立审批卡片".to_owned());
+        let command = if !issue.command.trim().is_empty() {
+            Some(issue.command.clone())
+        } else if !issue.title.trim().is_empty() {
+            Some(issue.title.clone())
+        } else {
+            None
+        };
+        let recovery_actions = if !issue.recovery_actions.is_empty() {
+            issue.recovery_actions.clone()
+        } else {
+            issue
+                .delivery
+                .as_ref()
+                .map(|delivery| delivery.recovery_actions.clone())
+                .unwrap_or_default()
+        };
+        let mut delivery = issue.delivery.clone().unwrap_or_default();
+        if delivery.state.is_empty() {
+            delivery.state =
+                if issue.state.is_empty() { "unmanaged".to_owned() } else { issue.state.clone() };
+        }
+        if delivery.reason_zh.is_none() {
+            delivery.reason_zh = issue.reason_zh.clone().or_else(|| Some(reason.clone()));
+        }
+        if delivery.error.is_none() {
+            delivery.error = issue.error.clone();
+        }
+        if delivery.recovery_actions.is_empty() {
+            delivery.recovery_actions = recovery_actions.clone();
+        }
+        approvals.push(Approval {
+            id,
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            member_id,
+            pane_id,
+            command,
+            target_path: None,
+            summary_zh: Some(reason),
+            risk: "high".to_owned(),
+            status: "blocked".to_owned(),
+            created_at: delivery.updated_at.clone(),
+            source: Some("acp".to_owned()),
+            decided_by: None,
+            reason: None,
+            delivered: delivery.delivered,
+            delivery_error: issue.failure_reason(),
+            delivery: Some(delivery),
+            recovery_actions,
+            permission_issue: Some(issue.clone()),
+        });
+    }
 }
 
 /// Registry-side mirror of the hub's prefix matching (longest root first, then
@@ -602,10 +730,38 @@ pub(super) fn default_decide(
     project_id: &str,
     approval_id: &str,
     decision: ApprovalDecision,
-) -> Result<(), String> {
+) -> Result<ApprovalDecisionOutcome, String> {
     HubClient::new(endpoint.clone())
         .decide(project_id, approval_id, decision, "")
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn default_recover(
+    endpoint: &HubEndpoint,
+    project_id: &str,
+    approval: &Approval,
+) -> Result<ApprovalRecoveryOutcome, String> {
+    let client = HubClient::new(endpoint.clone());
+    if approval.id.starts_with("issue:") {
+        let issue = approval.permission_issue.as_ref();
+        let member_id = issue
+            .and_then(|issue| issue.member_id.clone())
+            .or_else(|| approval.member_id.clone())
+            .unwrap_or_default();
+        let member_id = member_id.trim();
+        if member_id.is_empty() {
+            return Err("审批缺少工位成员，无法重试权限恢复".to_owned());
+        }
+        return client
+            .recover_member_permission(
+                project_id,
+                member_id,
+                issue.and_then(|issue| issue.permission_id.as_deref()),
+                issue.and_then(|issue| issue.approval_id.as_deref()),
+            )
+            .map_err(|error| error.to_string());
+    }
+    client.recover_approval(project_id, &approval.id).map_err(|error| error.to_string())
 }
 
 pub(super) fn default_start(

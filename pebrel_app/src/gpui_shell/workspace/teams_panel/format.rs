@@ -240,6 +240,9 @@ pub(super) fn station_state(member: &Member, config: &ApprovalConfig) -> Station
     if member.on_leave {
         return StationState::OfflineOrLeave;
     }
+    if member.waiting_permission {
+        return StationState::Pending;
+    }
     match member.state.to_ascii_lowercase().as_str() {
         "offline" | "stopped" | "exited" => StationState::OfflineOrLeave,
         "running" | "working" | "busy" | "in_progress" => StationState::Working,

@@ -1450,3 +1450,5 @@ fn switch_cli_with_default_model_and_save_offline_roster() {
         assert_eq!(members[1], serde_json::json!({"id":"qa"}));
     }
 }
+
+mod approval_recovery;

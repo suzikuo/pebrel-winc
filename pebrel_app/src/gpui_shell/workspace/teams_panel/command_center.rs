@@ -30,6 +30,30 @@ pub(super) struct CommandCenter {
     action_task: Option<Task<()>>,
 }
 
+impl CommandCenter {
+    pub(super) fn find_approval(&self, project_id: &str, approval_id: &str) -> Option<Approval> {
+        self.approvals
+            .iter()
+            .find(|approval| approval.project_id == project_id && approval.id == approval_id)
+            .cloned()
+    }
+
+    pub(super) fn store_approval(&mut self, approval: Approval) {
+        if let Some(existing) = self.approvals.iter_mut().find(|existing| {
+            existing.project_id == approval.project_id && existing.id == approval.id
+        }) {
+            *existing = approval;
+        } else {
+            self.approvals.push(approval);
+        }
+    }
+
+    pub(super) fn remove_approval(&mut self, project_id: &str, approval_id: &str) {
+        self.approvals
+            .retain(|approval| approval.project_id != project_id || approval.id != approval_id);
+    }
+}
+
 fn project_online(project: &ProjectSummary) -> bool {
     project.daemon.as_ref().is_some_and(|daemon| daemon.online)
 }
@@ -81,7 +105,7 @@ impl TeamsPanel {
             let client = HubClient::new(endpoint.clone());
             let data = client.list_projects().map(|projects| CommandSnapshot {
                 projects,
-                approvals: client.list_pending_approvals().map_err(|error| error.to_string()),
+                approvals: client.list_actionable_approvals().map_err(|error| error.to_string()),
                 inbox: client
                     .inbox(online, group.as_deref(), cursor.as_deref())
                     .map_err(|error| error.to_string()),
