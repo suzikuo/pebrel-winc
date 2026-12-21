@@ -95,14 +95,6 @@
           "sha256": "8681e6532c632cb2e2ca68aa01e3f3703bdd5f971f7fd83cabeb62437e4b8ecc",
           "len": 15594
         },
-        "v2/bench-mcp-trimmed.mjs": {
-          "sha256": "169e90a788ac9d0fa414f00ca96efd21c0ba18aa8cf4289e4fad1b36510be805",
-          "len": 2824
-        },
-        "v2/bench-phase0-baseline.mjs": {
-          "sha256": "e93ae5ef033966fca88f0411ddfcc97f9cda6810577d260d8f12df7596b94e14",
-          "len": 32480
-        },
         "v2/board.mjs": {
           "sha256": "d6a9a2577ced6ceae2ca80581321552d46734ecb21b615a47615d6f53eee2915",
           "len": 29074
