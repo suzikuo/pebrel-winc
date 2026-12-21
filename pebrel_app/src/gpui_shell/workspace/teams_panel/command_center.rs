@@ -545,7 +545,7 @@ impl TeamsPanel {
                         .child(format!(
                             "[{}] {} · {}",
                             message.project_name,
-                            message.from_id,
+                            participant_label(language, &self.data.members, &message.from_id),
                             short_time(&message.created_at),
                         )),
                 )

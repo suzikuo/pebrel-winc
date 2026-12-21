@@ -237,7 +237,7 @@ impl TeamsPanel {
                 .members
                 .iter()
                 .find(|member| &member.id == id)
-                .map(|member| format!("{} · {}", format::member_name(member), id))
+                .map(format::member_name)
                 .unwrap_or_else(|| id.clone()),
             ChatDetailView::Task(id) => self
                 .data
@@ -367,10 +367,19 @@ impl TeamsPanel {
         selected: bool,
         view: ChatDetailView,
         index: usize,
+        avatar_id: Option<&str>,
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let focus = self.chat_detail.row_focus_handle(&key, cx);
         let debug_selector = selector.clone();
+        let mut content = h_flex().items_center().gap_2().min_w_0().w_full();
+        if let Some(member_id) = avatar_id {
+            let member_id = member_id.to_owned();
+            content = content.child(member_identity::avatar(&member_id, 20.0).debug_selector(
+                move || format!("teams-detail-member-avatar-{member_id}"),
+            ));
+        }
+        content = content.child(div().flex_1().min_w_0().truncate().child(label));
         div()
             .id(SharedString::from(format!("{selector}-row")))
             .debug_selector(move || debug_selector.clone())
@@ -384,7 +393,7 @@ impl TeamsPanel {
             .tab_stop(true)
             .when(selected, |row| row.bg(theme.primary.opacity(0.15)))
             .hover(|row| row.bg(theme.secondary))
-            .child(div().truncate().child(label))
+            .child(content)
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.chat_detail.selection = index;
                 panel.push_chat_detail(view.clone(), window, cx);
@@ -407,6 +416,7 @@ impl TeamsPanel {
         for (index, (key, view)) in rows.into_iter().enumerate() {
             let ChatDetailView::Member(id) = &view else { continue };
             let Some(member) = members.iter().find(|member| &member.id == id) else { continue };
+            let member_id = id.clone();
             let selector = format!("teams-detail-member-{id}");
             let station = station_state(member, &self.data.approval_config);
             let state = station_state_label(language, station);
@@ -420,6 +430,7 @@ impl TeamsPanel {
                 index == self.chat_detail.selection,
                 view,
                 index,
+                Some(member_id.as_str()),
             ));
         }
         list.into_any_element()
@@ -450,6 +461,7 @@ impl TeamsPanel {
                 index == self.chat_detail.selection,
                 view,
                 index,
+                None,
             ));
         }
         list.into_any_element()
@@ -755,7 +767,7 @@ impl TeamsPanel {
             .members
             .iter()
             .find(|member| member.id == id)
-            .map(|member| format!("{} · {}", format::member_name(member), id))
+            .map(format::member_name)
             .unwrap_or_else(|| id.clone());
         let back = Button::new("teams-sidebar-member-back")
             .xsmall()
@@ -863,6 +875,15 @@ impl TeamsPanel {
                     .items_center()
                     .gap_1()
                     .child(back)
+                    .when_some(
+                        self.data.members.iter().find(|member| member.id == id),
+                        |row, member| {
+                            let member_id = member.id.clone();
+                            row.child(member_identity::avatar(&member.id, 24.0).debug_selector(
+                                move || format!("teams-sidebar-member-avatar-{member_id}"),
+                            ))
+                        },
+                    )
                     .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name)),
             )
             .child(

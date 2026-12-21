@@ -9,6 +9,8 @@ use crate::teams::{CreateThreadOutcome, ProtocolCurrentState, ThreadInfo, Thread
 mod cards;
 #[path = "chat_details.rs"]
 mod chat_details;
+#[path = "chat_member_identity.rs"]
+mod chat_member_identity;
 
 #[gpui::test]
 fn placeholder_prefers_hub_then_latest_speaker_moderator_lead_pm_and_roster(

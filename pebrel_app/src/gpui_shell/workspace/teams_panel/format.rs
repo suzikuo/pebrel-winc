@@ -460,10 +460,7 @@ pub(super) fn participant_label(
         return language.format(Message::WorkspaceTeamsParticipantScript, &[("name", name)]);
     }
     if let Some(member) = members.iter().find(|member| member.id == id) {
-        let role = member.role.trim();
-        if !role.is_empty() {
-            return role.to_owned();
-        }
+        return member_name(member);
     }
     id.to_owned()
 }

@@ -410,11 +410,7 @@ impl TeamsPanel {
                 .iter()
                 .filter(|m| !m.id.trim().is_empty() && !m.is_approver && m.id != "approver")
             {
-                let role_label = if member.role.trim().is_empty() {
-                    member.id.clone()
-                } else {
-                    format!("{} ({})", member.role.trim(), member.id)
-                };
+                let role_label = format::member_name(member);
                 let role_label = if primary_id == Some(&member.id) {
                     format!("{} · {role_label}", language.text(Message::WorkspaceTeamsParamsPrimaryModel))
                 } else {
@@ -439,6 +435,7 @@ impl TeamsPanel {
                 };
 
                 let live_switch = !daemon_offline && member.state != "offline";
+                let avatar = member_identity::avatar(&member.id, 20.0);
                 let mut row = v_flex()
                     .gap_1()
                     .p_2()
@@ -452,6 +449,7 @@ impl TeamsPanel {
                         h_flex()
                             .items_center()
                             .gap_2()
+                            .child(avatar)
                             .child(
                                 div()
                                     .flex_1()

@@ -677,10 +677,9 @@ impl TeamsPanel {
             self.data.recent_messages.iter().rev().find(|m| m.from_id == member.id && !format::is_noise_message(m, language))
                 .map(|m| sanitize_message_body(&m.body, language).chars().take(80).collect::<String>())
         };
-        // The row is named by its role (中文角色名), falling back to the id; the
-        // raw id always stays visible on the secondary line.
-        let role = member.role.trim();
-        let primary = if role.is_empty() { member.id.clone() } else { role.to_owned() };
+        // Every surface uses the same canonical name (`role · id`, or the id
+        // when the role is empty/identical), so same-role members stay distinct.
+        let primary = format::member_name(member);
         let hover_group = SharedString::from(format!("teams-member-hover-{}", member.id));
         let member_for_menu = member.clone();
         let member_for_button = member.clone();
@@ -720,6 +719,12 @@ impl TeamsPanel {
                     } else {
                         station_color
                     }),
+            )
+            .child(
+                member_identity::avatar(&member.id, 26.0).debug_selector({
+                    let id = member.id.clone();
+                    move || format!("teams-member-avatar-{id}")
+                }),
             )
             .child(
                 v_flex()
@@ -803,15 +808,6 @@ impl TeamsPanel {
                                         move || format!("teams-member-state-{id}")
                                     })
                                     .child(station_label),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .debug_selector({
-                                        let id = member.id.clone();
-                                        move || format!("teams-member-id-{id}")
-                                    })
-                                    .child(member.id.clone()),
                             )
                             .when_some(detail, |line, detail| {
                                 let id = member.id.clone();

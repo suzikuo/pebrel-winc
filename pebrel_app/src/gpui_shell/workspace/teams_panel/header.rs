@@ -654,7 +654,9 @@ impl TeamsPanel {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(approval.project_name.clone())
-                    .when_some(approval.member_id.clone(), |row, member| row.child(member))
+                    .when_some(approval.member_id.clone(), |row, member| {
+                        row.child(participant_label(language, &self.data.members, &member))
+                    })
                     .child(div().text_color(state_color(theme, risk_state(&approval.risk))).child(
                         format!(
                             "{}: {}",

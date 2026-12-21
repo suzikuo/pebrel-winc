@@ -693,7 +693,7 @@ fn failed_restart_shows_the_restart_failed_notice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn member_rows_use_the_role_as_title_and_keep_the_id_below(cx: &mut TestAppContext) {
+fn member_rows_use_canonical_names_and_avatars(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
@@ -705,12 +705,12 @@ fn member_rows_use_the_role_as_title_and_keep_the_id_below(cx: &mut TestAppConte
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
     assert!(window.debug_bounds("teams-member-role-fe1").is_some());
-    assert!(window.debug_bounds("teams-member-id-fe1").is_some());
+    assert!(window.debug_bounds("teams-member-avatar-fe1").is_some());
     assert!(
         window.debug_bounds("teams-member-role-be1").is_some(),
         "an empty role falls back to the id as the row title"
     );
-    assert!(window.debug_bounds("teams-member-id-be1").is_some());
+    assert!(window.debug_bounds("teams-member-avatar-be1").is_some());
 }
 
 #[gpui::test]

@@ -393,7 +393,7 @@ fn station_labels_channels_and_message_sanitizing_are_plain() {
     assert_eq!(format::message_kind_label(zh, "dispatch"), "派发");
     assert_eq!(format::message_kind_label(zh, "merge_failed"), "合并");
     assert_eq!(format::message_kind_label(zh, "custom_raw_kind"), "动态");
-    assert_eq!(format::participant_label(zh, &members, "be"), "研发");
+    assert_eq!(format::participant_label(zh, &members, "be"), "研发 · be");
     assert_eq!(format::participant_label(zh, &members, "system"), "系统");
     assert_eq!(format::participant_label(zh, &members, "merge-worker"), "合并助手");
 

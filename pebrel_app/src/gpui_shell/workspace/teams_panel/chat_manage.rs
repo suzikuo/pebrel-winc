@@ -33,7 +33,10 @@ fn member_row(
         .map(|n| agent_stream::context_badge(n, member.context_limit_tokens, theme))
         .unwrap_or_else(|| ("CTX —".into(), theme.muted_foreground));
     let name = format::member_name(member);
-    let avatar = name.chars().next().unwrap_or('?').to_string();
+    let avatar = member_identity::avatar(&member.id, 28.0).debug_selector({
+        let id = member.id.clone();
+        move || format!("teams-group-avatar-{id}")
+    });
     let stream_id = member.id.clone();
     let stream_member = member.clone();
     let stream_owner = owner.clone();
@@ -60,14 +63,7 @@ fn member_row(
                 .flex_1()
                 .min_w_0()
                 .debug_selector(move || stream_key.clone())
-                .child(
-                    h_flex()
-                        .size(px(28.))
-                        .rounded_full()
-                        .bg(theme.secondary)
-                        .justify_center()
-                        .child(avatar),
-                )
+                .child(avatar)
                 .child(
                     v_flex()
                         .min_w_0()

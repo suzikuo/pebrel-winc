@@ -63,6 +63,7 @@ mod feedback;
 mod fetch;
 mod format;
 mod header;
+mod member_identity;
 mod member_ops;
 mod selectors;
 mod settings_dialog;
@@ -814,8 +815,7 @@ impl TeamsPanel {
         // from the approval engine strip instead.
         let approver = member.is_approver || member.id == "approver";
         let stoppable = !coordinator && !approver;
-        let role = member.role.trim();
-        let member_name = if role.is_empty() { member.id.clone() } else { role.to_owned() };
+        let member_name = format::member_name(&member);
         let language = crate::gpui_shell::config::ui_language(cx);
         let stop_label = language.text(if stopping {
             Message::WorkspaceTeamsStopMemberStopping

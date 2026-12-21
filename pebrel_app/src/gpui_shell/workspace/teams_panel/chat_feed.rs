@@ -152,7 +152,7 @@ fn chat_message_card(
     let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
     let own = matches!(message.from_id.as_str(), "human" | "user");
     let member = model.members.iter().find(|m| m.id == message.from_id);
-    let avatar = from.chars().next().unwrap_or('?').to_string();
+    let avatar_badge = member_identity::avatar(&message.from_id, 26.0);
     let fg = theme.foreground;
     let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
     // Only tiny plain replies can use the header's intrinsic width. Never
@@ -356,13 +356,6 @@ fn chat_message_card(
             row.child(
                 div()
                     .flex_shrink_0()
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(theme.primary.opacity(0.15))
-                    .text_color(theme.primary)
                     .when_some(member, |avatar, member| {
                         let id = member.id.clone();
                         let message_id = message.id.clone();
@@ -380,7 +373,7 @@ fn chat_message_card(
                                 ),
                             )
                     })
-                    .child(avatar),
+                    .child(avatar_badge),
             )
         })
         .child(card)

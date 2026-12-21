@@ -256,13 +256,20 @@ impl TeamsPanel {
             .unwrap_or("暂无任务")
             .to_owned();
         let owner = cx.entity().downgrade();
+        let avatar_id = member.id.clone();
         let member = member.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.item(PopupMenuItem::element(move |_, _| {
                 v_flex()
                     .gap_1()
                     .text_xs()
-                    .child(name.clone())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(member_identity::avatar(&avatar_id, 26.0))
+                            .child(name.clone()),
+                    )
                     .child(detail.clone())
                     .child(div().truncate().child(job.clone()))
             }))
@@ -1107,9 +1114,12 @@ impl TeamsPanel {
         }
         for member in self.chat_targets().filter(|m| self.chat_draft.mentioned.contains(&m.id)) {
             composer = composer.child(
-                div()
+                h_flex()
+                    .items_center()
+                    .gap_1()
                     .text_xs()
                     .text_color(muted)
+                    .child(member_identity::avatar(&member.id, 16.0))
                     .child(format!("@{}", format::member_name(member))),
             );
         }
@@ -1117,23 +1127,33 @@ impl TeamsPanel {
             let mut list = v_flex().p_1().bg(theme.secondary).rounded_md();
             for (index, id) in candidates.into_iter().enumerate() {
                 let selector = format!("teams-mention-{id}");
+                let avatar_selector = format!("teams-mention-avatar-{id}");
+                let display = self
+                    .data
+                    .members
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(format::member_name)
+                    .unwrap_or_else(|| id.clone());
+                let recipient = id.clone();
                 list = list.child(
                     selectors::selectable_chip(
                         SharedString::from(selector.clone()),
                         index == self.mention_index,
                     )
                     .debug_selector(move || selector.clone())
-                    .label(format!(
-                        "@{}",
-                        self.data
-                            .members
-                            .iter()
-                            .find(|m| m.id == id)
-                            .map(format::member_name)
-                            .unwrap_or_else(|| id.clone())
-                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                member_identity::avatar(&id, 18.0)
+                                    .debug_selector(move || avatar_selector.clone()),
+                            )
+                            .child(div().truncate().child(format!("@{display}"))),
+                    )
                     .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.insert_mention(&id, window, cx)
+                        panel.insert_mention(&recipient, window, cx)
                     })),
                 );
             }
