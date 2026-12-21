@@ -896,16 +896,16 @@ export async function startDaemon({
   // worktree has uncommitted changes so completion is refused, not half-merged.
   async function preflightMergeEnqueue({ job, member, body = {} }) {
     const target = await resolveMergeTarget(job, member, body);
-    if (!target.repoRoot) return { skipped: "not_a_git_repo", legacy_enqueue: true };
+    if (!target.repoRoot) return { skipped: "not_a_git_repo" };
     const top = await runGitAsync(target.repoRoot, ["rev-parse", "--show-toplevel"]);
-    if (top.code !== 0) return { skipped: "not_a_git_repo", legacy_enqueue: true };
+    if (top.code !== 0) return { skipped: "not_a_git_repo" };
     const repoRoot = path.resolve(top.stdout.trim());
-    if (!target.branch || !target.worktree) return { skipped: "no_worktree", legacy_enqueue: true };
+    if (!target.branch || !target.worktree) return { skipped: "no_worktree" };
 
     const worktree = path.resolve(target.worktree);
-    if (!fs.existsSync(worktree)) return { skipped: "worktree_missing", legacy_enqueue: true };
+    if (!fs.existsSync(worktree)) return { skipped: "worktree_missing" };
     const status = await runGitAsync(worktree, ["status", "--porcelain"]);
-    if (status.code !== 0) return { skipped: "worktree_unreadable", legacy_enqueue: true };
+    if (status.code !== 0) return { skipped: "worktree_unreadable" };
     const dirtyFiles = status.stdout.split(/\r?\n/).filter(Boolean);
     if (dirtyFiles.length > 0) {
       throw mergeError("worktree_dirty_uncommitted", {
@@ -915,37 +915,26 @@ export async function startDaemon({
       });
     }
 
-    const branchRef = await runGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `${target.branch}^{commit}`]);
-    if (branchRef.code !== 0) return { skipped: "branch_missing", legacy_enqueue: true };
-    const branchSha = branchRef.stdout.trim();
-
-    let baseBranch = target.baseBranch;
-    if (!baseBranch) {
-      const sym = await runGitAsync(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-      if (sym.code === 0) baseBranch = sym.stdout.trim();
-    }
-    let ahead = null;
-    if (baseBranch) {
-      const cnt = await runGitAsync(repoRoot, ["rev-list", "--count", `${baseBranch}..${target.branch}`]);
-      if (cnt.code === 0) ahead = Number(cnt.stdout.trim()) || 0;
-    }
     const explicitSha = String(body.source_sha || "").trim();
-    if (!explicitSha && ahead === 0) return { skipped: "no_commits_ahead" };
-    if (explicitSha) {
-      const v = await runGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", `${explicitSha}^{commit}`]);
-      if (v.code !== 0) throw mergeError("invalid_source_sha", { status: 400 });
-    }
-    const sourceSha = explicitSha || branchSha;
+    const source = await runGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${explicitSha || target.branch}^{commit}`]);
+    if (source.code !== 0 && explicitSha) throw mergeError("invalid_source_sha");
+    if (source.code !== 0) return { skipped: "branch_missing" };
+    const sourceSha = source.stdout.trim();
+
+    const sym = await runGitAsync(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    const baseBranch = !target.baseBranch || target.baseBranch === "HEAD" ? sym.stdout.trim() : target.baseBranch;
+    if (!baseBranch) return { skipped: "base_branch_missing" };
+    const base = await runGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", `refs/heads/${baseBranch}^{commit}`]);
+    if (base.code !== 0) return { skipped: "base_branch_missing" };
+    const baseSha = base.stdout.trim();
+    const ahead = await runGitAsync(repoRoot, ["merge-base", "--is-ancestor", sourceSha, baseSha]);
+    if (ahead.code === 0) return { skipped: "no_commits_ahead" };
+    if (ahead.code !== 1) return { skipped: "ancestry_unreadable" };
 
     let diffStat = String(body.diff_stat || "").trim();
-    if (!diffStat && baseBranch) {
-      const ds = await runGitAsync(repoRoot, ["diff", "--shortstat", `${baseBranch}...${target.branch}`]);
+    if (!diffStat) {
+      const ds = await runGitAsync(repoRoot, ["diff", "--shortstat", `${baseSha}...${sourceSha}`]);
       if (ds.code === 0) diffStat = ds.stdout.trim();
-    }
-    let baseSha = String(body.base_sha || "").trim();
-    if (!baseSha && baseBranch) {
-      const bs = await runGitAsync(repoRoot, ["rev-parse", "--verify", "--quiet", baseBranch]);
-      if (bs.code === 0) baseSha = bs.stdout.trim();
     }
 
     return {
@@ -957,7 +946,7 @@ export async function startDaemon({
         repo_root: repoRoot,
         branch: target.branch,
         worktree,
-        base_branch: baseBranch || "HEAD",
+        base_branch: baseBranch,
         source_sha: sourceSha,
         base_sha: baseSha,
         diff_stat: diffStat,
@@ -997,12 +986,12 @@ export async function startDaemon({
     if (!Number.isInteger(mid) || mid <= 0) throw mergeError("merge_id_invalid", { status: 400 });
     const row = store.listMergeQueue().find((r) => Number(r.id) === mid);
     if (!row) throw mergeError("merge_not_found", { status: 404 });
-    let sourceSha = String(body.source_sha || "").trim();
-    if (!sourceSha && row.repo_root && row.branch) {
-      const r = await runGitAsync(row.repo_root, ["rev-parse", "--verify", "--quiet", `${row.branch}^{commit}`]);
-      if (r.code === 0) sourceSha = r.stdout.trim();
-    }
-    const item = store.retryMergeItem(mid, sourceSha ? { source_sha: sourceSha } : {});
+    if (!["conflict", "failed"].includes(row.status)) throw mergeError("merge_not_retryable", { status: 409 });
+    if (!row.repo_root || !row.source_sha) throw mergeError("merge_requires_reenqueue", { status: 409 });
+    const requested = String(body.source_sha || row.source_sha).trim();
+    const resolved = await runGitAsync(row.repo_root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${requested}^{commit}`]);
+    if (resolved.code !== 0) throw mergeError("invalid_source_sha");
+    const item = store.retryMergeItem(mid, { source_sha: resolved.stdout.trim() });
     kickMerge(item.repo_root);
     return item;
   }
@@ -1036,15 +1025,18 @@ export async function startDaemon({
   async function prepareCompletion(job, body) {
     if (!wantsMergeOnComplete(job, body, mergePolicy())) return null;
     const member = job.assigned_to ? store.getMember(job.assigned_to) : null;
-    return preflightMergeEnqueue({ job, member, body });
+    const pre = await preflightMergeEnqueue({ job, member, body });
+    if (body.enqueue_merge === true && pre.skipped && pre.skipped !== "no_commits_ahead") {
+      throw mergeError(pre.skipped, { status: 409 });
+    }
+    return pre;
   }
 
   function applyCompletion(emit, job, body, pre) {
     const comp = store._completeJob(emit, job.id, {
       status: body.status || "done", summary: body.summary || "", report_path: body.report_path || null,
-      enqueue_merge: Boolean(pre?.legacy_enqueue), diff_stat: String(body.diff_stat || pre?.payload?.diff_stat || ""),
     });
-    const merge = pre?.payload ? store._enqueueMergeItem(emit, pre.payload) : comp.merge;
+    const merge = pre?.payload ? store._enqueueMergeItem(emit, pre.payload) : null;
     return { ...comp, merge, ...(pre?.skipped ? { merge_skipped: pre.skipped } : {}) };
   }
 
@@ -4635,13 +4627,13 @@ export async function startDaemon({
   // worker for every repo that still has runnable items.
   let mergeRecovery = { requeued: 0, cleaned_slots: [] };
   try {
+    store.failIncompleteMergeItems();
     mergeRecovery = await recoverStaleMergeItems(store, { policy: mergePolicy(), log: mergeLog });
   } catch (e) {
     mergeLog({ level: "warn", msg: "merge_recovery_failed", error: String(e?.message || e) });
   }
   try {
-    const repos = [...new Set(store.listMergeItems({ status: "queued" }).map((r) => r.repo_root).filter(Boolean))];
-    for (const repo of repos) kickMerge(repo);
+    drainMergeQueue();
   } catch (e) {
     mergeLog({ level: "warn", msg: "merge_startup_kick_failed", error: String(e?.message || e) });
   }

@@ -116,8 +116,8 @@
           "len": 7393
         },
         "v2/db.mjs": {
-          "sha256": "0285cadf03cbb3e6fd305bcab868b78f4b4813da6bcffc70c2ad90921528a166",
-          "len": 119791
+          "sha256": "c5ebfa692ca2c750cec104fa04ec2d556821d45e13adbd4f2a52305caa6f681f",
+          "len": 120230
         },
         "v2/delivery.mjs": {
           "sha256": "e7104b88ece73bb0f884a817b64e3d72bfe33debd9cd3ab4b3d72ee3028694b0",
@@ -132,8 +132,8 @@
           "len": 17320
         },
         "v2/merge-worker.mjs": {
-          "sha256": "4814fb94c9813b10ac42d745a5e1d2bf358ef5ddd389b09402d532f754497b85",
-          "len": 34141
+          "sha256": "2152ade9be3723fbaf33d84ab7d178d6ee96cac06749c35168664c29b526c727",
+          "len": 34428
         },
         "v2/notifier.mjs": {
           "sha256": "01b95aeda70024848316eac0ab8942f7a7d0e218ce22ba51e8dcacfc62c84637",
@@ -144,8 +144,8 @@
           "len": 13095
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "b76c6a63174a1e3bd5c7ac13a1c36a9edf91d9c69bdd6815e892cd2dba13b073",
-          "len": 216915
+          "sha256": "305eabfb5a7347433c9a41fc7d844d03f9ad081b1ad7cea5d74b37f7310f0d68",
+          "len": 216744
         },
         "v2/orch-hub.mjs": {
           "sha256": "a7a979a573cf858f44454750efcc72d2291ab440c6af4b1140ec1c1b796c5f09",

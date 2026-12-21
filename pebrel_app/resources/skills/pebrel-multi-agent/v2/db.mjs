@@ -59,7 +59,6 @@ const CANDIDATE_QUEUE_LIMIT = 50;
 // P22-2 merge queue state machine.
 const MERGE_ACTIVE_STATUSES = Object.freeze([
   "queued",
-  "pending",
   "rebasing",
   "verifying",
   "merging",
@@ -1353,7 +1352,7 @@ export class OrchStore {
     return this.withTx((emit) => this._completeJob(emit, jobId, options)).result;
   }
 
-  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null, enqueue_merge = false, diff_stat = "" } = {}) {
+  _completeJob(emit, jobId, { status = "done", summary = "", report_path = null } = {}) {
     if (!["done", "failed", "review", "cancelled"].includes(status)) {
       throw new Error(`invalid completion status: ${status}`);
     }
@@ -1374,7 +1373,6 @@ export class OrchStore {
       if (res.changes > 0) emit("run.finished", "run", job.run_id, this.getRun(job.run_id));
     }
 
-    let mergeItem = null;
     if (job.assigned_to) {
       const m = this.getMember(job.assigned_to);
       if (m && m.current_job_id === jobId) {
@@ -1382,20 +1380,10 @@ export class OrchStore {
           .prepare("UPDATE members SET state = 'idle', current_job_id = NULL, last_active_at = ?, updated_at = ? WHERE id = ?")
           .run(ts, ts, m.id);
       }
-      if (enqueue_merge && status === "done" && m?.branch && m?.worktree) {
-        const r = this.db
-          .prepare(
-            `INSERT INTO merge_queue (run_id, job_id, member_id, branch, worktree, diff_stat, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-          )
-          .run(job.run_id, jobId, m.id, m.branch, m.worktree, diff_stat || "", ts, ts);
-        mergeItem = this.db.prepare("SELECT * FROM merge_queue WHERE id = ?").get(r.lastInsertRowid);
-        emit("merge.queued", "merge", mergeItem.id, mergeItem);
-      }
     }
     const updatedJob = this.getJob(jobId);
-    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: mergeItem });
-    return { job: updatedJob, merge: mergeItem };
+    emit(`job.${status}`, "job", jobId, { job: updatedJob, merge: null });
+    return { job: updatedJob, merge: null };
   }
 
   reworkJob(jobId, options = {}) {
@@ -1535,7 +1523,11 @@ export class OrchStore {
     if (!rid) throw jobEditError("run_id_required", { field: "run_id" });
     if (!jid) throw jobEditError("job_id_required", { field: "job_id" });
     if (!member_id) throw jobEditError("member_id_required", { field: "member_id" });
-    const repo = String(repo_root ?? "");
+    const repo = String(repo_root ?? "").trim();
+    if (!repo) throw jobEditError("merge_repo_required", { field: "repo_root" });
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(source_sha)) {
+      throw jobEditError("merge_commit_required", { field: "source_sha" });
+    }
     const prio = Number.isFinite(Number(priority)) ? Math.floor(Number(priority)) : 50;
     const ts = nowIso();
     const placeholders = MERGE_ACTIVE_STATUSES.map(() => "?").join(",");
@@ -1545,7 +1537,12 @@ export class OrchStore {
            AND status IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
       )
       .get(repo, jid, ...MERGE_ACTIVE_STATUSES);
-    if (existing) return this._normalizeMergeRow(existing);
+    if (existing) {
+      if (existing.source_sha !== source_sha) {
+        throw jobEditError("merge_already_queued_with_different_commit", { status: 409 });
+      }
+      return this._normalizeMergeRow(existing);
+    }
     const r = this.db
       .prepare(
         `INSERT INTO merge_queue
@@ -1679,6 +1676,22 @@ export class OrchStore {
     }
     const sql = `SELECT * FROM merge_queue${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY priority DESC, id ASC`;
     return this.db.prepare(sql).all(...binds).map((r) => this._normalizeMergeRow(r));
+  }
+
+  failIncompleteMergeItems() {
+    const ts = nowIso();
+    return this.withTx((emit) => {
+      const rows = this.db.prepare(`SELECT id FROM merge_queue WHERE status = 'pending'
+        OR (status IN ('queued','waiting_clean_main','rebasing','verifying','merging')
+          AND (repo_root = '' OR source_sha = ''))`).all();
+      const fail = this.db.prepare(`UPDATE merge_queue SET status = 'failed', note = ?,
+        updated_at = ?, completed_at = ? WHERE id = ? RETURNING *`);
+      for (const { id } of rows) {
+        const row = fail.get("merge_requires_reenqueue_with_reviewed_commit", ts, ts, id);
+        emit("merge.failed", "merge", id, row);
+      }
+      return rows.length;
+    }).result;
   }
 
   requeueStaleMergeItems() {

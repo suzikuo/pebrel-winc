@@ -317,6 +317,9 @@ export class MergeWorker {
         if (!main.onBranch) return this._fail(item, "main_repo_detached_head", { notify: true });
       }
       const baseBranch = main.branch;
+      if (item.base_branch !== "HEAD" && item.base_branch !== baseBranch) {
+        return this._fail(item, "merge_target_branch_mismatch", { notify: true });
+      }
       const baseSha = main.head;
       if (!baseSha) return this._fail(item, "main_repo_head_unresolved", { notify: true });
 
@@ -376,6 +379,9 @@ export class MergeWorker {
         item = await this._pauseForDirtyMain(item, repo, mainNow);
         if (item.status === "waiting_clean_main") return item;
         continue;
+      }
+      if (mainNow.branch !== baseBranch) {
+        return this._fail(item, "merge_target_branch_mismatch", { notify: true });
       }
       if (mainNow.head !== baseSha) {
         if (Number(item.attempt_count) < this.maxRebaseAttempts) {
@@ -591,8 +597,8 @@ export class MergeWorker {
   }
 
   async _resolveSourceSha(repo, item) {
-    const candidate = item?.source_sha ? String(item.source_sha) : item?.branch ? String(item.branch) : "";
-    if (!candidate) return null;
+    const candidate = String(item.source_sha || "");
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(candidate)) return null;
     const r = await this._git(repo, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]);
     return r.code === 0 ? r.stdout.trim() : null;
   }
