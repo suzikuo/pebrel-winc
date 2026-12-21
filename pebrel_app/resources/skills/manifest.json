@@ -24,8 +24,8 @@
           "len": 2408
         },
         "references/cli-catalog.json": {
-          "sha256": "d782976d453cce23f07f350e44d27197322fc9af87eb3b9f4446501e48d265a3",
-          "len": 37978
+          "sha256": "0a9b38f8b57eaa79e712fd55675405f42daafc610b71e1ea6e702135b6260259",
+          "len": 38086
         },
         "references/configuration.md": {
           "sha256": "a08dbe92af2c43e631f316f582d1213c91b4cc40be6845c12bb2922e7078f5a2",
@@ -72,7 +72,7 @@
           "len": 13878
         },
         "v2/agent-runtime-host.mjs": {
-          "sha256": "56eefbc180c85ad690c578f2adc5c8a48fc5a65470624ee734bcb071cf1a9378",
+          "sha256": "227e61106572268b80b0e47b17d9d5c7ad5eda22127ad82ec4abf5ab4537e0e5",
           "len": 16273
         },
         "v2/allowlist.mjs": {

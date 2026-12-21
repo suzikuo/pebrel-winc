@@ -32,6 +32,7 @@
       ],
       "version": "1.1.105",
       "launch": {"resident_args": ["--no-session-persistence"], "display_name": "qoder"},
+      "acp": {"args": ["--acp"], "transport": "stdio", "protocol_version": 1, "add_dir_flag": "--add-dir"},
       "mcp": {"config_flag": "--mcp-config"},
       "hooks": {"native": true},
       "worker_guardrails": {"deny_flag": "--disallowed-tools", "deny_format": "repeat", "prompt_flag": "--append-system-prompt"},
