@@ -20,6 +20,7 @@ pub(super) enum FeedbackKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FeedbackSource {
     Decision,
+    ApprovalRecovery,
     Control,
     Restart,
     QuotaRetry,
@@ -110,6 +111,10 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
     match feedback.source {
         FeedbackSource::Decision => language.format(
             Message::WorkspaceTeamsApprovalFailed,
+            &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::ApprovalRecovery => language.format(
+            Message::WorkspaceTeamsApprovalRecoverFailed,
             &[("error", &feedback.detail)],
         ),
         FeedbackSource::Control => language.format(

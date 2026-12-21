@@ -115,16 +115,32 @@ fn same_role_members_are_visually_distinct_in_chat_lists_and_mention_picker(
     click_control(window, "teams-detail-close");
     draw(window);
 
-    // The @ picker shows both candidates; choosing one inserts its member id.
+    // The grouped @ picker keeps the broadcast row and gives each same-role
+    // member its own avatar; keyboard selection confirms by member id.
     click_control(window, "teams-chat-input");
     window.simulate_input("@");
     draw(window);
+    assert!(window.debug_bounds("teams-mention-all").is_some());
     assert!(window.debug_bounds("teams-mention-avatar-dev").is_some());
+    assert!(window.debug_bounds("teams-mention-avatar-temp-dev-workbuddy").is_some());
+    window.simulate_keystrokes("down");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-dev-checked").is_some());
+    window.simulate_keystrokes("enter");
+    draw(window);
+    panel.read_with(window, |panel, cx| {
+        let value = panel.chat_input.as_ref().unwrap().read(cx).value();
+        assert_eq!(value.as_str(), "@dev ");
+    });
+    // Choosing the other same-role member inserts its own member id.
+    window.simulate_input("@");
+    draw(window);
+    assert!(window.debug_bounds("teams-mention-all").is_some());
     assert!(window.debug_bounds("teams-mention-avatar-temp-dev-workbuddy").is_some());
     click_control(window, "teams-mention-temp-dev-workbuddy");
     draw(window);
     panel.read_with(window, |panel, cx| {
         let value = panel.chat_input.as_ref().unwrap().read(cx).value();
-        assert_eq!(value.as_str(), "@temp-dev-workbuddy ");
+        assert_eq!(value.as_str(), "@dev @temp-dev-workbuddy ");
     });
 }

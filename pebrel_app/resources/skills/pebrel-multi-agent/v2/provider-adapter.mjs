@@ -134,6 +134,23 @@ export class BaseAgentSession extends EventEmitter {
     return event;
   }
 
+  #publishPermissionTerminal(pending, status, reason) {
+    if (!pending?.approval_id) return;
+    this.#publish("permission", {
+      approval_id: pending.approval_id,
+      title: pending.message,
+      ...(pending.command != null ? { command: pending.command } : {}),
+      status,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  #clearPendingPermissions(status, reason) {
+    const pending = [...this.#pendingPermissions.values()];
+    this.#pendingPermissions.clear();
+    for (const entry of pending) this.#publishPermissionTerminal(entry, status, reason);
+  }
+
   #syncFromStatus() {
     const st = this.#adapter.status();
     if (st.contextId) this.contextId = st.contextId;
@@ -188,7 +205,10 @@ export class BaseAgentSession extends EventEmitter {
       return;
     }
     if (event.kind === 'permission_resolved') {
-      this.#pendingPermissions.delete(String(event.id));
+      const id = String(event.id);
+      const pending = this.#pendingPermissions.get(id);
+      this.#pendingPermissions.delete(id);
+      if (pending && event.status) this.#publishPermissionTerminal(pending, event.status, event.reason);
       return;
     }
     if (event.kind === "context_changed") {
@@ -196,7 +216,7 @@ export class BaseAgentSession extends EventEmitter {
       else this.contextId = randomUUID();
       this.state = "idle";
       this.#stateSequence++;
-      this.#pendingPermissions.clear();
+      this.#clearPendingPermissions("cancelled", event.reason ?? "context_changed");
       this.#publish("context_changed");
       return;
     }
@@ -204,7 +224,7 @@ export class BaseAgentSession extends EventEmitter {
       this.state = "exited";
       this.#stateSequence++;
       this.exit = { code: event.code ?? null, signal: event.signal ?? null };
-      this.#pendingPermissions.clear();
+      this.#clearPendingPermissions("cancelled", event.reason ?? "process_exit");
       this.#publish("process_exit", this.exit);
       return;
     }
@@ -364,7 +384,7 @@ export class BaseAgentSession extends EventEmitter {
         else this.contextId = randomUUID();
         this.state = "idle";
         this.#stateSequence++;
-        this.#pendingPermissions.clear();
+        this.#clearPendingPermissions("cancelled", "session_replaced");
         this.#publish("context_changed");
       } else if (action === 'bind_approval') {
         const pending = this.#pendingPermissions.get(String(permission_id));
@@ -390,6 +410,7 @@ export class BaseAgentSession extends EventEmitter {
         if (expected_seq != null && (this.state !== 'running' || expected_seq !== this.#stateSequence ||
             expected_activity !== this.#lastActivity || this.pane.waiting_permission)) throw codeError('stale_agent_session');
         if (typeof this.#adapter.cancel === "function") await this.#adapter.cancel();
+        this.#clearPendingPermissions("cancelled", "cancelled");
       } else {
         throw codeError("unknown_agent_action");
       }

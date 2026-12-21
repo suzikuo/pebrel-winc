@@ -119,10 +119,10 @@ impl TeamsPanel {
                     panel.start_fetch(cx);
                 }
             } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                let candidates = panel.mentions(cx);
-                if let Some(id) = candidates.get(panel.mention_index) {
-                    panel.insert_mention(id, window, cx);
-                } else {
+                // An open picker (even with zero matches) owns Enter: confirm the
+                // highlighted candidate or consume the key, never send a half-typed
+                // `@term`. Closed pickers keep the plain send path.
+                if !panel.accept_mention_candidate(window, cx) {
                     panel.send_chat(window, cx);
                 }
             }
@@ -168,6 +168,11 @@ impl TeamsPanel {
         let thread_id = self.active_thread_id();
         let reply = self.reply.clone();
         let reply_id = reply.as_ref().map(|r| r.0.clone());
+        let joint = chat_joint::sends_joint(
+            self.multi_mention_default,
+            self.draft_joint_override,
+            &self.draft_state(cx).mentioned,
+        );
         if self.feedback.is_some() {
             self.feedback = None;
         }
@@ -179,7 +184,7 @@ impl TeamsPanel {
         let sent_files = attachments.clone();
         let task = cx.background_executor().spawn(async move {
             let body = if body.is_empty() { "请查看附件" } else { &body };
-            (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments)
+            (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments, joint)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -190,7 +195,7 @@ impl TeamsPanel {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(created) => {
                         if panel.active_thread_id() != sent_thread {
                             panel.start_fetch(cx);
                             cx.notify();
@@ -202,6 +207,8 @@ impl TeamsPanel {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                             panel.chat_draft = Default::default();
                             panel.mention_index = 0;
+                            panel.mention_dismissed = None;
+                            panel.draft_joint_override = None;
                         }
                         if panel.follow_deferred
                             && !panel.project_pinned
@@ -215,6 +222,11 @@ impl TeamsPanel {
                         panel.chat_read_retry_pending = false;
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
+                        // Show the created message at once so Undo is reachable
+                        // before the next poll confirms it.
+                        if let Some(created) = created {
+                            panel.merge_message(created);
+                        }
                         panel.start_fetch(cx);
                     }
                     Err(detail) => {

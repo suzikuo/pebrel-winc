@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::i18n::UiLanguage;
-use crate::teams::Member;
+use crate::teams::{JointReview, Member};
 use std::collections::HashMap;
 
 #[derive(Default, PartialEq)]
@@ -21,6 +21,8 @@ pub(super) struct ChatFeedModel {
     pub(super) card_entries: HashMap<String, cards::CardEntry>,
     /// Native text inputs for card feedback keyed by (message id, question id).
     pub(super) card_inputs: HashMap<(String, String), Entity<InputState>>,
+    /// Joint-review records keyed by source message id through `message_id`.
+    pub(super) joint_reviews: Vec<JointReview>,
 }
 
 impl ChatFeedModel {
@@ -327,23 +329,97 @@ fn chat_message_card(
         card = card.child(chat_files::file_chips_element(&files, &message.id, false, panel));
     }
 
-    if own && let Some((label, read, details)) = chat::receipt(message, language) {
+    if let Some(review) = model.joint_reviews.iter().find(|review| review.message_id == message.id) {
+        card = card.child(joint_review_block(review, &model.members, cx));
+    }
+
+    if own {
         let id = message.id.clone();
-        let mark = div()
-            .id(SharedString::from(format!("receipt-{id}")))
-            .debug_selector(move || format!("teams-message-receipt-{id}"))
-            .text_xs()
-            .text_color(fg.opacity(0.85))
-            .when(read, |mark| {
-                mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground)
-            })
-            .when_some(details, |mark, text| {
-                mark.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                })
-            })
-            .child(label);
-        card = card.child(h_flex().justify_end().child(mark));
+        let mut footer = h_flex().justify_end().gap_1().items_center();
+        if chat_undo::is_revoked(message) {
+            footer = footer.child(
+                div()
+                    .text_xs()
+                    .px_1()
+                    .rounded_md()
+                    .bg(theme.muted_foreground.opacity(0.18))
+                    .text_color(fg)
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-revoked-{id}")
+                    })
+                    .child("已撤销"),
+            );
+            if let Some(summary) = chat_undo::revoke_summary(message) {
+                footer = footer.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("teams-message-revoke-summary-{id}")
+                        })
+                        .child(summary),
+                );
+            }
+            let target = message.clone();
+            footer = footer.child(
+                Button::new(SharedString::from(format!("restore-{id}")))
+                    .xsmall()
+                    .label("继续编辑")
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-restore-{id}")
+                    })
+                    .on_click(chat_listener(
+                        panel,
+                        move |panel, _: &gpui::ClickEvent, window, cx| {
+                            panel.restore_revoked_draft(target.clone(), window, cx);
+                        },
+                    )),
+            );
+        } else {
+            if let Some((label, read, details)) = chat::receipt(message, language) {
+                let mark = div()
+                    .id(SharedString::from(format!("receipt-{id}")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("teams-message-receipt-{id}")
+                    })
+                    .text_xs()
+                    .text_color(fg.opacity(0.85))
+                    .when(read, |mark| {
+                        mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground)
+                    })
+                    .when_some(details, |mark, text| {
+                        mark.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                        })
+                    })
+                    .child(label);
+                footer = footer.child(mark);
+            }
+            if chat_undo::can_revoke(message) {
+                let target = message.clone();
+                footer = footer.child(
+                    Button::new(SharedString::from(format!("revoke-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("撤销")
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("teams-message-revoke-{id}")
+                        })
+                        .on_click(chat_listener(
+                            panel,
+                            move |panel, _: &gpui::ClickEvent, _, cx| {
+                                panel.revoke_chat_message(target.clone(), cx);
+                            },
+                        )),
+                );
+            }
+        }
+        card = card.child(footer);
     }
 
     h_flex()
@@ -378,4 +454,84 @@ fn chat_message_card(
         })
         .child(card)
         .into_any_element()
+}
+
+fn joint_review_block(
+    review: &JointReview,
+    members: &[Member],
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let id = review.message_id.clone();
+    let state_id = id.clone();
+    let people_id = id.clone();
+    let waiting_id = id.clone();
+    let dissent_id = id.clone();
+    let enqueued_id = id.clone();
+    let mut block = v_flex()
+        .w_full()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border.opacity(0.8))
+        .bg(theme.background.opacity(0.65))
+        .debug_selector(move || format!("teams-joint-review-{id}"))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .px_1()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.15))
+                        .text_color(theme.primary)
+                        .child("联合处理"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(move || format!("teams-joint-review-state-{state_id}"))
+                        .child(chat_joint::state_label(review)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .debug_selector(move || format!("teams-joint-review-people-{people_id}"))
+                .child(chat_joint::people_line(review, members)),
+        );
+    if let Some(waiting) = chat_joint::waiting_line(review, members) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.warning)
+                .debug_selector(move || format!("teams-joint-review-waiting-{waiting_id}"))
+                .child(waiting),
+        );
+    }
+    if let Some(dissent) = chat_joint::dissent_line(review, members) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.danger)
+                .debug_selector(move || format!("teams-joint-review-dissent-{dissent_id}"))
+                .child(dissent),
+        );
+    }
+    if let Some(enqueued) = chat_joint::enqueued_line(review) {
+        block = block.child(
+            div()
+                .text_xs()
+                .text_color(theme.success)
+                .debug_selector(move || format!("teams-joint-review-enqueued-{enqueued_id}"))
+                .child(enqueued),
+        );
+    }
+    block.into_any_element()
 }

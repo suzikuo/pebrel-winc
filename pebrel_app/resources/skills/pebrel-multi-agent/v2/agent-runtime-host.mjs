@@ -24,7 +24,7 @@ const hash = createHash('sha256');
 for (const file of ['agent-runtime-host', 'provider-adapter', 'acp-agent-session', 'pi-agent-session', 'acp-client', 'pi-rpc-client', '../scripts/cli-catalog']) {
   hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
 }
-export const hostIdentity = Object.freeze({ version: '2.8.21', fingerprint: hash.digest('hex') });
+export const hostIdentity = Object.freeze({ version: '2.8.22', fingerprint: hash.digest('hex') });
 const compatible = value => value?.version === hostIdentity.version && value.fingerprint === hostIdentity.fingerprint;
 const scriptDir = path.dirname(script);
 

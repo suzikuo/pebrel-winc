@@ -391,6 +391,8 @@ async function executeTool(name, args = {}) {
     case "approve_review":
     case "request_rework":
     case "submit_turn_artifact":
+    case "joint_review_respond":
+    case "joint_review_enqueue":
     case "team_card_send":
     case "team_card_submit":
     case "team_card_close":

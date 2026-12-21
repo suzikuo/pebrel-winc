@@ -174,7 +174,7 @@ fn card_form_validates_in_place_and_submits_once_with_feedback(cx: &mut TestAppC
     let (seam, calls) = card_seam(|_, _, _, response| Ok(answered_outcome(response)));
     panel.update(window, |panel, _| panel.card_ui.submit_card_fn = seam);
     panel.update(window, |panel, _| {
-        panel.send_thread_message_fn = Arc::new(|_, _, _, _, _| {
+        panel.send_thread_message_fn = Arc::new(|_, _, _, _, _, _| {
             panic!("card interactions must not send chat messages");
         });
     });
@@ -450,9 +450,9 @@ fn card_keyboard_tab_enter_operates_options_and_submit_without_sending_chat(
     let sends = chat_sends.clone();
     panel.update(window, |panel, _| {
         panel.card_ui.submit_card_fn = seam;
-        panel.send_thread_message_fn = Arc::new(move |_, _, _, _, _| {
+        panel.send_thread_message_fn = Arc::new(move |_, _, _, _, _, _| {
             sends.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         });
     });
     draw(window);

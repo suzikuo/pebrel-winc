@@ -475,6 +475,7 @@ impl TeamsPanel {
         };
         let legacy = match feedback.source {
             FeedbackSource::Decision => "teams-decision-error",
+            FeedbackSource::ApprovalRecovery => "teams-approval-recover-error",
             FeedbackSource::Control => "teams-control-error",
             FeedbackSource::QuotaRetry => "teams-quota-retry-error",
             FeedbackSource::Restart => "teams-restart-error",
@@ -619,11 +620,26 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let busy = self.deciding.contains(&(approval.project_id.clone(), approval.id.clone()));
+        let key = (approval.project_id.clone(), approval.id.clone());
+        let pending = approval.is_pending();
+        let synthetic = approval.permission_issue.is_some() && approval.id.starts_with("issue:");
+        let deciding = self.deciding.contains(&key);
+        let recovering = self.recovering.contains(&key);
+        let busy = deciding || recovering;
+        let needs_retry = approval.needs_retry();
+        let reason = approval.delivery_reason().filter(|reason| !reason.trim().is_empty());
+        let decision_text = match approval.status.as_str() {
+            "allowed" => language.text(Message::WorkspaceTeamsApprovalStatusAllowed).to_owned(),
+            "denied" => language.text(Message::WorkspaceTeamsApprovalStatusDenied).to_owned(),
+            "dismissed" => language.text(Message::WorkspaceTeamsApprovalStatusDismissed).to_owned(),
+            status => status.to_owned(),
+        };
         let project_id = approval.project_id.clone();
         let approval_id = approval.id.clone();
         let allow_project = project_id.clone();
         let allow_approval = approval_id.clone();
+        let retry_project = project_id.clone();
+        let retry_approval = approval.id.clone();
         let locate = approval.pane_id.map(|pane_id| {
             let debug = format!("teams-approval-locate-{}", approval.id);
             Button::new(SharedString::from(debug.clone()))
@@ -638,6 +654,13 @@ impl TeamsPanel {
         });
         let command =
             approval.command.clone().or_else(|| approval.summary_zh.clone()).unwrap_or_default();
+        let retry_label = if recovering {
+            language.text(Message::WorkspaceTeamsApprovalRetrying)
+        } else if pending {
+            language.text(Message::WorkspaceTeamsApprovalRetry)
+        } else {
+            language.text(Message::WorkspaceTeamsApprovalRetryDecision)
+        };
         v_flex()
             .debug_selector({
                 let id = approval.id.clone();
@@ -674,11 +697,38 @@ impl TeamsPanel {
                         .child(command.clone()),
                 )
             })
+            .when(!pending && !synthetic && !approval.status.is_empty(), |row| {
+                let state_id = approval.id.clone();
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(move || format!("teams-approval-state-{state_id}"))
+                        .child(language.format(
+                            Message::WorkspaceTeamsApprovalDecisionRecorded,
+                            &[("decision", &decision_text)],
+                        )),
+                )
+            })
+            .when_some(reason, |row, reason| {
+                let reason_id = approval.id.clone();
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .debug_selector(move || format!("teams-approval-reason-{reason_id}"))
+                        .child(reason),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1()
-                    .child(
-                        Button::new(SharedString::from(format!("teams-approve-{}", approval_id)))
+                    .when(pending, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "teams-approve-{}",
+                                approval_id
+                            )))
                             .small()
                             .debug_selector({
                                 let approval_id = approval_id.clone();
@@ -694,9 +744,12 @@ impl TeamsPanel {
                                     cx,
                                 );
                             })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("teams-deny-{}", approval.id)))
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "teams-deny-{}",
+                                approval.id
+                            )))
                             .small()
                             .ghost()
                             .debug_selector({
@@ -713,7 +766,32 @@ impl TeamsPanel {
                                     cx,
                                 );
                             })),
-                    )
+                        )
+                    })
+                    .when(needs_retry, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "teams-approval-retry-{}",
+                                retry_approval
+                            )))
+                            .small()
+                            .outline()
+                            .loading(recovering)
+                            .debug_selector({
+                                let approval_id = retry_approval.clone();
+                                move || format!("teams-approval-retry-{}", approval_id)
+                            })
+                            .label(retry_label)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.recover_approval(
+                                    retry_project.clone(),
+                                    retry_approval.clone(),
+                                    cx,
+                                );
+                            })),
+                        )
+                    })
                     .children(locate),
             )
             .into_any_element()

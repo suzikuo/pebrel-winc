@@ -2025,6 +2025,8 @@ export async function startHub({
       running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title, updated_at, historical }) => ({
         id, title, ...(historical ? { state: "running", historical, updated_at } : {}),
       })),
+      permission_issues: Array.isArray(snap.permission_issues) ? snap.permission_issues : [],
+      waiting_permissions: Array.isArray(snap.waiting_permissions) ? snap.waiting_permissions.length : 0,
     };
     summaryCache.set(project.id, { at: Date.now(), value: summary });
     return summary;
@@ -2053,6 +2055,8 @@ export async function startHub({
       alert_count: 1,
       running_jobs: [],
       pending_approvals: 0,
+      permission_issues: [],
+      waiting_permissions: 0,
       approval_mode: "auto-safe",
       approval_engine: { state: "unavailable", mode: "auto-safe" },
       approval_escalation: { unattended_mode: false, timeout_sec: 0, timeout_action: "deny" },
@@ -4321,9 +4325,41 @@ export async function startHub({
             ok: true,
             approval: data.approval,
             verified: data.verified ?? null,
+            ...(data.delivered !== undefined ? { delivered: data.delivered } : {}),
+            ...(data.delivery ? { delivery: data.delivery } : {}),
+            ...(data.delivery_error !== undefined ? { delivery_error: data.delivery_error } : {}),
+            ...(data.recovery_actions ? { recovery_actions: data.recovery_actions } : {}),
+            ...(data.retried !== undefined ? { retried: data.retried } : {}),
             ...(data.rule ? { rule: data.rule } : {}),
             ...(data.cascaded_ids ? { cascaded_ids: data.cascaded_ids } : {}),
           });
+        } catch (e) {
+          if (e.code === "daemon_unreachable") return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
+          return sendJson(res, e.status || 502, e.upstream || { ok: false, error: String(e.message || e) });
+        }
+      }
+      const recoverAllMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/([^/]+)\/(recover|retry|retry-delivery)$/);
+      if (method === "POST" && recoverAllMatch) {
+        const project = findProject(decodeURIComponent(recoverAllMatch[1]));
+        if (!project) return sendJson(res, 404, { ok: false, error: "not_found" });
+        let body = {};
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "invalid_request" });
+        }
+        const approvalId = decodeURIComponent(recoverAllMatch[2]);
+        try {
+          const data = await daemonFetch(project, `/approvals/${encodeURIComponent(approvalId)}/recover`, {
+            method: "POST",
+            body: {
+              ...(body.status ? { status: body.status } : {}),
+              ...(body.reason ? { reason: body.reason } : {}),
+              decided_by: body.decided_by || "hub:recovery",
+            },
+          });
+          scheduleApprovalsPush();
+          return sendJson(res, 200, data);
         } catch (e) {
           if (e.code === "daemon_unreachable") return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
           return sendJson(res, e.status || 502, e.upstream || { ok: false, error: String(e.message || e) });

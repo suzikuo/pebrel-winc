@@ -46,6 +46,8 @@ pub use custom_theme::{
     ThemeLayout, ThemeTypography, ThemeUiColors, ThemeValidationError, foreground_recommendations,
     meets_wcag_aa, wcag_contrast_ratio,
 };
+mod chat_preferences;
+pub use chat_preferences::MultiMentionDefault;
 mod ligatures;
 pub use ligatures::Ligatures;
 mod text_antialiasing;

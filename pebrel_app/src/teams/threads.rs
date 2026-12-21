@@ -99,6 +99,39 @@ pub struct ProtocolObligation {
     pub state: String,
 }
 
+/// One source message's joint review record (`joint_reviews[]` in `/snapshot`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct JointReview {
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub approvals: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dissent: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub required: Vec<String>,
+    #[serde(default)]
+    pub waiting_on: Vec<String>,
+}
+
 /// Existing group protocols still require role mapping during roster edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadPreset {
@@ -481,7 +514,31 @@ impl HubClient {
         kind: &str,
         reply_to: Option<&str>,
         attachments: &[String],
-    ) -> Result<(), HubError> {
+    ) -> Result<Option<Message>, HubError> {
+        self.send_thread_message_with_options(
+            project_id,
+            thread_id,
+            to_id,
+            body,
+            kind,
+            reply_to,
+            attachments,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_thread_message_with_options(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        to_id: &str,
+        body: &str,
+        kind: &str,
+        reply_to: Option<&str>,
+        attachments: &[String],
+        joint: bool,
+    ) -> Result<Option<Message>, HubError> {
         let thread_id = thread_id.trim();
         let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
         let to_id = to_id.trim();
@@ -505,11 +562,42 @@ impl HubClient {
         if let Some(id) = reply_to {
             payload["reply_to"] = id.into();
         }
+        if joint {
+            payload["joint"] = true.into();
+        }
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;
         let url = self.url(&format!("/api/projects/{}/messages", encode_path_segment(project_id)));
-        self.execute_with_rejection("POST", &url, Some(&body))?;
-        Ok(())
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        #[derive(serde::Deserialize)]
+        struct Created {
+            #[serde(default)]
+            message: Option<Message>,
+        }
+        Ok(serde_json::from_slice::<Created>(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?
+            .message)
+    }
+
+    /// Recall one own chat message (`POST /messages/:id/revoke`). The daemon
+    /// withdraws still-queued recipients and interrupts only the active turn
+    /// bound to this message; repeating the call returns the recorded outcome.
+    pub fn revoke_message(&self, project_id: &str, message_id: &str) -> Result<Message, HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/messages/{}/revoke",
+            encode_path_segment(project_id),
+            encode_path_segment(message_id)
+        ));
+        let body = serde_json::to_vec(&serde_json::json!({ "actor_id": "human" }))
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let response = self.execute_with_rejection("POST", &url, Some(&body))?;
+        #[derive(serde::Deserialize)]
+        struct Revoked {
+            message: Message,
+        }
+        let revoked: Revoked = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        Ok(revoked.message)
     }
 
     /// Finalize/override a protocol discussion via `POST /threads/:tid/human_override`.

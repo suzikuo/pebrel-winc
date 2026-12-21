@@ -75,7 +75,7 @@ fn snapshot() -> TeamsSnapshot {
             summary_zh: None,
             risk: "high".to_owned(),
             status: "pending".to_owned(),
-            created_at: None,
+            created_at: None, ..Approval::default()
         }],
         members: vec![Member {
             id: "m1".to_owned(),
@@ -451,7 +451,7 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     panel.update(window, |panel, _| {
         panel.decide_fn = Arc::new(move |_, project, approval, decision| {
             recorded.lock().unwrap().push((project.to_owned(), approval.to_owned(), decision));
-            Ok(())
+            Ok(Default::default())
         });
     });
     let events = Rc::new(RefCell::new(Vec::new()));

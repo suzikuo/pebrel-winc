@@ -14,12 +14,13 @@ use super::*;
 use crate::gpui_shell::theme::{card_divider_color, settings_panel_bg};
 use crate::i18n::Message;
 use crate::teams::{
-    Approval, ApprovalConfig, ApprovalDecision, DisbandOptions, DisbandResult, HubClient,
-    HubEndpoint, Job, Member, Message as TeamMessage, ProjectMatch, ProjectSummary,
-    RecoverySummary, ReportFile, ReportRun, Run, ScriptItem, ScriptsSummary, StartOptions,
-    ThreadChange,
+    Approval, ApprovalConfig, ApprovalDecision, ApprovalRecoveryOutcome, ApprovalRecoveryResolution,
+    DisbandOptions, DisbandResult, HubClient, HubEndpoint, Job, Member,
+    Message as TeamMessage, ProjectMatch, ProjectSummary, RecoverySummary, ReportFile, ReportRun,
+    Run, ScriptItem, ScriptsSummary, StartOptions, ThreadChange,
 };
 use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
+use pebrel_settings::MultiMentionDefault;
 use gpui_component::dialog::CancelDialog;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ pub(super) fn chat_listener<E: ?Sized>(
 }
 
 mod actions;
+mod approvals;
 mod agent_stream;
 mod cards;
 mod chat;
@@ -49,6 +51,9 @@ mod chat_feed;
 mod chat_follow;
 mod chat_files;
 mod chat_manage;
+mod chat_mentions;
+mod chat_joint;
+mod chat_undo;
 mod command_center;
 mod create;
 mod dialog;
@@ -72,17 +77,18 @@ use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
 pub(super) use fetch::{
     ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
-    TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
-    TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop, TeamsStopMember,
-    TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates, TeamsToggleRecovery,
-    TeamsToggleScript, TeamsUpdateApproval,
+    TeamsRecover, TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
+    TeamsRevokeMessage, TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop,
+    TeamsStopMember, TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates,
+    TeamsToggleRecovery, TeamsToggleScript, TeamsUpdateApproval,
 };
 use fetch::{
     TeamsMarkThreadRead, default_add_member, default_bind_member, default_bind_member_current,
     default_create_thread, default_decide, default_fetch, default_mark_thread_read,
-    default_override_thread, default_report_content, default_reports, default_reset_recovery,
-    default_restart_member, default_send_thread_message, default_start, default_stop,
-    default_stop_member, default_switch_member_model, default_templates, default_toggle_recovery,
+    default_override_thread, default_recover, default_report_content, default_reports,
+    default_reset_recovery, default_restart_member, default_revoke_message,
+    default_send_thread_message, default_start, default_stop, default_stop_member,
+    default_switch_member_model, default_templates, default_toggle_recovery,
     default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
@@ -92,6 +98,13 @@ use format::{
     script_toggle_action, select_active_run, short_time, state_color, station_state,
     station_state_label, watchers_expanded,
 };
+
+/// Load the saved per-user "多人 @ 时默认" preference.
+pub(super) type TeamsLoadChatPreference =
+    Arc<dyn Fn() -> MultiMentionDefault + Send + Sync>;
+/// Persist one user preference change; the returned error is shown inline.
+pub(super) type TeamsSaveChatPreference =
+    Arc<dyn Fn(MultiMentionDefault) -> Result<(), String> + Send + Sync>;
 
 /// Disband one project; `Err` is a transport/HTTP failure, while a `502 partial`
 /// is an `Ok` result with `partial = true` so the panel can show closeErrors.
@@ -174,6 +187,8 @@ pub(super) struct TeamsPanel {
     pub(super) poll_task: Option<Task<()>>,
     pub(super) fetch_task: Option<Task<()>>,
     pub(super) deciding: std::collections::HashSet<(String, String)>,
+    /// Approvals whose decision delivery recovery is in flight (re-entry guard).
+    pub(super) recovering: std::collections::HashSet<(String, String)>,
     /// Member ids whose restart request is in flight (re-entry guard).
     pub(super) restarting: std::collections::HashSet<String>,
     /// Member ids whose bind request is in flight (re-entry guard).
@@ -230,6 +245,7 @@ pub(super) struct TeamsPanel {
     report_task: Option<Task<()>>,
     pub(super) fetch: TeamsFetch,
     pub(super) decide_fn: TeamsDecide,
+    pub(super) recover_fn: TeamsRecover,
     pub(super) start_fn: TeamsStart,
     pub(super) stop_fn: TeamsStop,
     pub(super) restart_member_fn: TeamsRestartMember,
@@ -243,6 +259,9 @@ pub(super) struct TeamsPanel {
     pub(super) chat_input: Option<gpui::Entity<InputState>>,
     pub(super) reply: Option<(String, String)>,
     pub(super) mention_index: usize,
+    /// `@term` the user explicitly closed with Esc; the picker stays closed
+    /// until that token changes or the caret enters a different one.
+    pub(super) mention_dismissed: Option<(usize, String)>,
     /// Direct chat send request in flight (re-entry guard).
     chat_files: Vec<String>,
     local_preview: Option<PathBuf>,
@@ -311,6 +330,18 @@ pub(super) struct TeamsPanel {
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
     pub(super) card_ui: cards::CardUiStore,
     pub(super) mark_thread_read_fn: TeamsMarkThreadRead,
+    pub(super) revoke_message_fn: TeamsRevokeMessage,
+    /// Own message ids whose recall request is in flight (re-entry guard).
+    pub(super) revoking_messages: std::collections::HashSet<String>,
+    /// Revoked content waiting for the user to merge or discard because the
+    /// composer already holds an unsent draft.
+    pub(super) undo_merge: Option<chat_undo::PendingRestore>,
+    /// Saved per-user default for messages with two or more explicit recipients.
+    pub(super) multi_mention_default: MultiMentionDefault,
+    /// Temporary choice for the current draft only; never saved.
+    pub(super) draft_joint_override: Option<MultiMentionDefault>,
+    pub(super) load_multi_mention_default_fn: TeamsLoadChatPreference,
+    pub(super) save_multi_mention_default_fn: TeamsSaveChatPreference,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
     pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
@@ -333,6 +364,11 @@ impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
 
 impl TeamsPanel {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let load_multi_mention_default_fn: TeamsLoadChatPreference =
+            Arc::new(MultiMentionDefault::load);
+        let save_multi_mention_default_fn: TeamsSaveChatPreference =
+            Arc::new(|mode| mode.persist().map_err(|error| error.to_string()));
+        let multi_mention_default = (load_multi_mention_default_fn)();
         Self {
             data: TeamsSnapshot::default(),
             endpoint: None,
@@ -350,6 +386,7 @@ impl TeamsPanel {
             poll_task: None,
             fetch_task: None,
             deciding: std::collections::HashSet::new(),
+            recovering: std::collections::HashSet::new(),
             restarting: std::collections::HashSet::new(),
             binding: std::collections::HashSet::new(),
             stopping: std::collections::HashSet::new(),
@@ -388,6 +425,7 @@ impl TeamsPanel {
             report_task: None,
             fetch: Arc::new(default_fetch),
             decide_fn: Arc::new(default_decide),
+            recover_fn: Arc::new(default_recover),
             start_fn: Arc::new(default_start),
             stop_fn: Arc::new(default_stop),
             restart_member_fn: Arc::new(default_restart_member),
@@ -400,6 +438,7 @@ impl TeamsPanel {
             chat_input: None,
             reply: None,
             mention_index: 0,
+            mention_dismissed: None,
             chat_files: Vec::new(),
             local_preview: None,
             preview_media: None,
@@ -445,6 +484,13 @@ impl TeamsPanel {
             send_thread_message_fn: Arc::new(default_send_thread_message),
             card_ui: Default::default(),
             mark_thread_read_fn: Arc::new(default_mark_thread_read),
+            revoke_message_fn: Arc::new(default_revoke_message),
+            revoking_messages: Default::default(),
+            undo_merge: None,
+            multi_mention_default,
+            draft_joint_override: None,
+            load_multi_mention_default_fn,
+            save_multi_mention_default_fn,
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
             switch_member_model_fn: Arc::new(default_switch_member_model),
@@ -1179,57 +1225,6 @@ impl TeamsPanel {
         )
     }
 
-    fn decide(
-        &mut self,
-        project_id: String,
-        approval_id: String,
-        decision: ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        let lookup = (project_id.clone(), approval_id.clone());
-        if !self.deciding.insert(lookup.clone()) {
-            return;
-        }
-        let Some(endpoint) = self.endpoint.clone() else {
-            self.deciding.remove(&lookup);
-            return;
-        };
-        if self
-            .feedback
-            .as_ref()
-            .is_some_and(|feedback| feedback.source == FeedbackSource::Decision)
-        {
-            self.feedback = None;
-        }
-        let decide_fn = self.decide_fn.clone();
-        let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (decide_fn)(&endpoint, &project_id, &approval_id, decision) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.deciding.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel
-                            .data
-                            .approvals
-                            .retain(|a| a.project_id != lookup.0 || a.id != lookup.1);
-                        panel.start_fetch(cx);
-                    },
-                    Err(message) => panel.feedback_error(FeedbackSource::Decision, message),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn start_team(&mut self, cx: &mut Context<Self>) {
         if self.controlling.is_some() || self.hub_starting {
             return;
@@ -1937,13 +1932,16 @@ impl TeamsPanel {
         self.data.jobs.iter().find(|job| job.id == id).map(|job| job.title.as_str())
     }
 
-    /// Pending approvals for the bound team. The fetcher already filters; the
-    /// second pass keeps an injected fetcher from leaking another queue.
+    /// Pending approvals plus recoverable delivered-failed/blocked permission
+    /// cards for the bound team. The fetcher already filters; the second pass
+    /// keeps an injected fetcher from leaking another queue.
     fn pending_approvals(&self, project: &ProjectSummary) -> Vec<Approval> {
         self.data
             .approvals
             .iter()
-            .filter(|approval| approval.project_id == project.id)
+            .filter(|approval| {
+                approval.project_id == project.id && approval.is_actionable()
+            })
             .cloned()
             .collect()
     }

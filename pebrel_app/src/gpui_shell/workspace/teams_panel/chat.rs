@@ -91,21 +91,17 @@ pub(super) fn quote(sender: &str, body: &str) -> String {
     format!("↩ 回复 {sender}：{preview}{suffix}")
 }
 
-fn mention_prefix(text: &str, cursor: usize) -> Option<&str> {
-    let (before, prefix) = text.get(..cursor)?.rsplit_once('@')?;
-    if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        || prefix.contains(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(prefix)
-}
-
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct DraftState {
     pub(super) has_text: bool,
-    candidates: Vec<String>,
-    mentioned: Vec<String>,
+    /// Picker rows in display order; empty while the picker is closed or the
+    /// current term matches nobody.
+    pub(super) candidates: Vec<chat_mentions::MentionCandidate>,
+    pub(super) mentioned: Vec<String>,
+    /// The caret is editing an `@term` token and the user has not closed this
+    /// exact token with Esc. Zero matches still count as open so Enter/Tab are
+    /// consumed instead of sending a half-typed mention.
+    pub(super) picker_open: bool,
 }
 
 impl TeamsPanel {
@@ -113,49 +109,108 @@ impl TeamsPanel {
         self.chat_input = None;
         self.chat_draft = DraftState::default();
         self.mention_index = 0;
+        self.mention_dismissed = None;
+        self.draft_joint_override = None;
+    }
+
+    pub(super) fn reload_multi_mention_default(&mut self) {
+        self.multi_mention_default = (self.load_multi_mention_default_fn)();
+        self.draft_joint_override = None;
+    }
+
+    pub(super) fn choose_joint_mode(&mut self, mode: MultiMentionDefault, cx: &mut Context<Self>) {
+        if self.draft_joint_override != Some(mode) {
+            self.draft_joint_override = Some(mode);
+            cx.notify();
+        }
+    }
+
+    /// Whether the active conversation may broadcast to everyone: the team
+    /// channel always can, protocol groups only when they address more than
+    /// one participant.
+    fn allows_all_mention(&self, targets: &[Member]) -> bool {
+        !targets.is_empty() && (self.active_thread_id() == "general" || targets.len() > 1)
     }
 
     pub(super) fn draft_state(&self, cx: &Context<Self>) -> DraftState {
         let Some(input) = &self.chat_input else { return DraftState::default() };
-        let text = input.read(cx).value();
-        let mut draft = DraftState { has_text: !text.trim().is_empty(), ..Default::default() };
-        if text.contains('@') {
-            draft.candidates = self.mentions(cx);
-            draft.mentioned = self
-                .chat_targets()
-                .filter(|member| {
-                    text.split_whitespace()
-                        .any(|word| word.strip_prefix('@') == Some(member.id.as_str()))
-                })
-                .map(|member| member.id.clone())
-                .collect();
+        let state = input.read(cx);
+        let text = state.value();
+        let targets: Vec<Member> = self.chat_targets().cloned().collect();
+        let allow_all = self.allows_all_mention(&targets);
+        let mut draft = DraftState {
+            has_text: !text.trim().is_empty(),
+            mentioned: chat_mentions::mention_tokens(&text, &targets, allow_all),
+            ..Default::default()
+        };
+        if let Some(query) = chat_mentions::mention_query(&text, state.cursor()) {
+            draft.picker_open = self.mention_dismissed.as_ref() != Some(&query.dismiss_key());
+            if draft.picker_open {
+                draft.candidates =
+                    chat_mentions::mention_candidates(&targets, allow_all, &query.term);
+            }
         }
         draft
     }
 
-    pub(super) fn mentions(&self, cx: &Context<Self>) -> Vec<String> {
-        let Some(input) = &self.chat_input else { return vec![] };
+    /// Recomputes the draft/mention state from the input and stores it.
+    pub(super) fn refresh_chat_draft(&mut self, cx: &Context<Self>) -> DraftState {
+        let next = self.draft_state(cx);
+        self.chat_draft = next.clone();
+        next
+    }
+
+    /// Current `@term` token identity, used to remember an Esc dismissal.
+    fn mention_dismiss_key(&self, cx: &Context<Self>) -> Option<(usize, String)> {
+        let input = self.chat_input.as_ref()?;
         let state = input.read(cx);
-        let text = state.value();
-        let Some(prefix) = mention_prefix(&text, state.cursor()) else { return vec![] };
-        self.chat_targets()
-            .filter(|m| m.id.starts_with(prefix) || m.role.starts_with(prefix))
-            .map(|m| m.id.clone())
-            .collect()
+        chat_mentions::mention_query(&state.value(), state.cursor()).map(|query| query.dismiss_key())
+    }
+
+    /// Closes the picker for the token under the caret without touching the
+    /// draft. Returns whether a picker was open.
+    pub(super) fn dismiss_mention_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.draft_state(cx).picker_open {
+            return false;
+        }
+        self.mention_dismissed = self.mention_dismiss_key(cx);
+        self.refresh_chat_draft(cx);
+        true
+    }
+
+    /// Confirms the highlighted candidate (if any) and returns whether the
+    /// picker consumed the key. Zero matches still consume Enter/Tab.
+    pub(super) fn accept_mention_candidate(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let draft = self.refresh_chat_draft(cx);
+        if !draft.picker_open {
+            return false;
+        }
+        let candidate = draft.candidates.get(self.mention_index).cloned();
+        if let Some(candidate) = candidate {
+            self.insert_mention(&candidate.id, window, cx);
+        } else {
+            cx.notify();
+        }
+        true
     }
 
     pub(super) fn insert_mention(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = &self.chat_input else { return };
         input.update(cx, |state, cx| {
-            let end = state.cursor();
             let text = state.value();
-            if let Some(prefix) = mention_prefix(&text, end) {
-                state.set_selected_range(end - prefix.len()..end, cx);
-                state.replace(format!("{id} "), window, cx);
+            let cursor = state.cursor();
+            if let Some(query) = chat_mentions::mention_query(&text, cursor) {
+                state.set_selected_range(query.start..query.end, cx);
+                state.replace(format!("@{id} "), window, cx);
                 state.focus(window, cx);
             }
         });
         self.mention_index = 0;
+        self.mention_dismissed = None;
         cx.notify();
     }
 
@@ -173,6 +228,8 @@ impl TeamsPanel {
             &message.from_id,
         );
         let recipient = self.chat_targets().find(|m| m.id == message.from_id).map(|m| m.id.clone());
+        let revocable = chat_undo::can_revoke(&message);
+        let restorable = chat_undo::can_restore(&message);
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             for (action, label) in [("reply", "引用回复"), ("copy", "复制内容")] {
                 let owner = owner.clone();
@@ -210,6 +267,40 @@ impl TeamsPanel {
                                     ));
                                 }
                                 cx.notify();
+                            });
+                        }
+                    }),
+                );
+            }
+            if revocable {
+                let owner = owner.clone();
+                let target = message.clone();
+                menu = menu.item(
+                    PopupMenuItem::element(|_, _| {
+                        div().debug_selector(|| "teams-chat-revoke".into()).child("撤销")
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                panel.revoke_chat_message(target.clone(), cx);
+                            });
+                        }
+                    }),
+                );
+            }
+            if restorable {
+                let owner = owner.clone();
+                let target = message.clone();
+                menu = menu.item(
+                    PopupMenuItem::element(|_, _| {
+                        div().debug_selector(|| "teams-chat-restore".into()).child("继续编辑")
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                panel.restore_revoked_draft(target.clone(), window, cx);
                             });
                         }
                     }),
@@ -413,6 +504,8 @@ impl TeamsPanel {
         self.pending_draft_restore = Some(draft);
         self.reply = None;
         self.mention_index = 0;
+        self.mention_dismissed = None;
+        self.draft_joint_override = None;
         self.sync_chat_feed(cx);
         self.start_fetch(cx);
     }
@@ -472,6 +565,7 @@ impl TeamsPanel {
             replies,
             card_entries: self.card_ui.entries.clone(),
             card_inputs: self.card_ui.inputs.clone(),
+            joint_reviews: self.data.joint_reviews.clone(),
         }
     }
 
@@ -1030,7 +1124,11 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let candidates = self.chat_draft.candidates.clone();
+        let draft = self.chat_draft.clone();
+        let candidates = draft.candidates.clone();
+        let picker_open = draft.picker_open;
+        let joint_mode = chat_joint::effective_mode(self.multi_mention_default, self.draft_joint_override);
+        let show_joint_mode = chat_joint::explicit_recipient_count(&draft.mentioned) >= 2;
         let sending = self.chat_sending;
         let offline = self.data.daemon_offline || self.data.approval_config.daemon_offline;
         let can_send = self.data.project.is_some()
@@ -1086,11 +1184,26 @@ impl TeamsPanel {
                         cx.notify();
                     })),
             )
-            .when(self.reply.is_some(), |column| column.capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
-                panel.reply = None;
-                cx.stop_propagation();
-                cx.notify();
-            })))
+            // Escape bubbles after the input handled IME unmark/inline completion:
+            // first close the picker for the token under the caret, then the quote.
+            .on_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
+                if panel.dismiss_mention_picker(cx) || panel.reply.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            // While the picker is open Tab confirms the highlighted candidate and is
+            // consumed even with zero matches, so it never sends or moves focus.
+            // Closed pickers keep the input's original IndentInline binding.
+            .when(picker_open, |column| {
+                column.capture_action(cx.listener(
+                    |panel, _: &gpui_component::input::IndentInline, window, cx| {
+                        cx.stop_propagation();
+                        panel.accept_mention_candidate(window, cx);
+                        cx.notify();
+                    },
+                ))
+            })
             .when(!candidates.is_empty(), |column| {
                 let len = candidates.len();
                 column.capture_action(cx.listener(move |panel, _: &gpui_component::input::MoveUp, _, cx| {
@@ -1108,69 +1221,225 @@ impl TeamsPanel {
                 .child(Button::new("cancel-reply").small().ghost().label("×").on_click(cx.listener(|panel, _, _, cx| {
                     panel.reply = None;
                     cx.notify();
-                })))));
+                })))))
+            // A recalled message never overwrites an unsent draft: the user picks
+            // between merging the recovered text or keeping the current draft.
+            .when_some(self.undo_merge.as_ref(), |column, pending| column.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .debug_selector(|| "teams-undo-merge".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!(
+                                "草稿已有内容，撤销的内容不会覆盖：{}",
+                                single_line_preview(&pending.text)
+                            )),
+                    )
+                    .child(
+                        Button::new("undo-merge-keep")
+                            .small()
+                            .ghost()
+                            .label("保留当前草稿")
+                            .debug_selector(|| "teams-undo-merge-keep".to_owned())
+                            .on_click(cx.listener(|panel, _, _, cx| panel.dismiss_pending_restore(cx))),
+                    )
+                    .child(
+                        Button::new("undo-merge-apply")
+                            .small()
+                            .label("合并到草稿")
+                            .debug_selector(|| "teams-undo-merge-apply".to_owned())
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.merge_pending_restore(window, cx)
+                            })),
+                    ),
+            ));
         if !self.chat_files.is_empty() {
             composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx));
         }
-        for member in self.chat_targets().filter(|m| self.chat_draft.mentioned.contains(&m.id)) {
+        for id in &draft.mentioned {
+            let label = if id == "all" {
+                "所有人".to_owned()
+            } else {
+                self.data
+                    .members
+                    .iter()
+                    .find(|member| &member.id == id)
+                    .map(format::member_name)
+                    .unwrap_or_else(|| id.clone())
+            };
+            composer = composer.child(div().text_xs().text_color(muted).child(format!("@{label}")));
+        }
+        if show_joint_mode {
+            let joint = joint_mode == MultiMentionDefault::Joint;
+            let separate = joint_mode == MultiMentionDefault::Separate;
             composer = composer.child(
                 h_flex()
                     .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(member_identity::avatar(&member.id, 16.0))
-                    .child(format!("@{}", format::member_name(member))),
+                    .flex_wrap()
+                    .gap_2()
+                    .px_1()
+                    .debug_selector(|| "teams-joint-switch".to_owned())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .debug_selector(|| "teams-joint-hint".to_owned())
+                            .child(if joint {
+                                "一起审查，通过后统一提交"
+                            } else {
+                                "分别通知每位成员，各自处理"
+                            }),
+                    )
+                    .child(
+                        selectors::selectable_chip("teams-joint-separate", separate)
+                            .debug_selector(|| "teams-joint-separate".to_owned())
+                            .label("分别通知")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.choose_joint_mode(MultiMentionDefault::Separate, cx);
+                            })),
+                    )
+                    .child(
+                        selectors::selectable_chip("teams-joint-joint", joint)
+                            .debug_selector(|| "teams-joint-joint".to_owned())
+                            .label("联合处理")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.choose_joint_mode(MultiMentionDefault::Joint, cx);
+                            })),
+                    ),
             );
         }
-        if !candidates.is_empty() {
-            let mut list = v_flex().p_1().bg(theme.secondary).rounded_md();
-            for (index, id) in candidates.into_iter().enumerate() {
-                let selector = format!("teams-mention-{id}");
-                let avatar_selector = format!("teams-mention-avatar-{id}");
-                let display = self
-                    .data
-                    .members
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map(format::member_name)
-                    .unwrap_or_else(|| id.clone());
-                let recipient = id.clone();
+        // The picker attaches to the input's top edge and follows its width.
+        let picker = picker_open.then(|| {
+            let mut list = v_flex()
+                .p_1()
+                .gap_1()
+                .bg(theme.secondary)
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border);
+            if candidates.is_empty() {
                 list = list.child(
-                    selectors::selectable_chip(
-                        SharedString::from(selector.clone()),
-                        index == self.mention_index,
-                    )
-                    .debug_selector(move || selector.clone())
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                member_identity::avatar(&id, 18.0)
-                                    .debug_selector(move || avatar_selector.clone()),
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .debug_selector(|| "teams-mention-empty".to_owned())
+                        .child("没有匹配的成员"),
+                );
+            }
+            let mut members_header = false;
+            for (index, candidate) in candidates.iter().enumerate() {
+                if !candidate.all && !members_header {
+                    members_header = true;
+                    list = list.child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("会话内成员"),
+                    );
+                }
+                let selected = index == self.mention_index;
+                let selector = format!("teams-mention-{}", candidate.id);
+                let row_selector = selector.clone();
+                let checked_selector = format!("{selector}-checked");
+                let avatar_selector = format!("teams-mention-avatar-{}", candidate.id);
+                let id = candidate.id.clone();
+                let member = self.data.members.iter().find(|m| m.id == candidate.id);
+                let name = chat_mentions::candidate_label(candidate, &self.data.members);
+                let detail = if candidate.all {
+                    candidate.role.clone()
+                } else if candidate.role.trim().is_empty() || candidate.role.trim() == candidate.id {
+                    "成员".to_owned()
+                } else {
+                    candidate.role.clone()
+                };
+                let badge = if candidate.all {
+                    div()
+                        .flex_shrink_0()
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme.primary.opacity(0.15))
+                        .text_color(theme.primary)
+                        .text_xs()
+                        .child("全")
+                } else {
+                    member_identity::avatar(&candidate.id, 22.0)
+                        .debug_selector(move || avatar_selector.clone())
+                };
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(row_selector.clone()))
+                        .debug_selector(move || row_selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |row| row.bg(theme.primary.opacity(0.18)))
+                        .when(!selected, |row| row.hover(|row| row.bg(theme.background)))
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            panel.insert_mention(&id, window, cx)
+                        }))
+                        .child(badge)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().truncate().text_sm().child(name))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(detail),
+                                ),
+                        )
+                        .when(selected, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.primary)
+                                    .debug_selector(move || checked_selector.clone())
+                                    .child("↵"),
                             )
-                            .child(div().truncate().child(format!("@{display}"))),
-                    )
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.insert_mention(&recipient, window, cx)
-                    })),
+                        }),
                 );
             }
             // Keep positioning and hit testing on the scroll container itself.
-            composer = composer.relative().child(gpui::deferred(
+            gpui::deferred(
                 div()
                     .id("teams-mention-list")
+                    .debug_selector(|| "teams-mention-list".to_owned())
                     .absolute()
                     .bottom(gpui::relative(1.))
                     .left_0()
                     .w_full()
-                    .max_h(px(160.))
+                    .max_h(px(220.))
                     .overflow_y_scroll()
                     .occlude()
                     .child(list),
-            ));
-        }
+            )
+            .into_any_element()
+        });
 
         if let Some(input) = &self.chat_input {
             let mut action_row = h_flex()
@@ -1186,9 +1455,11 @@ impl TeamsPanel {
                 .gap_1()
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .debug_selector(|| "teams-chat-input".to_owned())
+                        .children(picker)
                         .child(
                             Input::new(input)
                                 .h(px(self.chat_height))
@@ -1235,9 +1506,12 @@ fn reply_preview_and_multiple_mentions_use_utf8_boundaries() {
     assert_eq!(quote("甲", " 一\r\n 二\t三 "), "↩ 回复 甲：一 二 三");
     assert_eq!(quote("乙", &"好".repeat(41)), format!("↩ 回复 乙：{}…", "好".repeat(40)));
     let text = "请 @dev @pm 处理";
-    assert_eq!(mention_prefix(text, "请 @dev @p".len()), Some("p"));
-    assert_eq!(mention_prefix(text, text.len()), None);
-    assert_eq!(mention_prefix("a@b", 3), None);
+    assert_eq!(
+        chat_mentions::mention_query(text, "请 @dev @p".len()).map(|q| q.term),
+        Some("p".to_owned())
+    );
+    assert!(chat_mentions::mention_query(text, text.len()).is_none());
+    assert!(chat_mentions::mention_query("a@b", 3).is_none());
 }
 
 fn thread_sort_rank(thread: &ThreadInfo, protocol: Option<&ThreadProtocol>) -> u8 {

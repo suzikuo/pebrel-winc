@@ -302,6 +302,8 @@ CREATE TABLE IF NOT EXISTS messages (
   delivered_at TEXT,
   acked_at TEXT,
   created_at TEXT NOT NULL,
+  revoked_at TEXT,
+  revoke_json TEXT,
   FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to_status ON messages(to_id, status, created_at);
@@ -320,6 +322,21 @@ CREATE TABLE IF NOT EXISTS thread_read_cursors (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, member_id)
 );
+CREATE TABLE IF NOT EXISTS joint_reviews (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  reviewers_json TEXT NOT NULL DEFAULT '[]',
+  state TEXT NOT NULL DEFAULT 'awaiting_review',
+  approvals_json TEXT NOT NULL DEFAULT '{}',
+  dissent_json TEXT NOT NULL DEFAULT '[]',
+  revision INTEGER NOT NULL DEFAULT 1,
+  job_id TEXT,
+  run_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_joint_reviews_thread ON joint_reviews(thread_id, created_at);
 
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
@@ -552,6 +569,18 @@ CREATE INDEX IF NOT EXISTS idx_script_runs_script ON script_runs(script_id, star
 CREATE INDEX IF NOT EXISTS idx_script_runs_status ON script_runs(status);
 `;
 
+/// Recipients of one message with the receipt/status the human's recall must
+/// act on: queued recipients are withdrawn, delivered ones may need an interrupt.
+export function messageRecipients(message) {
+  if (!message) return [];
+  if (message.to_id === 'all' && message.receipts_json) {
+    return Object.entries(safeJsonParse(message.receipts_json, {}))
+      .map(([member, state]) => ({ member, state }));
+  }
+  if (['all', 'human', 'user', 'system'].includes(message.to_id)) return [];
+  return [{ member: message.to_id, state: message.status }];
+}
+
 export class OrchStore {
   constructor(dbPath, { leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || DEFAULT_JOB_LEASE_MS, nowFn = Date.now } = {}) {
     this.dbPath = dbPath;
@@ -595,6 +624,12 @@ export class OrchStore {
     );`);
     if (!messageCols.has('actionable')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN actionable INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!messageCols.has('revoked_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN revoked_at TEXT');
+    }
+    if (!messageCols.has('revoke_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN revoke_json TEXT');
     }
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
@@ -1879,6 +1914,324 @@ export class OrchStore {
         emit("messages.acked_all", "message", to_id || "*", { to_id: to_id || null, acked_count, acked_by: actor_id });
       }
       return { acked_count };
+    }).result;
+  }
+
+  /// Atomically claims the human's recall of one own message. Queued/skipped
+  /// recipients leave the delivery queue in the same transaction; already
+  /// delivered recipients are recorded as `stop_pending` so only the request
+  /// that won this claim performs interrupts (a concurrent repeat never sends a
+  /// second cancel). Returns the pending recipient ids for the caller to run.
+  beginRevocation(msgId, { actor = 'human', ts = this._nowIso(), inFlight = [] } = {}) {
+    return this.withTx((emit) => {
+      const original = this.getMessage(msgId);
+      if (!original) throw new Error('message_not_found');
+      if (original.revoked_at) {
+        const recorded = safeJsonParse(original.revoke_json, { outcomes: [] });
+        return {
+          message: original,
+          claimed: false,
+          pending: (recorded.outcomes || []).filter((entry) => entry.outcome === 'stop_pending')
+            .map((entry) => entry.member_id),
+        };
+      }
+      const inflight = new Set((inFlight || []).map(String));
+      const review = this.getJointReview(msgId);
+      const jointEnqueued = Boolean(review?.job_id);
+      if (review && !jointEnqueued && review.state !== 'cancelled') {
+        // Not yet enqueued: recall cancels the collaboration record with the message.
+        this.db.prepare("UPDATE joint_reviews SET state = 'cancelled', revision = revision + 1, updated_at = ? WHERE message_id = ?")
+          .run(ts, msgId);
+      }
+      const outcomes = [];
+      const pending = [];
+      if (jointEnqueued) {
+        // A committed enqueue already produced its single task-pool job: keep the
+        // delivery receipts as recorded and report the committed state.
+        for (const { member } of messageRecipients(original)) {
+          outcomes.push({ member_id: member, outcome: 'completed', detail: 'already_enqueued' });
+        }
+        this.db.prepare('UPDATE messages SET revoked_at = ?, revoke_json = ? WHERE id = ?')
+          .run(ts, JSON.stringify({ actor, outcomes }), msgId);
+      } else if (original.to_id === 'all' && original.receipts_json) {
+        const receipts = safeJsonParse(original.receipts_json, {});
+        const members = Object.keys(receipts);
+        let allWithdrawn = members.length > 0;
+        for (const member of members) {
+          if (['queued', 'skipped'].includes(receipts[member])) {
+            // Tombstone the receipt immediately so the queue view drops it; an
+            // in-flight RPC settles the real state once its result returns.
+            receipts[member] = 'revoked';
+            if (inflight.has(member)) {
+              allWithdrawn = false;
+              outcomes.push({ member_id: member, outcome: 'stop_pending', detail: 'delivery_in_flight' });
+              pending.push(member);
+            } else {
+              outcomes.push({ member_id: member, outcome: 'revoked' });
+            }
+          } else {
+            allWithdrawn = false;
+            outcomes.push({ member_id: member, outcome: 'stop_pending' });
+            pending.push(member);
+          }
+        }
+        this.db.prepare('UPDATE messages SET receipts_json = ?, status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
+          .run(JSON.stringify(receipts), allWithdrawn ? 'revoked' : original.status, ts,
+            JSON.stringify({ actor, outcomes }), msgId);
+      } else {
+        const recipients = messageRecipients(original);
+        if (['queued', 'skipped'].includes(original.status) || recipients.length === 0) {
+          for (const { member } of recipients) {
+            if (inflight.has(member)) {
+              outcomes.push({ member_id: member, outcome: 'stop_pending', detail: 'delivery_in_flight' });
+              pending.push(member);
+            } else {
+              outcomes.push({ member_id: member, outcome: 'revoked' });
+            }
+          }
+          this.db.prepare('UPDATE messages SET status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
+            .run('revoked', ts, JSON.stringify({ actor, outcomes }), msgId);
+        } else {
+          for (const { member } of recipients) {
+            outcomes.push({ member_id: member, outcome: 'stop_pending' });
+            pending.push(member);
+          }
+          this.db.prepare('UPDATE messages SET revoked_at = ?, revoke_json = ? WHERE id = ?')
+            .run(ts, JSON.stringify({ actor, outcomes }), msgId);
+        }
+      }
+      try {
+        this.db.prepare("DELETE FROM delivery_wakes WHERE kind = 'message' AND (item_id = ? OR item_id LIKE ?)")
+          .run(msgId, `${msgId}:%`);
+      } catch {}
+      this.db.prepare("UPDATE obligations SET state = 'cancelled' WHERE subject_id = ? AND state IN ('open','escalated')")
+        .run(msgId);
+      const saved = this.getMessage(msgId);
+      emit('message.revoked', 'message', msgId, saved);
+      return { message: saved, claimed: true, pending };
+    }).result;
+  }
+
+  /// Records one recipient's eventual interrupt outcome after the atomic claim.
+  recordRevocationOutcome(msgId, entry) {
+    return this.withTx((emit) => {
+      const original = this.getMessage(msgId);
+      if (!original?.revoked_at) return original;
+      const recorded = safeJsonParse(original.revoke_json, { actor: 'human', outcomes: [] });
+      const outcomes = Array.isArray(recorded.outcomes) ? recorded.outcomes.slice() : [];
+      const index = outcomes.findIndex((item) => item.member_id === entry.member_id);
+      if (index >= 0) outcomes[index] = entry; else outcomes.push(entry);
+      return this._writeRevokeJson(emit, msgId, {
+        ...recorded, actor: recorded.actor || 'human', outcomes,
+      });
+    }).result;
+  }
+
+  /// Settles the truthful delivery state of one recipient whose running-turn
+  /// injection was already in flight when the recall claim was recorded. The
+  /// recall tombstone (revoked_at) stays; only the actual receipt/status changes.
+  settleInflightDelivery(msgId, memberId, { delivered, ts = this._nowIso() } = {}) {
+    const message = this.getMessage(msgId);
+    if (!message) return null;
+    if (message.to_id === 'all' && message.receipts_json) {
+      const receipts = safeJsonParse(message.receipts_json, {});
+      if (delivered) receipts[memberId] = 'delivered';
+      const anyDelivered = Object.values(receipts).some((state) => ['delivered', 'seen', 'acked'].includes(state));
+      const allWithdrawn = Object.values(receipts).every((state) => ['revoked', 'skipped'].includes(state));
+      const status = anyDelivered ? 'delivered' : allWithdrawn ? 'revoked' : message.status;
+      this.db.prepare(`UPDATE messages SET receipts_json = ?, status = ?,
+        delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
+        .run(JSON.stringify(receipts), status, delivered ? 1 : 0, ts, String(msgId));
+    } else {
+      this.db.prepare(`UPDATE messages SET status = ?,
+        delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
+        .run(delivered ? 'delivered' : 'revoked', delivered ? 1 : 0, ts, String(msgId));
+    }
+    return this.getMessage(msgId);
+  }
+
+  _writeRevokeJson(emit, msgId, payload) {
+    this.db.prepare('UPDATE messages SET revoke_json = ? WHERE id = ?')
+      .run(JSON.stringify(payload), String(msgId));
+    const saved = this.getMessage(msgId);
+    emit('message.revoked', 'message', msgId, saved);
+    return saved;
+  }
+
+  // ---------------- Joint review of multi-recipient chat messages ----------------
+
+  /// One collaboration record per source message. Repeating the call returns the
+  /// existing record, so retries or concurrent creation cannot fork a second one.
+  openJointReview({ message_id, thread_id = 'general', owner_id, reviewers = [] }) {
+    if (!message_id || !owner_id) throw new Error('message_id and owner_id are required');
+    const others = [...new Set((reviewers || []).filter((id) => id && id !== owner_id))];
+    const ts = this._nowIso();
+    return this.withTx((emit) => {
+      const inserted = this.db.prepare(`INSERT OR IGNORE INTO joint_reviews
+        (message_id, thread_id, owner_id, reviewers_json, state, approvals_json, dissent_json, revision, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'awaiting_review', '{}', '[]', 1, ?, ?)`)
+        .run(String(message_id), String(thread_id), String(owner_id), JSON.stringify(others), ts, ts);
+      const saved = this.jointReviewView(this.getJointReview(message_id));
+      if (inserted.changes) emit('joint_review.opened', 'joint_review', message_id, saved);
+      return saved;
+    }).result;
+  }
+
+  getJointReview(messageId) {
+    const row = this.db.prepare('SELECT * FROM joint_reviews WHERE message_id = ?').get(String(messageId));
+    if (!row) return null;
+    const { reviewers_json, approvals_json, dissent_json, ...rest } = row;
+    return {
+      ...rest,
+      reviewers: safeJsonParse(reviewers_json, []),
+      approvals: safeJsonParse(approvals_json, {}),
+      dissent: safeJsonParse(dissent_json, []),
+    };
+  }
+
+  jointReviewView(row) {
+    if (!row) return null;
+    const required = [row.owner_id, ...row.reviewers];
+    const waiting_on = required.filter((member) => row.approvals[member] !== 'approved');
+    const state = row.job_id ? 'enqueued'
+      : row.state === 'cancelled' ? 'cancelled'
+        : row.dissent.length ? 'changes_requested'
+          : waiting_on.length === 0 ? 'ready' : 'awaiting_review';
+    return { ...row, state, required, waiting_on };
+  }
+
+  listJointReviews(threadId = null) {
+    const rows = threadId
+      ? this.db.prepare('SELECT message_id FROM joint_reviews WHERE thread_id = ? ORDER BY created_at ASC').all(String(threadId))
+      : this.db.prepare('SELECT message_id FROM joint_reviews ORDER BY created_at ASC').all();
+    return rows.map((row) => this.jointReviewView(this.getJointReview(row.message_id)));
+  }
+
+  _openJointEnqueueObligation(emit, review, tsMs = this._now()) {
+    const existing = this.db.prepare(`SELECT * FROM obligations
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND generation = ? AND member_id = ?`)
+      .get(String(review.message_id), String(review.message_id), String(review.owner_id));
+    if (existing) {
+      if (existing.state !== 'open') {
+        this.db.prepare(`UPDATE obligations SET state = 'open', failed_turns = 0, turn_epoch = NULL, result_json = NULL
+          WHERE id = ?`).run(existing.id);
+        const row = this.db.prepare('SELECT * FROM obligations WHERE id = ?').get(existing.id);
+        emit('obligation.opened', 'obligation', row.id, row);
+        return row;
+      }
+      return existing;
+    }
+    const id = crypto.randomUUID();
+    this.db.prepare(`INSERT INTO obligations
+      (id, thread_id, member_id, kind, subject_id, generation, actions_json, created_at)
+      VALUES (?, ?, ?, 'joint_enqueue', ?, ?, '["joint_review_enqueue"]', ?)`)
+      .run(id, String(review.thread_id), String(review.owner_id), String(review.message_id), String(review.message_id), tsMs);
+    const row = this.db.prepare('SELECT * FROM obligations WHERE id = ?').get(id);
+    emit('obligation.opened', 'obligation', id, row);
+    return row;
+  }
+
+  _cancelJointEnqueueObligation(emit, review) {
+    const rows = this.db.prepare(`UPDATE obligations SET state = 'cancelled'
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND member_id = ? AND state IN ('open','escalated') RETURNING id`)
+      .all(String(review.message_id), String(review.owner_id));
+    for (const row of rows) emit('obligation.cancelled', 'obligation', row.id, { joint_review: review.message_id });
+  }
+
+  _fulfillJointEnqueueObligation(emit, messageId, result) {
+    const rows = this.db.prepare(`UPDATE obligations SET state = 'fulfilled', result_json = ?
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND state IN ('open','escalated') RETURNING id`)
+      .all(JSON.stringify({ verb: 'joint_review_enqueue', result }), String(messageId));
+    for (const row of rows) emit('obligation.fulfilled', 'obligation', row.id, { verb: 'joint_review_enqueue' });
+  }
+
+  /// One durable group receipt per source message: retries and concurrent
+  /// enqueue calls reuse the deterministic message id and never post twice.
+  _ensureJointConclusion(emit, review, job, ts) {
+    const msgId = `msg_notice_${crypto.createHash('sha256').update(`joint-enqueued:${review.message_id}`).digest('hex').slice(0, 24)}`;
+    const existing = this.getMessage(msgId);
+    if (existing) return existing;
+    const reviewers = (review.reviewers || []).join('、') || '无';
+    const body = `【联合处理】已入池任务 ${job.id}「${job.title}」，Run ${job.run_id}；负责人 ${review.owner_id}，审查者 ${reviewers}，源消息 ${review.message_id}。`;
+    return this._insertMessage(emit, {
+      msgId, thread_id: review.thread_id, from_id: review.owner_id, to_id: 'human',
+      kind: 'reply', body, reply_to: review.message_id, ts,
+    });
+  }
+
+  /// Records one participant's confirmation or objection. Only the owner and
+  /// listed reviewers may respond; after enqueue the committed state wins and
+  /// the call reports it idempotently.
+  respondJointReview(messageId, { member_id, decision, note = null } = {}) {
+    return this.withTx((emit) => {
+      const row = this.getJointReview(messageId);
+      if (!row) throw Object.assign(new Error('joint_review_not_found'), { status: 404, code: 'joint_review_not_found' });
+      const required = [row.owner_id, ...row.reviewers];
+      if (!required.includes(member_id)) throw Object.assign(new Error('joint_review_forbidden'), { status: 403, code: 'joint_review_forbidden' });
+      if (row.job_id) return { review: this.jointReviewView(row), idempotent: true, committed: true };
+      if (row.state === 'cancelled') return { review: this.jointReviewView(row), idempotent: true, cancelled: true };
+      const verdict = decision === 'approve' ? 'approved' : decision === 'request_changes' ? 'changes_requested' : null;
+      if (!verdict) throw Object.assign(new Error('invalid_joint_decision'), { status: 400, code: 'invalid_joint_decision' });
+      const approvals = { ...row.approvals, [member_id]: verdict };
+      const dissent = new Set(row.dissent);
+      if (verdict === 'approved') dissent.delete(member_id); else dissent.add(member_id);
+      const next = { ...row, approvals, dissent: [...dissent] };
+      const state = this.jointReviewView(next).state;
+      const ts = this._nowIso();
+      this.db.prepare(`UPDATE joint_reviews SET approvals_json = ?, dissent_json = ?, state = ?, revision = revision + 1, updated_at = ? WHERE message_id = ?`)
+        .run(JSON.stringify(approvals), JSON.stringify([...dissent]), state, ts, String(messageId));
+      const saved = this.jointReviewView(this.getJointReview(messageId));
+      emit('joint_review.updated', 'joint_review', messageId, saved);
+      if (saved.state === 'ready') this._openJointEnqueueObligation(emit, saved, this._now());
+      else if (!saved.job_id) this._cancelJointEnqueueObligation(emit, saved);
+      return { review: saved };
+    }).result;
+  }
+
+  /// The designated owner enqueues exactly one task-pool job after every
+  /// participant approved. A repeat, retry or concurrent call returns the same
+  /// job because the message id keys both the record and the job.
+  enqueueJointReview(messageId, { member_id, title = null, role = 'dev', priority = 50, brief_path = null, report_path = null } = {}) {
+    const ts = this._nowIso();
+    return this.withTx((emit) => {
+      const row = this.getJointReview(messageId);
+      if (!row) throw Object.assign(new Error('joint_review_not_found'), { status: 404, code: 'joint_review_not_found' });
+      if (member_id !== row.owner_id) throw Object.assign(new Error('joint_enqueue_forbidden'), { status: 403, code: 'joint_enqueue_forbidden' });
+      const view = this.jointReviewView(row);
+      if (row.job_id) {
+        const existingJob = this.getJob(row.job_id);
+        this._fulfillJointEnqueueObligation(emit, messageId, { review: view, job: existingJob });
+        if (existingJob) this._ensureJointConclusion(emit, row, existingJob, ts);
+        return { review: view, job: existingJob, idempotent: true };
+      }
+      if (view.state === 'cancelled') throw Object.assign(new Error('joint_review_cancelled'), { status: 409, code: 'joint_review_cancelled' });
+      if (view.state !== 'ready') {
+        throw Object.assign(new Error('joint_waiting'), {
+          status: 409, code: 'joint_waiting', waiting_on: view.waiting_on, dissent: view.dissent,
+        });
+      }
+      const message = this.getMessage(messageId);
+      const fallbackTitle = String(message?.body || '').replace(/^(@[^\s@]+\s+)+/, '').trim()
+        .split('\n')[0].slice(0, 80) || '联合处理';
+      const jobTitle = (title && String(title).trim()) || fallbackTitle;
+      const runId = `chat-${messageId}`;
+      const jobId = `job_joint_${messageId}`;
+      if (!this.getRun(runId)) {
+        this.db.prepare("INSERT INTO runs (id, title, goal, project_root, state, created_at, updated_at) VALUES (?, ?, '', '', 'running', ?, ?)")
+          .run(runId, jobTitle, ts, ts);
+      }
+      this.db.prepare(`INSERT INTO jobs (id, run_id, title, role, priority, depends_on_json, brief_path, report_path, state, max_rework, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, '[]', ?, ?, 'queued', 2, ?, ?)`)
+        .run(jobId, runId, jobTitle, String(role || 'dev'), Number(priority) || 50, brief_path, report_path, ts, ts);
+      this.db.prepare("UPDATE joint_reviews SET job_id = ?, run_id = ?, state = 'enqueued', revision = revision + 1, updated_at = ? WHERE message_id = ?")
+        .run(jobId, runId, ts, String(messageId));
+      const job = this.getJob(jobId);
+      emit('job.queued', 'job', jobId, job);
+      const saved = this.jointReviewView(this.getJointReview(messageId));
+      emit('joint_review.enqueued', 'joint_review', messageId, saved);
+      this._fulfillJointEnqueueObligation(emit, messageId, { review: saved, job });
+      this._ensureJointConclusion(emit, row, job, ts);
+      return { review: saved, job, idempotent: false };
     }).result;
   }
 
