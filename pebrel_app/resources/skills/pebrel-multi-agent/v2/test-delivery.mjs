@@ -10,6 +10,7 @@ import { TURN_SCHEMA } from './turn-ledger.mjs';
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -65,6 +66,14 @@ async function fixture(t, options = {}) {
       });
       const rpc = await res.json();
       return JSON.parse(rpc.result.content[0].text);
+    },
+    async confirm(member, token) {
+      const res = await fetch(`${daemon.meta.url}/mcp/delivery-confirm`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ token, member_id: member }),
+      });
+      return { status: res.status, body: await res.json() };
     },
     async restart() {
       await daemon.stop();
@@ -594,6 +603,50 @@ test("configured timeout hops to a terminal state and human override cancels aba
   assert.deepEqual(stale.pending_obligations, []);
 });
 
+async function startDroppingProxy(targetUrl) {
+  const target = new URL(targetUrl);
+  const received = [];
+  const server = net.createServer((client) => {
+    const upstream = net.connect(Number(target.port), target.hostname);
+    let buffered = Buffer.alloc(0);
+    let headerEnd = -1;
+    let contentLength = 0;
+    let dropped = false;
+    const drop = () => {
+      if (dropped) return;
+      dropped = true;
+      client.destroy();
+      upstream.destroy();
+    };
+    client.on("error", drop);
+    upstream.on("error", drop);
+    client.on("data", (chunk) => upstream.write(chunk));
+    upstream.on("data", (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      if (headerEnd < 0) {
+        const idx = buffered.indexOf("\r\n\r\n");
+        if (idx >= 0) {
+          headerEnd = idx + 4;
+          const match = /content-length:\s*(\d+)/i.exec(buffered.slice(0, idx).toString("latin1"));
+          contentLength = match ? Number(match[1]) : 0;
+        }
+      }
+      if (headerEnd >= 0 && buffered.length >= headerEnd + contentLength) {
+        received.push(buffered.toString("utf8"));
+        drop();
+      }
+    });
+    upstream.on("end", () => { if (!dropped) drop(); });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    received,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
 function threadMessage(store, to_id, thread_id, body = "Check this thread", from_id = "pm") {
   store.ensureThread({ id: thread_id });
   return store.sendMessage({ from_id, to_id, thread_id, body });
@@ -605,6 +658,12 @@ function previousTurn(store, memberId, paneId, threadId = "run:old") {
   store.db.prepare(`INSERT INTO turns (thread_id, member_id, pane_id, session_id, start_seq, started_at, ended_at, end_reason)
     VALUES (?, ?, ?, ?, 1, ?, ?, 'turn_end')`)
     .run(threadId, memberId, paneId, `session-${paneId}`, ts - 1000, ts - 500);
+}
+
+function committedThreadContext(store, member, session, thread, triggers = []) {
+  const prepared = store.prepareThreadContext(member, session, thread, triggers);
+  if (prepared?.plan?.session) store.commitThreadDelivery(prepared.plan);
+  return prepared?.context ?? null;
 }
 
 function protocolThread(store, id, contextMode, snapshot = null) {
@@ -978,23 +1037,30 @@ test('thread_context uses per-session delivery cursor and bounded incremental hi
   const first = threadMessage(store, 'dev', 'group', 'start');
   await reconcile();
   assert.doesNotMatch(f.sends[0].text, /history-/);
-  const initial = (await f.mcp('dev', 'team_inbox')).thread_context;
+  const initialInbox = await f.mcp('dev', 'team_inbox');
+  const initial = initialInbox.thread_context;
   assert.equal(initial.messages.length, 8);
   assert.equal(initial.omitted_count, 4);
   assert.equal(initial.messages.at(-1).body, 'history-7');
   assert.ok(Buffer.byteLength(JSON.stringify(initial.messages)) <= 2048);
   const initialIds = new Set(initial.messages.map((m) => m.id));
+  assert.ok(initialInbox.delivery_ack_token);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null, 'unconfirmed delivery must not advance the cursor');
+  assert.equal((await f.confirm('dev', initialInbox.delivery_ack_token)).status, 200);
   await f.end(1);
   store.ackMessage(first.id, 'dev');
   store.sendMessage({ from_id: 'pm', to_id: 'other', kind: 'alert', body: 'noise', thread_id: 'group' });
   for (let i = 0; i < 18; ++i) threadMessage(store, 'other', 'group', `new-${i}`);
   threadMessage(store, 'dev', 'group', 'next');
   await reconcile();
-  const next = (await f.mcp('dev', 'team_inbox')).thread_context;
+  const nextInbox = await f.mcp('dev', 'team_inbox');
+  const next = nextInbox.thread_context;
   assert.equal(next.messages.length, 15);
   assert.equal(next.messages[0].body, 'history-8');
   assert.ok(next.messages.every((m) => !initialIds.has(m.id)));
   assert.ok(Buffer.byteLength(JSON.stringify(next.messages)) <= 4096);
+  assert.ok(nextInbox.delivery_ack_token);
+  assert.equal((await f.confirm('dev', nextInbox.delivery_ack_token)).status, 200);
   threadMessage(store, 'other', 'group', '字'.repeat(900));
   const bounded = store.threadContext('dev', 'session-1', 'group', []);
   assert.equal(bounded.messages.at(-1).body.length, 900);
@@ -1842,10 +1908,14 @@ test('phase1.3 delivery cursor delivers bounded chunks without repeats or skippi
   }
   threadMessage(store, 'dev', 'group', 'trigger', 'human');
   await reconcile();
-  const first = (await f.mcp('dev', 'team_inbox')).thread_context;
+  const firstInbox = await f.mcp('dev', 'team_inbox');
+  const first = firstInbox.thread_context;
   assert.ok(first.messages.length > 0 && first.messages.length < 10);
   assert.equal(first.messages[0].body.slice(0, 7), 'chunk-0');
   assert.ok(first.omitted_count > 0);
+  assert.ok(firstInbox.delivery_ack_token);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null);
+  assert.equal((await f.confirm('dev', firstInbox.delivery_ack_token)).status, 200);
   const cursor = store.deliveryCursor('dev', 'group', 'session-1');
   assert.ok(cursor);
   const lastDelivered = store.db.prepare('SELECT id FROM messages WHERE rowid = ?').get(cursor.last_rowid);
@@ -1868,15 +1938,15 @@ test('phase1.3 confirmed_session_id switch gets an independent cursor without mi
   store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));
   store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'old-1' });
   store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'old-2' });
-  const a1 = store.threadContext('dev', 'sess-a', 'group', [], { commit: true });
+  const a1 = committedThreadContext(store, 'dev', 'sess-a', 'group');
   assert.deepEqual(a1.messages.map((m) => m.body), ['old-1', 'old-2']);
   store.sendMessage({ thread_id: 'group', from_id: 'pm', to_id: 'other', body: 'new-3' });
-  const a2 = store.threadContext('dev', 'sess-a', 'group', [], { commit: true });
+  const a2 = committedThreadContext(store, 'dev', 'sess-a', 'group');
   assert.deepEqual(a2.messages.map((m) => m.body), ['new-3']);
-  const b1 = store.threadContext('dev', 'sess-b', 'group', [], { commit: true });
+  const b1 = committedThreadContext(store, 'dev', 'sess-b', 'group');
   assert.deepEqual(b1.messages.map((m) => m.body), ['old-1', 'old-2', 'new-3']);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM thread_delivery_cursors').get().c, 2);
-  assert.deepEqual(store.threadContext('dev', 'sess-a', 'group', [], { commit: false }).messages, []);
+  assert.deepEqual(store.threadContext('dev', 'sess-a', 'group').messages, []);
 });
 
 test('phase1.3 team_inbox quotes visible reply_to within budget and preserves reply_to when not visible/too large', async t => {
@@ -1964,6 +2034,7 @@ test('phase1.3 601-char history message is delivered intact instead of truncated
   assert.ok(delivered);
   assert.equal(delivered.body, longBody);
   assert.notEqual(delivered.truncated, true);
+  assert.equal((await f.confirm('dev', inbox.delivery_ack_token)).status, 200);
   const historyRowid = store.db.prepare('SELECT rowid FROM messages WHERE id = ?').get(history.id).rowid;
   const cursor = store.deliveryCursor('dev', 'group', 'session-1');
   assert.ok(cursor);
@@ -1983,7 +2054,8 @@ test('phase1.3 600-emoji first history message splits within budget and advances
   const shortAfter = threadMessage(store, 'other', 'group', 'short-after', 'pm');
   threadMessage(store, 'dev', 'group', 'trigger', 'human');
   await reconcile();
-  const first = (await f.mcp('dev', 'team_inbox')).thread_context;
+  const firstInbox = await f.mcp('dev', 'team_inbox');
+  const first = firstInbox.thread_context;
   assert.ok(first.messages.length > 0);
   const firstChunk = first.messages[0];
   assert.equal(firstChunk.id, history.id);
@@ -1992,6 +2064,8 @@ test('phase1.3 600-emoji first history message splits within budget and advances
   assert.ok(firstChunk.next_offset > 0 && firstChunk.next_offset < 600);
   assert.equal(Array.from(firstChunk.body).length, firstChunk.next_offset);
   assert.ok(first.omitted_count > 0);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null);
+  assert.equal((await f.confirm('dev', firstInbox.delivery_ack_token)).status, 200);
   const historyRowid = store.db.prepare('SELECT rowid FROM messages WHERE id = ?').get(history.id).rowid;
   const cursor1 = store.deliveryCursor('dev', 'group', 'session-1');
   assert.ok(cursor1);
@@ -1999,13 +2073,15 @@ test('phase1.3 600-emoji first history message splits within budget and advances
   assert.equal(cursor1.partial_message_id, history.id);
   assert.equal(cursor1.partial_offset, firstChunk.next_offset);
 
-  const second = (await f.mcp('dev', 'team_inbox')).thread_context;
+  const secondInbox = await f.mcp('dev', 'team_inbox');
+  const second = secondInbox.thread_context;
   const continuation = second.messages.find((m) => m.id === history.id);
   assert.ok(continuation);
   assert.equal(continuation.offset, firstChunk.next_offset);
   assert.notEqual(continuation.truncated, true);
   assert.equal(firstChunk.body + continuation.body, emojiBody);
   assert.ok(second.messages.some((m) => m.id === shortAfter.id), 'later short message is not blocked');
+  assert.equal((await f.confirm('dev', secondInbox.delivery_ack_token)).status, 200);
   const shortRowid = store.db.prepare('SELECT rowid FROM messages WHERE id = ?').get(shortAfter.id).rowid;
   const cursor2 = store.deliveryCursor('dev', 'group', 'session-1');
   assert.equal(cursor2.partial_message_id, null);
@@ -2034,7 +2110,7 @@ test('phase1.3 ahead tracking registers triggers past 500 rows and prunes caught
   }
   const trigger = ids[501];
   const triggerRowid = store.db.prepare('SELECT rowid FROM messages WHERE id = ?').get(trigger.id).rowid;
-  const first = store.threadContext('dev', 'sess-high', 'group', [trigger], { commit: true });
+  const first = committedThreadContext(store, 'dev', 'sess-high', 'group', [trigger]);
   assert.equal(first.messages.length, 8);
   assert.deepEqual(first.messages.map((m) => m.body), Array.from({ length: 8 }, (_, i) => `m-${i + 1}`));
   const cursor1 = store.deliveryCursor('dev', 'group', 'sess-high');
@@ -2044,7 +2120,7 @@ test('phase1.3 ahead tracking registers triggers past 500 rows and prunes caught
   seen.add(trigger.id);
   let passedTrigger = false;
   for (let i = 0; i < 100; i += 1) {
-    const ctx = store.threadContext('dev', 'sess-high', 'group', [], { commit: true });
+    const ctx = committedThreadContext(store, 'dev', 'sess-high', 'group');
     assert.ok(ctx.messages.every((m) => m.id !== trigger.id), 'trigger must not replay in history');
     for (const m of ctx.messages) seen.add(m.id);
     const cursor = store.deliveryCursor('dev', 'group', 'sess-high');
@@ -2058,49 +2134,150 @@ test('phase1.3 ahead tracking registers triggers past 500 rows and prunes caught
   assert.equal(seen.size, 505);
 });
 
-test('phase1.3 MCP cursor commits only after delivery confirmation and survives lost-response retry', async t => {
+test('phase1.3 direct HTTP MCP advances the cursor only on caller-confirmed receipt and survives transport interruption', async t => {
   const f = await fixture(t);
   f.bind('dev', 1);
   const { store, reconcile } = f.daemon;
   protocolThread(store, 'group', 'sticky');
   store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));
   const history = threadMessage(store, 'other', 'group', 'unconfirmed-history', 'pm');
+  const trigger = threadMessage(store, 'dev', 'group', 'trigger', 'human');
+  await reconcile();
+
+  // Real transport interruption: the proxy consumes the complete upstream
+  // response (the daemon sees its response finish) and then destroys the
+  // downstream socket without delivering any bytes to the caller.
+  const proxy = await startDroppingProxy(f.daemon.meta.url);
+  t.after(() => proxy.close());
+  await assert.rejects(() => fetch(`${proxy.url}/mcp?member=dev`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${f.daemon.meta.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'team_inbox', arguments: {} } }),
+  }));
+  assert.ok(proxy.received.length >= 1, 'proxy consumed the full upstream response before dropping the caller');
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null, 'dropped response must not advance the cursor');
+
+  // Same-session retry still gets the unreceived history and a fresh token.
+  const retry = await f.mcp('dev', 'team_inbox');
+  assert.ok(retry.thread_context.messages.some((m) => m.id === history.id));
+  assert.ok(retry.delivery_ack_token);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null, 'retry without confirmation is still unconfirmed');
+
+  // Another member cannot confirm someone else's delivery token.
+  assert.equal((await f.confirm('qa', retry.delivery_ack_token)).status, 404);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null);
+
+  // Echoing the token on the next call confirms receipt before the new turn
+  // context is prepared, so the confirmed history is not re-injected.
+  const nextTurn = await f.mcp('dev', 'team_inbox', { ack_delivery_token: retry.delivery_ack_token });
+  assert.ok(!nextTurn.thread_context.messages.some((m) => m.id === history.id), 'confirmed history must not replay');
+  const cursor = store.deliveryCursor('dev', 'group', 'session-1');
+  assert.ok(cursor);
+  const triggerRowid = store.db.prepare('SELECT rowid FROM messages WHERE id = ?').get(trigger.id).rowid;
+  assert.ok(cursor.last_rowid >= triggerRowid);
+  assert.equal((await f.confirm('dev', retry.delivery_ack_token)).status, 404, 'delivery token is one-time');
+
+  // New messages after the committed cursor are still delivered.
+  const after = threadMessage(store, 'other', 'group', 'after-commit', 'pm');
+  const later = await f.mcp('dev', 'team_inbox');
+  assert.ok(later.thread_context.messages.some((m) => m.id === after.id));
+  assert.ok(!later.thread_context.messages.some((m) => m.id === history.id));
+});
+
+test('phase1.3 direct HTTP MCP accepts X-Orch-Delivery-Ack and keeps unconfirmed context readable', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  const { store, reconcile } = f.daemon;
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));
+  const history = threadMessage(store, 'other', 'group', 'header-ack-history', 'pm');
   threadMessage(store, 'dev', 'group', 'trigger', 'human');
   await reconcile();
-  const callInbox = async () => {
-    const res = await fetch(`${f.daemon.meta.url}/mcp?member=dev`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${f.daemon.meta.token}`,
-        'Content-Type': 'application/json',
-        'X-Orch-Confirm-Delivery': '1',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'team_inbox', arguments: {} } }),
-    });
-    const token = res.headers.get('x-orch-delivery-token');
-    const rpc = await res.json();
-    return { token, payload: JSON.parse(rpc.result.content[0].text) };
-  };
-  const first = await callInbox();
-  assert.ok(first.token);
-  assert.ok(first.payload.thread_context.messages.some((m) => m.id === history.id));
-  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null, 'cursor waits for delivery confirmation');
-  const retry = await callInbox();
-  assert.ok(retry.token);
-  assert.ok(retry.payload.thread_context.messages.some((m) => m.id === history.id), 'same-session retry still gets unreceived context');
-  const confirmed = await fetch(`${f.daemon.meta.url}/mcp/delivery-confirm`, {
+  const first = await f.mcp('dev', 'team_inbox');
+  assert.ok(first.thread_context.messages.some((m) => m.id === history.id));
+  assert.ok(first.delivery_ack_token);
+  assert.equal(store.deliveryCursor('dev', 'group', 'session-1'), null);
+  // Retry without confirmation re-reads the context and supersedes the old token.
+  const retry = await f.mcp('dev', 'team_inbox');
+  assert.ok(retry.thread_context.messages.some((m) => m.id === history.id));
+  assert.ok(retry.delivery_ack_token);
+  assert.notEqual(retry.delivery_ack_token, first.delivery_ack_token);
+  assert.equal((await f.confirm('dev', first.delivery_ack_token)).status, 404, 'superseded token is not accepted');
+  // Header confirmation on the next request commits before preparing its context.
+  const res = await fetch(`${f.daemon.meta.url}/mcp?member=dev`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${f.daemon.meta.token}`,
       'Content-Type': 'application/json',
+      'X-Orch-Delivery-Ack': retry.delivery_ack_token,
     },
-    body: JSON.stringify({ token: retry.token }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'team_inbox', arguments: {} } }),
   });
-  assert.equal(confirmed.status, 200);
-  assert.deepEqual(await confirmed.json(), { ok: true });
-  const cursor = store.deliveryCursor('dev', 'group', 'session-1');
-  assert.ok(cursor);
-  assert.ok(cursor.last_rowid > 0);
-  const after = await callInbox();
-  assert.ok(!after.payload.thread_context.messages.some((m) => m.id === history.id), 'confirmed context is not replayed');
+  const rpc = await res.json();
+  const payload = JSON.parse(rpc.result.content[0].text);
+  assert.ok(!payload.thread_context.messages.some((m) => m.id === history.id), 'header-confirmed history must not replay');
+  assert.ok(store.deliveryCursor('dev', 'group', 'session-1'));
+});
+
+test('phase1.3 stdio MCP confirms only on the next host tool call and keeps unconfirmed context re-readable', async t => {
+  const f = await fixture(t);
+  f.bind('writer', 10);
+  const { store, reconcile } = f.daemon;
+  protocolThread(store, 'group', 'sticky');
+  store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ writer: 'writer' }));
+  const history = threadMessage(store, 'other', 'group', 'stdio-history', 'pm');
+  threadMessage(store, 'writer', 'group', 'stdio-trigger', 'human');
+  await reconcile();
+  const script = fileURLToPath(new URL('./orch-mcp.mjs', import.meta.url));
+  const spawnBridge = () => {
+    const child = spawn(process.execPath, [script, '--bus', path.join(f.root, '.agent-bus'), '--member', 'writer'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const call = async (id, method, params) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      const line = await lines.next();
+      return JSON.parse(line.value).result;
+    };
+    return { child, call };
+  };
+  const bridge = spawnBridge();
+  t.after(() => bridge.child.kill());
+  // Simulate a real transport interruption between the stdio bridge and the
+  // daemon: the dropping proxy consumes the upstream response and closes the
+  // bridge's connection, so the host never receives a result or token.
+  const metaPath = path.join(f.root, '.agent-bus', 'v2', 'daemon.json');
+  const originalMeta = fs.readFileSync(metaPath, 'utf8');
+  const proxy = await startDroppingProxy(f.daemon.meta.url);
+  t.after(() => proxy.close());
+  fs.writeFileSync(metaPath, JSON.stringify({ ...JSON.parse(originalMeta), url: proxy.url }));
+  const dropped = await bridge.call(1, 'tools/call', { name: 'team_inbox', arguments: {} });
+  assert.equal(dropped.isError, true);
+  assert.ok(proxy.received.length >= 1);
+  fs.writeFileSync(metaPath, originalMeta);
+  assert.equal(store.deliveryCursor('writer', 'group', 'session-10'), null, 'dropped stdio response must not advance the cursor');
+  // Host retry on the same bridge/session re-reads the unreceived history.
+  const first = await bridge.call(2, 'tools/call', { name: 'team_inbox', arguments: {} });
+  const firstPayload = JSON.parse(first.content[0].text);
+  assert.ok(firstPayload.thread_context.messages.some((m) => m.id === history.id));
+  assert.equal(firstPayload.delivery_ack_token, undefined, 'stdio bridge owns the receipt token');
+  // Writing the response to stdout must not advance the cursor.
+  assert.equal(store.deliveryCursor('writer', 'group', 'session-10'), null);
+  // The next host tool call proves the host consumed the previous response;
+  // the bridge confirms it before preparing this turn's context.
+  const next = await bridge.call(3, 'tools/call', { name: 'team_inbox', arguments: {} });
+  const nextPayload = JSON.parse(next.content[0].text);
+  assert.ok(!nextPayload.thread_context.messages.some((m) => m.id === history.id), 'confirmed context is not replayed');
+  assert.ok(store.deliveryCursor('writer', 'group', 'session-10'));
+  // If the host disconnects without another tool call, the pending receipt is
+  // never confirmed and a fresh bridge session can re-read the context.
+  const secondHistory = threadMessage(store, 'other', 'group', 'stdio-after', 'pm');
+  const unconfirmed = await bridge.call(4, 'tools/call', { name: 'team_inbox', arguments: {} });
+  const unconfirmedPayload = JSON.parse(unconfirmed.content[0].text);
+  assert.ok(unconfirmedPayload.thread_context.messages.some((m) => m.id === secondHistory.id));
+  bridge.child.kill();
+  await sleep(100);
+  const restarted = spawnBridge();
+  t.after(() => restarted.child.kill());
+  const reread = await restarted.call(1, 'tools/call', { name: 'team_inbox', arguments: {} });
+  const rereadPayload = JSON.parse(reread.content[0].text);
+  assert.ok(rereadPayload.thread_context.messages.some((m) => m.id === secondHistory.id), 'unconfirmed delivery stays re-readable');
 });

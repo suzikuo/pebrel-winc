@@ -3698,65 +3698,6 @@ export async function startDaemon({
     return pkg;
   }
 
-  const pendingDeliveries = new Map();
-  const PENDING_DELIVERY_TTL_MS = 10 * 60_000;
-  const pendingDeliveryTimer = setInterval(() => {
-    const cutoff = Date.now();
-    for (const [token, pending] of pendingDeliveries) {
-      if (pending.expiresAt <= cutoff) pendingDeliveries.delete(token);
-    }
-  }, 60_000);
-  pendingDeliveryTimer.unref?.();
-
-  function registerPendingDelivery(plan) {
-    const token = crypto.randomBytes(18).toString("base64url");
-    pendingDeliveries.set(token, { plan, expiresAt: Date.now() + PENDING_DELIVERY_TTL_MS });
-    return token;
-  }
-
-  function confirmPendingDelivery(token, memberId = null) {
-    const key = String(token || "").trim();
-    const pending = key ? pendingDeliveries.get(key) : null;
-    if (!pending) return false;
-    if (memberId && String(memberId) !== String(pending.plan.member)) return false;
-    if (pending.expiresAt <= Date.now()) {
-      pendingDeliveries.delete(key);
-      return false;
-    }
-    pendingDeliveries.delete(key);
-    store.commitThreadDelivery(pending.plan);
-    return true;
-  }
-
-  // The cursor must advance only after the response carrying the context has
-  // actually been written. If the client aborts or the socket closes first,
-  // leave the cursor untouched so a same-session retry can still read it.
-  function commitOnResponseFinish(res, plan) {
-    let settled = false;
-    const cleanup = () => {
-      res.off?.("finish", onFinish);
-      res.off?.("close", onClose);
-      res.off?.("error", onClose);
-    };
-    const onFinish = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (!res.writableFinished || res.destroyed) return;
-      try {
-        store.commitThreadDelivery(plan);
-      } catch {}
-    };
-    const onClose = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-    };
-    res.once("finish", onFinish);
-    res.once("close", onClose);
-    res.once("error", onClose);
-  }
-
   function inboxPayload(memberId, pkg, { advanceCursor = false, onDeliveryPlan = null } = {}) {
     enrichReplyQuotes(memberId, pkg);
     const thread = pkg.active_thread || pkg.messages?.[0]?.thread_id;
@@ -3765,12 +3706,11 @@ export async function startDaemon({
     if (advanceCursor) {
       const prepared = store.prepareThreadContext(memberId, sessionId, thread, pkg.messages || []);
       thread_context = prepared?.context ?? null;
-      if (prepared?.plan?.session) {
-        if (onDeliveryPlan) onDeliveryPlan(prepared.plan);
-        else store.commitThreadDelivery(prepared.plan);
-      }
+      // The cursor is never committed while building the result: it only moves
+      // after the caller/host confirms receipt with the one-time token.
+      if (prepared?.plan?.session && onDeliveryPlan) onDeliveryPlan(prepared.plan);
     } else {
-      thread_context = store.threadContext(memberId, sessionId, thread, pkg.messages || [], { commit: false });
+      thread_context = store.threadContext(memberId, sessionId, thread, pkg.messages || []);
     }
     return { ok: true, ...pkg, thread_context, memories: [], memory_hint: "", project_memory: projectMemoryForInbox(memberId) };
   }
@@ -4619,8 +4559,9 @@ export async function startDaemon({
       if (req.method === "POST" && pathname === "/mcp/delivery-confirm") {
         const body = await readJsonBody(req);
         const memberId = String(body?.member_id || scopedMember || url.searchParams.get("member") || "").trim();
-        if (memberId) requireCurrentMember(memberId);
-        if (!confirmPendingDelivery(body?.token, memberId || null)) {
+        if (!memberId) return sendJson(res, 400, { ok: false, error: "member_id_required" });
+        requireCurrentMember(memberId);
+        if (!store.confirmPendingDelivery(body?.token, memberId)) {
           return sendJson(res, 404, { ok: false, error: "delivery_token_not_found" });
         }
         return sendJson(res, 200, { ok: true });
@@ -6059,6 +6000,11 @@ export async function startDaemon({
         const rpc = await readJsonBody(req);
         const memberId = url.searchParams.get("member") || "agent";
         const { id, method, params } = rpc || {};
+        const headerAck = req.headers["x-orch-delivery-ack"];
+        if (headerAck) {
+          requireCurrentMember(memberId);
+          store.confirmPendingDelivery(Array.isArray(headerAck) ? headerAck[0] : headerAck, memberId);
+        }
         if (id === undefined) {
           res.writeHead(202);
           return res.end();
@@ -6103,6 +6049,12 @@ export async function startDaemon({
           requireCurrentMember(memberId);
           const tn = params?.name;
           const ta = params?.arguments || {};
+          const ackFromArg = typeof ta.ack_delivery_token === "string" ? ta.ack_delivery_token.trim() : "";
+          if (ackFromArg) {
+            store.confirmPendingDelivery(ackFromArg, memberId);
+            delete ta.ack_delivery_token;
+          }
+          let deliveryToken = null;
           let resultObj;
           const mcpForbidden = (action, target = "") => {
             try {
@@ -6132,13 +6084,9 @@ export async function startDaemon({
               resultObj = readOnlyInboxPayload(memberId, ta);
             } else {
               const pkg = collaboration.inbox(memberId, ta);
-              const confirmDelivery = String(req.headers["x-orch-confirm-delivery"] || "") === "1";
               resultObj = inboxPayload(memberId, pkg, {
                 advanceCursor: true,
-                onDeliveryPlan: (plan) => {
-                  if (confirmDelivery) deliveryToken = registerPendingDelivery(plan);
-                  else deliveryPlan = plan;
-                },
+                onDeliveryPlan: (plan) => { deliveryToken = store.registerPendingDelivery(plan); },
               });
             }
           } else if (tn === "team_card_send" || tn === "team_card_submit" || tn === "team_card_close") {
@@ -6346,10 +6294,12 @@ export async function startDaemon({
             return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: `unknown tool: ${tn}` }) }], isError: true } });
           }
           // CTX snapshots are for the native client only, never part of model input.
+          if (deliveryToken) {
+            res.setHeader("X-Orch-Delivery-Token", deliveryToken);
+            if (resultObj && typeof resultObj === "object" && !Array.isArray(resultObj)) resultObj.delivery_ack_token = deliveryToken;
+          }
           const text = JSON.stringify(resultObj, (key, value) =>
             key === 'sender_ctx_tokens' || key === 'sender_ctx_limit' ? undefined : value, 2);
-          if (deliveryToken) res.setHeader("X-Orch-Delivery-Token", deliveryToken);
-          else if (deliveryPlan) commitOnResponseFinish(res, deliveryPlan);
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: resultObj?.ok === false } });
         }
         return sendJson(res, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
@@ -6562,8 +6512,6 @@ export async function startDaemon({
     clearInterval(fallbackTimer);
     if (rpcTimer) clearInterval(rpcTimer);
     clearInterval(recoveryTimer);
-    clearInterval(pendingDeliveryTimer);
-    pendingDeliveries.clear();
     clearInterval(memberQuotaTimer);
     await memberQuota.stop();
     if (sweepTimer) clearInterval(sweepTimer);

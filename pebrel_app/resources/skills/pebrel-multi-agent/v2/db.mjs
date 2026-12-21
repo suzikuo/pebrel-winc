@@ -682,6 +682,15 @@ export class OrchStore {
       partial_offset INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (member_id, thread_id, confirmed_session_id)
+    );
+    CREATE TABLE IF NOT EXISTS pending_deliveries (
+      token TEXT PRIMARY KEY,
+      member_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      confirmed_session_id TEXT NOT NULL,
+      plan_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
     );`);
     const cursorCols = new Set(this.db.prepare("PRAGMA table_info(thread_delivery_cursors)").all().map((c) => c.name));
     if (!cursorCols.has("ahead_json")) this.db.exec("ALTER TABLE thread_delivery_cursors ADD COLUMN ahead_json TEXT NOT NULL DEFAULT '[]'");
@@ -1470,6 +1479,46 @@ export class OrchStore {
       .get(String(memberId), String(threadId), String(sessionId)) || null;
   }
 
+  // A delivery only becomes eligible for cursor commit when the caller/host
+  // presents the one-time token that was carried by the delivered response.
+  registerPendingDelivery(plan, ttlMs = 24 * 60 * 60 * 1000) {
+    if (!plan?.member || !plan?.thread || !plan?.session) return null;
+    if (!(plan.delivered_ids?.length) && !plan.partial) return null;
+    const token = crypto.randomBytes(18).toString("base64url");
+    const nowMs = this._now();
+    this.withTx(() => {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE expires_at <= ?").run(nowMs);
+      this.db.prepare(`DELETE FROM pending_deliveries
+        WHERE member_id = ? AND thread_id = ? AND confirmed_session_id = ?`)
+        .run(String(plan.member), String(plan.thread), String(plan.session));
+      this.db.prepare(`INSERT INTO pending_deliveries
+        (token, member_id, thread_id, confirmed_session_id, plan_json, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(token, String(plan.member), String(plan.thread), String(plan.session),
+          JSON.stringify(plan), this._nowIso(), nowMs + Math.max(1, Number(ttlMs) || 0));
+    });
+    return token;
+  }
+
+  confirmPendingDelivery(token, memberId = null) {
+    const key = String(token || "").trim();
+    if (!key) return false;
+    const row = this.db.prepare("SELECT * FROM pending_deliveries WHERE token = ?").get(key);
+    if (!row) return false;
+    if (memberId && String(memberId) !== String(row.member_id)) return false;
+    if (Number(row.expires_at) <= this._now()) {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+      return false;
+    }
+    const plan = safeJsonParse(row.plan_json, null);
+    if (!plan) {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+      return false;
+    }
+    this.commitThreadDelivery(plan);
+    this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+    return true;
+  }
   prepareThreadContext(member, session, thread, triggers = []) {
     if (!thread || !this.threadVisibleToMember(member, thread)) return null;
     const triggerIds = [...new Set((triggers || []).map((m) => m?.id).filter(Boolean).map(String))];
