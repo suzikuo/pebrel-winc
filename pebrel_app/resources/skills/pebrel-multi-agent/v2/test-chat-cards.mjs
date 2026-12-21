@@ -139,14 +139,18 @@ test("card submission persists once, delivers one structured result and survives
   assert.ok(first.result_message.body.includes("先做哪项？"));
   const wakesAfterSubmit = listDueWakes(store, { now: store._now() }).filter((item) => item.member_id === "pm");
   assert.equal(wakesAfterSubmit.length, 1, "one result wake is queued for the initiator");
-  const resultMessages = store.listThreadMessages("general").filter((row) => row.card_result);
+  const resultMessages = store.listThreadMessages("general", 100, "pm").filter((row) => row.card_result);
   assert.equal(resultMessages.length, 1);
+  const bystanderRow = store.listThreadMessages("general", 100, "dev").find((row) => row.id === first.result_message.id);
+  assert.equal(bystanderRow.card_result_hidden, true);
+  assert.equal(bystanderRow.card_result, undefined);
+  assert.ok(!bystanderRow.body.includes("尽快开始"));
 
   // Network retry / double click from the same responder is a no-op idempotent success.
   const retry = store.submitCard({ messageId: card.id, responder: "human", response: answers() });
   assert.equal(retry.idempotent, true);
   assert.equal(retry.result_message.id, first.result_message.id);
-  assert.equal(store.listThreadMessages("general").filter((row) => row.card_result).length, 1);
+  assert.equal(store.listThreadMessages("general", 100, "pm").filter((row) => row.card_result).length, 1);
   assert.equal(listDueWakes(store, { now: store._now() }).filter((item) => item.member_id === "pm").length, 1);
 
   // Another eligible responder cannot replace or add a second answer.
@@ -169,7 +173,7 @@ test("card submission persists once, delivers one structured result and survives
     assert.equal(listed.filter((row) => row.card_result?.card_id === card.id).length, 1);
     const repeatAfterRestart = reopened.submitCard({ messageId: card.id, responder: "human", response: answers() });
     assert.equal(repeatAfterRestart.idempotent, true);
-    assert.equal(reopened.listThreadMessages("general").filter((row) => row.card_result?.card_id === card.id).length, 1);
+    assert.equal(reopened.listThreadMessages("general", 100, "pm").filter((row) => row.card_result?.card_id === card.id).length, 1);
     const inbox = reopened.listInbox("pm", { statuses: ["queued", "delivered"] });
     assert.equal(inbox.filter((row) => row.card_result?.card_id === card.id).length, 1);
   } finally {
@@ -299,7 +303,7 @@ test("MCP card creation -> Hub submit -> one initiator result over the real grou
   const inboxAgain = await f.mcp("pm", "team_inbox", { include_acked: true });
   assert.equal((inboxAgain.messages || []).filter((row) => row.card_result?.card_id === cardId).length, 1);
   assert.equal(
-    f.daemon.store.listThreadMessages("general").filter((row) => row.card_result?.card_id === cardId).length,
+    f.daemon.store.listThreadMessages("general", 100, "pm").filter((row) => row.card_result?.card_id === cardId).length,
     1,
     "retries never create a second result message",
   );
@@ -316,7 +320,7 @@ test("concurrent submissions record one answer and later responders see answered
   assert.equal(a.status, 200);
   assert.equal(b.status, 200);
   assert.deepEqual([a.data.idempotent, b.data.idempotent].sort(), [false, true]);
-  assert.equal(f.daemon.store.listThreadMessages("general").filter((row) => row.card_result?.card_id === cardId).length, 1);
+  assert.equal(f.daemon.store.listThreadMessages("general", 100, "pm").filter((row) => row.card_result?.card_id === cardId).length, 1);
 
   const second = await f.mcp("pm", "team_card_send", cardInput({ responders: ["human", "dev"] }));
   const [first, other] = await Promise.all([
@@ -327,7 +331,7 @@ test("concurrent submissions record one answer and later responders see answered
   assert.deepEqual(statuses, [200, 409]);
   const conflict = first.status === 409 ? first.data : other.data;
   assert.equal(conflict.error, "card_already_answered");
-  assert.equal(f.daemon.store.listThreadMessages("general").filter((row) => row.card_result?.card_id === second.message.id).length, 1);
+  assert.equal(f.daemon.store.listThreadMessages("general", 100, "pm").filter((row) => row.card_result?.card_id === second.message.id).length, 1);
 });
 
 test("HTTP card close/expiry/permission/tamper feedback and MCP responder identity", async (t) => {
@@ -394,4 +398,248 @@ test("quick single-choice card submits on the option payload and normal messages
   const inbox = await f.mcp("pm", "team_inbox", { include_acked: true });
   const result = (inbox.messages || []).find((row) => row.card_result?.card_id === quick.message.id);
   assert.equal(result.card_result.answers[0].labels[0], "继续");
+});
+
+async function readSseUntil(url, token, predicate, timeoutMs = 3000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const frames = [];
+  try {
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index;
+      while ((index = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        const data = frame.split("\n").filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart()).join("");
+        if (!data) continue;
+        let event;
+        try { event = JSON.parse(data); } catch { continue; }
+        frames.push(event);
+        if (predicate(event, frames)) {
+          await reader.cancel().catch(() => {});
+          controller.abort();
+          return frames;
+        }
+      }
+    }
+    return frames;
+  } catch (error) {
+    if (controller.signal.aborted) return frames;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+test("author-visible card results stay private in history, snapshots, events, context and inbox", async (t) => {
+  const f = await daemonFixture(t);
+  const secret = "尽快开始";
+  const sent = await f.mcp("pm", "team_card_send", cardInput({ responders: ["human", "pm", "dev"] }));
+  assert.equal(sent.ok, true);
+  const cardId = sent.message.id;
+  const seqBefore = f.daemon.store.latestSeq();
+  const submitted = await f.request(`/api/projects/${f.project.id}/messages/${cardId}/card/submit`, answers());
+  assert.equal(submitted.status, 200);
+  const resultId = submitted.data.result_message.id;
+  assert.equal(submitted.data.result_message.card_result.answers[2].text, secret);
+
+  // Author: full result in group history, replies, snapshot preview, inbox once, context and reads.
+  const authorHistory = await f.direct("/threads/general/messages", undefined, { "X-Orch-Principal": "pm" });
+  const authorResult = authorHistory.data.messages.find((row) => row.id === resultId);
+  assert.ok(authorResult.body.includes(secret));
+  assert.equal(authorResult.card_result.card_id, cardId);
+  const authorReplies = await f.direct(`/messages/${cardId}/replies`, undefined, { "X-Orch-Principal": "pm" });
+  assert.ok(authorReplies.data.replies.find((row) => row.id === resultId).body.includes(secret));
+  const authorSnapshot = await f.direct("/snapshot", undefined, { "X-Orch-Principal": "pm" });
+  assert.ok(authorSnapshot.data.recent_messages.find((row) => row.id === resultId).body.includes(secret));
+  assert.ok(authorSnapshot.data.threads.find((row) => row.id === "general").last_message_preview.includes(secret));
+  const authorContext = f.daemon.store.threadContext("pm", "sess-author", "general", [], { commit: false });
+  assert.ok(authorContext.messages.some((row) => row.id === resultId && row.body.includes(secret)));
+  assert.ok(f.daemon.store.readMessageForMember("pm", resultId).message.body.includes(secret));
+  const authorInbox = await f.mcp("pm", "team_inbox", { include_acked: true });
+  const authorResults = (authorInbox.messages || []).filter((row) => row.id === resultId);
+  assert.equal(authorResults.length, 1);
+  assert.ok(authorResults[0].body.includes(secret));
+  assert.equal(authorResults[0].card_result.answers[2].text, secret);
+  assert.equal((authorInbox.messages || []).filter((row) => row.card_result?.card_id === cardId).length, 1);
+
+  // Bystander (an eligible responder who did not answer): no body, structured answer or card response.
+  const devHistory = await f.direct("/threads/general/messages", undefined, { "X-Orch-Principal": "dev" });
+  const devResult = devHistory.data.messages.find((row) => row.id === resultId);
+  assert.equal(devResult.card_result_hidden, true);
+  assert.equal(devResult.card_result, undefined);
+  assert.equal(devResult.card_result_json, undefined);
+  assert.ok(!devResult.body.includes(secret));
+  const devCard = devHistory.data.messages.find((row) => row.id === cardId);
+  assert.equal(devCard.card_state.status, "answered");
+  assert.equal(devCard.card_state.response, undefined);
+  const devPage = await f.direct("/messages?limit=100", undefined, { "X-Orch-Principal": "dev" });
+  assert.ok(!devPage.data.messages.find((row) => row.id === resultId).body.includes(secret));
+  assert.equal(devPage.data.messages.find((row) => row.id === resultId).card_result, undefined);
+  const devReplies = await f.direct(`/messages/${cardId}/replies`, undefined, { "X-Orch-Principal": "dev" });
+  assert.ok(!devReplies.data.replies.find((row) => row.id === resultId).body.includes(secret));
+  const devSnapshot = await f.direct("/snapshot", undefined, { "X-Orch-Principal": "dev" });
+  assert.ok(!devSnapshot.data.recent_messages.find((row) => row.id === resultId).body.includes(secret));
+  assert.ok(!devSnapshot.data.threads.find((row) => row.id === "general").last_message_preview.includes(secret));
+  const devContext = f.daemon.store.threadContext("dev", "sess-dev", "general", [], { commit: false });
+  assert.ok(!JSON.stringify(devContext).includes(secret));
+  const devRead = f.daemon.store.readMessageForMember("dev", resultId);
+  assert.equal(devRead.ok, true);
+  assert.ok(!devRead.message.body.includes(secret));
+
+  // Global event/SSE stream never carries private answer content, including seen events.
+  const sseFrames = await readSseUntil(`${f.daemon.meta.url}/events?since=${seqBefore}`, f.daemon.meta.token,
+    (event) => event.kind === "message.queued" && event.payload?.id === resultId);
+  const queuedEvent = sseFrames.find((event) => event.kind === "message.queued" && event.payload?.id === resultId);
+  assert.ok(queuedEvent);
+  assert.equal(queuedEvent.payload.card_result_hidden, true);
+  assert.equal(queuedEvent.payload.card_result, undefined);
+  assert.equal(queuedEvent.payload.card_result_json, undefined);
+  assert.ok(!queuedEvent.payload.body.includes(secret));
+  assert.ok(!JSON.stringify(sseFrames).includes(secret), "SSE payloads never contain the private answer");
+  const seenEvent = f.daemon.store.listEventsSince(seqBefore, 200)
+    .find((event) => event.kind === "message.seen" && event.entity_id === resultId);
+  assert.ok(seenEvent);
+  assert.ok(!seenEvent.payload.body.includes(secret));
+  assert.equal(seenEvent.payload.card_result, undefined);
+
+  // Shared visibility keeps the same result readable to the group and on the event stream.
+  const sharedSent = await f.mcp("pm", "team_card_send", cardInput({ visibility: "shared", responders: ["human", "pm", "dev"] }));
+  assert.equal(sharedSent.ok, true);
+  const sharedSeq = f.daemon.store.latestSeq();
+  const sharedSubmit = await f.request(`/api/projects/${f.project.id}/messages/${sharedSent.message.id}/card/submit`, answers());
+  assert.equal(sharedSubmit.status, 200);
+  const sharedResultId = sharedSubmit.data.result_message.id;
+  const devSharedHistory = await f.direct("/threads/general/messages", undefined, { "X-Orch-Principal": "dev" });
+  const devSharedResult = devSharedHistory.data.messages.find((row) => row.id === sharedResultId);
+  assert.ok(devSharedResult.body.includes(secret));
+  assert.equal(devSharedResult.card_result.card_id, sharedSent.message.id);
+  assert.equal(devSharedHistory.data.messages.find((row) => row.id === sharedSent.message.id).card_state.response.answers[2].text, secret);
+  const devSharedSnapshot = await f.direct("/snapshot", undefined, { "X-Orch-Principal": "dev" });
+  assert.ok(devSharedSnapshot.data.recent_messages.find((row) => row.id === sharedResultId).body.includes(secret));
+  assert.ok(devSharedSnapshot.data.threads.find((row) => row.id === "general").last_message_preview.includes(secret));
+  const devSharedContext = f.daemon.store.threadContext("dev", "sess-dev-shared", "general", [], { commit: false });
+  assert.ok(devSharedContext.messages.some((row) => row.id === sharedResultId && row.body.includes(secret)));
+  const sharedSse = await readSseUntil(`${f.daemon.meta.url}/events?since=${sharedSeq}`, f.daemon.meta.token,
+    (event) => event.kind === "message.queued" && event.payload?.id === sharedResultId);
+  const sharedEvent = sharedSse.find((event) => event.kind === "message.queued" && event.payload?.id === sharedResultId);
+  assert.ok(sharedEvent.payload.body.includes(secret));
+  assert.equal(sharedEvent.payload.card_result.card_id, sharedSent.message.id);
+  assert.equal(f.daemon.store.listThreadMessages("general").find((row) => row.id === sharedResultId).card_result.card_id, sharedSent.message.id);
+});
+
+test("card submit rechecks live thread eligibility after roster changes while keeping idempotent retry", async (t) => {
+  const f = await daemonFixture(t);
+  f.daemon.store.upsertMember({ id: "pm", role: "pm", cli: "pi", is_coordinator: true });
+  f.daemon.store.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  const created = await f.direct("/threads", {
+    id: "cards-thread", protocol: "pair-chat", participants: { pm: "first", dev: "second" }, created_by: "pm",
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.ok, true);
+  const rosterRevision = created.data.protocol.revision;
+
+  const deniedCard = await f.mcp("pm", "team_card_send", {
+    ...cardInput({ responders: ["human", "pm", "dev"] }), thread_id: "cards-thread",
+  });
+  assert.equal(deniedCard.ok, true);
+  const retryCard = await f.mcp("pm", "team_card_send", {
+    ...cardInput({ responders: ["human", "pm", "dev"] }), thread_id: "cards-thread",
+  });
+  assert.equal(retryCard.ok, true);
+  const humanCard = await f.mcp("pm", "team_card_send", {
+    ...cardInput({ responders: ["human", "pm"] }), thread_id: "cards-thread",
+  });
+  assert.equal(humanCard.ok, true);
+
+  const answered = await f.mcp("dev", "team_card_submit", { message_id: retryCard.message.id, answers: answers().answers });
+  assert.equal(answered.ok, true);
+  assert.equal(answered.idempotent, false);
+  const firstResultId = answered.result_message.id;
+
+  const narrowed = await f.direct("/threads/cards-thread/human_override", {
+    actor_id: "pm", revision: rosterRevision, participants: { pm: "first" },
+  });
+  assert.equal(narrowed.status, 200);
+  assert.deepEqual(narrowed.data.protocol.participants, { pm: "first" });
+
+  const deniedMcp = await f.mcp("dev", "team_card_submit", { message_id: deniedCard.message.id, answers: answers().answers });
+  assert.equal(deniedMcp.ok, false);
+  assert.equal(deniedMcp.error, "responder_not_allowed");
+  const deniedHttp = await f.direct(`/messages/${deniedCard.message.id}/card/submit`, answers(), { "X-Orch-Principal": "dev" });
+  assert.equal(deniedHttp.status, 403);
+  assert.equal(deniedHttp.data.error, "responder_not_allowed");
+  assert.equal(f.daemon.store.listThreadMessages("cards-thread", 100, "pm")
+    .filter((row) => row.card_result?.card_id === deniedCard.message.id).length, 0);
+
+  const retryMcp = await f.mcp("dev", "team_card_submit", { message_id: retryCard.message.id, answers: answers().answers });
+  assert.equal(retryMcp.ok, true);
+  assert.equal(retryMcp.idempotent, true);
+  assert.deepEqual(retryMcp.response, answers());
+  assert.equal(retryMcp.result_message.id, firstResultId);
+  const retryHttp = await f.direct(`/messages/${retryCard.message.id}/card/submit`, answers(), { "X-Orch-Principal": "dev" });
+  assert.equal(retryHttp.status, 200);
+  assert.equal(retryHttp.data.idempotent, true);
+  assert.equal(retryHttp.data.result_message.id, firstResultId);
+  assert.equal(f.daemon.store.listThreadMessages("cards-thread", 100, "pm")
+    .filter((row) => row.card_result?.card_id === retryCard.message.id).length, 1);
+
+  const humanHttp = await f.direct(`/messages/${humanCard.message.id}/card/submit`, answers());
+  assert.equal(humanHttp.status, 200);
+  assert.equal(humanHttp.data.ok, true);
+  const pmCard = await f.mcp("pm", "team_card_send", {
+    ...cardInput({ responders: ["human", "pm"] }), thread_id: "cards-thread",
+  });
+  assert.equal(pmCard.ok, true);
+  const pmOk = await f.mcp("pm", "team_card_submit", { message_id: pmCard.message.id, answers: answers().answers });
+  assert.equal(pmOk.ok, true);
+  assert.equal(pmOk.idempotent, false);
+});
+
+test("protocol thread eligibility is enforced at submit and persisted retry survives reopen", (t) => {
+  const { store, reopen } = storeFixture(t);
+  store.ensureThread({ id: "peer", title: "peer", kind: "protocol", created_by: "pm" });
+  store.db.prepare(`INSERT INTO thread_protocols
+    (thread_id, definition_json, participants_json, moderator, state, revision, entered_at, visits_json)
+    VALUES (?, ?, ?, NULL, 'active', 1, ?, '{}')`)
+    .run("peer", JSON.stringify({ id: "chat", context_mode: "sticky", initial: "active", states: { active: {} }, terminals: ["aborted"] }),
+      JSON.stringify({ pm: "member", dev: "member" }), store._now());
+  const definition = normalizeCardDefinition(cardInput({ responders: ["human", "pm", "dev"] }), { roster: ["pm", "dev"], nowMs: store._now() });
+  const answeredCard = store.sendCard({ thread_id: "peer", from_id: "pm", card: definition });
+  const deniedCard = store.sendCard({ thread_id: "peer", from_id: "pm", card: definition });
+
+  const first = store.submitCard({ messageId: answeredCard.id, responder: "dev", response: answers() });
+  assert.equal(first.idempotent, false);
+  store.db.prepare("UPDATE thread_protocols SET participants_json = ? WHERE thread_id = ?")
+    .run(JSON.stringify({ pm: "member" }), "peer");
+  assert.throws(
+    () => store.submitCard({ messageId: deniedCard.id, responder: "dev", response: answers() }),
+    (error) => error instanceof CardError && error.code === "responder_not_allowed" && error.status === 403,
+  );
+
+  const reopened = reopen();
+  try {
+    const retry = reopened.submitCard({ messageId: answeredCard.id, responder: "dev", response: answers() });
+    assert.equal(retry.idempotent, true);
+    assert.equal(retry.result_message.id, first.result_message.id);
+    assert.deepEqual(retry.response, answers());
+    assert.throws(
+      () => reopened.submitCard({ messageId: deniedCard.id, responder: "dev", response: answers() }),
+      (error) => error instanceof CardError && error.code === "responder_not_allowed" && error.status === 403,
+    );
+    const pmStillMember = reopened.submitCard({ messageId: deniedCard.id, responder: "pm", response: answers() });
+    assert.equal(pmStillMember.idempotent, false);
+  } finally {
+    reopened.close?.();
+  }
 });

@@ -292,6 +292,20 @@ export function resultMessageId(cardMessageId, hash) {
   return `msg_card_result_${hash(String(cardMessageId)).slice(0, 24)}`;
 }
 
+export const CARD_RESULT_REDACTED_BODY = "【卡片答复】已提交（内容仅发起人及答复者可见）";
+
+/**
+ * One authority for whether a card response (state or result reply) may be
+ * read by a viewer. `shared` is group-readable; `author` is limited to the
+ * card initiator and the responder who actually answered. A missing viewer
+ * (e.g. the global event stream) only sees `shared` content.
+ */
+export function canSeeCardResponse(def, cardRow, state, viewer) {
+  if (def?.visibility === "shared") return true;
+  if (viewer == null || viewer === "") return false;
+  return viewer === cardRow?.from_id || (state?.answered_by != null && viewer === state.answered_by);
+}
+
 /**
  * Public state of one card for a given viewer. Choice values follow the card's
  * visibility rule; status and timestamps remain visible so every client can
@@ -312,11 +326,8 @@ export function decorateCardState(def, messageRow, state, viewer, nowMs = Date.n
     status = "expired";
     reason = "expired";
   }
-  const canSeeResponse = def.visibility === "shared"
-    || (viewer != null && state?.answered_by === viewer)
-    || (viewer != null && messageRow?.from_id === viewer);
   let response = null;
-  if (answered && canSeeResponse && state.response_json) {
+  if (answered && canSeeCardResponse(def, messageRow, state, viewer) && state.response_json) {
     try {
       response = JSON.parse(state.response_json);
     } catch {

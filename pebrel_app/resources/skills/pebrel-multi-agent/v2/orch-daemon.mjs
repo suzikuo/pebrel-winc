@@ -96,7 +96,7 @@ const DIRECT_REPLY_MAX_BYTES = 1200;
 
 function directReplyPlan(store, memberId, target, item, pane) {
   if (!item || item.kind !== "message" || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
-  const message = store.getMessage(item.item_id);
+  const message = store.getMessage(item.item_id, memberId);
   if (!message || Number(message.actionable) === 0) return null;
   if (message.reply_to || (message.attachments && message.attachments.length)) return null;
   if (!["human", "user"].includes(message.from_id) && !store.getMember(message.from_id)) return null;
@@ -2584,7 +2584,7 @@ export async function startDaemon({
     let budget = REPLY_QUOTE_BUDGET_BYTES;
     for (const message of pkg.messages || []) {
       if (!message?.reply_to) continue;
-      const original = store.getMessage(message.reply_to);
+      const original = store.getMessage(message.reply_to, memberId);
       if (!original || original.thread_id !== message.thread_id || !store.messageVisibleToMember(memberId, original)) continue;
       const quote = { id: original.id, from_id: original.from_id, body: String(original.body ?? ""), created_at: original.created_at };
       const cost = Buffer.byteLength(JSON.stringify(quote));
@@ -4031,7 +4031,7 @@ export async function startDaemon({
       }
       const repMatch = pathname.match(/^\/messages\/([^/]+)\/replies$/);
       if (req.method === "GET" && repMatch) {
-        return sendJson(res, 200, { ok: true, replies: store.listRepliesTo(decodeURIComponent(repMatch[1])) });
+        return sendJson(res, 200, { ok: true, replies: store.listRepliesTo(decodeURIComponent(repMatch[1]), requestPrincipal()) });
       }
 
       // ---------------- Memory (spec §1 / §3 / §5 / §6) ----------------

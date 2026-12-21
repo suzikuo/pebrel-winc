@@ -16,8 +16,10 @@ import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
 import {
+  CARD_RESULT_REDACTED_BODY,
   CardError,
   buildCardResult,
+  canSeeCardResponse,
   decorateCardState,
   formatCardResultBody,
   formatCardSummary,
@@ -1100,8 +1102,8 @@ export class OrchStore {
   listThreads(limit = 50, memberId = 'human') {
     const roster = this.groupRoster();
     const member = String(memberId || 'human');
+    const latest = this.db.prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1");
     return this.db.prepare(`SELECT t.*, t.updated_at AS last_activity_at,
-      COALESCE((SELECT substr(body,1,80) FROM messages WHERE thread_id=t.id ORDER BY created_at DESC, rowid DESC LIMIT 1),'') AS last_message_preview,
       COALESCE((SELECT count(*) FROM messages m
         LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
         LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
@@ -1112,7 +1114,17 @@ export class OrchStore {
       p.participants_json FROM threads t LEFT JOIN thread_protocols p ON p.thread_id=t.id
       WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`)
       .all(member, member, member, member, limit)
-      .map(({ participants_json, ...thread }) => ({ ...thread, default_target_id: this.groupRoute(thread.id, roster).target, members: Object.keys(safeJsonParse(participants_json || '{}', {})) }));
+      .map(({ participants_json, ...thread }) => {
+        const last = latest.get(thread.id);
+        const last_message_preview = last
+          ? Array.from(String(this._messageView(last, member).body ?? "")).slice(0, 80).join("")
+          : "";
+        return {
+          ...thread, last_message_preview,
+          default_target_id: this.groupRoute(thread.id, roster).target,
+          members: Object.keys(safeJsonParse(participants_json || '{}', {})),
+        };
+      });
   }
 
   sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null, actionable }, senderContext, recipients) {
@@ -1178,7 +1190,8 @@ export class OrchStore {
       if (def.expires_at && Date.parse(def.expires_at) <= now) {
         throw new CardError("card_expired", 410, { card_state: publicState(actor) });
       }
-      if (!Array.isArray(def.responders) || !def.responders.includes(actor)) {
+      if (!Array.isArray(def.responders) || !def.responders.includes(actor)
+          || !this.cardResponderEligibleInThread(raw, actor)) {
         throw new CardError("responder_not_allowed", 403, { card_state: publicState(actor) });
       }
       const normalized = validateCardResponse(def, response);
@@ -1316,8 +1329,15 @@ export class OrchStore {
       }
     }
     if (row.card_result_json) {
-      const result = safeJsonParse(row.card_result_json, null);
-      if (result) view.card_result = result;
+      if (this._cardResultHidden(row, viewer)) {
+        view.body = CARD_RESULT_REDACTED_BODY;
+        view.card_result_hidden = true;
+        delete view.card_result_json;
+        delete view.card_result;
+      } else {
+        const result = safeJsonParse(row.card_result_json, null);
+        if (result) view.card_result = result;
+      }
     }
     return view;
   }
@@ -1327,6 +1347,30 @@ export class OrchStore {
     if (!def) return null;
     const state = this.db.prepare("SELECT * FROM card_states WHERE message_id = ?").get(String(messageRow.id));
     return decorateCardState(def, messageRow, state, viewer, this._now());
+  }
+
+  // Result replies carry the same visibility rule as their parent card. The
+  // check runs at read time so every list/snapshot/inbox/context path agrees.
+  _cardResultVisibility(row, viewer) {
+    if (!row?.card_result_json) return null;
+    const parent = row.reply_to
+      ? this.db.prepare("SELECT * FROM messages WHERE id = ?").get(String(row.reply_to))
+      : null;
+    const def = parent?.card_json ? safeJsonParse(parent.card_json, null) : null;
+    if (!parent || !def) return { hidden: true };
+    const state = this.db.prepare("SELECT * FROM card_states WHERE message_id = ?").get(String(parent.id));
+    return { hidden: !canSeeCardResponse(def, parent, state, viewer) };
+  }
+
+  _cardResultHidden(row, viewer) {
+    return Boolean(this._cardResultVisibility(row, viewer)?.hidden);
+  }
+
+  // A member responder must still belong to the card's thread (and exist in
+  // the roster) at submit time; protocol rosters can change after creation.
+  cardResponderEligibleInThread(row, actor) {
+    if (actor === "human") return true;
+    return Boolean(this.getMember(actor)) && this.threadVisibleToMember(actor, row.thread_id);
   }
 
   listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null } = {}) {
@@ -1396,17 +1440,18 @@ export class OrchStore {
       .get(thread, startAt, startAt, startSeq, ids, aheadJson)?.c || 0);
     const rows = [];
     if (partial) {
-      const first = this.db.prepare(`SELECT id, from_id, kind, body, created_at, rowid AS seq
+      const first = this.db.prepare(`SELECT id, from_id, kind, body, created_at, reply_to, card_result_json, rowid AS seq
         FROM messages WHERE id = ? AND ${where}`)
         .get(partial.id, thread, startAt, startAt, startSeq, ids, aheadJson);
       if (first) {
-        const length = Array.from(String(first.body ?? "")).length;
+        const firstBody = this._cardResultHidden(first, member) ? CARD_RESULT_REDACTED_BODY : String(first.body ?? "");
+        const length = Array.from(firstBody).length;
         if (partial.offset >= length) {
           partial = null;
         } else {
           rows.push(first);
           if (maxCount > 1) {
-            rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at
+            rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at, reply_to, card_result_json
               FROM messages WHERE thread_id = ? AND kind IN ('chat','reply')
                 AND (created_at > ? OR (created_at = ? AND rowid > ?))
                 AND id NOT IN (SELECT value FROM json_each(?))
@@ -1420,7 +1465,7 @@ export class OrchStore {
       }
     }
     if (!partial) {
-      rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at FROM messages WHERE ${where}
+      rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at, reply_to, card_result_json FROM messages WHERE ${where}
         ORDER BY created_at ASC, rowid ASC LIMIT ?`)
         .all(thread, startAt, startAt, startSeq, ids, aheadJson, maxCount));
     }
@@ -1430,7 +1475,7 @@ export class OrchStore {
     let partialPlan = null;
     for (const row of rows) {
       const startOffset = partial && row.id === partial.id ? partial.offset : 0;
-      const bodyText = String(row.body ?? "");
+      const bodyText = this._cardResultHidden(row, member) ? CARD_RESULT_REDACTED_BODY : String(row.body ?? "");
       const chars = Array.from(bodyText);
       const remaining = Math.max(0, chars.length - startOffset);
       const sepCost = messages.length > 0 ? 1 : 0;
@@ -1604,7 +1649,7 @@ export class OrchStore {
   }
 
   readMessageForMember(memberId, messageId, { offset = 0, maxChars = 2000 } = {}) {
-    const message = this.getMessage(messageId);
+    const message = this.getMessage(messageId, memberId);
     if (!message) return { ok: false, error: "message_not_found" };
     if (!this.messageVisibleToMember(memberId, message)) return { ok: false, error: "message_not_visible" };
     const chars = Array.from(String(message.body ?? ""));
@@ -1760,15 +1805,15 @@ export class OrchStore {
       const done = Object.values(receipts).every(s => ['acked', 'skipped'].includes(s));
       this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'acked' ELSE status END,
         acked_at = CASE WHEN ? THEN ? ELSE acked_at END WHERE id = ?`).run(JSON.stringify(receipts), +done, +done, ts, msgId);
-      const saved = this.getMessage(msgId);
-      emit('message.acked', 'message', msgId, { ...saved, acked_by: actorId });
+      const saved = this.getMessage(msgId, actorId);
+      emit('message.acked', 'message', msgId, { ...this.getMessage(msgId), acked_by: actorId });
       return saved;
     }
     const { changes } = this.db
       .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND acked_at IS NULL")
       .run(ts, String(msgId));
-    const saved = this.getMessage(msgId);
-    if (changes) emit("message.acked", "message", msgId, { ...saved, acked_by: actorId });
+    const saved = this.getMessage(msgId, actorId);
+    if (changes) emit("message.acked", "message", msgId, { ...this.getMessage(msgId), acked_by: actorId });
     return saved;
   }
 
@@ -2124,7 +2169,7 @@ export class OrchStore {
         .run(message.id);
       if (!saved.changes) return message;
       const seen = { ...message, status: "seen" };
-      emit("message.seen", "message", message.id, seen);
+      emit("message.seen", "message", message.id, this.getMessage(message.id) ?? seen);
       return seen;
     })).result : read();
     return { jobs: thread_id ? jobs.filter((job) => thread_id === `run:${job.run_id}`) : jobs, messages };
@@ -3670,7 +3715,7 @@ export class OrchStore {
     return {
       seq: this.latestSeq(),
       members: this.listMembers(),
-      threads: this.listThreads(30),
+      threads: this.listThreads(30, viewer),
       recent_messages: this.listRecentMessages(40, viewer),
       runs: this.listRuns(50),
       jobs: this.listJobs(runId),

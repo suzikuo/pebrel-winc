@@ -15,13 +15,15 @@ restarts converge on one persisted answer and one result delivery.
 
 ## Evidence
 
-- Card rules and response validation live in
-  `pebrel_app/resources/skills/pebrel-multi-agent/v2/cards.mjs`.
+- Card rules, one response-visibility predicate (`canSeeCardResponse`) and response
+  validation live in `pebrel_app/resources/skills/pebrel-multi-agent/v2/cards.mjs`.
 - Persistence and idempotent delivery live in
   `pebrel_app/resources/skills/pebrel-multi-agent/v2/db.mjs` (`messages.card_json`,
   `messages.card_result_json`, `card_states`) and are exercised by
   `test-chat-cards.mjs` (store reopen, idempotent retry, concurrent HTTP submits,
-  expiry/close/permission/tamper, MCP send → Hub submit → initiator inbox).
+  expiry/close/permission/tamper, MCP send → Hub submit → initiator inbox, result
+  visibility across history/snapshot/SSE/thread context/inbox, and protocol roster
+  changes after creation with persisted retry).
 - `orch-hub.mjs` stamps `X-Orch-Principal: human` on project routes and strips
   client-supplied member headers, so `POST /messages/:mid/card/submit` never trusts a
   client-supplied responder. MCP tools derive the responder from the member route.
@@ -44,6 +46,18 @@ restarts converge on one persisted answer and one result delivery.
    `card_already_answered`. Expiry is computed against stored `expires_at`; explicit
    closing records actor/reason. Result messages carry structured `card_result` plus
    the readable text body, and the deterministic id prevents a second delivery.
+   The same `canSeeCardResponse` rule filters both `card_state.response` and the
+   result reply: `author` results expose body/`card_result` only to the initiator and
+   the responder who answered; group history, replies, snapshot previews, SSE/event
+   payloads and model thread context redact them for everyone else, while `shared`
+   stays group-readable. Event payloads are always emitted viewer-less, so private
+   content never enters the global event stream.
+   Submission still requires the actor to be listed in the creation-time
+   `responders`, and additionally rechecks current thread eligibility for member
+   responders (roster/protocol participants and non-archived thread state) in the
+   shared store write path used by both HTTP and MCP. The already-answered idempotent
+   retry path runs before that live check so a legitimate responder's persisted retry
+   keeps succeeding after a roster change.
 4. Expose MCP tools `team_card_send`, `team_card_submit` and `team_card_close`, plus
    HTTP `POST /messages/:mid/card/submit` and `/card/close` behind the existing Hub
    project proxy whitelist. `team_inbox`/thread messages include `card`,
@@ -73,7 +87,7 @@ restarts converge on one persisted answer and one result delivery.
 
 ## Validation
 
-- `node --test test-chat-cards.mjs` (8 tests passing).
+- `node --test test-chat-cards.mjs` (11 tests passing).
 - Full v2 Node suite (`node --test test-*.mjs`) passing with existing skips.
 - Rust card domain tests in `pebrel_app/src/teams/cards.rs` and GPUI tests in
   `teams_panel_tests/cards.rs`.
