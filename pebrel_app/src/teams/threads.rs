@@ -27,6 +27,11 @@ pub struct ThreadInfo {
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub unread_count: u64,
+    /// First message newer than this member's read cursor (same channel).
+    #[serde(default)]
+    pub first_unread_id: Option<String>,
+    #[serde(default)]
+    pub first_unread_rowid: Option<u64>,
     #[serde(default)]
     pub default_target_id: Option<String>,
     #[serde(default)]
@@ -364,19 +369,41 @@ impl HubClient {
         Ok(response.messages)
     }
 
+    pub fn list_thread_messages_around(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        around_rowid: u64,
+    ) -> Result<Vec<Message>, HubError> {
+        let response: ThreadMessagesResponse = self.get_json(&format!(
+            "/api/projects/{}/threads/{}/messages?around_rowid={}",
+            encode_path_segment(project_id),
+            encode_path_segment(thread_id),
+            around_rowid
+        ))?;
+        Ok(response.messages)
+    }
+
     /// Advance the personal read cursor for one channel (`POST /threads/:id/read`).
-    /// The hub returns the stored cursor and the recomputed unread count.
+    /// `upto_rowid` is the rendered tail's server `seq`; the hub verifies it
+    /// belongs to the channel and never advances past it. The returned cursor
+    /// carries the recomputed unread count.
     pub fn mark_thread_read(
         &self,
         project_id: &str,
         thread_id: &str,
         member_id: &str,
+        upto_rowid: u64,
     ) -> Result<ThreadReadCursor, HubError> {
         let member_id = member_id.trim();
-        if project_id.trim().is_empty() || thread_id.trim().is_empty() || member_id.is_empty() {
+        if project_id.trim().is_empty()
+            || thread_id.trim().is_empty()
+            || member_id.is_empty()
+            || upto_rowid == 0
+        {
             return Err(HubError::Rejected {
                 status: 400,
-                message: "project, thread and member are required".to_owned(),
+                message: "project, thread, member and rendered tail are required".to_owned(),
             });
         }
         let url = self.url(&format!(
@@ -384,8 +411,11 @@ impl HubClient {
             encode_path_segment(project_id),
             encode_path_segment(thread_id)
         ));
-        let body = serde_json::to_vec(&serde_json::json!({ "member_id": member_id }))
-            .map_err(|error| HubError::Decode(error.to_string()))?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "member_id": member_id,
+            "upto_rowid": upto_rowid,
+        }))
+        .map_err(|error| HubError::Decode(error.to_string()))?;
         let response = self.execute_with_rejection("POST", &url, Some(&body))?;
         let parsed: ThreadReadResponse = serde_json::from_slice(&response.body)
             .map_err(|error| HubError::Decode(error.to_string()))?;

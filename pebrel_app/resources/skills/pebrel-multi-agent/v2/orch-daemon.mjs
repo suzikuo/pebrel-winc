@@ -3822,15 +3822,17 @@ export async function startDaemon({
         if (body.member_id !== undefined && (typeof body.member_id !== 'string' || !body.member_id.trim())) {
           return sendJson(res, 400, { ok: false, error: 'invalid_member_id' });
         }
-        if (body.upto_rowid !== undefined && body.upto_rowid !== null && (!Number.isSafeInteger(Number(body.upto_rowid)) || Number(body.upto_rowid) < 0)) {
-          return sendJson(res, 400, { ok: false, error: 'invalid_cursor' });
+        if (body.upto_rowid === undefined || body.upto_rowid === null
+          || !Number.isSafeInteger(Number(body.upto_rowid)) || Number(body.upto_rowid) < 1) {
+          return sendJson(res, 400, { ok: false, error: body.upto_rowid === undefined || body.upto_rowid === null ? 'read_tail_required' : 'invalid_read_tail' });
         }
         if (id !== 'general' && !store.getThread(id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
         try {
-          const cursor = store.markThreadRead({ thread_id: id, member_id: body.member_id ?? 'human', upto_rowid: body.upto_rowid ?? null });
+          const cursor = store.markThreadRead({ thread_id: id, member_id: body.member_id ?? 'human', upto_rowid: body.upto_rowid });
           return sendJson(res, 200, { ok: true, cursor });
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: String(error?.message || error) });
+          const message = String(error?.message || error);
+          return sendJson(res, 400, { ok: false, error: message === 'invalid_read_tail' || message === 'read_tail_required' ? message : 'invalid_cursor' });
         }
       }
       const groupMatch = pathname.match(/^\/threads\/([^/]+)(?:\/(members)(?:\/([^/]+))?)?$/);
@@ -3905,7 +3907,15 @@ export async function startDaemon({
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
         const id = decodeURIComponent(thrMsgMatch[1]);
-        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(id, 100, requestPrincipal()), pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
+        const around = url.searchParams.get("around_rowid");
+        if (around !== null && (!/^\d+$/.test(around) || Number(around) < 1)) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_cursor' });
+        }
+        const viewer = requestPrincipal();
+        const messages = around === null
+          ? store.listThreadMessages(id, 100, viewer)
+          : store.listThreadMessagesAround(id, Number(around), 50, viewer);
+        return sendJson(res, 200, { ok: true, messages, pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
       }
       const inboxMatch = pathname.match(/^\/inbox\/([^/]+)$/);
       if (req.method === "GET" && inboxMatch) {

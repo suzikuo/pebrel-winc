@@ -1074,19 +1074,22 @@ export class OrchStore {
       .get(String(threadId), String(memberId || 'human')) || null;
   }
 
-  // Advance one member's read position in a channel. `upto_rowid` lets a client
-  // pin the position to the newest message it actually rendered; the cursor
-  // never moves backwards.
+  // Advance one member's read position in a channel. The client must pin the
+  // rendered tail's rowid; it must name a message in this channel or nothing
+  // advances. The cursor never moves backwards and never defaults to the latest
+  // row, so a message arriving while the request is in flight stays unread.
   markThreadRead({ thread_id, member_id = 'human', upto_rowid = null } = {}) {
     const threadId = String(thread_id ?? '').trim();
     const member = String(member_id ?? '').trim();
     if (!threadId) throw new Error('thread_id is required');
     if (!member) throw new Error('member_id is required');
+    if (upto_rowid === null || upto_rowid === undefined) throw new Error('read_tail_required');
+    const target = Number(upto_rowid);
+    if (!Number.isSafeInteger(target) || target < 1) throw new Error('invalid_read_tail');
+    if (!this.db.prepare('SELECT 1 AS ok FROM messages WHERE thread_id = ? AND rowid = ?').get(threadId, target)) {
+      throw new Error('invalid_read_tail');
+    }
     return this.withTx((emit) => {
-      const latest = Number(this.db.prepare('SELECT COALESCE(MAX(rowid), 0) AS last FROM messages WHERE thread_id = ?')
-        .get(threadId)?.last ?? 0);
-      const requested = upto_rowid === null || upto_rowid === undefined ? latest : Number(upto_rowid);
-      const target = Math.max(0, Math.min(latest, Number.isFinite(requested) ? Math.trunc(requested) : latest));
       const existing = Number(this.threadReadCursor(threadId, member)?.last_rowid ?? 0);
       const last_rowid = Math.max(existing, target);
       const ts = this._nowIso();
@@ -1111,9 +1114,24 @@ export class OrchStore {
           AND m.from_id <> ? AND m.from_id <> 'system'
           AND m.kind IN ('chat','reply')
           AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)), 0) AS unread_count,
+      (SELECT m.id FROM messages m
+        LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+        LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+          AND m.from_id <> ? AND m.from_id <> 'system'
+          AND m.kind IN ('chat','reply')
+          AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)
+        ORDER BY m.rowid ASC LIMIT 1) AS first_unread_id,
+      (SELECT MIN(m.rowid) FROM messages m
+        LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+        LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+          AND m.from_id <> ? AND m.from_id <> 'system'
+          AND m.kind IN ('chat','reply')
+          AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)) AS first_unread_rowid,
       p.participants_json FROM threads t LEFT JOIN thread_protocols p ON p.thread_id=t.id
       WHERE COALESCE(p.state,'') NOT IN ('aborted','archived') ORDER BY t.updated_at DESC LIMIT ?`)
-      .all(member, member, member, member, limit)
+      .all(...Array(12).fill(member), limit)
       .map(({ participants_json, ...thread }) => {
         const last = latest.get(thread.id);
         const last_message_preview = last
@@ -1676,9 +1694,21 @@ export class OrchStore {
 
   listThreadMessages(threadId, limit = 100, viewer = null) {
     return this.db
-      .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .prepare("SELECT rowid AS seq, * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
       .all(String(threadId), limit)
       .reverse()
+      .map((r) => this._messageView(r, viewer));
+  }
+
+  // One page starting at the first unread message. This reaches positions
+  // older than the default newest-message page (reminder jumps).
+  listThreadMessagesAround(threadId, aroundRowid, limit = 50, viewer = null) {
+    const anchor = Number(aroundRowid);
+    if (!Number.isSafeInteger(anchor) || anchor < 1) return [];
+    const size = Math.max(1, Math.min(Number(limit) || 50, 200));
+    return this.db
+      .prepare("SELECT rowid AS seq, * FROM messages WHERE thread_id = ? AND rowid >= ? ORDER BY rowid ASC LIMIT ?")
+      .all(String(threadId), anchor, size)
       .map((r) => this._messageView(r, viewer));
   }
 
@@ -1694,7 +1724,7 @@ export class OrchStore {
     const filter = cursor ? "WHERE (created_at, id) < (?, ?)" : "";
     const params = cursor ? [cursor.created_at, cursor.id] : [];
     const rows = this.db
-      .prepare(`SELECT * FROM messages ${filter} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .prepare(`SELECT rowid AS seq, * FROM messages ${filter} ORDER BY created_at DESC, id DESC LIMIT ?`)
       .all(...params, limit + 1);
     const has_more = rows.length > limit;
     if (has_more) rows.pop();

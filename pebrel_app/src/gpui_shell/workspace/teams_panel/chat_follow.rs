@@ -107,4 +107,139 @@ impl TeamsPanel {
         self.start_fetch(cx);
         cx.notify();
     }
+    pub(super) fn enter_team_chat(&mut self) {
+        self.segment = Segment::Messages;
+        self.in_conversation = true;
+        self.project_picker_open = false;
+    }
+
+    pub(super) fn switch_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let project = self.data.all_projects.iter().find(|p| p.id == project_id);
+        if project.is_none() && !self.matches.iter().any(|m| m.project_id == project_id) {
+            return;
+        }
+        let running = project.is_some_and(|p| p.ephemeral || p.state == "running");
+        if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
+            self.project_picker_open = false;
+            self.project_pinned = true;
+            self.follow_deferred = false;
+            self.selected_project = Some(project_id);
+        } else {
+            self.show_project(project_id, cx);
+        }
+        if running {
+            self.enter_team_chat();
+        } else {
+            self.segment = Segment::Overview;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.reset_for_project(project_id, cx);
+        self.start_fetch(cx);
+    }
+
+    /// Reset per-project panel state without starting the network poll, so a
+    /// targeted channel jump can install its pending destination first.
+    pub(super) fn reset_for_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.project_picker_open = false;
+        self.project_pinned = true;
+        self.follow_deferred = false;
+        self.begin_team_switch(cx);
+        let all_projects = std::mem::take(&mut self.data.all_projects);
+        self.data = TeamsSnapshot {
+            project: all_projects.iter().find(|p| p.id == project_id).cloned(),
+            all_projects,
+            ..TeamsSnapshot::default()
+        };
+        self.selected_project = Some(project_id);
+        self.reports.clear();
+        self.reports_error = None;
+        self.reports_loading = false;
+        self.reports_task = None;
+        self.expanded_job = None;
+        self.in_conversation = false;
+        self.chat_files.clear();
+        self.local_preview = None;
+        self.report_preview = None;
+        self.preview_media = None;
+        self.report_task = None;
+        self.reply = None;
+        self.agent_stream = None;
+        self.chat_detail = Default::default();
+        self.sidebar_member_detail = None;
+        self.chat_anchor_rowid = None;
+        self.chat_anchor_scroll_pending = false;
+        self.pending_anchor_refetch = false;
+        self.chat_read_retry_pending = false;
+        self.pending_reminder_jump = None;
+        self.restore_team_channel_draft(true);
+        self.decide_dialog_error = None;
+        self.offline_members_expanded = false;
+        self.settings_feedback = None;
+        self.report_run_toggled.clear();
+        self.approvals_expanded = false;
+        self.watchers_toggled = false;
+        self.feedback = None;
+        self.sync_chat_feed(cx);
+    }
+
+    /// Resolve a pending reminder jump after its project snapshot (including
+    /// channel metadata such as `first_unread_rowid`) has arrived and after the
+    /// project-switch reset in `apply` has run. Returns whether state changed.
+    pub(super) fn resolve_pending_reminder_jump(&mut self) -> bool {
+        let Some(jump) = self.pending_reminder_jump.clone() else { return false };
+        if !self.data.project.as_ref().is_some_and(|project| project.id == jump.project_id) {
+            return false;
+        }
+        let Some(thread) =
+            self.data.threads.iter().find(|thread| thread.id == jump.thread_id).cloned()
+        else {
+            return false;
+        };
+        self.selected_thread_id = jump.thread_id.clone();
+        self.in_conversation = true;
+        self.segment = Segment::Messages;
+        self.chat_detail = Default::default();
+        self.sidebar_member_detail = None;
+        self.agent_stream = None;
+        self.pending_reminder_jump = None;
+        self.chat_read_tail = None;
+        self.chat_read_inflight = None;
+        self.chat_read_retry_pending = false;
+        let draft = self
+            .drafts
+            .get(&(jump.project_id.clone(), jump.thread_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.pending_draft_restore = Some(draft);
+        if let Some(rowid) = thread.first_unread_rowid.filter(|rowid| *rowid > 0) {
+            self.chat_anchor_rowid = Some(rowid);
+            self.chat_anchor_scroll_pending = true;
+            self.pending_chat_bottom = false;
+            self.chat_at_tail = false;
+            self.pending_anchor_refetch = true;
+        } else {
+            self.chat_anchor_rowid = None;
+            self.pending_chat_bottom = true;
+        }
+        true
+    }
+
+    /// Arm the top-of-page reveal once for a newly arrived anchored page, not
+    /// on every poll while the user reads it.
+    pub(super) fn arm_anchored_page(&mut self, previous_anchor: Option<u64>) -> bool {
+        if self.chat_anchor_rowid.is_none()
+            || self.data.thread_anchor_rowid != self.chat_anchor_rowid
+            || previous_anchor == self.chat_anchor_rowid
+            || self.data.active_thread_id.as_deref() != Some(self.selected_thread_id.as_str())
+        {
+            return false;
+        }
+        self.chat_anchor_scroll_pending = true;
+        self.pending_chat_bottom = false;
+        self.chat_at_tail = false;
+        true
+    }
 }

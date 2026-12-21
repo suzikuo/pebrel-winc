@@ -74,6 +74,16 @@ pub(crate) enum GpuiShellEvent {
     SshPrompt(std::sync::Arc<crate::ssh_prompt::Prompt>),
     OpenDirectories(Vec<String>),
     ElevatedLaunch(std::sync::Arc<crate::platform::elevation::handover::Dispatch>),
+    /// Native Windows back (mouse side button or browser-back command) for one HWND.
+    LocalBack { native_hwnd: isize },
+}
+
+/// The initial shell event sender survives for process-level native hooks.
+static SHELL_EVENT_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<GpuiShellEvent>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn shell_event_sender() -> Option<std::sync::mpsc::Sender<GpuiShellEvent>> {
+    SHELL_EVENT_SENDER.get().cloned()
 }
 
 /// 在当前线程启动 GPUI 运行时并打开主窗口，阻塞直至 UI 退出。
@@ -106,6 +116,7 @@ pub fn run_shell(
     // reads its first RuntimeSettings snapshot.
     let startup_window = config::source::initialize(config_file.clone());
     let (shell_tx, shell_rx) = std::sync::mpsc::channel();
+    let _ = SHELL_EVENT_SENDER.set(shell_tx.clone());
     let _elevated_handover = if !instance::explicitly_requested()
         && crate::platform::elevation::is_elevated().is_ok_and(|value| value)
     {

@@ -20,6 +20,8 @@ pub(super) mod startup_geometry;
 pub(super) use startup_geometry::prepare_initial_grid;
 
 mod elevated_launch;
+#[cfg(windows)]
+mod native_back;
 mod update_recovery;
 use update_recovery::{open_update_windows, ready_update_windows};
 
@@ -464,6 +466,12 @@ fn open_workspace_window_with_visibility(
         workspace_slot.borrow_mut().take().expect("window builder must publish its workspace");
     let handle: AnyWindowHandle = handle.into();
     let native_hwnd = *hwnd_slot.borrow();
+    #[cfg(windows)]
+    if native_hwnd != 0
+        && let Some(sender) = crate::gpui_shell::shell_event_sender()
+    {
+        native_back::install(native_hwnd, sender);
+    }
     let registry = cx.global_mut::<WindowRegistry>();
     registry.activation_sequence = registry.activation_sequence.saturating_add(1);
     let last_activated = registry.activation_sequence;
@@ -876,6 +884,19 @@ pub(crate) fn dispatch_shell_events(events: Vec<GpuiShellEvent>, cx: &mut App) {
                     if let Err(error) = open_new_window(cx, Some(path)) {
                         log::warn!("Could not open a desktop folder: {error}");
                     }
+                }
+            },
+            GpuiShellEvent::LocalBack { native_hwnd } => {
+                let entries = entries_by_mru(cx);
+                let handle = entries
+                    .iter()
+                    .find(|entry| entry.native_hwnd == native_hwnd)
+                    .or_else(|| entries.first())
+                    .map(|entry| entry.handle);
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.dispatch_action(Box::new(super::BackChatDetail), cx);
+                    });
                 }
             },
         }

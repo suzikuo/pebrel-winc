@@ -27,6 +27,9 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub protocols: Vec<ThreadProtocol>,
     pub thread_messages: Vec<TeamMessage>,
     pub active_thread_id: Option<String>,
+    /// Set when `thread_messages` starts at this first-unread rowid instead of
+    /// the newest page (reminder jump).
+    pub thread_anchor_rowid: Option<u64>,
     /// Self-healing counters carried by the same `/snapshot` poll.
     pub recovery_summary: RecoverySummary,
     /// Managed-script counters carried by the same `/snapshot` poll.
@@ -83,6 +86,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub resolve: bool,
     pub project_id: Option<String>,
     pub thread_id: Option<String>,
+    pub thread_anchor_rowid: Option<u64>,
 }
 
 pub(in crate::gpui_shell::workspace) type TeamsFetch =
@@ -321,6 +325,10 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             (Some(project), Some(tid)) => {
                 if daemon_offline {
                     fallback_thread_messages(&recent_messages, tid)
+                } else if let Some(anchor) = query.thread_anchor_rowid {
+                    client
+                        .list_thread_messages_around(&project.id, tid, anchor)
+                        .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid))
                 } else {
                     client
                         .list_thread_messages(&project.id, tid)
@@ -345,6 +353,7 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             protocols,
             thread_messages,
             active_thread_id,
+            thread_anchor_rowid: query.thread_anchor_rowid,
             recovery_summary,
             scripts_summary,
             approval_config,
@@ -701,16 +710,19 @@ pub(super) fn default_submit_card(
 }
 
 pub(super) type TeamsMarkThreadRead = Arc<
-    dyn Fn(&str, &str, &str) -> Result<crate::teams::ThreadReadCursor, String> + Send + Sync,
+    dyn Fn(&str, &str, &str, u64) -> Result<crate::teams::ThreadReadCursor, String>
+        + Send
+        + Sync,
 >;
 
 pub(super) fn default_mark_thread_read(
     project_id: &str,
     thread_id: &str,
     member_id: &str,
+    upto_rowid: u64,
 ) -> Result<crate::teams::ThreadReadCursor, String> {
     default_hub_client()
-        .mark_thread_read(project_id, thread_id, member_id)
+        .mark_thread_read(project_id, thread_id, member_id, upto_rowid)
         .map_err(|error| error.to_string())
 }
 

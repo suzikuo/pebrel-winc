@@ -27,6 +27,12 @@ impl ChatFeedModel {
     pub(super) fn latest(&self) -> Option<String> {
         self.messages.last().map(|message| message.id.clone())
     }
+
+    /// Rendered tail identity: message id plus the server rowid that confirms
+    /// exactly how far this frame has shown.
+    pub(super) fn tail(&self) -> Option<(String, u64)> {
+        self.messages.last().map(|message| (message.id.clone(), message.seq))
+    }
 }
 
 pub(super) struct ChatFeed {

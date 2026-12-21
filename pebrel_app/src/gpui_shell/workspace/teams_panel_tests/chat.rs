@@ -144,6 +144,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             ..Default::default()
         },
         TeamMessage {
+            seq: 1,
             id: "msg-general-1".to_owned(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
@@ -160,6 +161,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             ..Default::default()
         },
         TeamMessage {
+            seq: 2,
             id: "msg-orch-noise".to_owned(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
@@ -176,6 +178,7 @@ fn chat_snapshot() -> TeamsSnapshot {
             ..Default::default()
         },
         TeamMessage {
+            seq: 3,
             id: "msg-arch-1".to_owned(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
@@ -1057,6 +1060,7 @@ fn equivalent_poll_results_skip_notify_while_changes_and_loading_notify(cx: &mut
 
 fn unread_chat_message(index: usize) -> TeamMessage {
     TeamMessage {
+        seq: index as u64,
         id: format!("msg-{index}"),
         thread_id: "general".into(),
         from_id: "pm".into(),
@@ -1094,21 +1098,22 @@ fn visible_tail_chat_advances_read_cursor_once_and_history_keeps_unread(
     // TestPlatform starts windows inactive; reading requires an active window.
     window.update(|window, _| window.activate_window());
     let data = unread_chat_snapshot();
-    let calls: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, String, u64)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = calls.clone();
     panel.update(window, |panel, cx| {
         panel.fetch = snapshot_fetch(data.clone());
-        panel.mark_thread_read_fn = Arc::new(move |project, thread, member| {
+        panel.mark_thread_read_fn = Arc::new(move |project, thread, member, tail| {
             recorded.lock().unwrap().push((
                 project.to_owned(),
                 thread.to_owned(),
                 member.to_owned(),
+                tail,
             ));
             Ok(crate::teams::ThreadReadCursor {
                 thread_id: thread.to_owned(),
                 member_id: member.to_owned(),
-                last_rowid: 2,
+                last_rowid: tail,
                 updated_at: None,
                 unread_count: 0,
             })
@@ -1135,10 +1140,13 @@ fn visible_tail_chat_advances_read_cursor_once_and_history_keeps_unread(
             panel.selected_thread_id,
         );
     });
-    wait_draws(window, |_| !calls.lock().unwrap().is_empty());
+    wait_draws(window, |window| {
+        !calls.lock().unwrap().is_empty()
+            && panel.read_with(window, |panel, _| panel.data.threads[0].unread_count == 0)
+    });
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        &[("proj".to_owned(), "general".to_owned(), "human".to_owned())]
+        &[("proj".to_owned(), "general".to_owned(), "human".to_owned(), 20)]
     );
     panel.read_with(window, |panel, _| {
         assert_eq!(panel.data.threads[0].unread_count, 0, "badge clears to zero");
@@ -1202,6 +1210,71 @@ fn visible_tail_chat_advances_read_cursor_once_and_history_keeps_unread(
     // Reactivating and reading at the tail advances it again.
     window.update(|window, _| window.activate_window());
     wait_draws(window, |_| calls.lock().unwrap().len() == 3);
+}
+
+#[gpui::test]
+fn failed_tail_read_retries_same_tail_and_inflight_messages_stay_unread(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open(cx);
+    window.update(|window, _| window.activate_window());
+    let data = unread_chat_snapshot();
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, String, u64)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recorded = calls.clone();
+    let attempt = attempts.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data.clone());
+        panel.mark_thread_read_fn = Arc::new(move |project, thread, member, tail| {
+            recorded.lock().unwrap().push((
+                project.to_owned(),
+                thread.to_owned(),
+                member.to_owned(),
+                tail,
+            ));
+            let attempt_no = attempt.fetch_add(1, Ordering::SeqCst);
+            if attempt_no == 0 {
+                return Err("daemon_unreachable".into());
+            }
+            // The request pins the rendered rowid 20; a message arriving in
+            // flight (rowid 21) keeps the returned unread at one.
+            Ok(crate::teams::ThreadReadCursor {
+                thread_id: thread.to_owned(),
+                member_id: member.to_owned(),
+                last_rowid: tail,
+                updated_at: None,
+                unread_count: 1,
+            })
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    wait_draws(window, |window| {
+        panel.read_with(window, |panel, _| panel.chat_read_tail.as_deref() == Some("msg-20#20"))
+    });
+    assert_eq!(calls.lock().unwrap().len(), 2, "a failed tail is retried, not remembered");
+    assert_eq!(calls.lock().unwrap()[0].3, 20);
+    assert_eq!(calls.lock().unwrap()[1].3, 20, "the retry pins the same rendered tail");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.threads[0].unread_count, 1, "in-flight message stays unread");
+    });
+
+    // Once the newer message is part of the rendered tail, reading it pins 21.
+    let mut next = data.clone();
+    next.threads[0].unread_count = 1;
+    next.recent_messages.push(unread_chat_message(21));
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(next.clone());
+        panel.refresh(cx);
+    });
+    wait_draws(window, |window| {
+        panel.read_with(window, |panel, _| panel.chat_read_tail.as_deref() == Some("msg-21#21"))
+    });
+    assert_eq!(calls.lock().unwrap().last().unwrap().3, 21);
 }
 
 #[gpui::test]

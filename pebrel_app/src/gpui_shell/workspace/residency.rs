@@ -147,6 +147,7 @@ impl NebulaWorkspace {
                 // 旧的 workspace-local 分发器没有 Window，不能在此打开 Dialog。
                 GpuiShellEvent::UpdateAvailable(_) => {},
                 GpuiShellEvent::SshPrompt(_) | GpuiShellEvent::OpenDirectories(_) => {},
+                GpuiShellEvent::LocalBack { .. } => {},
             }
         }
     }

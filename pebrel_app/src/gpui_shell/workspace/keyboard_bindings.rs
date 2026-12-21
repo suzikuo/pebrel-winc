@@ -109,11 +109,14 @@ pub(super) fn init(cx: &mut App) {
 
 /// 成员/任务详情内的局部返回键。只在详情区域的 key context 生效：
 /// 终端保持 Alt+←（词导航），输入框/中文输入法保持 Esc。
-pub(super) fn chat_detail_navigation_bindings() -> [KeyBinding; 2] {
+pub(super) fn chat_detail_navigation_bindings() -> Vec<KeyBinding> {
     let context = Some(super::teams_panel::chat_details::DETAIL_KEY_CONTEXT);
-    [
+    vec![
         KeyBinding::new("escape", BackChatDetail, context),
         KeyBinding::new("alt-left", BackChatDetail, context),
+        KeyBinding::new("up", ChatDetailPrevious, context),
+        KeyBinding::new("down", ChatDetailNext, context),
+        KeyBinding::new("enter", ChatDetailOpen, context),
     ]
 }
 

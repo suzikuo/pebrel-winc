@@ -1539,4 +1539,26 @@ fn chat_detail_back_bindings_only_apply_in_the_detail_context() {
         let (bindings, _) = keymap.bindings_for_input(&keystroke, &terminal_context);
         assert!(bindings.is_empty(), "{combo} must not capture terminal keys");
     }
+    for (combo, expected) in [
+        ("up", "ChatDetailPrevious"),
+        ("down", "ChatDetailNext"),
+        ("enter", "ChatDetailOpen"),
+    ] {
+        let keystroke = [Keystroke::parse(combo).unwrap()];
+        let (bindings, pending) = keymap.bindings_for_input(&keystroke, &detail_context);
+        assert!(!pending, "{combo} pending in detail");
+        assert_eq!(bindings.len(), 1, "{combo} bound in detail");
+        let action = bindings[0].action();
+        let matched = match expected {
+            "ChatDetailPrevious" => action.as_any().is::<ChatDetailPrevious>(),
+            "ChatDetailNext" => action.as_any().is::<ChatDetailNext>(),
+            "ChatDetailOpen" => action.as_any().is::<ChatDetailOpen>(),
+            other => panic!("unknown expected action {other}"),
+        };
+        assert!(matched, "{combo} action should be {expected}");
+        let (bindings, _) = keymap.bindings_for_input(&keystroke, &terminal_context);
+        assert!(bindings.is_empty(), "{combo} must not capture terminal keys");
+        let (bindings, _) = keymap.bindings_for_input(&keystroke, &[]);
+        assert!(bindings.is_empty(), "{combo} must not bind globally");
+    }
 }

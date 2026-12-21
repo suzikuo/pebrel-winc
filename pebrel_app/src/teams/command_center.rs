@@ -21,6 +21,9 @@ pub struct InboxMessage {
     pub id: String,
     pub project_id: String,
     pub project_name: String,
+    /// Channel the reminder was sent in; older hubs omit it (empty).
+    #[serde(default)]
+    pub thread_id: String,
     pub from_id: String,
     pub created_at: String,
     pub body: String,

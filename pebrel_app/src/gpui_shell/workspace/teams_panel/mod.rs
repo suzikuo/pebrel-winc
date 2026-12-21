@@ -143,6 +143,17 @@ pub(super) struct MemberContextMenu {
     _subscription: Subscription,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReminderJump {
+    pub(super) project_id: String,
+    pub(super) thread_id: String,
+}
+
+pub(super) struct SidebarMemberDetail {
+    pub(super) member_id: String,
+    pub(super) previous_segment: Segment,
+}
+
 pub(super) struct TeamsPanel {
     pub(super) data: TeamsSnapshot,
     pub(super) endpoint: Option<HubEndpoint>,
@@ -253,6 +264,17 @@ pub(super) struct TeamsPanel {
     pub(super) window_active: bool,
     pub(super) chat_read_inflight: Option<String>,
     pub(super) chat_read_tail: Option<String>,
+    /// Set when a tail read failed; the next poll triggers one retry render.
+    pub(super) chat_read_retry_pending: bool,
+    /// Active anchored page (first unread) and the snapshot that triggered it.
+    pub(super) chat_anchor_rowid: Option<u64>,
+    pub(super) pending_reminder_jump: Option<ReminderJump>,
+    pub(super) chat_anchor_scroll_pending: bool,
+    pub(super) pending_anchor_refetch: bool,
+    /// Right-sidebar Overview member detail and its focus restoration.
+    pub(super) sidebar_member_detail: Option<SidebarMemberDetail>,
+    pub(super) sidebar_detail_focus: gpui::FocusHandle,
+    member_row_focus: std::cell::RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
     /// Unsent draft per (team, channel), last channel per team and the text
     /// waiting to be loaded into the composer.
     drafts: std::collections::HashMap<(String, String), String>,
@@ -393,6 +415,14 @@ impl TeamsPanel {
             window_active: false,
             chat_read_inflight: None,
             chat_read_tail: None,
+            chat_read_retry_pending: false,
+            chat_anchor_rowid: None,
+            pending_reminder_jump: None,
+            chat_anchor_scroll_pending: false,
+            pending_anchor_refetch: false,
+            sidebar_member_detail: None,
+            sidebar_detail_focus: cx.focus_handle(),
+            member_row_focus: std::cell::RefCell::new(std::collections::HashMap::new()),
             drafts: std::collections::HashMap::new(),
             last_channels: std::collections::HashMap::new(),
             pending_draft_restore: None,
@@ -551,7 +581,13 @@ impl TeamsPanel {
             }),
             resolve: std::mem::take(&mut self.resolve_pending),
             project_id: self.selected_project.clone(),
-            thread_id: Some(self.active_thread_id()),
+            thread_id: Some(
+                self.pending_reminder_jump
+                    .as_ref()
+                    .map(|jump| jump.thread_id.clone())
+                    .unwrap_or_else(|| self.active_thread_id()),
+            ),
+            thread_anchor_rowid: self.chat_anchor_rowid,
         };
         let generation = self.generation;
         self.loading = true;
@@ -568,8 +604,12 @@ impl TeamsPanel {
                 let changed = panel.apply(outcome, cx);
                 panel.sync_chat_feed(cx);
                 panel.resume_ephemeral(cx);
+                let refetch = std::mem::take(&mut panel.pending_anchor_refetch);
                 if changed || loading_painted {
                     cx.notify();
+                }
+                if refetch {
+                    panel.start_fetch(cx);
                 }
             });
         }));
@@ -599,11 +639,60 @@ impl TeamsPanel {
                 if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
                     self.begin_team_switch(cx);
                 }
+                let previous_anchor = self.data.thread_anchor_rowid;
                 if self.data != snapshot {
                     self.data = snapshot;
                     changed = true;
                 }
                 let next = self.data.project.as_ref().map(|project| project.id.clone());
+                // Reports and expanded details belong to one project; drop them
+                // when the bound team changes so no stale report is shown.
+                if next != previous {
+                    self.reports.clear();
+                    self.reports_error = None;
+                    self.reports_loading = false;
+                    self.reports_task = None;
+                    self.expanded_job = None;
+                    self.in_conversation = false;
+                    self.chat_files.clear();
+                    self.local_preview = None;
+                    self.preview_media = None;
+                    self.report_preview = None;
+                    self.report_task = None;
+                    self.reply = None;
+                    self.card_ui = Default::default();
+                    self.agent_stream = None;
+                    self.finish_team_switch(next.is_some());
+                    self.pending_chat_bottom = true;
+                    self.chat_at_tail = false;
+                    self.chat_read_inflight = None;
+                    self.chat_read_tail = None;
+                    self.chat_read_retry_pending = false;
+                    self.chat_anchor_rowid = None;
+                    self.chat_anchor_scroll_pending = false;
+                    if self
+                        .pending_reminder_jump
+                        .as_ref()
+                        .is_some_and(|jump| Some(&jump.project_id) != next.as_ref())
+                    {
+                        self.pending_reminder_jump = None;
+                    }
+                    self.chat_detail = Default::default();
+                    self.sidebar_member_detail = None;
+                    self.decide_dialog_error = None;
+                    self.offline_members_expanded = false;
+                    self.settings_feedback = None;
+                    self.report_run_toggled.clear();
+                    self.approvals_expanded = false;
+                    self.watchers_toggled = false;
+                    changed = true;
+                }
+                if self.resolve_pending_reminder_jump() {
+                    changed = true;
+                }
+                if self.arm_anchored_page(previous_anchor) {
+                    changed = true;
+                }
                 if self.selected_thread_id != self.active_thread_id()
                     && !self.data.threads.is_empty()
                 {
@@ -658,37 +747,6 @@ impl TeamsPanel {
                         }
                     }
                 }
-                // Reports and expanded details belong to one project; drop them
-                // when the bound team changes so no stale report is shown.
-                if next != previous {
-                    self.reports.clear();
-                    self.reports_error = None;
-                    self.reports_loading = false;
-                    self.reports_task = None;
-                    self.expanded_job = None;
-                    self.in_conversation = false;
-                    self.chat_files.clear();
-                    self.local_preview = None;
-                    self.preview_media = None;
-                    self.report_preview = None;
-                    self.report_task = None;
-                    self.reply = None;
-                    self.card_ui = Default::default();
-                    self.agent_stream = None;
-                    self.finish_team_switch(next.is_some());
-                    self.pending_chat_bottom = true;
-                    self.chat_at_tail = false;
-                    self.chat_read_inflight = None;
-                    self.chat_read_tail = None;
-                    self.chat_detail = Default::default();
-                    self.decide_dialog_error = None;
-                    self.offline_members_expanded = false;
-                    self.settings_feedback = None;
-                    self.report_run_toggled.clear();
-                    self.approvals_expanded = false;
-                    self.watchers_toggled = false;
-                    changed = true;
-                }
             },
             Err(message) => {
                 // Keep the previous lists so a transient outage does not erase
@@ -720,6 +778,11 @@ impl TeamsPanel {
                     }
                 }
             },
+        }
+        if self.chat_read_retry_pending {
+            // One render per poll retries a failed tail read without spinning.
+            self.chat_read_retry_pending = false;
+            changed = true;
         }
         changed
     }
@@ -1623,72 +1686,6 @@ impl TeamsPanel {
         })
         .detach();
         cx.notify();
-    }
-
-    fn enter_team_chat(&mut self) {
-        self.segment = Segment::Messages;
-        self.in_conversation = true;
-        self.project_picker_open = false;
-    }
-
-    fn switch_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        let project = self.data.all_projects.iter().find(|p| p.id == project_id);
-        if project.is_none() && !self.matches.iter().any(|m| m.project_id == project_id) {
-            return;
-        }
-        let running = project.is_some_and(|p| p.ephemeral || p.state == "running");
-        if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
-            self.project_picker_open = false;
-            self.project_pinned = true;
-            self.follow_deferred = false;
-            self.selected_project = Some(project_id);
-        } else {
-            self.show_project(project_id, cx);
-        }
-        if running {
-            self.enter_team_chat();
-        } else {
-            self.segment = Segment::Overview;
-        }
-        cx.notify();
-    }
-
-    fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        self.project_picker_open = false;
-        self.project_pinned = true;
-        self.follow_deferred = false;
-        self.begin_team_switch(cx);
-        let all_projects = std::mem::take(&mut self.data.all_projects);
-        self.data = TeamsSnapshot {
-            project: all_projects.iter().find(|p| p.id == project_id).cloned(),
-            all_projects,
-            ..TeamsSnapshot::default()
-        };
-        self.selected_project = Some(project_id);
-        self.reports.clear();
-        self.reports_error = None;
-        self.reports_loading = false;
-        self.reports_task = None;
-        self.expanded_job = None;
-        self.in_conversation = false;
-        self.chat_files.clear();
-        self.local_preview = None;
-        self.report_preview = None;
-        self.preview_media = None;
-        self.report_task = None;
-        self.reply = None;
-        self.agent_stream = None;
-        self.chat_detail = Default::default();
-        self.restore_team_channel_draft(true);
-        self.decide_dialog_error = None;
-        self.offline_members_expanded = false;
-        self.settings_feedback = None;
-        self.report_run_toggled.clear();
-        self.approvals_expanded = false;
-        self.watchers_toggled = false;
-        self.feedback = None;
-        self.sync_chat_feed(cx);
-        self.start_fetch(cx);
     }
 
     /// Reports live outside the snapshot poll: fetch them on demand when the

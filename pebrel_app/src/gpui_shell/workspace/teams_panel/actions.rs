@@ -210,6 +210,9 @@ impl TeamsPanel {
                             panel.follow_deferred = false;
                             panel.selected_project = None;
                         }
+                        panel.chat_anchor_rowid = None;
+                        panel.chat_anchor_scroll_pending = false;
+                        panel.chat_read_retry_pending = false;
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);
                         panel.start_fetch(cx);
@@ -230,12 +233,20 @@ impl TeamsPanel {
     /// Advance the personal read cursor for the visible channel. Only runs
     /// while the transcript is rendered at its tail in an active window;
     /// backgrounded windows, hidden panels and history views keep unread.
+    /// The request pins the rendered tail's server `seq`, so messages that
+    /// arrive before the server handles it remain unread. A failed request is
+    /// not remembered as advanced: the next render retries the same tail, and
+    /// the poll loop asks for one retry instead of spinning immediately.
     pub(super) fn maybe_advance_thread_read(
         &mut self,
-        latest: Option<String>,
+        tail: Option<(String, u64)>,
         cx: &mut Context<Self>,
     ) {
-        if !self.active || !self.window_active || !self.chat_at_tail {
+        if !self.active
+            || !self.window_active
+            || !self.chat_at_tail
+            || self.chat_anchor_rowid.is_some()
+        {
             return;
         }
         if self.chat_read_inflight.is_some() {
@@ -254,42 +265,55 @@ impl TeamsPanel {
         if thread.unread_count == 0 {
             return;
         }
-        // Same tail already advanced (or attempted): wait for a newer message
-        // or a fresh channel before posting again.
-        let tail_key = latest.unwrap_or_default();
-        if !tail_key.is_empty() && self.chat_read_tail.as_deref() == Some(tail_key.as_str()) {
+        let Some((tail_id, tail_seq)) = tail else { return };
+        if tail_seq == 0 {
+            return;
+        }
+        let tail_key = format!("{tail_id}#{tail_seq}");
+        if self.chat_read_tail.as_deref() == Some(tail_key.as_str()) {
             return;
         }
         self.chat_read_inflight = Some(thread_id.clone());
+        self.chat_read_retry_pending = false;
         let generation = self.generation;
         let mark = self.mark_thread_read_fn.clone();
         let read_thread = thread_id.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { mark(&project_id, &thread_id, "human") });
+            .spawn(async move { mark(&project_id, &thread_id, "human", tail_seq) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
                 if panel.chat_read_inflight.as_deref() == Some(read_thread.as_str()) {
                     panel.chat_read_inflight = None;
                 }
-                if panel.generation != generation || !panel.active || !panel.window_active {
+                if panel.generation != generation {
                     cx.notify();
                     return;
                 }
-                if panel.active_thread_id() != read_thread {
-                    cx.notify();
-                    return;
+                match result {
+                    Ok(cursor) => {
+                        if let Some(thread) =
+                            panel.data.threads.iter_mut().find(|thread| thread.id == read_thread)
+                        {
+                            thread.unread_count = cursor.unread_count;
+                        }
+                        if panel.active
+                            && panel.window_active
+                            && panel.active_thread_id() == read_thread
+                            && panel.chat_anchor_rowid.is_none()
+                        {
+                            panel.chat_read_tail = Some(tail_key);
+                        }
+                        panel.chat_read_retry_pending = false;
+                        cx.notify();
+                    },
+                    Err(_) => {
+                        // Keep the tail unremembered so a later render retries;
+                        // the poll applies the retry flag without a tight loop.
+                        panel.chat_read_retry_pending = true;
+                    },
                 }
-                panel.chat_read_tail = Some(tail_key);
-                if let Ok(cursor) = result {
-                    if let Some(thread) =
-                        panel.data.threads.iter_mut().find(|thread| thread.id == read_thread)
-                    {
-                        thread.unread_count = cursor.unread_count;
-                    }
-                }
-                cx.notify();
             });
         })
         .detach();

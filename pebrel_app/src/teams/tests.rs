@@ -46,12 +46,13 @@ impl Transport for MockTransport {
 }
 
 #[test]
-fn mark_thread_read_posts_member_and_parses_cursor() {
+fn mark_thread_read_posts_rendered_tail_and_parses_cursor() {
     let (client, calls) = scripted_client(vec![
         ok_json(r#"{"ok":true,"cursor":{"thread_id":"a/b","member_id":"human","last_rowid":42,"updated_at":"2026-12-18T10:00:00.000Z","unread_count":0}}"#),
         ok_json(r#"{"ok":true,"cursor":{"thread_id":"other","member_id":"human","last_rowid":1,"unread_count":0}}"#),
+        ok_json(r#"{"ok":true,"messages":[{"id":"m2","seq":42,"thread_id":"a/b"},{"id":"m3","seq":43,"thread_id":"a/b"}]}"#),
     ]);
-    let cursor = client.mark_thread_read("p", "a/b", "human").unwrap();
+    let cursor = client.mark_thread_read("p", "a/b", "human", 42).unwrap();
     assert_eq!(cursor.thread_id, "a/b");
     assert_eq!(cursor.member_id, "human");
     assert_eq!(cursor.last_rowid, 42);
@@ -60,12 +61,16 @@ fn mark_thread_read_posts_member_and_parses_cursor() {
     assert_eq!(requests[0].0, "POST");
     assert!(requests[0].1.ends_with("/api/projects/p/threads/a%2Fb/read"));
     let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
-    assert_eq!(payload, serde_json::json!({"member_id":"human"}));
+    assert_eq!(payload, serde_json::json!({"member_id":"human","upto_rowid":42}));
     // A cursor for another channel is rejected instead of being applied blindly.
-    assert!(client.mark_thread_read("p", "a/b", "human").is_err());
-    // Empty identifiers never reach the transport.
-    assert!(client.mark_thread_read("p", "a/b", "  ").is_err());
+    assert!(client.mark_thread_read("p", "a/b", "human", 42).is_err());
+    // Missing tail or empty identifiers never reach the transport.
+    assert!(client.mark_thread_read("p", "a/b", "  ", 42).is_err());
+    assert!(client.mark_thread_read("p", "a/b", "human", 0).is_err());
     assert_eq!(calls.requests().len(), 2);
+    let around = client.list_thread_messages_around("p", "a/b", 42).unwrap();
+    assert_eq!(around.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![42, 43]);
+    assert!(calls.requests()[2].1.ends_with("/api/projects/p/threads/a%2Fb/messages?around_rowid=42"));
 }
 
 #[test]

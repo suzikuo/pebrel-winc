@@ -33,6 +33,9 @@ impl Segment {
 
 impl TeamsPanel {
     pub(super) fn render_active_view(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if !self.wide_chat && self.sidebar_member_detail.is_some() {
+            return self.render_sidebar_member_detail(cx);
+        }
         match self.segment {
             Segment::Overview => self.render_overview(cx),
             Segment::Jobs => self.render_jobs_view(cx),
@@ -682,6 +685,7 @@ impl TeamsPanel {
         let member_for_menu = member.clone();
         let member_for_button = member.clone();
         let stream_member = member.id.clone();
+        let row_focus = self.member_row_focus(&member.id, cx);
         let row = h_flex()
             .id(SharedString::from(format!("teams-member-row-{}", member.id)))
             .debug_selector({
@@ -689,6 +693,8 @@ impl TeamsPanel {
                 move || format!("teams-member-{}", id)
             })
             .group(hover_group.clone())
+            .track_focus(&row_focus)
+            .tab_stop(true)
             .items_center()
             .gap_2()
             .px_2()
@@ -861,6 +867,20 @@ impl TeamsPanel {
                         cx.stop_propagation();
                         panel.open_agent_stream(stream_member.clone(), pane_id, window, cx);
                     })))
+            })
+            .child({
+                let detail_id = member.id.clone();
+                let selector = format!("teams-member-detail-{detail_id}");
+                Button::new(SharedString::from(selector.clone()))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Info)
+                    .tooltip("成员详情")
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        cx.stop_propagation();
+                        panel.open_sidebar_member_detail(detail_id.clone(), window, cx);
+                    }))
             })
             .child(
                 // Hover-only ghost `⋯`; it keeps its 20px slot so rows never

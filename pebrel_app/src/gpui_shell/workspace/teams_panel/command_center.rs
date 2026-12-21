@@ -135,6 +135,36 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    /// Jump from a reminder to its original team and channel, then reveal the
+    /// channel's first unread message even when it sits outside the newest page.
+    fn open_command_channel(&mut self, message: InboxMessage, cx: &mut Context<Self>) {
+        let thread_id = if message.thread_id.trim().is_empty() {
+            "general".to_owned()
+        } else {
+            message.thread_id.trim().to_owned()
+        };
+        self.command_center = None;
+        self.reset_for_project(message.project_id.clone(), cx);
+        self.segment = Segment::Messages;
+        self.in_conversation = true;
+        self.selected_thread_id = thread_id.clone();
+        let draft = self
+            .drafts
+            .get(&(message.project_id.clone(), thread_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.pending_draft_restore = Some(draft);
+        self.remember_channel();
+        self.pending_reminder_jump = Some(ReminderJump {
+            project_id: message.project_id,
+            thread_id,
+        });
+        self.pending_chat_bottom = false;
+        self.chat_at_tail = false;
+        self.start_fetch(cx);
+        cx.notify();
+    }
+
     fn open_command_reply(
         &mut self,
         message: InboxMessage,
@@ -499,8 +529,10 @@ impl TeamsPanel {
                     .any(|project| project.id == message.project_id && project_online(project));
             let reply = message.clone();
             let ack = message.clone();
+            let jump = message.clone();
             let reply_id = format!("command-reply-{key}");
             let ack_id = format!("command-ack-{key}");
+            let open_id = format!("command-open-{key}");
             let mut row = v_flex()
                 .gap_1()
                 .p_2()
@@ -522,6 +554,16 @@ impl TeamsPanel {
                     h_flex()
                         .gap_1()
                         .flex_wrap()
+                        .child(
+                            Button::new(SharedString::from(open_id.clone()))
+                                .xsmall()
+                                .ghost()
+                                .debug_selector(move || open_id.clone())
+                                .label("前往频道")
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.open_command_channel(jump.clone(), cx)
+                                })),
+                        )
                         .when(message.unread, |buttons| {
                             buttons.child(
                                 Button::new(SharedString::from(ack_id.clone()))

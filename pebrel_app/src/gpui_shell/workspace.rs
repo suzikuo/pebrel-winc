@@ -152,7 +152,10 @@ gpui::actions!(
         PasteClipboard,
         ToggleFullscreen,
         OpenQuickJump,
-        BackChatDetail
+        BackChatDetail,
+        ChatDetailPrevious,
+        ChatDetailNext,
+        ChatDetailOpen
     ]
 );
 

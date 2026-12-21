@@ -1635,6 +1635,9 @@ pub struct Run {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Message {
+    /// Server insertion position (`messages.rowid`); 0 when a fixture omits it.
+    #[serde(default)]
+    pub seq: u64,
     #[serde(default)]
     pub sender_ctx_tokens: Option<u64>,
     #[serde(default)]

@@ -374,12 +374,22 @@ impl TeamsPanel {
     }
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
+        let was_anchored = self.chat_anchor_rowid.is_some();
         self.in_conversation = true;
         self.pending_chat_bottom = true;
         self.chat_read_tail = None;
         self.chat_read_inflight = None;
+        self.chat_read_retry_pending = false;
+        self.chat_anchor_rowid = None;
+        self.chat_anchor_scroll_pending = false;
+        self.pending_reminder_jump = None;
         cx.notify();
         if self.selected_thread_id == thread_id {
+            // Re-selecting the open channel returns from an anchored first-unread
+            // page to the newest messages.
+            if was_anchored {
+                self.start_fetch(cx);
+            }
             return;
         }
         self.stash_current_draft(cx);
@@ -421,11 +431,16 @@ impl TeamsPanel {
         language: crate::i18n::UiLanguage,
     ) -> super::chat_feed::ChatFeedModel {
         let id = self.active_thread_id();
+        let limit = if self.chat_anchor_rowid.is_some() {
+            CHAT_STREAM_LIMIT + 10
+        } else {
+            CHAT_STREAM_LIMIT
+        };
         let mut messages: Vec<TeamMessage> = self
             .messages(&id)
             .rev()
             .filter(|m| !format::is_noise_message(m, language))
-            .take(CHAT_STREAM_LIMIT)
+            .take(limit)
             .cloned()
             .collect();
         messages.reverse();
@@ -526,6 +541,19 @@ impl TeamsPanel {
     }
 
     fn prepare_chat_scroll(&mut self, latest: Option<String>) {
+        if self.chat_anchor_rowid.is_some() {
+            // An anchored page starts at the first unread; it is never the live
+            // tail, even when the page happens to fit the viewport. Revealing it
+            // scrolls to the top once and keeps unread until the user returns
+            // to the newest page later.
+            self.chat_at_tail = false;
+            self.pending_chat_bottom = false;
+            if std::mem::take(&mut self.chat_anchor_scroll_pending) {
+                self.chat_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
+            self.rendered_chat_tail = latest;
+            return;
+        }
         let feed_changed = std::mem::take(&mut self.chat_feed_dirty);
         let gap = self.chat_scroll.max_offset().y + self.chat_scroll.offset().y;
         let pinned = self.pending_chat_bottom
@@ -803,6 +831,7 @@ impl TeamsPanel {
         self.sync_chat_feed(cx);
         let feed = self.chat_feed.clone().expect("chat feed initialized above");
         let latest = feed.read(cx).model().latest();
+        let rendered_tail = feed.read(cx).model().tail();
         // The feed owns the scroll container, so its cached layout has a definite
         // viewport size instead of needing content measurement.
         let feed_element =
@@ -982,7 +1011,7 @@ impl TeamsPanel {
             })
             .child(self.render_group_chat_composer(active_protocol.as_ref(), cx))
             .into_any_element();
-        self.maybe_advance_thread_read(latest, cx);
+        self.maybe_advance_thread_read(rendered_tail, cx);
         element
     }
 

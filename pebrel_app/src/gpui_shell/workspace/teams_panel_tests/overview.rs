@@ -565,6 +565,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     ];
     data.recent_messages = vec![
         TeamMessage {
+            seq: 1,
             id: "msg-plain".into(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
@@ -581,6 +582,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             ..Default::default()
         },
         TeamMessage {
+            seq: 2,
             id: "msg-internal".into(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
@@ -597,6 +599,7 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
             ..Default::default()
         },
         TeamMessage {
+            seq: 3,
             id: "msg-merge".into(),
             sender_ctx_tokens: None,
             sender_ctx_limit: None,
