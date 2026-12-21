@@ -342,14 +342,20 @@ export class MergeWorker {
         return this._fail(item, "merge_slot_prepare_failed", { detail: prep.error, notify: true });
       }
 
-      // ---- Step 3: rebase inside the slot ----
-      const rebase = await this._git(slot, ["rebase", baseSha], { timeoutMs: 300_000 });
-      if (rebase.code !== 0) {
-        return this._handleRebaseFailure(item, repo, slot, {
-          baseSha,
-          baseBranch,
-          stderr: rebase.stderr,
-        });
+      // A fast-forward can land the reviewed tree verbatim, including merge resolutions.
+      const canFastForward = await this._git(slot, ["merge-base", "--is-ancestor", baseSha, sourceSha]);
+      if (canFastForward.code !== 0 && canFastForward.code !== 1) {
+        return this._fail(item, "merge_ancestry_unreadable", { detail: canFastForward.stderr, notify: true });
+      }
+      if (canFastForward.code === 1) {
+        const rebase = await this._git(slot, ["rebase", baseSha], { timeoutMs: 300_000 });
+        if (rebase.code !== 0) {
+          return this._handleRebaseFailure(item, repo, slot, {
+            baseSha,
+            baseBranch,
+            stderr: rebase.stderr,
+          });
+        }
       }
       const rebasedSha = (await this._git(slot, ["rev-parse", "HEAD"])).stdout.trim();
       if (!rebasedSha) return this._fail(item, "rebased_sha_unresolved", { notify: true });

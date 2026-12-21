@@ -51,11 +51,22 @@ test("startup marks a legacy pending item failed and an exact reviewed commit ca
     VALUES ('run', 'sidebar', 'dev', 'feature', 'old-worktree', 'pending', '', '')`).run().lastInsertRowid;
   store.close();
 
+  git(repo, "branch", "side");
+  fs.writeFileSync(path.join(repo, "shared.txt"), "base update\n");
+  git(repo, "add", "shared.txt");
+  git(repo, "commit", "-m", "advance main");
+  const side = path.join(root, "side");
+  git(repo, "worktree", "add", side, "side");
+  fs.writeFileSync(path.join(side, "shared.txt"), "incoming change\n");
+  git(side, "add", "shared.txt");
+  git(side, "commit", "-m", "side change with a conflict");
+
   const worktree = path.join(root, "feature");
   git(repo, "worktree", "add", "-b", "feature", worktree);
-  fs.writeFileSync(path.join(worktree, "reviewed.txt"), "reviewed\n");
-  git(worktree, "add", "reviewed.txt");
-  git(worktree, "commit", "-m", "reviewed change");
+  assert.throws(() => git(worktree, "merge", "side"));
+  fs.writeFileSync(path.join(worktree, "shared.txt"), "reviewed resolution\n");
+  git(worktree, "add", "shared.txt");
+  git(worktree, "commit", "-m", "reviewed merge resolution");
   const reviewed = git(worktree, "rev-parse", "HEAD");
   fs.writeFileSync(path.join(worktree, "later.txt"), "later\n");
   git(worktree, "add", "later.txt");
@@ -77,6 +88,7 @@ test("startup marks a legacy pending item failed and an exact reviewed commit ca
     const [, processed] = daemon.store.listMergeQueue();
     assert.equal(processed.status, "merged", processed.note);
     assert.equal(git(repo, "rev-parse", "HEAD"), reviewed);
+    assert.equal(fs.readFileSync(path.join(repo, "shared.txt"), "utf8"), "reviewed resolution\n");
     assert.equal(fs.existsSync(path.join(repo, "later.txt")), false);
   } finally {
     await daemon.stop();

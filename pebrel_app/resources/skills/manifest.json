@@ -132,8 +132,8 @@
           "len": 17320
         },
         "v2/merge-worker.mjs": {
-          "sha256": "2152ade9be3723fbaf33d84ab7d178d6ee96cac06749c35168664c29b526c727",
-          "len": 34428
+          "sha256": "334e70911ffa947a1e4950f49ac59c7a732a8c05c926cf2f884242996a7b443d",
+          "len": 34823
         },
         "v2/notifier.mjs": {
           "sha256": "01b95aeda70024848316eac0ab8942f7a7d0e218ce22ba51e8dcacfc62c84637",
