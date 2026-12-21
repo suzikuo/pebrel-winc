@@ -603,11 +603,24 @@ export class OrchStore {
       last_created_at TEXT NOT NULL,
       last_rowid INTEGER NOT NULL,
       ahead_json TEXT NOT NULL DEFAULT '[]',
+      partial_message_id TEXT,
+      partial_offset INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (member_id, thread_id, confirmed_session_id)
+    );
+    CREATE TABLE IF NOT EXISTS pending_deliveries (
+      token TEXT PRIMARY KEY,
+      member_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      confirmed_session_id TEXT NOT NULL,
+      plan_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
     );`);
     const cursorCols = new Set(this.db.prepare("PRAGMA table_info(thread_delivery_cursors)").all().map((c) => c.name));
     if (!cursorCols.has("ahead_json")) this.db.exec("ALTER TABLE thread_delivery_cursors ADD COLUMN ahead_json TEXT NOT NULL DEFAULT '[]'");
+    if (!cursorCols.has("partial_message_id")) this.db.exec("ALTER TABLE thread_delivery_cursors ADD COLUMN partial_message_id TEXT");
+    if (!cursorCols.has("partial_offset")) this.db.exec("ALTER TABLE thread_delivery_cursors ADD COLUMN partial_offset INTEGER NOT NULL DEFAULT 0");
     this.db.exec(PROTOCOL_SCHEMA);
     this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
@@ -1136,65 +1149,271 @@ export class OrchStore {
       .get(String(memberId), String(threadId), String(sessionId)) || null;
   }
 
-  threadContext(member, session, thread, triggers = [], { commit = false } = {}) {
+  // A delivery only becomes eligible for cursor commit when the caller/host
+  // presents the one-time token that was carried by the delivered response.
+  registerPendingDelivery(plan, ttlMs = 24 * 60 * 60 * 1000) {
+    if (!plan?.member || !plan?.thread || !plan?.session) return null;
+    if (!(plan.delivered_ids?.length) && !plan.partial) return null;
+    const token = crypto.randomBytes(18).toString("base64url");
+    const nowMs = this._now();
+    this.withTx(() => {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE expires_at <= ?").run(nowMs);
+      this.db.prepare(`DELETE FROM pending_deliveries
+        WHERE member_id = ? AND thread_id = ? AND confirmed_session_id = ?`)
+        .run(String(plan.member), String(plan.thread), String(plan.session));
+      this.db.prepare(`INSERT INTO pending_deliveries
+        (token, member_id, thread_id, confirmed_session_id, plan_json, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(token, String(plan.member), String(plan.thread), String(plan.session),
+          JSON.stringify(plan), this._nowIso(), nowMs + Math.max(1, Number(ttlMs) || 0));
+    });
+    return token;
+  }
+
+  confirmPendingDelivery(token, memberId = null) {
+    const key = String(token || "").trim();
+    if (!key) return false;
+    const row = this.db.prepare("SELECT * FROM pending_deliveries WHERE token = ?").get(key);
+    if (!row) return false;
+    if (memberId && String(memberId) !== String(row.member_id)) return false;
+    if (Number(row.expires_at) <= this._now()) {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+      return false;
+    }
+    const plan = safeJsonParse(row.plan_json, null);
+    if (!plan) {
+      this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+      return false;
+    }
+    this.commitThreadDelivery(plan);
+    this.db.prepare("DELETE FROM pending_deliveries WHERE token = ?").run(key);
+    return true;
+  }
+
+  prepareThreadContext(member, session, thread, triggers = []) {
     if (!thread || !this.threadVisibleToMember(member, thread)) return null;
-    const ids = JSON.stringify((triggers || []).map(m => m.id));
+    const triggerIds = [...new Set((triggers || []).map((m) => m?.id).filter(Boolean).map(String))];
+    const ids = JSON.stringify(triggerIds);
     const cursor = this.deliveryCursor(member, thread, session);
-    const ahead = new Set(safeJsonParse(cursor?.ahead_json, []));
+    const ahead = new Set(safeJsonParse(cursor?.ahead_json, []).map(String));
     const aheadJson = JSON.stringify([...ahead]);
     const startAt = cursor?.last_created_at || "";
     const startSeq = Number(cursor?.last_rowid) || 0;
     const maxCount = cursor ? 15 : 8;
     const budgetLimit = cursor ? 4096 : 2048;
+    let partial = cursor?.partial_message_id
+      ? { id: String(cursor.partial_message_id), offset: Math.max(0, Number(cursor.partial_offset) || 0) }
+      : null;
     const where = `thread_id = ? AND kind IN ('chat','reply')
       AND (created_at > ? OR (created_at = ? AND rowid > ?))
       AND id NOT IN (SELECT value FROM json_each(?))
       AND id NOT IN (SELECT value FROM json_each(?))`;
     const total = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE ${where}`)
       .get(thread, startAt, startAt, startSeq, ids, aheadJson)?.c || 0);
-    const rows = this.db.prepare(`SELECT id, from_id, kind, substr(body,1,600) AS body, created_at
-      FROM messages WHERE ${where} ORDER BY created_at ASC, rowid ASC LIMIT ?`)
-      .all(thread, startAt, startAt, startSeq, ids, aheadJson, maxCount);
-    const messages = [];
-    let budget = budgetLimit - Buffer.byteLength(JSON.stringify({ thread_id: thread, messages, omitted_count: total }));
-    for (const row of rows) {
-      budget -= Buffer.byteLength(JSON.stringify(row)) + Number(messages.length > 0);
-      if (budget < 0) break;
-      messages.push(row);
+    const rows = [];
+    if (partial) {
+      const first = this.db.prepare(`SELECT id, from_id, kind, body, created_at, rowid AS seq
+        FROM messages WHERE id = ? AND ${where}`)
+        .get(partial.id, thread, startAt, startAt, startSeq, ids, aheadJson);
+      if (first) {
+        const length = Array.from(String(first.body ?? "")).length;
+        if (partial.offset >= length) {
+          partial = null;
+        } else {
+          rows.push(first);
+          if (maxCount > 1) {
+            rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at
+              FROM messages WHERE thread_id = ? AND kind IN ('chat','reply')
+                AND (created_at > ? OR (created_at = ? AND rowid > ?))
+                AND id NOT IN (SELECT value FROM json_each(?))
+                AND id NOT IN (SELECT value FROM json_each(?))
+              ORDER BY created_at ASC, rowid ASC LIMIT ?`)
+              .all(thread, first.created_at, first.created_at, first.seq, ids, aheadJson, maxCount - 1));
+          }
+        }
+      } else {
+        partial = null;
+      }
     }
-    const context = { thread_id: thread, messages, omitted_count: Math.max(0, total - messages.length) };
-    if (commit && session) {
-      const delivered = new Set([...messages.map(m => m.id), ...(triggers || []).map(m => m.id)]);
-      const candidates = this.db.prepare(`SELECT id, created_at, rowid AS seq FROM messages
-        WHERE thread_id = ? AND kind IN ('chat','reply')
-        AND (created_at > ? OR (created_at = ? AND rowid > ?))
-        ORDER BY created_at ASC, rowid ASC LIMIT 500`)
-        .all(thread, startAt, startAt, startSeq);
-      let last = cursor ? { created_at: cursor.last_created_at, seq: cursor.last_rowid } : null;
+    if (!partial) {
+      rows.push(...this.db.prepare(`SELECT id, from_id, kind, body, created_at FROM messages WHERE ${where}
+        ORDER BY created_at ASC, rowid ASC LIMIT ?`)
+        .all(thread, startAt, startAt, startSeq, ids, aheadJson, maxCount));
+    }
+    const messages = [];
+    const completedIds = [];
+    let budget = budgetLimit - Buffer.byteLength(JSON.stringify({ thread_id: thread, messages: [], omitted_count: total }));
+    let partialPlan = null;
+    for (const row of rows) {
+      const startOffset = partial && row.id === partial.id ? partial.offset : 0;
+      const bodyText = String(row.body ?? "");
+      const chars = Array.from(bodyText);
+      const remaining = Math.max(0, chars.length - startOffset);
+      const sepCost = messages.length > 0 ? 1 : 0;
+      const fullRow = { id: row.id, from_id: row.from_id, kind: row.kind, body: bodyText, created_at: row.created_at };
+      const fullCost = Buffer.byteLength(JSON.stringify(fullRow)) + sepCost;
+      if (startOffset === 0 && remaining === chars.length && fullCost <= budget) {
+        messages.push(fullRow);
+        completedIds.push(row.id);
+        budget -= fullCost;
+        partial = null;
+        continue;
+      }
+      // Medium rows that no longer fit beside earlier messages are left intact
+      // for the next call's fresh budget; only a row that cannot fit even on
+      // its own (or an already-partial continuation) is split into chunks.
+      if (startOffset === 0 && messages.length > 0) break;
+      const makeRow = (chunkLen, truncated) => {
+        const out = { id: row.id, from_id: row.from_id, kind: row.kind,
+          body: chars.slice(startOffset, startOffset + chunkLen).join(""), created_at: row.created_at };
+        if (startOffset > 0 || truncated) {
+          out.offset = startOffset;
+          out.truncated = truncated;
+          if (truncated) out.next_offset = startOffset + chunkLen;
+          out.total_chars = chars.length;
+        }
+        return out;
+      };
+      if (remaining <= 0) {
+        if (startOffset === 0 && fullCost <= budget) {
+          messages.push(fullRow);
+          completedIds.push(row.id);
+          budget -= fullCost;
+        } else {
+          messages.push(makeRow(0, false));
+          completedIds.push(row.id);
+        }
+        partial = null;
+        continue;
+      }
+      const costOf = (len) => {
+        const truncated = len < remaining;
+        return Buffer.byteLength(JSON.stringify(makeRow(len, truncated))) + sepCost;
+      };
+      let lo = 1;
+      let hi = remaining;
+      let maxLen = 0;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (costOf(mid) <= budget) {
+          maxLen = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (maxLen === 0) break;
+      const truncated = maxLen < remaining;
+      const outRow = makeRow(maxLen, truncated);
+      messages.push(outRow);
+      budget -= costOf(maxLen);
+      if (truncated) {
+        partialPlan = { id: row.id, offset: startOffset + maxLen };
+        partial = partialPlan;
+        break;
+      }
+      completedIds.push(row.id);
+      partial = null;
+    }
+    const context = { thread_id: thread, messages, omitted_count: Math.max(0, total - completedIds.length) };
+    const plan = {
+      member: String(member),
+      thread: String(thread),
+      session: session ? String(session) : null,
+      delivered_ids: [...new Set([...triggerIds, ...completedIds])],
+      partial: partialPlan,
+    };
+    return { context, plan };
+  }
+
+  commitThreadDelivery(plan) {
+    if (!plan?.member || !plan?.thread || !plan?.session) return null;
+    const member = String(plan.member);
+    const thread = String(plan.thread);
+    const session = String(plan.session);
+    return this.withTx(() => {
+      const current = this.deliveryCursor(member, thread, session);
+      const prevAhead = new Set(safeJsonParse(current?.ahead_json, []).map(String));
+      const workingAhead = new Set(prevAhead);
+      const delivered = new Set((plan.delivered_ids || []).map(String));
+      const currentPartial = current?.partial_message_id
+        ? { id: String(current.partial_message_id), offset: Math.max(0, Number(current.partial_offset) || 0) }
+        : null;
+      let nextPartial = plan.partial
+        ? { id: String(plan.partial.id), offset: Math.max(0, Number(plan.partial.offset) || 0) }
+        : null;
+      if (!nextPartial && currentPartial && !delivered.has(currentPartial.id)) nextPartial = currentPartial;
+      const blockingId = nextPartial?.id || null;
+      let lastAt = current?.last_created_at || "";
+      let lastSeq = Number(current?.last_rowid) || 0;
       let advanced = false;
       const consumed = new Set();
-      for (const row of candidates) {
-        if (!delivered.has(row.id) && !ahead.has(row.id)) break;
-        last = { created_at: row.created_at, seq: row.seq };
-        advanced = true;
-        consumed.add(row.id);
+      for (;;) {
+        const batch = this.db.prepare(`SELECT id, created_at, rowid AS seq FROM messages
+          WHERE thread_id = ? AND kind IN ('chat','reply')
+            AND (created_at > ? OR (created_at = ? AND rowid > ?))
+          ORDER BY created_at ASC, rowid ASC LIMIT 500`).all(thread, lastAt, lastAt, lastSeq);
+        if (!batch.length) break;
+        let stopped = false;
+        for (const row of batch) {
+          if (blockingId && row.id === blockingId) {
+            stopped = true;
+            break;
+          }
+          if (!delivered.has(row.id) && !workingAhead.has(row.id)) {
+            stopped = true;
+            break;
+          }
+          lastAt = row.created_at;
+          lastSeq = Number(row.seq) || 0;
+          advanced = true;
+          consumed.add(row.id);
+          workingAhead.delete(row.id);
+        }
+        if (stopped || batch.length < 500) break;
       }
-      const afterCursor = new Set(candidates.map((row) => row.id));
-      const future = new Set(ahead);
-      for (const id of delivered) if (afterCursor.has(id) && !consumed.has(id)) future.add(id);
-      if (advanced || future.size) {
-        const lastAt = last?.created_at || "";
-        const lastSeq = Number(last?.seq) || 0;
-        this.db.prepare(`INSERT INTO thread_delivery_cursors
-          (member_id, thread_id, confirmed_session_id, last_created_at, last_rowid, ahead_json, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(member_id, thread_id, confirmed_session_id) DO UPDATE SET
-            last_created_at = excluded.last_created_at, last_rowid = excluded.last_rowid,
-            ahead_json = excluded.ahead_json, updated_at = excluded.updated_at`)
-          .run(String(member), String(thread), String(session), lastAt, lastSeq, JSON.stringify([...future]), this._nowIso());
+      const isAfter = (row) => row.created_at > lastAt || (row.created_at === lastAt && Number(row.seq) > lastSeq);
+      const nextAhead = [];
+      const seenAhead = new Set();
+      const posStmt = this.db.prepare(`SELECT id, created_at, rowid AS seq FROM messages
+        WHERE id = ? AND thread_id = ? AND kind IN ('chat','reply')`);
+      for (const id of [...workingAhead, ...delivered]) {
+        if (consumed.has(id) || seenAhead.has(id)) continue;
+        const row = posStmt.get(String(id), thread);
+        if (!row || !isAfter(row)) continue;
+        seenAhead.add(id);
+        nextAhead.push(id);
       }
-    }
-    return context;
+      const nextAheadJson = JSON.stringify(nextAhead);
+      const prevAheadJson = JSON.stringify([...prevAhead]);
+      const nextPartialId = nextPartial?.id || null;
+      const nextPartialOffset = nextPartial?.offset || 0;
+      const curLastAt = current?.last_created_at || "";
+      const curLastSeq = Number(current?.last_rowid) || 0;
+      const curPartialId = current?.partial_message_id || null;
+      const curPartialOffset = Number(current?.partial_offset) || 0;
+      const changed = !current
+        || curLastAt !== lastAt
+        || curLastSeq !== lastSeq
+        || prevAheadJson !== nextAheadJson
+        || curPartialId !== nextPartialId
+        || curPartialOffset !== nextPartialOffset;
+      if (!changed) return current;
+      if (!current && !advanced && nextAhead.length === 0 && !nextPartial) return null;
+      this.db.prepare(`INSERT INTO thread_delivery_cursors
+        (member_id, thread_id, confirmed_session_id, last_created_at, last_rowid, ahead_json, partial_message_id, partial_offset, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(member_id, thread_id, confirmed_session_id) DO UPDATE SET
+          last_created_at = excluded.last_created_at, last_rowid = excluded.last_rowid,
+          ahead_json = excluded.ahead_json, partial_message_id = excluded.partial_message_id,
+          partial_offset = excluded.partial_offset, updated_at = excluded.updated_at`)
+        .run(member, thread, session, lastAt, lastSeq, nextAheadJson, nextPartialId, nextPartialOffset, this._nowIso());
+      return this.deliveryCursor(member, thread, session);
+    }).result;
+  }
+
+  threadContext(member, session, thread, triggers = []) {
+    return this.prepareThreadContext(member, session, thread, triggers)?.context ?? null;
   }
 
   readMessageForMember(memberId, messageId, { offset = 0, maxChars = 2000 } = {}) {

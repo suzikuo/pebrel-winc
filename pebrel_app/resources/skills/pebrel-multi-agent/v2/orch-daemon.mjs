@@ -2595,11 +2595,20 @@ export async function startDaemon({
     return pkg;
   }
 
-  function inboxPayload(memberId, pkg, { advanceCursor = false } = {}) {
+  function inboxPayload(memberId, pkg, { advanceCursor = false, onDeliveryPlan = null } = {}) {
     enrichReplyQuotes(memberId, pkg);
     const thread = pkg.active_thread || pkg.messages?.[0]?.thread_id;
-    const thread_context = store.threadContext(memberId, memberSessionIdentity(memberId).session_id, thread, pkg.messages || [],
-      { commit: advanceCursor });
+    const sessionId = memberSessionIdentity(memberId).session_id;
+    let thread_context = null;
+    if (advanceCursor) {
+      const prepared = store.prepareThreadContext(memberId, sessionId, thread, pkg.messages || []);
+      thread_context = prepared?.context ?? null;
+      // The cursor is never committed while building the result: it only moves
+      // after the caller/host confirms receipt with the one-time token.
+      if (prepared?.plan?.session && onDeliveryPlan) onDeliveryPlan(prepared.plan);
+    } else {
+      thread_context = store.threadContext(memberId, sessionId, thread, pkg.messages || []);
+    }
     return { ok: true, ...pkg, thread_context, memories: [], memory_hint: "", project_memory: projectMemoryForInbox(memberId) };
   }
 
@@ -3413,6 +3422,16 @@ export async function startDaemon({
       if (req.method === "POST" && pathname === "/member-session/ready") {
         if (!scopedMember || !sessionKey || !memberQuota.acknowledgeMcp(scopedMember, sessionKey)) {
           throw memberOperationError("stale_member_session", 403);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && pathname === "/mcp/delivery-confirm") {
+        const body = await readJsonBody(req);
+        const memberId = String(body?.member_id || scopedMember || url.searchParams.get("member") || "").trim();
+        if (!memberId) return sendJson(res, 400, { ok: false, error: "member_id_required" });
+        requireCurrentMember(memberId);
+        if (!store.confirmPendingDelivery(body?.token, memberId)) {
+          return sendJson(res, 404, { ok: false, error: "delivery_token_not_found" });
         }
         return sendJson(res, 200, { ok: true });
       }
@@ -4416,6 +4435,11 @@ export async function startDaemon({
         const rpc = await readJsonBody(req);
         const memberId = url.searchParams.get("member") || "agent";
         const { id, method, params } = rpc || {};
+        const headerAck = req.headers["x-orch-delivery-ack"];
+        if (headerAck) {
+          requireCurrentMember(memberId);
+          store.confirmPendingDelivery(Array.isArray(headerAck) ? headerAck[0] : headerAck, memberId);
+        }
         if (id === undefined) {
           res.writeHead(202);
           return res.end();
@@ -4458,6 +4482,12 @@ export async function startDaemon({
           requireCurrentMember(memberId);
           const tn = params?.name;
           const ta = params?.arguments || {};
+          const ackFromArg = typeof ta.ack_delivery_token === "string" ? ta.ack_delivery_token.trim() : "";
+          if (ackFromArg) {
+            store.confirmPendingDelivery(ackFromArg, memberId);
+            delete ta.ack_delivery_token;
+          }
+          let deliveryToken = null;
           let resultObj;
           const mcpForbidden = (action, target = "") => {
             try {
@@ -4487,7 +4517,10 @@ export async function startDaemon({
               resultObj = readOnlyInboxPayload(memberId, ta);
             } else {
               const pkg = collaboration.inbox(memberId, ta);
-              resultObj = inboxPayload(memberId, pkg, { advanceCursor: true });
+              resultObj = inboxPayload(memberId, pkg, {
+                advanceCursor: true,
+                onDeliveryPlan: (plan) => { deliveryToken = store.registerPendingDelivery(plan); },
+              });
             }
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
@@ -4655,6 +4688,10 @@ export async function startDaemon({
             return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: `unknown tool: ${tn}` }) }], isError: true } });
           }
           // CTX snapshots are for the native client only, never part of model input.
+          if (deliveryToken) {
+            res.setHeader("X-Orch-Delivery-Token", deliveryToken);
+            if (resultObj && typeof resultObj === "object" && !Array.isArray(resultObj)) resultObj.delivery_ack_token = deliveryToken;
+          }
           const text = JSON.stringify(resultObj, (key, value) =>
             key === 'sender_ctx_tokens' || key === 'sender_ctx_limit' ? undefined : value, 2);
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: resultObj?.ok === false } });

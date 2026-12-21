@@ -80,6 +80,35 @@ async function callDaemon(method, apiPath, body = null, { allowInvalid = false, 
   }
 }
 
+const pendingDeliveryTokens = new WeakMap();
+const pendingAcks = [];
+
+async function confirmDelivery(token) {
+  if (!token) return "drop";
+  try {
+    const data = await callDaemon("POST", "/mcp/delivery-confirm", { token, member_id: DEFAULT_MEMBER }, { retry: false, allowInvalid: true });
+    return data?.ok === false ? "drop" : "ok";
+  } catch (err) {
+    if (Number(err?.status) === 404 || err?.code === "delivery_token_not_found") return "drop";
+    return "retry";
+  }
+}
+
+// A host tool call received after a delivered response proves the host
+// consumed that response and handed the result to the model. Confirmation is
+// never triggered by the stdout write callback itself.
+async function flushPendingAcks(method) {
+  if (method !== "tools/call" || !pendingAcks.length) return;
+  for (const entry of pendingAcks.splice(0)) {
+    if (entry.writeDone) {
+      await Promise.race([entry.writeDone, new Promise((resolve) => setTimeout(resolve, 2000))]);
+    }
+    if (entry.writeFailed) continue;
+    const status = await confirmDelivery(entry.token);
+    if (status === "retry") pendingAcks.push(entry);
+  }
+}
+
 const TOOLS = [
   MEMORY_MATCH_TOOL,
   ...COLLABORATION_TOOLS,
@@ -361,8 +390,19 @@ async function executeTool(name, args = {}) {
       return callDaemon("GET", "/config/validate", null, { allowInvalid: true });
     case "team_members":
       return callDaemon("GET", "/members");
+    case "team_inbox": {
+      const rpc = await callDaemon("POST", `/mcp?member=${encodeURIComponent(DEFAULT_MEMBER)}`, {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
+      }, { retry: false });
+      const out = JSON.parse(rpc.result.content[0].text);
+      const token = out && typeof out === "object" ? out.delivery_ack_token : null;
+      if (token && out && typeof out === "object") {
+        delete out.delivery_ack_token;
+        pendingDeliveryTokens.set(out, token);
+      }
+      return out;
+    }
     case "team_send":
-    case "team_inbox":
     case "team_ask":
     case "reply_ask":
     case "approve_review":
@@ -461,8 +501,8 @@ async function executeTool(name, args = {}) {
   }
 }
 
-function writeResponse(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+function writeResponse(obj, callback = undefined) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`, callback);
 }
 
 async function handleRequest(msg) {
@@ -473,6 +513,7 @@ async function handleRequest(msg) {
   if (id === undefined) return;
 
   try {
+    await flushPendingAcks(method);
     if (method === "initialize") {
       if (MEMBER_SESSION_KEY) await callDaemon("POST", "/member-session/ready");
       return writeResponse({
@@ -495,14 +536,30 @@ async function handleRequest(msg) {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
       const out = await executeTool(toolName, toolArgs);
-      return writeResponse({
+      const token = out && typeof out === "object" ? pendingDeliveryTokens.get(out) : null;
+      if (token) pendingDeliveryTokens.delete(out);
+      const response = {
         jsonrpc: "2.0",
         id,
         result: {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
           isError: out?.ok === false,
         },
-      });
+      };
+      if (token) {
+        let resolveWrite;
+        const entry = { token, requestId: id, writeFailed: false, writeDone: new Promise((resolve) => { resolveWrite = resolve; }) };
+        pendingAcks.push(entry);
+        return writeResponse(response, (err) => {
+          if (err) {
+            entry.writeFailed = true;
+            const idx = pendingAcks.indexOf(entry);
+            if (idx >= 0) pendingAcks.splice(idx, 1);
+          }
+          resolveWrite();
+        });
+      }
+      return writeResponse(response);
     }
     return writeResponse({
       jsonrpc: "2.0",
