@@ -140,22 +140,53 @@ function attachmentContext(items) {
   return files.length ? `\n附件路径 ${JSON.stringify(files)}` : '';
 }
 
-export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set(), onDelivered) {
+// Re-reads the live queue for one running-turn injection. A wake snapshot may
+// be stale by the time an earlier RPC in the same batch returns: a human recall
+// may have tombstoned the message or withdrawn the recipient's receipt.
+export function messageDeliverableToRunning(store, item) {
+  if (item?.kind !== 'message' || !item.item_id || !item.member_id) return false;
+  const message = store.getMessage(item.item_id);
+  if (!message || message.revoked_at || message.status === 'revoked' || message.acked_at) return false;
+  if (message.to_id === 'all') {
+    let receipts;
+    try { receipts = JSON.parse(message.receipts_json || '{}'); } catch { return false; }
+    return receipts[item.member_id] === 'queued';
+  }
+  return message.to_id === item.member_id && message.status === 'queued';
+}
+
+export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set(), onDelivered, tracker = null) {
   if (!turn || pane?.task_state !== 'running' || pane.rpc_paused || !pane.rpc_session ||
       pane.agent?.session_id !== turn.session_id) return;
   for (const item of items) {
     if (deferred.has(item.wake_key) || item.kind !== 'message' || item.thread_id !== turn.thread_id || item.member_id !== turn.member_id ||
         !['chat', 'reply', 'steer'].includes(item.message_kind)) continue;
+    // Check immediately before each RPC so a recall that landed while an earlier
+    // delivery was in flight never reaches the recipient.
+    if (!messageDeliverableToRunning(store, item)) continue;
+    const handle = tracker?.begin?.(item) ?? null;
     const method = item.from_id === 'human' || item.message_kind === 'steer' ? 'steer' : 'follow_up';
     const text = `[${item.thread_id} · ${item.from_id}] ${item.body}${attachmentContext([item])}`;
-    const result = await sessions.command(item.member_id, 'deliver_running', { id: pane.rpc_session,
-      expected_seq: pane.state_change_seq, method, text }).catch(() => null);
+    let result = null;
+    try {
+      result = await sessions.command(item.member_id, 'deliver_running', { id: pane.rpc_session,
+        expected_seq: pane.state_change_seq, method, text }).catch(() => null);
+    } catch {
+      result = null;
+    }
     if (!result?.ok) {
+      handle?.settle?.(result);
       deferred.add(item.wake_key);
       break;
     }
-    onDelivered?.(item);
-    recordWakeAttempt(store, [item], { sent: true, now, maxDelayMs: 0 });
+    try {
+      onDelivered?.(item);
+      recordWakeAttempt(store, [item], { sent: true, now, maxDelayMs: 0 });
+    } finally {
+      // Resolve only after the turn association and delivery attempt are
+      // recorded, so a waiting recall observes the real delivery outcome.
+      handle?.settle?.(result);
+    }
   }
 }
 

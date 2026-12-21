@@ -1288,7 +1288,7 @@ export class OrchStore {
   /// delivered recipients are recorded as `stop_pending` so only the request
   /// that won this claim performs interrupts (a concurrent repeat never sends a
   /// second cancel). Returns the pending recipient ids for the caller to run.
-  beginRevocation(msgId, { actor = 'human', ts = this._nowIso() } = {}) {
+  beginRevocation(msgId, { actor = 'human', ts = this._nowIso(), inFlight = [] } = {}) {
     return this.withTx((emit) => {
       const original = this.getMessage(msgId);
       if (!original) throw new Error('message_not_found');
@@ -1301,6 +1301,7 @@ export class OrchStore {
             .map((entry) => entry.member_id),
         };
       }
+      const inflight = new Set((inFlight || []).map(String));
       const review = this.getJointReview(msgId);
       const jointEnqueued = Boolean(review?.job_id);
       if (review && !jointEnqueued && review.state !== 'cancelled') {
@@ -1324,8 +1325,16 @@ export class OrchStore {
         let allWithdrawn = members.length > 0;
         for (const member of members) {
           if (['queued', 'skipped'].includes(receipts[member])) {
+            // Tombstone the receipt immediately so the queue view drops it; an
+            // in-flight RPC settles the real state once its result returns.
             receipts[member] = 'revoked';
-            outcomes.push({ member_id: member, outcome: 'revoked' });
+            if (inflight.has(member)) {
+              allWithdrawn = false;
+              outcomes.push({ member_id: member, outcome: 'stop_pending', detail: 'delivery_in_flight' });
+              pending.push(member);
+            } else {
+              outcomes.push({ member_id: member, outcome: 'revoked' });
+            }
           } else {
             allWithdrawn = false;
             outcomes.push({ member_id: member, outcome: 'stop_pending' });
@@ -1338,7 +1347,14 @@ export class OrchStore {
       } else {
         const recipients = messageRecipients(original);
         if (['queued', 'skipped'].includes(original.status) || recipients.length === 0) {
-          outcomes.push(...recipients.map(({ member }) => ({ member_id: member, outcome: 'revoked' })));
+          for (const { member } of recipients) {
+            if (inflight.has(member)) {
+              outcomes.push({ member_id: member, outcome: 'stop_pending', detail: 'delivery_in_flight' });
+              pending.push(member);
+            } else {
+              outcomes.push({ member_id: member, outcome: 'revoked' });
+            }
+          }
           this.db.prepare('UPDATE messages SET status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
             .run('revoked', ts, JSON.stringify({ actor, outcomes }), msgId);
         } else {
@@ -1375,6 +1391,29 @@ export class OrchStore {
         ...recorded, actor: recorded.actor || 'human', outcomes,
       });
     }).result;
+  }
+
+  /// Settles the truthful delivery state of one recipient whose running-turn
+  /// injection was already in flight when the recall claim was recorded. The
+  /// recall tombstone (revoked_at) stays; only the actual receipt/status changes.
+  settleInflightDelivery(msgId, memberId, { delivered, ts = this._nowIso() } = {}) {
+    const message = this.getMessage(msgId);
+    if (!message) return null;
+    if (message.to_id === 'all' && message.receipts_json) {
+      const receipts = safeJsonParse(message.receipts_json, {});
+      if (delivered) receipts[memberId] = 'delivered';
+      const anyDelivered = Object.values(receipts).some((state) => ['delivered', 'seen', 'acked'].includes(state));
+      const allWithdrawn = Object.values(receipts).every((state) => ['revoked', 'skipped'].includes(state));
+      const status = anyDelivered ? 'delivered' : allWithdrawn ? 'revoked' : message.status;
+      this.db.prepare(`UPDATE messages SET receipts_json = ?, status = ?,
+        delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
+        .run(JSON.stringify(receipts), status, delivered ? 1 : 0, ts, String(msgId));
+    } else {
+      this.db.prepare(`UPDATE messages SET status = ?,
+        delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
+        .run(delivered ? 'delivered' : 'revoked', delivered ? 1 : 0, ts, String(msgId));
+    }
+    return this.getMessage(msgId);
   }
 
   _writeRevokeJson(emit, msgId, payload) {
@@ -1434,6 +1473,58 @@ export class OrchStore {
     return rows.map((row) => this.jointReviewView(this.getJointReview(row.message_id)));
   }
 
+  _openJointEnqueueObligation(emit, review, tsMs = this._now()) {
+    const existing = this.db.prepare(`SELECT * FROM obligations
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND generation = ? AND member_id = ?`)
+      .get(String(review.message_id), String(review.message_id), String(review.owner_id));
+    if (existing) {
+      if (existing.state !== 'open') {
+        this.db.prepare(`UPDATE obligations SET state = 'open', failed_turns = 0, turn_epoch = NULL, result_json = NULL
+          WHERE id = ?`).run(existing.id);
+        const row = this.db.prepare('SELECT * FROM obligations WHERE id = ?').get(existing.id);
+        emit('obligation.opened', 'obligation', row.id, row);
+        return row;
+      }
+      return existing;
+    }
+    const id = crypto.randomUUID();
+    this.db.prepare(`INSERT INTO obligations
+      (id, thread_id, member_id, kind, subject_id, generation, actions_json, created_at)
+      VALUES (?, ?, ?, 'joint_enqueue', ?, ?, '["joint_review_enqueue"]', ?)`)
+      .run(id, String(review.thread_id), String(review.owner_id), String(review.message_id), String(review.message_id), tsMs);
+    const row = this.db.prepare('SELECT * FROM obligations WHERE id = ?').get(id);
+    emit('obligation.opened', 'obligation', id, row);
+    return row;
+  }
+
+  _cancelJointEnqueueObligation(emit, review) {
+    const rows = this.db.prepare(`UPDATE obligations SET state = 'cancelled'
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND member_id = ? AND state IN ('open','escalated') RETURNING id`)
+      .all(String(review.message_id), String(review.owner_id));
+    for (const row of rows) emit('obligation.cancelled', 'obligation', row.id, { joint_review: review.message_id });
+  }
+
+  _fulfillJointEnqueueObligation(emit, messageId, result) {
+    const rows = this.db.prepare(`UPDATE obligations SET state = 'fulfilled', result_json = ?
+      WHERE kind = 'joint_enqueue' AND subject_id = ? AND state IN ('open','escalated') RETURNING id`)
+      .all(JSON.stringify({ verb: 'joint_review_enqueue', result }), String(messageId));
+    for (const row of rows) emit('obligation.fulfilled', 'obligation', row.id, { verb: 'joint_review_enqueue' });
+  }
+
+  /// One durable group receipt per source message: retries and concurrent
+  /// enqueue calls reuse the deterministic message id and never post twice.
+  _ensureJointConclusion(emit, review, job, ts) {
+    const msgId = `msg_notice_${crypto.createHash('sha256').update(`joint-enqueued:${review.message_id}`).digest('hex').slice(0, 24)}`;
+    const existing = this.getMessage(msgId);
+    if (existing) return existing;
+    const reviewers = (review.reviewers || []).join('、') || '无';
+    const body = `【联合处理】已入池任务 ${job.id}「${job.title}」，Run ${job.run_id}；负责人 ${review.owner_id}，审查者 ${reviewers}，源消息 ${review.message_id}。`;
+    return this._insertMessage(emit, {
+      msgId, thread_id: review.thread_id, from_id: review.owner_id, to_id: 'human',
+      kind: 'reply', body, reply_to: review.message_id, ts,
+    });
+  }
+
   /// Records one participant's confirmation or objection. Only the owner and
   /// listed reviewers may respond; after enqueue the committed state wins and
   /// the call reports it idempotently.
@@ -1457,6 +1548,8 @@ export class OrchStore {
         .run(JSON.stringify(approvals), JSON.stringify([...dissent]), state, ts, String(messageId));
       const saved = this.jointReviewView(this.getJointReview(messageId));
       emit('joint_review.updated', 'joint_review', messageId, saved);
+      if (saved.state === 'ready') this._openJointEnqueueObligation(emit, saved, this._now());
+      else if (!saved.job_id) this._cancelJointEnqueueObligation(emit, saved);
       return { review: saved };
     }).result;
   }
@@ -1471,7 +1564,12 @@ export class OrchStore {
       if (!row) throw Object.assign(new Error('joint_review_not_found'), { status: 404, code: 'joint_review_not_found' });
       if (member_id !== row.owner_id) throw Object.assign(new Error('joint_enqueue_forbidden'), { status: 403, code: 'joint_enqueue_forbidden' });
       const view = this.jointReviewView(row);
-      if (row.job_id) return { review: view, job: this.getJob(row.job_id), idempotent: true };
+      if (row.job_id) {
+        const existingJob = this.getJob(row.job_id);
+        this._fulfillJointEnqueueObligation(emit, messageId, { review: view, job: existingJob });
+        if (existingJob) this._ensureJointConclusion(emit, row, existingJob, ts);
+        return { review: view, job: existingJob, idempotent: true };
+      }
       if (view.state === 'cancelled') throw Object.assign(new Error('joint_review_cancelled'), { status: 409, code: 'joint_review_cancelled' });
       if (view.state !== 'ready') {
         throw Object.assign(new Error('joint_waiting'), {
@@ -1497,6 +1595,8 @@ export class OrchStore {
       emit('job.queued', 'job', jobId, job);
       const saved = this.jointReviewView(this.getJointReview(messageId));
       emit('joint_review.enqueued', 'joint_review', messageId, saved);
+      this._fulfillJointEnqueueObligation(emit, messageId, { review: saved, job });
+      this._ensureJointConclusion(emit, row, job, ts);
       return { review: saved, job, idempotent: false };
     }).result;
   }

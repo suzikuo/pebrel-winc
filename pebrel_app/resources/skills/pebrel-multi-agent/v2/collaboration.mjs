@@ -122,6 +122,7 @@ export class Collaboration {
     for (const row of state.pending_obligations) {
       if (row.kind === "ask") row.question = this.store.getMessage(row.subject_id);
       if (row.kind.startsWith("job_")) row.job = this.store.getJob(row.subject_id);
+      if (row.kind === "joint_enqueue") row.joint_review = this.store.jointReviewView(this.store.getJointReview(row.subject_id));
       if (row.kind === "protocol") {
         const protocol = this.protocol.get(row.thread_id);
         const node = JSON.parse(protocol.definition_json).states[protocol.state];

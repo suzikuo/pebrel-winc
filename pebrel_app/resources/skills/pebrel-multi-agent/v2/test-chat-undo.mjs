@@ -354,3 +354,109 @@ test("recall reports pane_unavailable without sending Escape to a vanished pane"
   assert.equal(missing.body.result.outcomes[0].detail, "pane_unavailable");
   assert.equal(f.keys.length, 0);
 });
+
+test("recall drops a later running-turn injection from a stale wake snapshot", async t => {
+  const pane = { member_id: "lead", pane_id: null, rpc_session: "rpc-1", task_state: "idle",
+    state_change_seq: 3, agent: { session_id: "ctx-1" } };
+  const injectCalls = [];
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const f = await fixture(t, {
+    agentSessions: {
+      wantsRpc: () => true,
+      decorate: async () => [pane],
+      watchTurns: () => {},
+      command: async (memberId, action, input) => {
+        if (action === "deliver_running") {
+          injectCalls.push({ memberId, ...input });
+          return injectCalls.length === 1 ? firstGate : { ok: true };
+        }
+        return { ok: true, session: { ...pane } };
+      },
+    },
+  });
+  const { store } = f.daemon;
+  store.upsertMember({ id: "lead", role: "lead", cli: "pi", state: "idle", pane_id: null });
+  store.headless.add("lead");
+  human(store, "lead", "先开始一轮");
+  await f.daemon.reconcile();
+  assert.ok(store.db.prepare("SELECT 1 FROM turns WHERE member_id = 'lead' AND ended_at IS NULL").get());
+  pane.task_state = "running";
+  pane.state_change_seq += 1;
+
+  human(store, "lead", "第一条插队");
+  const second = human(store, "lead", "第二条随后撤销");
+  const scanning = f.daemon.reconcile();
+  while (injectCalls.length < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  const revoked = await f.http(`/messages/${second.id}/revoke`, { actor_id: "human" });
+  assert.equal(revoked.status, 200);
+  assert.equal(revoked.body.result.outcomes[0].outcome, "revoked");
+  releaseFirst({ ok: true });
+  await scanning;
+
+  assert.equal(injectCalls.length, 1, "a recalled item from the batch must not reach the running Pi");
+  assert.match(injectCalls[0].text, /第一条插队/);
+  assert.ok(!injectCalls.some((call) => call.text.includes("第二条随后撤销")));
+  assert.equal(store.getMessage(second.id).status, "revoked");
+});
+
+test("recall waits for an in-flight running-turn delivery and records its real result", async t => {
+  const pane = { member_id: "lead", pane_id: null, rpc_session: "rpc-1", task_state: "idle",
+    state_change_seq: 3, agent: { session_id: "ctx-1" } };
+  const injectCalls = [];
+  const cancelCalls = [];
+  let releaseInject;
+  const gate = new Promise((resolve) => { releaseInject = resolve; });
+  const f = await fixture(t, {
+    agentSessions: {
+      wantsRpc: () => true,
+      decorate: async () => [pane],
+      watchTurns: () => {},
+      command: async (memberId, action, input) => {
+        if (action === "deliver_running") {
+          injectCalls.push({ memberId, ...input });
+          return gate;
+        }
+        if (action === "cancel") {
+          cancelCalls.push({ memberId, ...input });
+          return { ok: true, session: { ...pane } };
+        }
+        return { ok: true, session: { ...pane } };
+      },
+    },
+  });
+  const { store } = f.daemon;
+  store.upsertMember({ id: "lead", role: "lead", cli: "pi", state: "idle", pane_id: null });
+  store.headless.add("lead");
+  human(store, "lead", "先开始一轮");
+  await f.daemon.reconcile();
+  assert.ok(store.db.prepare("SELECT 1 FROM turns WHERE member_id = 'lead' AND ended_at IS NULL").get());
+  pane.task_state = "running";
+  pane.state_change_seq += 1;
+
+  const message = human(store, "lead", "正在投递时撤销");
+  const scanning = f.daemon.reconcile();
+  while (injectCalls.length < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  const revoking = f.http(`/messages/${message.id}/revoke`, { actor_id: "human" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const during = store.getMessage(message.id);
+  assert.ok(during.revoked_at, "the claim is persisted before the in-flight RPC returns");
+  assert.equal(JSON.parse(during.revoke_json).outcomes[0].outcome, "stop_pending");
+  assert.equal(JSON.parse(during.revoke_json).outcomes[0].detail, "delivery_in_flight");
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM delivery_work WHERE item_id = ?").get(message.id).n, 0);
+
+  releaseInject({ ok: true });
+  await scanning;
+  const revoked = await revoking;
+  assert.equal(revoked.status, 200);
+  const outcome = revoked.body.result.outcomes[0];
+  assert.equal(outcome.outcome, "stop_requested");
+  assert.equal(outcome.via, "agent_session");
+  assert.equal(injectCalls.length, 1, "the message is delivered exactly once");
+  assert.equal(cancelCalls.length, 1, "the actual delivery is interrupted through its verified turn");
+  const saved = store.getMessage(message.id);
+  assert.ok(saved.revoked_at);
+  assert.equal(saved.status, "delivered", "the real delivery result replaces the provisional tombstone");
+  assert.equal(JSON.parse(saved.revoke_json).outcomes[0].outcome, "stop_requested");
+});

@@ -7,8 +7,10 @@ import path from "node:path";
 import test from "node:test";
 import { startDaemon } from "./orch-daemon.mjs";
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-joint-"));
+  const panes = new Map();
+  const sends = [];
   let daemon;
   const http = async (api, body, method = body === undefined ? "GET" : "POST") => {
     const res = await fetch(`${daemon.meta.url}${api}`, {
@@ -29,11 +31,12 @@ async function fixture(t) {
     hubUrl: "",
     hubMetaDir: path.join(root, "no-hub"),
     keepaliveEnabled: false,
-    pebrelListFn: () => ({ ok: true, result: { panes: [] } }),
-    pebrelSendFn: () => ({ ok: true }),
+    pebrelListFn: () => ({ ok: true, result: { panes: [...panes.values()] } }),
+    pebrelSendFn: (paneId, _windowId, text) => { sends.push({ paneId, text }); return { ok: true }; },
     pebrelSendKeyFn: () => ({ ok: true }),
     pebrelReadFn: () => ({ ok: true }),
     pebrelWaitFn: () => ({ ok: true }),
+    ...options,
   });
   t.after(async () => {
     await daemon?.stop();
@@ -42,7 +45,17 @@ async function fixture(t) {
   for (const id of ["pm", "dev", "qa"]) {
     daemon.store.upsertMember({ id, role: id, cli: "pi", state: "idle", pane_id: null });
   }
-  return { daemon, http, mcp, store: daemon.store };
+  const bind = (id, paneId, role = id) => {
+    panes.set(paneId, { pane_id: paneId, task_state: "idle", state_change_seq: 1,
+      agent: { session_id: `session-${paneId}` } });
+    daemon.store.upsertMember({ id, role, cli: "pi", state: "idle", pane_id: paneId });
+  };
+  const paneState = (paneId, state) => {
+    const pane = panes.get(paneId);
+    pane.task_state = state;
+    pane.state_change_seq += 1;
+  };
+  return { daemon, http, mcp, store: daemon.store, panes, sends, bind, paneState };
 }
 
 const sendJoint = (http, body = "@pm @dev 一起审查这个方案", extra = {}) =>
@@ -267,4 +280,58 @@ test("waiting state names busy or offline members until they confirm", async t =
   const blocked = await http(`/messages/${messageId}/joint/enqueue`, { member_id: "pm" });
   assert.equal(blocked.body.error, "joint_waiting");
   assert.deepEqual(blocked.body.waiting_on, ["dev"]);
+});
+
+test("last reviewer approval wakes an exited owner to enqueue once and post one conclusion", async t => {
+  const f = await fixture(t);
+  const { daemon, http, mcp, store, bind, paneState, sends } = f;
+  bind("pm", 5, "pm");
+  const messageId = (await sendJoint(http)).body.message.id;
+
+  // The owner approves in its active turn, then finishes that turn.
+  await daemon.reconcile();
+  assert.ok(store.db.prepare("SELECT 1 FROM turns WHERE member_id = 'pm' AND ended_at IS NULL").get());
+  const approved = await mcp("pm", "joint_review_respond", { message_id: messageId, decision: "approve" });
+  assert.equal(approved.ok, true);
+  paneState(5, "running");
+  await daemon.reconcile();
+  paneState(5, "finished");
+  await daemon.reconcile();
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM turns WHERE member_id = 'pm' AND ended_at IS NULL").get().n, 0);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM obligations WHERE kind = 'joint_enqueue' AND subject_id = ?").get(messageId).n, 0);
+  sends.length = 0;
+
+  // The last reviewer confirms after the owner exited its turn.
+  const reviewer = await mcp("dev", "joint_review_respond", { message_id: messageId, decision: "approve" });
+  assert.equal(reviewer.review.state, "ready");
+  const todo = store.db.prepare("SELECT * FROM obligations WHERE kind = 'joint_enqueue' AND subject_id = ? AND member_id = 'pm'").get(messageId);
+  assert.ok(todo, "ready review opens one owner enqueue todo");
+  assert.equal(todo.state, "open");
+  const dueNow = store.db.prepare("SELECT count(*) AS n FROM delivery_work WHERE kind = 'obligation' AND item_id = ?").get(todo.id).n;
+  const boundEpoch = store.db.prepare("SELECT turn_epoch FROM obligations WHERE id = ?").get(todo.id).turn_epoch;
+  assert.ok(dueNow === 1 || boundEpoch != null, "ready review is a deliverable owner todo");
+  await daemon.reconcile();
+  assert.ok(sends.some((entry) => entry.paneId === 5 && entry.text.includes(todo.id)), "owner is woken with the pending enqueue todo");
+
+  const inbox = await mcp("pm", "team_inbox");
+  const pending = inbox.pending_obligations.find((row) => row.kind === "joint_enqueue");
+  assert.ok(pending, "woken owner sees the deliverable todo in its inbox");
+  assert.ok(pending.actions.includes("joint_review_enqueue"));
+  assert.ok(inbox.next_allowed_actions.includes("joint_review_enqueue"));
+
+  const enqueued = await mcp("pm", "joint_review_enqueue", { message_id: messageId });
+  assert.equal(enqueued.ok, true);
+  assert.equal(enqueued.review.state, "enqueued");
+  assert.equal(store.db.prepare("SELECT state FROM obligations WHERE id = ?").get(todo.id).state, "fulfilled");
+  const conclusions = () => store.listThreadMessages("general").filter((m) => m.from_id === "pm" && m.to_id === "human" && m.reply_to === messageId);
+  assert.equal(conclusions().length, 1, "owner posts exactly one conclusion back to the source group");
+  assert.match(conclusions()[0].body, new RegExp(enqueued.job.id));
+  assert.equal(conclusions()[0].thread_id, "general");
+
+  const repeated = await mcp("pm", "joint_review_enqueue", { message_id: messageId });
+  assert.equal(repeated.idempotent, true);
+  assert.equal(repeated.job.id, enqueued.job.id);
+  await daemon.reconcile();
+  assert.equal(conclusions().length, 1, "retries and reconcile never duplicate the conclusion");
+  assert.equal(store.listJobs().filter((job) => job.run_id === `chat-${messageId}`).length, 1);
 });

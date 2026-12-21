@@ -37,6 +37,20 @@ record per source message while keeping the existing task-pool entry.
   job id. The existing MCP inbox surfaces pending joint reviews and owner enqueue
   actions; recall cancels an un-enqueued record and reports `already_enqueued`
   after a committed job.
+- Running-turn injection (`deliverRunning`) re-reads the live message/receipt
+  queue immediately before every RPC, so a recall that lands while an earlier
+  item in the same batch is awaiting its response never delivers the recalled
+  item. A delivery whose RPC is already in flight is tracked; the recall claim
+  tombstones the queue entry and marks that recipient `stop_pending`
+  (`delivery_in_flight`), then waits for the real RPC result before recording
+  `stop_requested`/`completed` or `revoked` (`delivery_failed`).
+- A review that becomes `ready` opens one durable `joint_enqueue` obligation for
+  the owner, which flows through the existing `delivery_work`/obligation wake
+  path and MCP `pending_obligations`. This wakes an owner that already exited its
+  turn after approving. Enqueue fulfills the obligation, creates at most one job
+  and posts one deterministic group conclusion (`reply` to the source message in
+  the source thread); retries reuse the same message id. Recall or renewed
+  dissent cancels/reopens the obligation with the review state.
 
 ## Rejected alternatives
 
@@ -63,10 +77,11 @@ record per source message while keeping the existing task-pool entry.
 
 `test-chat-undo.mjs` covers concurrent claims, queue withdrawal before waits,
 duplicate requests, replacement turns, missing durable association, stale session
-and vanished pane. `test-chat-joint.mjs` covers unique records, concurrent
-creation, MCP confirmations/enqueue permissions, idempotent enqueue and
-recall/enqueue races. Client tests cover preference persistence and transcript
-state rendering.
+and vanished pane, plus stale-batch recall and in-flight delivery settlement.
+`test-chat-joint.mjs` covers unique records, concurrent creation, MCP
+confirmations/enqueue permissions, idempotent enqueue and recall/enqueue races,
+and waking an exited owner to enqueue once and post one group conclusion. Client
+tests cover preference persistence and transcript state rendering.
 
 ## Supersedes
 

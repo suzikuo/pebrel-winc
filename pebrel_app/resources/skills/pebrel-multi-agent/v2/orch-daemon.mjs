@@ -4063,6 +4063,20 @@ export async function startDaemon({
   // In-flight recall claims: a concurrent repeat awaits the winning request's
   // interrupt outcomes instead of sending a second cancel.
   const revocationsInFlight = new Map();
+  // Running-turn injections that already sent their RPC but have not returned:
+  // a recall waits for the real result instead of reporting them as withdrawn.
+  const inflightDeliveries = new Map();
+  const beginInflightDelivery = (item) => {
+    const key = `${item.item_id}:${item.member_id}`;
+    let settle;
+    const promise = new Promise((resolve) => { settle = resolve; });
+    const handle = { key, item, promise, settle: (result) => {
+      if (inflightDeliveries.get(key) === handle) inflightDeliveries.delete(key);
+      settle(result);
+    } };
+    inflightDeliveries.set(key, handle);
+    return handle;
+  };
   // Accepted-but-unobserved session resets: Runtime may report the old session
   // for a while after accepting /new or new_session. While it does, the work
   // stays queued and an accepted request is never resent on timeout. Definite
@@ -4263,7 +4277,10 @@ export async function startDaemon({
           const chat = ['chat', 'reply', 'steer'].includes(item.message_kind) && (['human', 'user'].includes(item.from_id) ||
             (coordinator && (toId === 'lead' || protocol.get(item.thread_id)) && item.thread_id !== 'general' && item.kind === 'message' &&
              store.getMessage(item.item_id)?.to_id === toId && Boolean(store.getMember(item.from_id))));
-          if (coordinator && !chat) return false;
+          // A designated joint-review owner may be the coordinator seat; its
+          // ready-to-enqueue obligation is a chat-scoped todo, not a job dispatch.
+          const jointTodo = item.kind === 'obligation' && item.message_kind === 'joint_enqueue';
+          if (coordinator && !chat && !jointTodo) return false;
           return !chat || (!isApproverSeat(toId) && (store.headless.has(toId) || (target.state !== 'running' && !target.current_job_id)));
         });
         if ((target.pane_id == null && !store.headless.has(toId)) || memberQuota.frozen(toId)) continue;
@@ -4274,7 +4291,7 @@ export async function startDaemon({
           if (target.pane_id == null && normalizeCliName(target.cli) === 'pi') {
             const batch = deferredInjections.get(toId) ?? { epoch: active.turn_epoch, failed: new Set() };
             await deliverRunning(store, rpcSessions, pane, active, dueWakes(toId), nowFn(), batch.failed,
-              item => ledger.trackWake(active.turn_epoch, [item]));
+              item => ledger.trackWake(active.turn_epoch, [item]), { begin: beginInflightDelivery });
             if (batch.failed.size) deferredInjections.set(toId, batch);
           }
           continue;
@@ -5147,7 +5164,10 @@ export async function startDaemon({
           }
           return sendJson(res, 200, { ok: true, idempotent: true, message, result: recorded });
         }
-        const claim = store.beginRevocation(id, { actor: String(actor), ts: new Date(nowFn()).toISOString() });
+        const inflightMembers = [...inflightDeliveries.values()]
+          .filter((handle) => handle.item.item_id === id)
+          .map((handle) => handle.item.member_id);
+        const claim = store.beginRevocation(id, { actor: String(actor), ts: new Date(nowFn()).toISOString(), inFlight: inflightMembers });
         if (!claim.claimed) {
           const inFlight = revocationsInFlight.get(id);
           if (inFlight) {
@@ -5158,10 +5178,29 @@ export async function startDaemon({
         }
         const run = (async () => {
           if (claim.pending.length) {
+            // Snapshot the in-flight handles before any await: a handle removes
+            // itself when it settles, and a later member in this loop may still
+            // need to observe its real result.
+            const pendingInflight = new Map();
+            for (const memberId of claim.pending) {
+              const handle = inflightDeliveries.get(`${id}:${memberId}`);
+              if (handle) pendingInflight.set(memberId, handle);
+            }
+            const failedInflight = new Set();
+            for (const [memberId, handle] of pendingInflight) {
+              const delivered = await handle.promise;
+              const ok = Boolean(delivered?.ok);
+              store.settleInflightDelivery(id, memberId, { delivered: ok, ts: new Date(nowFn()).toISOString() });
+              if (!ok) {
+                failedInflight.add(memberId);
+                store.recordRevocationOutcome(id, { member_id: memberId, outcome: 'revoked', detail: 'delivery_failed' });
+              }
+            }
             const listed = await listPanes();
             const panes = listed?.ok && Array.isArray(listed.result?.panes)
               ? uniquePaneIds(listed.result.panes) : null;
             for (const memberId of claim.pending) {
+              if (failedInflight.has(memberId)) continue;
               const active = ledger.active(memberId);
               let entry;
               if (!active) {
