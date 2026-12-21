@@ -21,8 +21,6 @@ use russh::keys::ssh_key;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-#[cfg(feature = "legacy-shell")]
-use crate::event::EventProxy;
 use crate::proxy_test::{ProxyTestFailure, ProxyTestOutcome, ProxyTestResult, ProxyTestRoute};
 
 mod agent;
@@ -93,15 +91,6 @@ pub trait SshEventHost:
     /// 连接阶段变化（连接卡片/横幅的数据源）。默认丢弃。
     fn ssh_stage(&self, stage: SshStage) {
         let _ = stage;
-    }
-}
-
-#[cfg(feature = "legacy-shell")]
-impl SshEventHost for EventProxy {
-    fn ssh_stage(&self, stage: SshStage) {
-        // [`EventProxy`] 自带 `tab_id`，后台 runtime 不需要知道 pane id
-        // 或 window id（固有 `send_event(EventType)`，非 trait 方法）。
-        self.send_event(crate::event::EventType::SshConnect(stage));
     }
 }
 
@@ -1212,7 +1201,7 @@ pub struct SshTestResult {
 
 /// 执行一次草稿测试。认证不弹 AskPass：草稿/已存密码可以回答明确的
 /// keyboard-interactive 密码问题；未知主机密钥仍须用户在确认对话框中明确信任。
-async fn run_test(request: SshTestRequest) -> SshTestResult {
+pub(crate) async fn run_test(request: SshTestRequest) -> SshTestResult {
     let started = std::time::Instant::now();
     let request_id = request.request_id;
     let raw = request.destination.clone();
@@ -1273,30 +1262,6 @@ pub fn start_test(
         }
     });
     Ok(receiver)
-}
-
-/// 旧 winit 壳的事件投递适配器。测试实现本身在 [`run_test`]，避免两个壳
-/// 各自维护解析、代理和认证的近似副本。
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_test(
-    request: SshTestRequest,
-    proxy: winit::event_loop::EventLoopProxy<crate::event::Event>,
-    window_id: winit::window::WindowId,
-) -> io::Result<()> {
-    runtime()?.spawn(async move {
-        let result = run_test(request).await;
-        let _ = proxy.send_event(crate::event::Event::new(
-            crate::event::EventType::SshTestDone {
-                request_id: result.request_id,
-                destination: result.destination,
-                ok: result.ok,
-                message: result.message,
-                elapsed_ms: result.elapsed_ms,
-            },
-            window_id,
-        ));
-    });
-    Ok(())
 }
 
 // ---- 设置→网络：真实出网测试 ----
@@ -1360,7 +1325,7 @@ fn proxy_test_pair(
     }
 }
 
-async fn run_proxy_test(request_id: u64) -> ProxyTestResult {
+pub(crate) async fn run_proxy_test(request_id: u64) -> ProxyTestResult {
     let started = std::time::Instant::now();
     let outcome = proxy_test_pair(tokio::time::timeout(TEST_TIMEOUT, proxy_test_once()).await);
     ProxyTestResult { request_id, outcome, elapsed_ms: started.elapsed().as_millis() as u64 }
@@ -1379,29 +1344,8 @@ pub fn start_proxy_test(
     Ok(receiver)
 }
 
-/// 使用与 SSH 新连接相同的全局配置解析和代理握手建立字节流，再请求一个
-/// 真实 HTTP 页面。只探测代理端口并不能证明代理有出网能力，所以这里必须
-/// 收到目标站点的 HTTP 状态行才算成功。
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_proxy_test(
-    request_id: u64,
-    proxy: winit::event_loop::EventLoopProxy<crate::event::Event>,
-    window_id: winit::window::WindowId,
-) -> io::Result<()> {
-    runtime()?.spawn(async move {
-        let result = run_proxy_test(request_id).await;
-        let _ = proxy.send_event(crate::event::Event::new(
-            crate::event::EventType::ProxyTestDone {
-                request_id: result.request_id,
-                outcome: result.outcome,
-                elapsed_ms: result.elapsed_ms,
-            },
-            window_id,
-        ));
-    });
-    Ok(())
-}
-
+/// Require a response from the destination, since a reachable proxy port alone
+/// does not establish that the configured route has internet access.
 async fn proxy_test_once() -> Result<ProxyTestRoute, ProxyTestFailure> {
     let global = tokio::task::spawn_blocking(crate::ssh_proxy::SshProxyConfig::load_global)
         .await

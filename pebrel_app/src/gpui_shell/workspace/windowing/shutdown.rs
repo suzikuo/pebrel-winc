@@ -1,7 +1,6 @@
-//! Application shutdown: approve drafts, capture durable state, then stop PTYs.
+//! Application shutdown: capture durable state, then stop PTYs.
 use super::*;
 use crate::i18n::Message;
-use gpui::SharedString;
 
 pub(crate) fn quit_all(cx: &mut App) {
     request_quit(None, cx);
@@ -30,10 +29,6 @@ fn request_quit(update: Option<crate::update_check::UpdateAsset>, cx: &mut App) 
     }
     cx.global_mut::<WindowRegistry>().quit_pending = true;
     cx.spawn(async move |cx| {
-        let Some(approved) = approve_documents(cx).await else {
-            cx.update(|cx| cx.global_mut::<WindowRegistry>().quit_pending = false);
-            return;
-        };
         let panes = cx.update(|cx| {
             cx.global::<WindowRegistry>()
                 .entries
@@ -103,10 +98,6 @@ fn request_quit(update: Option<crate::update_check::UpdateAsset>, cx: &mut App) 
                 abort_quit(Message::SessionIdentityPending, cx);
                 return;
             }
-            if !documents_unchanged(&approved, cx) {
-                abort_quit(Message::UpdateDraftChanged, cx);
-                return;
-            }
             if let Err(error) = save_combined_session(cx, true) {
                 log::warn!("Shutdown cancelled because session save failed: {error}");
                 abort_quit(Message::SessionSaveFailed, cx);
@@ -157,87 +148,6 @@ fn abort_quit(message: Message, cx: &mut App) {
             );
         });
     }
-}
-
-type ApprovedDrafts = Vec<(Entity<crate::gpui_shell::file_editor::TextFileView>, SharedString)>;
-
-async fn approve_documents(cx: &mut gpui::AsyncApp) -> Option<ApprovedDrafts> {
-    let files = cx.update(|cx| {
-        cx.global::<WindowRegistry>()
-            .entries
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .workspace
-                    .upgrade()
-                    .map(|workspace| {
-                        workspace
-                            .read(cx)
-                            .tabs
-                            .iter()
-                            .filter_map(|tab| tab.file_editor(cx))
-                            .map(|file| (entry.handle, file))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-    });
-    let mut approved = Vec::new();
-    for (handle, file) in &files {
-        let check = cx.update(|cx| (file.read(cx).is_dirty(), file.read(cx).is_saving()));
-        if check.1 {
-            return None;
-        }
-        if !check.0 {
-            continue;
-        }
-        let prompt = handle.update(cx, |_, window, cx| {
-            let language = crate::gpui_shell::config::ui_language(cx);
-            let draft = file.read(cx).draft(cx);
-            let prompt = window.prompt(
-                gpui::PromptLevel::Warning,
-                language.text(Message::EditorCloseTitle),
-                Some(&file.read(cx).source_label()),
-                &[
-                    language.text(Message::EditorSave),
-                    language.text(Message::EditorDiscard),
-                    language.text(Message::EditorCancel),
-                ],
-                cx,
-            );
-            (prompt, draft)
-        });
-        let Ok((prompt, draft)) = prompt else {
-            return None;
-        };
-        match prompt.await {
-            Ok(0) => {
-                let save = file.update(cx, |file, cx| file.save(cx));
-                if !save.await {
-                    return None;
-                }
-            },
-            Ok(1) => approved.push((file.clone(), draft)),
-            _ => return None,
-        }
-    }
-    cx.update(|cx| documents_unchanged(&approved, cx)).then_some(approved)
-}
-
-fn documents_unchanged(approved: &ApprovedDrafts, cx: &App) -> bool {
-    cx.global::<WindowRegistry>().entries.iter().filter_map(|entry| entry.workspace.upgrade()).all(
-        |workspace| {
-            workspace.read(cx).tabs.iter().filter_map(|tab| tab.file_editor(cx)).all(|file| {
-                let view = file.read(cx);
-                !view.is_saving()
-                    && (!view.is_dirty()
-                        || approved
-                            .iter()
-                            .any(|(accepted, draft)| accepted == &file && *draft == view.draft(cx)))
-            })
-        },
-    )
 }
 
 fn finish_quit_all(cx: &mut App) {

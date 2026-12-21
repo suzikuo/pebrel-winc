@@ -9,9 +9,7 @@ The embedded Lua 5.4 runtime is distributed under the Lua MIT license.
 The Rust binding is mlua 0.11, also distributed under the MIT license.
 Their component-specific license files are included in release packages.
 
-Native mathematical formula support uses pulldown-latex 0.7.1 under the
-MIT License, ttf-parser 0.25.1 under the MIT OR Apache-2.0 License, and
-ab_glyph_rasterizer 0.1.10 under the Apache-2.0 License.
+ttf-parser 0.25.1 is distributed under the MIT OR Apache-2.0 License.
 
 The bundled AI-CLI screen-state evidence in
 pebrel_app/src/agent_detection derives from Herdr
@@ -22,10 +20,6 @@ pebrel_app/res/prompts/codex_prompt_suggestion.txt and its JSON-schema suffix
 come from OpenAI Codex (github.com/openai/codex), revision
 814de47b69dd63a2660fd14f9af66690888d183e, under the Apache License 2.0
 (full text below). OpenAI Codex, Copyright 2025 OpenAI.
-
-The embedded Latin Modern Math font is distributed under the GUST Font
-License 1.0. Its complete license text is included as
-licenses/LICENSE-LATIN-MODERN-MATH.
 
 The SSH Bash login-startup replay in pebrel_app/res/shell/bashrc adapts
 the source-observation startup logic by l0ng-ai (revision 4da3868,
@@ -66,6 +60,11 @@ distributed under the Apache License 2.0, whose text is reproduced below.
 Nebula compiles modified forks of both crates; the fork baselines and the
 applied patches are recorded in the workspace Cargo.toml under
 [patch.crates-io].
+
+The persisted keyboard key vocabulary and the Windows, macOS and XKB scan
+code mappings in pebrel_app/src/config/bindings are adapted from winit
+0.30.13 (github.com/rust-windowing/winit), distributed under the Apache
+License 2.0 (full text below).
 
 ---------------------------------------------------------------------
 

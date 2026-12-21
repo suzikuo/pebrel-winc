@@ -49,14 +49,10 @@ fn tab_rows(
             WorkspaceTab::Terminal { .. } => {
                 (language.pick("终端", "Terminal"), IconName::SquareTerminal.path())
             },
+            WorkspaceTab::Chat => (language.text(crate::i18n::Message::WorkspaceTeamsSegmentMessages), IconName::PanelLeft.path()),
             WorkspaceTab::Settings { .. } => {
                 (language.pick("设置", "Settings"), IconName::Settings.path())
             },
-            WorkspaceTab::Image { .. } => (language.pick("图片", "Image"), IconName::File.path()),
-            WorkspaceTab::Document { .. } => {
-                (language.pick("文档", "Document"), IconName::File.path())
-            },
-            WorkspaceTab::Code { .. } => (language.pick("代码", "Code"), IconName::File.path()),
         };
         let hint = if tab_ix == workspace.active {
             format!("{current} · {kind}")

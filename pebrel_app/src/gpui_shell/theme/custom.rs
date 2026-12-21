@@ -247,15 +247,63 @@ impl ResolvedTheme {
 fn load_definition(reference: &str) -> Result<ThemeDefinition, String> {
     let reference = reference.trim();
     let document = if reference.starts_with('{') {
-        crate::theme_library::ThemeDocument::from_json_bytes(reference.as_bytes())
+        super::document::ThemeDocument::from_json_bytes(reference.as_bytes())
             .map_err(|error| error.to_string())?
     } else {
-        let root = crate::platform::dirs::data_dir().join("themes");
-        crate::theme_library::ThemeLibraryStore::new(root)
-            .load(reference)
-            .map_err(|error| error.to_string())?
+        load_stored_document(reference)?
     };
     document.definition().map_err(|error| error.to_string())
+}
+
+fn load_stored_document(id: &str) -> Result<super::document::ThemeDocument, String> {
+    use std::io::Read as _;
+    if id.is_empty()
+        || id.len() > 128
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    {
+        return Err(format!("invalid theme id: {id}"));
+    }
+    if let Some(document) = super::document::builtin_documents()
+        .into_iter()
+        .find(|document| document.id() == Some(id))
+    {
+        return Ok(document);
+    }
+    let root = crate::platform::dirs::data_dir().join("themes");
+    let path = root.join(format!("{id}.pebrel-theme.json"));
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("theme {id} could not be loaded: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("theme path is not a regular file: {}", path.display()));
+    }
+    if metadata.len() > super::document::MAX_DOCUMENT_BYTES as u64 {
+        return Err(format!(
+            "theme document is {} bytes; limit is {}",
+            metadata.len(),
+            super::document::MAX_DOCUMENT_BYTES
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| {
+            file.take((super::document::MAX_DOCUMENT_BYTES + 1) as u64).read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("theme {id} could not be loaded: {error}"))?;
+    if bytes.len() > super::document::MAX_DOCUMENT_BYTES {
+        return Err(format!("theme document is {} bytes; limit is {}", bytes.len(), super::document::MAX_DOCUMENT_BYTES));
+    }
+    let document = super::document::ThemeDocument::from_json_bytes(&bytes)
+        .map_err(|error| error.to_string())?;
+    if document.is_builtin() {
+        return Err("custom theme files cannot be marked builtin".to_owned());
+    }
+    if document.id() != Some(id) {
+        return Err(format!(
+            "document id {:?} does not match file id {id}",
+            document.id()
+        ));
+    }
+    Ok(document)
 }
 
 #[derive(Clone)]

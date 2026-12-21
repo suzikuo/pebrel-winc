@@ -35,10 +35,7 @@ fn announce() {
     match claim_setup_announcement(&pebrel_settings::settings_dir()) {
         Ok(true) => crate::notify::toast(
             "Pebrel",
-            crate::i18n::LanguagePreference::from(
-                pebrel_settings::RuntimeSettings::load().language,
-            )
-            .resolved()
+            crate::i18n::UiLanguage::ZhCn
             .text(crate::i18n::Message::AiHooksAnnounced),
         ),
         Ok(false) => {},

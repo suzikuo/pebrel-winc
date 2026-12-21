@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(reloaded.commands(), &[custom]);
         assert_eq!(reloaded.groups()[0].id, group);
         assert!(!reloaded.organization.membership.contains_key("builtin:docker_exec"));
-        for language in [UiLanguage::EnUs, UiLanguage::ZhCn] {
+        for language in [UiLanguage::ZhCn] {
             for platform in [CommandPlatform::Windows, CommandPlatform::Mac, CommandPlatform::Posix]
             {
                 let commands = reloaded.builtin_commands(language, platform);

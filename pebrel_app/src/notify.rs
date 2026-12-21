@@ -18,7 +18,7 @@
 //!
 //! Delivery discipline: GPUI macOS delivery uses its asynchronous native service;
 //! other toast RPCs run on a throwaway thread so a slow or
-//! faulty notification stack can never stall the winit event loop — and a
+//! faulty notification stack can never stall the UI event loop — and a
 //! panic there kills that thread, not the terminal. Notifications are
 //! best-effort by contract: every failure degrades to a log line, never to a
 //! crash. A small global throttle keeps a bell-happy background job from
@@ -26,7 +26,9 @@
 
 #[cfg(any(feature = "gpui-shell", test))]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(feature = "gpui-shell")]
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -38,26 +40,6 @@ pub(crate) fn notification_now() -> Instant {
         return now;
     }
     Instant::now()
-}
-
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
-
-#[cfg(feature = "legacy-shell")]
-use crate::display::window::Window;
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
-
-/// Event-loop proxy for toast click handlers. A click lands on a WinRT
-/// threadpool thread, which can only talk to the app through user events.
-/// Set once at boot, before the first toast can exist.
-#[cfg(feature = "legacy-shell")]
-static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
-
-/// Install the proxy used by toast activation (click-to-focus).
-#[cfg(feature = "legacy-shell")]
-pub fn init_proxy(proxy: EventLoopProxy<Event>) {
-    let _ = PROXY.set(proxy);
 }
 
 use crate::platform::notifications::ToastActivation;
@@ -298,8 +280,7 @@ impl Notification {
 }
 
 fn notification_language() -> crate::i18n::UiLanguage {
-    crate::i18n::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 fn turn_issue_text(
@@ -512,57 +493,6 @@ pub(crate) fn deliver_gpui_with_choices(
     spawn_actionable_toast(title, body, application_activation(Some(pane_id)), actions);
 }
 
-/// Deliver `notification` for a window that is currently unfocused.
-///
-/// Policy lives at the call sites: they only call this when the window is
-/// NOT focused (a focused user already sees the pane; the visual bell covers
-/// that case). Delivery is taskbar attention + a real system toast (which
-/// carries its own sound), the native Windows notification-center channel.
-///
-/// `pane` names the pane the event came from, when known: clicking the toast
-/// then focuses the window AND surfaces that pane's tab (mac-style).
-#[cfg(feature = "legacy-shell")]
-pub fn deliver(window: &Window, notification: &Notification, pane: Option<u64>) {
-    // Taskbar flash / attention request (winit wraps FlashWindowEx). Always
-    // fires: it is idempotent, silent, and the shell coalesces repeats.
-    window.set_urgent(true);
-
-    if throttled() {
-        log::debug!("notify: toast suppressed by throttle: {notification:?}");
-        return;
-    }
-
-    let (title, body) = notification.toast_text();
-    let window_id = window.id();
-    let activation = PROXY.get().map(|proxy| {
-        let proxy = proxy.clone();
-        Arc::new(move || {
-            let _ = proxy.send_event(Event::new(EventType::FocusWindow { pane }, window_id));
-        }) as ToastActivation
-    });
-    log::debug!("notify: toast source: {notification:?}");
-    // Fire-and-forget worker: the WinRT show() is a cross-process RPC (can
-    // take tens of ms — an eternity for the event loop), and notifications
-    // must never be able to take the terminal down with them.
-    spawn_toast(title, body, activation);
-}
-
-/// Global toast rate limit. Returns true when this one should be dropped.
-#[cfg(feature = "legacy-shell")]
-fn throttled() -> bool {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    // A poisoned lock only means some thread panicked mid-check; the state is
-    // a plain Option, safe to keep using.
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some(at) if at.elapsed() < TOAST_THROTTLE => true,
-        _ => {
-            *last = Some(Instant::now());
-            false
-        },
-    }
-}
-
 /// Raise a native system toast. Best-effort: any failure is logged and
 /// swallowed (the taskbar flash already fired, so the user is not left with
 /// nothing). Native delivery is queued without blocking the caller.
@@ -622,21 +552,17 @@ mod delivery_tests {
     fn notification_fallbacks_follow_the_requested_language() {
         use crate::i18n::UiLanguage;
         for (notification, expected) in [
-            (Notification::Bell { program: None }, "Terminal bell"),
+            (Notification::Bell { program: None }, "终端响铃"),
             (
                 Notification::AiTurn { program: "worker".into(), message: None, attention: true },
-                "Confirmation or input is needed",
+                "需要你的确认或输入",
             ),
             (
                 Notification::AiTurn { program: "worker".into(), message: None, attention: false },
-                "Turn finished. Ready for the next instruction.",
+                "回合完成，等待下一条指令",
             ),
         ] {
-            let english = notification.raw_toast_text_in(UiLanguage::EnUs);
-            let chinese = notification.raw_toast_text_in(UiLanguage::ZhCn);
-            assert_eq!(english.1, expected);
-            assert_eq!(chinese.0, english.0);
-            assert_ne!(chinese.1, english.1);
+            assert_eq!(notification.raw_toast_text_in(UiLanguage::ZhCn).1, expected);
         }
     }
 
@@ -647,7 +573,7 @@ mod delivery_tests {
             message: Some("原文 {error}".into()),
             attention: true,
         };
-        for language in [crate::i18n::UiLanguage::EnUs, crate::i18n::UiLanguage::ZhCn] {
+        for language in [crate::i18n::UiLanguage::ZhCn] {
             assert_eq!(
                 notification.raw_toast_text_in(language),
                 ("程序 {source}".into(), "原文 {error}".into())
@@ -755,8 +681,8 @@ mod delivery_tests {
             "请求失败：overloaded"
         );
         assert_eq!(
-            turn_issue_text(AiTurnOutcome::Failed, None, crate::i18n::UiLanguage::EnUs),
-            "Request failed. Check the terminal for details."
+            turn_issue_text(AiTurnOutcome::Failed, None, crate::i18n::UiLanguage::ZhCn),
+            "请求失败，请查看终端中的错误详情。"
         );
     }
 

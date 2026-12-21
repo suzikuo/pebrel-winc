@@ -1,8 +1,9 @@
 use super::*;
+use crate::prompt_suggestions::provider::{PredictionProvider, ProviderKind};
 use std::io::{Read, Write};
 
-fn provider(wire: &str) -> AiProvider {
-    let mut provider = AiProvider::preset(ProviderKind::Custom, "prediction-test");
+fn provider(wire: &str) -> PredictionProvider {
+    let mut provider = PredictionProvider::preset(ProviderKind::Custom, "prediction-test");
     provider.enabled = true;
     provider.model = "gpt-6.1-sol".into();
     provider.base_url = "https://example.invalid/v1".into();
@@ -35,7 +36,7 @@ fn partial_refused_and_ambiguous_responses_never_become_drafts() {
     );
 }
 
-fn provider_for_chat() -> AiProvider {
+fn provider_for_chat() -> PredictionProvider {
     provider("chat")
 }
 

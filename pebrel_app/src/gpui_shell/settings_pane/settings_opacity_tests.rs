@@ -1,5 +1,104 @@
 //! The preference is exercised through the production switch and reset controls.
 use super::*;
+use crate::gpui_shell::settings_fixture::{
+    SettingsBytesGuard, SettingsPaneHost, lock_theme_studio,
+};
+use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+use gpui_component::Root;
+use pebrel_settings::ThemeName;
+
+const TEST_SETTINGS: &str = "theme=Nord\nfollow_system_theme=0\nfont_size=15\n";
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing hitbox {selector}"));
+    click_point(bounds.center(), cx);
+}
+
+fn click_point(point: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_click(point, Modifiers::default());
+    draw(cx);
+}
+
+fn press(key: &str, cx: &mut VisualTestContext) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    draw(cx);
+}
+
+fn open_settings(cx: &mut TestAppContext) -> (Entity<SettingsPane>, VisualTestContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(crate::gpui_shell::config::Settings::load(ThemeName::Nord));
+    });
+    let mut pane = None;
+    let (_, window) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| SettingsPane::new(window, cx));
+        pane = Some(view.clone());
+        let host = cx.new(|_| SettingsPaneHost { pane: view });
+        Root::new(host, window, cx)
+    });
+    window.simulate_resize(size(px(1280.0), px(1000.0)));
+    window.update(|window, _| window.activate_window());
+    draw(window);
+    (pane.unwrap(), (*window).clone())
+}
+
+#[gpui::test]
+fn wallpaper_appearance_shows_preview_and_clears_only_the_image(cx: &mut TestAppContext) {
+    let _lock = lock_theme_studio();
+    let _settings = SettingsBytesGuard::capture();
+    std::fs::create_dir_all(pebrel_settings::settings_dir()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("photo.png");
+    image::RgbaImage::new(80, 40).save(&path).unwrap();
+    std::fs::write(
+        pebrel_settings::settings_path(),
+        format!(
+            "{TEST_SETTINGS}background_image={}\nbackground_image_fit=contain\n",
+            path.display()
+        ),
+    )
+    .unwrap();
+    let (pane, mut window) = open_settings(cx);
+    pane.update(&mut window, |pane, cx| {
+        pane.active_section = 1;
+        pane.appearance_section = Some(AppearanceSection::Background);
+        crate::gpui_shell::wallpaper::refresh(cx);
+        cx.notify();
+    });
+    draw(&mut window);
+    assert!(window.debug_bounds("settings-wallpaper-preview").is_some());
+    assert!(window.debug_bounds("settings-select-background_image_fit").is_some());
+    click("nebula-switch-background_image_blur", &mut window);
+    assert!(RuntimeSettings::load().background_image_blur);
+    let reset = window.read(|cx| {
+        format!(
+            "setting-reset-{}",
+            crate::gpui_shell::config::ui_language(cx).pick("背景图片", "Background image")
+        )
+    });
+    let bounds = window.update(|window, _| window.debug_bounds_for_selector(&reset)).unwrap();
+    click_point(bounds.center(), &mut window);
+    assert!(window.debug_bounds("settings-wallpaper-preview").is_none());
+    let runtime = RuntimeSettings::load();
+    assert!(runtime.background_image.is_none());
+    assert!(runtime.background_image_blur);
+    assert_eq!(runtime.background_image_fit.as_deref(), Some("contain"));
+    assert!(path.exists());
+}
 
 #[gpui::test]
 fn settings_opacity_switch_supports_keyboard_mouse_and_reset(cx: &mut TestAppContext) {

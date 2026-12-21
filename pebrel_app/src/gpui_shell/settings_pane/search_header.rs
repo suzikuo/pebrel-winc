@@ -132,16 +132,11 @@ pub(super) fn matching_sections(query: &str, language: crate::display::UiLanguag
     }
 
     let tokens = query.split_whitespace().collect::<Vec<_>>();
-    // Keep prediction/model configuration reachable by deliberate search while
-    // hiding the provider entry from the default sidebar. Route IDs stay stable.
     let mut matches = visible_nav_sections()
-        .chain(std::iter::once(3))
         .filter_map(|index| {
             let message = SECTION_SEARCH_TERMS[index];
             let haystack = format!(
-                "{} {} {} {}",
-                crate::display::UiLanguage::EnUs.text(message),
-                crate::display::UiLanguage::ZhCn.text(message),
+                "{} {}",
                 language.text(message),
                 section_label(index, language),
             )
@@ -263,85 +258,45 @@ mod tests {
 
     #[test]
     fn search_filters_navigation_without_an_extra_click() {
-        let en = crate::display::UiLanguage::EnUs;
         let zh = crate::display::UiLanguage::ZhCn;
-        assert_eq!(matching_sections(" FONT ", en), vec![1]);
+        assert_eq!(matching_sections(" FONT ", zh), vec![1]);
         assert_eq!(matching_sections("字体", zh), vec![1]);
-        assert_eq!(matching_sections("quick terminal", en), vec![7]);
-        assert_eq!(matching_sections("clod backup", en), vec![9]);
-        assert_eq!(matching_sections("webdav", en), vec![9]);
+        assert_eq!(matching_sections("quick terminal", zh), vec![7]);
+        assert_eq!(matching_sections("clod backup", zh), vec![9]);
+        assert_eq!(matching_sections("webdav", zh), vec![9]);
         assert_eq!(matching_sections("123", zh), vec![9]);
-        assert_eq!(matching_sections("手机", zh), vec![MOBILE_SECTION]);
-        assert_eq!(matching_sections("pairing", en), vec![MOBILE_SECTION]);
+        assert!(matching_sections("手机", zh).is_empty());
+        assert!(matching_sections("pairing", zh).is_empty());
         assert_eq!(matching_sections("插件", zh), vec![PLUGINS_SECTION]);
-        assert_eq!(matching_sections("luau", en), vec![PLUGINS_SECTION]);
         assert_eq!(matching_sections("透度", zh).first(), Some(&1));
-        assert!(matching_sections("no such setting", en).is_empty());
-        assert_eq!(matching_sections("", en), visible_nav_sections().collect::<Vec<_>>());
-        assert!(matching_sections("AI", en).contains(&3));
-        assert_eq!(matching_sections("API Providers", en), vec![3]);
-        assert_eq!(matching_sections("供应商", zh), vec![3]);
-        assert_eq!(matching_sections("Agents", en), vec![10]);
+        assert!(matching_sections("no such setting", zh).is_empty());
+        assert_eq!(matching_sections("", zh), visible_nav_sections().collect::<Vec<_>>());
+        assert_eq!(matching_sections("Agents", zh), vec![10]);
     }
 
+
     #[test]
-    fn prediction_search_uses_the_existing_provider_route() {
-        for &language in crate::display::UiLanguage::ALL {
-            for query in ["prediction", "prompt suggestions", "补齐", "预测"] {
-                assert_eq!(matching_sections(query, language), vec![3], "{query}");
+    fn provider_search_no_longer_reaches_a_removed_route() {
+        for &language in &[crate::display::UiLanguage::ZhCn] {
+            for query in ["prediction", "prompt suggestions", "API Providers", "供应商", "补齐", "预测"] {
+                assert!(!matching_sections(query, language).contains(&3), "{query}");
             }
-            assert!(!matching_sections("shell", language).contains(&3));
-            assert!(matching_sections("missing prediction control", language).is_empty());
         }
     }
 
     #[test]
-    fn localized_search_finds_settings_and_preserves_aliases() {
-        use crate::display::UiLanguage;
-        for (query, section) in [
-            ("フォント", 1),
-            ("不透明度", 1),
-            ("プロキシ", 5),
-            ("ショートカット", 7),
-            ("外観", 1),
-            // Japanese is typed without spaces, so compounds must be listed.
-            ("背景画像", 1),
-            ("ぼかし", 1),
-            ("表示言語", 1),
-            ("暗くする", 1),
-            ("起動ディレクトリ", 2),
-            ("踏み台", 4),
-            ("キーバインド", 7),
-            ("予測", 3),
-            ("プロンプト", 3),
-        ] {
-            assert_eq!(
-                matching_sections(query, UiLanguage::JaJp).first(),
-                Some(&section),
-                "{query}"
-            );
+    #[test]
+    fn language_picker_is_not_searchable() {
+        for query in ["语言", "language"] {
+            assert!(matching_sections(query, crate::display::UiLanguage::ZhCn).is_empty());
         }
-        for (query, language) in [
-            ("blur", UiLanguage::EnUs),
-            ("language", UiLanguage::EnUs),
-            ("模糊", UiLanguage::ZhCn),
-            ("语言", UiLanguage::ZhCn),
-        ] {
-            assert_eq!(matching_sections(query, language).first(), Some(&1), "{query}");
-        }
-        for language in UiLanguage::ALL {
-            for query in ["FONT", "字体"] {
-                assert_eq!(matching_sections(query, *language).first(), Some(&1), "{query}");
-            }
-        }
-        assert!(matching_sections("存在しない設定", UiLanguage::JaJp).is_empty());
     }
 
     #[test]
     fn ai_toast_search_opens_the_terminal_alert_controls() {
         for query in ["AI 消息弹窗", "AI消息通知", "右下角", "ai toast", "notifications"]
         {
-            for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
+            for language in [crate::display::UiLanguage::ZhCn] {
                 assert_eq!(matching_sections(query, language), vec![2], "{query}");
             }
         }
@@ -350,27 +305,8 @@ mod tests {
     #[test]
     fn ctrl_wheel_zoom_search_opens_the_terminal_appearance_controls() {
         for query in ["滚轮", "ctrl wheel", "zoom"] {
-            for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
+            for language in [crate::display::UiLanguage::ZhCn] {
                 assert_eq!(matching_sections(query, language), vec![1], "{query}");
-            }
-        }
-    }
-
-    #[test]
-    fn shader_and_media_search_find_the_appearance_controls() {
-        for query in [
-            "WGSL",
-            "GLSL",
-            "shader",
-            "terminal effects",
-            "终端效果",
-            "着色器",
-            "视频",
-            "GIF",
-            "动图",
-        ] {
-            for language in [crate::display::UiLanguage::ZhCn, crate::display::UiLanguage::EnUs] {
-                assert_eq!(matching_sections(query, language).first(), Some(&1), "{query}");
             }
         }
     }

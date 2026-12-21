@@ -276,14 +276,17 @@ impl TerminalView {
             ),
             TerminalLaunch::Serial { destination } => (
                 None,
-                crate::serial_session::display_name(&destination).to_owned(),
+                destination.clone(),
                 None,
                 crate::display::SuggestEnv::Shell {
                     scope: crate::nebula_history::HistoryScope::Ssh(destination.clone()),
                 },
                 None,
                 crate::session::LaunchSession::Serial { destination: destination.clone() },
-                session::spawn_serial(&destination, initial, term_config, automatic_command_views),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "serial sessions are no longer supported",
+                )),
             ),
         };
         let is_ssh = ssh_destination.is_some();
@@ -356,11 +359,7 @@ impl TerminalView {
             pane_id,
             session,
             focus_handle,
-            math: super::super::math_overlay::MathOverlay::default(),
 
-            effect: None,
-            answers: crate::assistant_answer::AnswerInbox::default(),
-            answer_reader: None,
             reading: super::super::reading::ReadingState::default(),
             confirmation: super::super::confirmation::ConfirmationState::default(),
             font: mono_font(&families[0], FontWeight::NORMAL, FontStyle::Normal, ligatures),
@@ -497,6 +496,7 @@ impl TerminalView {
             completion_style,
             awaiting_input: false,
             last_command_failed: false,
+            provider_failure: None,
             completed_at: None,
             last_task_state: None,
             bell_flash: false,
@@ -525,8 +525,6 @@ impl TerminalView {
         self.cancel_pointer_gesture();
         self.shell_pointer.invalidate();
         self.path_drop.invalidate();
-        // The effect actor owns render resources and subscriptions of the old window.
-        self.effect.take();
         self.restart_cursor_blink(cx);
     }
 

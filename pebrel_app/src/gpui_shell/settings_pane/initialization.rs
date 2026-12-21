@@ -45,10 +45,6 @@ impl SettingsPane {
                                 this.set_background_kind(value, window, cx);
                                 return;
                             }
-                            if key == "background_shader_preset" {
-                                this.set_shader_preset(value, window, cx);
-                                return;
-                            }
                             if key == "cursor_motion" {
                                 this.set_cursor_motion(value, window, cx);
                                 return;
@@ -62,10 +58,7 @@ impl SettingsPane {
                             } else {
                                 this.persist(&[(key, (*value).to_string())], cx);
                             }
-                            if key == "language" {
-                                this.refresh_localized_controls(window, cx);
-                                cx.refresh_windows();
-                            }
+
                         }
                     }
                 },
@@ -73,13 +66,6 @@ impl SettingsPane {
             selects.push((key, select, values));
         };
 
-        add_select(
-            "terminal_effect_animation",
-            pebrel_settings::EffectAnimation::VALUES,
-            runtime.terminal_effects.animation.settings_value(),
-            window,
-            cx,
-        );
         let cursor_current =
             runtime.cursor_shape.map(|shape| shape.settings_value()).unwrap_or("beam");
         add_select(
@@ -91,13 +77,6 @@ impl SettingsPane {
         );
         let shell_current = crate::platform::shell::effective_shell_id(runtime.shell.as_deref());
 
-        add_select(
-            "language",
-            pebrel_settings::LanguagePref::VALUES,
-            runtime.language.settings_value(),
-            window,
-            cx,
-        );
         add_select(
             "quick_terminal_mode",
             &["dedicated", "existing"],
@@ -217,6 +196,13 @@ impl SettingsPane {
             cx,
         );
         add_select(
+            "ssh_proxy_mode",
+            &["off", "system", "custom"],
+            runtime.ssh_proxy_mode.settings_value(),
+            window,
+            cx,
+        );
+        add_select(
             "background_media_kind",
             pebrel_settings::BackgroundMediaKind::VALUES,
             runtime.background_media_kind.settings_value(),
@@ -224,13 +210,6 @@ impl SettingsPane {
             cx,
         );
         // 壁纸 fit/对齐：存原文，经旧壳 renderer::image 的 parse 归一化
-        add_select(
-            "background_shader_preset",
-            pebrel_settings::BackgroundEffects::PRESETS,
-            runtime.background_effects.preset(),
-            window,
-            cx,
-        );
         // （兼容 cover/contain 等别名），展示用规范记号。
         let bgimg_fit = crate::renderer::image::BackgroundImageFit::parse(
             runtime.background_image_fit.as_deref().unwrap_or(""),
@@ -265,13 +244,6 @@ impl SettingsPane {
                 "bottom_right",
             ],
             bgimg_align,
-            window,
-            cx,
-        );
-        add_select(
-            "ssh_proxy_mode",
-            &["off", "system", "custom"],
-            runtime.ssh_proxy_mode.settings_value(),
             window,
             cx,
         );
@@ -419,40 +391,6 @@ impl SettingsPane {
                 this.on_proxy_address_event(event, window, cx);
             },
         ));
-        let provider_store = crate::ai_providers::load();
-        let active_provider = provider_store
-            .providers
-            .iter()
-            .find(|provider| provider.id == provider_store.active_id)
-            .or_else(|| provider_store.providers.first())
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::ai_providers::AiProvider::preset(
-                    crate::ai_providers::ProviderKind::Custom,
-                    "custom-1",
-                )
-            });
-        let provider_values = [
-            active_provider.name,
-            active_provider.note,
-            active_provider.website_url,
-            active_provider.base_url,
-            active_provider.model,
-        ];
-        let provider_placeholders = provider_input_placeholders(language);
-        let provider_inputs: Vec<Entity<InputState>> = provider_values
-            .into_iter()
-            .zip(provider_placeholders)
-            .map(|(value, placeholder)| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(placeholder).default_value(value)
-                })
-            })
-            .collect();
-
-        let provider_ui = super::providers::ProviderUi::new(window, cx);
-        subscriptions.extend(provider_ui.subscribe(&provider_inputs, window, cx));
-
         // 远端备份的非密文槽位输入（容量按最多槽位的协议 S3 = 4）；值在
         // 构造体内按当前协议回填。
         let backup_remote_inputs: Vec<Entity<InputState>> =
@@ -682,22 +620,12 @@ impl SettingsPane {
             launch_at_login: crate::platform::startup::launch_at_login(),
             active_section: 1,
             agents: agents::AgentSettingsState::new(cx),
-            mobile: mobile::MobileState::new(window, cx),
             plugins: plugins::PluginsState::new(),
             skills: skills::SkillsState::new(),
             appearance_picker: None,
             appearance_picker_seq: 0,
-            shader_picker: None,
-            terminal_effect_picker: None,
-            shader_custom_open: false,
-            effect_settings_open: false,
             media_picker: None,
             media_picker_generation: 0,
-            theme_editor: None,
-            theme_editor_seq: 0,
-            theme_transfer: theme_transfer::ThemeTransferState::default(),
-            theme_package: None,
-            theme_package_seq: 0,
             theme_picker_trigger: cx.focus_handle(),
             icon_picker_trigger: cx.focus_handle(),
             expanded_setting_help: std::collections::HashSet::new(),
@@ -734,14 +662,6 @@ impl SettingsPane {
             proxy_protocol_select,
             proxy_test_seq: 0,
             proxy_test_status: crate::display::ProxyTestStatus::Idle,
-            provider_store,
-            provider_ui,
-            provider_inputs,
-            provider_status: None,
-            provider_test_seq: 0,
-            provider_test_running: false,
-            provider_key_task: None,
-            provider_codex_confirm: None,
             ssh_library,
             ssh_hosts: crate::gpui_shell::ssh_hosts::SshHostLists::load(),
             ssh_username_input,

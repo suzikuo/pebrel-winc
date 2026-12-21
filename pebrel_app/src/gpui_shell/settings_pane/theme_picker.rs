@@ -354,18 +354,6 @@ impl SettingsPane {
                         false,
                         compact,
                     ),
-                    AppearanceSelection::Custom(index) => picker
-                        .custom_definitions
-                        .get(index)
-                        .map(|definition| {
-                            theme_definition_sample(
-                                definition,
-                                if selected { picker.foreground_override } else { None },
-                                false,
-                                compact,
-                            )
-                        })
-                        .unwrap_or_else(div),
                     AppearanceSelection::Icon(_) => div(),
                 };
                 let content =
@@ -387,10 +375,6 @@ impl SettingsPane {
                             } else {
                                 let light = match choice {
                                     AppearanceSelection::Theme(name) => name.term_theme().is_light,
-                                    AppearanceSelection::Custom(index) => picker
-                                        .custom_definitions
-                                        .get(index)
-                                        .is_some_and(|definition| definition.appearance.is_light()),
                                     AppearanceSelection::Icon(_) => false,
                                 };
                                 div()
@@ -407,30 +391,7 @@ impl SettingsPane {
                     );
                 self.appearance_option(choice, option_width, content, window, cx)
             }));
-        let picker_status = if picker.custom_loading {
-            Some(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(colors.secondary)
-                    .child(language.text(Message::ThemePickerLoading)),
-            )
-        } else {
-            picker.custom_load_error.as_ref().map(|error| {
-                div()
-                    .text_size(px(10.5))
-                    .text_color(colors.secondary)
-                    .child(language.format(Message::ThemeEditorLibraryError, &[("error", error)]))
-            })
-        };
-        let grid_column = if picker.filter == super::theme_community::COMMUNITY_FILTER {
-            self.community_list(grid_width, compact, cx)
-        } else {
-            v_flex()
-                .w(px(grid_width))
-                .gap(px(8.0))
-                .when_some(picker_status, |column, status| column.child(status))
-                .child(grid)
-        };
+        let grid_column = v_flex().w(px(grid_width)).gap(px(8.0)).child(grid);
         let (is_light, original_foreground, preview) = match draft {
             AppearanceSelection::Theme(name) => (
                 chrome_theme(name).palette().is_light,
@@ -444,36 +405,11 @@ impl SettingsPane {
                     cx,
                 ),
             ),
-            AppearanceSelection::Custom(index) => {
-                let definition = picker.custom_definitions.get(index);
-                let foreground = definition
-                    .map(|definition| definition.terminal.foreground)
-                    .unwrap_or([255, 255, 255]);
-                (
-                    definition.is_some_and(|definition| definition.appearance.is_light()),
-                    foreground,
-                    definition
-                        .map(|definition| {
-                            theme_definition_sample(
-                                definition,
-                                Some(picker.foreground_override.unwrap_or(foreground)),
-                                false,
-                                compact,
-                            )
-                        })
-                        .unwrap_or_else(div),
-                )
-            },
             AppearanceSelection::Icon(_) => unreachable!(),
         };
         let recommendations = pebrel_settings::foreground_recommendations(
             match draft {
                 AppearanceSelection::Theme(name) => name.term_theme().background,
-                AppearanceSelection::Custom(index) => picker
-                    .custom_definitions
-                    .get(index)
-                    .map(|definition| definition.terminal.background)
-                    .unwrap_or([15, 23, 42]),
                 AppearanceSelection::Icon(_) => [15, 23, 42],
             },
             original_foreground,

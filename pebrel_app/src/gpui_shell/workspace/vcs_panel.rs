@@ -26,11 +26,10 @@ fn compact_line_count(lines: u64) -> String {
 impl NebulaWorkspace {
     pub(super) fn render_git_tree(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        self.git_commit_input.sync_language(window, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let symbol: SharedString = crate::font_install::SYMBOL_FONT_FAMILY.into();

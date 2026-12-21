@@ -1,7 +1,6 @@
 use gpui::SharedString;
 
-/// 固定下拉只在这里把稳定 value 映射为显示文案。创建和语言切换刷新共用
-/// 同一入口，避免 `SelectState` 留着构造时的旧语言。
+/// 将固定下拉选项的配置值映射为显示文案。
 pub(super) fn localized_select_labels(
     key: &str,
     values: &[&'static str],
@@ -17,34 +16,11 @@ pub(super) fn localized_select_labels(
             .collect();
     }
     let labels: Vec<&'static str> = match key {
-        "terminal_effect_animation" => vec![
-            language.text(crate::i18n::Message::TerminalEffectAnimationOff),
-            language.text(crate::i18n::Message::TerminalEffectAnimationFocused),
-            language.text(crate::i18n::Message::TerminalEffectAnimationAlways),
-        ],
-        "background_shader_preset" => vec![
-            language.text(crate::i18n::Message::WallpaperShaderOff),
-            language.text(crate::i18n::Message::WallpaperShaderGrain),
-            language.text(crate::i18n::Message::WallpaperShaderNeonVortex),
-            language.text(crate::i18n::Message::WallpaperShaderAuroraRibbons),
-            language.text(crate::i18n::Message::WallpaperShaderLiquidSilk),
-            language.text(crate::i18n::Message::WallpaperShaderWgsl),
-        ],
         "background_media_kind" => vec![
             language.text(crate::i18n::Message::WallpaperImage),
             language.text(crate::i18n::Message::WallpaperVideo),
             language.text(crate::i18n::Message::WallpaperGif),
         ],
-        "language" => pebrel_settings::LanguagePref::ALL
-            .iter()
-            .map(|preference| {
-                if *preference == pebrel_settings::LanguagePref::System {
-                    language.tr("language.system")
-                } else {
-                    preference.native_name()
-                }
-            })
-            .collect(),
         "quick_terminal_mode" => vec![
             language.text(crate::i18n::Message::SettingsQuickTerminalDedicated),
             language.text(crate::i18n::Message::SettingsQuickTerminalExisting),
@@ -159,18 +135,6 @@ pub(super) fn localized_select_labels(
     };
     debug_assert_eq!(labels.len(), values.len(), "localized select label/value mismatch: {key}");
     labels.into_iter().map(SharedString::from).collect()
-}
-
-pub(super) fn provider_input_placeholders(
-    language: crate::display::UiLanguage,
-) -> [&'static str; 5] {
-    [
-        language.text(crate::i18n::Message::SettingsOptionProviderName),
-        language.text(crate::i18n::Message::SettingsOptionNoteSpacesAllowed),
-        language.text(crate::i18n::Message::SettingsOptionOfficialWebsite),
-        language.text(crate::i18n::Message::SettingsOptionApiEndpoint),
-        language.text(crate::i18n::Message::SettingsOptionDefaultModel),
-    ]
 }
 
 pub(super) fn localized_input_placeholder(

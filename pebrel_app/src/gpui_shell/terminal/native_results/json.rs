@@ -9,7 +9,6 @@ pub(super) struct JsonView {
     expanded: HashSet<usize>,
     rows: Vec<Row>,
     text: HashMap<usize, Entity<TextViewState>>,
-    language: Option<crate::display::UiLanguage>,
     font: Option<(gpui::SharedString, Pixels)>,
     natural_width: Pixels,
 }
@@ -58,7 +57,6 @@ impl NativeResult {
             });
         self.json.text.clear();
         self.json.natural_width = px(0.0);
-        self.json.language = Some(language);
         cx.notify();
     }
 
@@ -73,9 +71,6 @@ impl NativeResult {
                 .px_2()
                 .child(language.text(Message::NativeResultPreparing))
                 .into_any_element();
-        }
-        if self.json.language != Some(language) {
-            self.rebuild_json(cx);
         }
         let font_key = (self.font_family.clone(), self.font_size);
         if self.json.font.as_ref() != Some(&font_key) {

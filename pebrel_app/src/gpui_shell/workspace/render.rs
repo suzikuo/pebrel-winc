@@ -17,7 +17,8 @@ impl Render for NebulaWorkspace {
         // 「各写一份」，主题在这一帧中途换掉就会出现半旧半新的卡缝。
         let card_style = crate::gpui_shell::theme::PaneCardStyle::current(cx);
         let window_backdrop = self.window_backdrop.clone();
-        let draw_file_divider = self.side_panel.open;
+        self.sync_teams_activity(self.side_panel.open, window, cx);
+        let draw_file_divider = self.side_panel.open && !self.chat_in_main();
         let sidebar_logo_target_px =
             (TAB_LABEL_ICON_SIZE * window.scale_factor()).round().max(1.0) as u32;
         if let Some(images) = logos::poll_sidebar_logo_images(self, sidebar_logo_target_px, cx) {
@@ -26,13 +27,8 @@ impl Render for NebulaWorkspace {
             self.sidebar_logo_images = images;
             self.sidebar_logo_target_px = sidebar_logo_target_px;
         }
-        // Some tab-open/restore paths assign `active` directly. Clear a focus
-        // record tied to a different entity before deriving layout booleans.
-        self.clear_stale_reader_focus(cx);
-        self.sync_document_activity(window, cx);
         self.sync_terminal_activity(cx);
         self.sync_scratch_terminals(cx);
-        self.sync_document_details(cx);
         if !self.sidebar_collapsed {
             self.sidebar_closing_width = None;
         }
@@ -47,16 +43,9 @@ impl Render for NebulaWorkspace {
                     let terminal = self.render_terminal_tab(self.active, !scratch_focused, cx);
                     Some(self.render_with_scratch(terminal, scratch_focused, cx))
                 },
+                Some(WorkspaceTab::Chat) => self.details_panel.teams.clone()
+                    .map(|panel| panel.into_any_element()),
                 Some(WorkspaceTab::Settings { view, .. }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
-                Some(WorkspaceTab::Image { view }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
-                Some(WorkspaceTab::Document { view, .. }) => {
-                    Some(gpui::IntoElement::into_any_element(view.clone()))
-                },
-                Some(WorkspaceTab::Code { view, .. }) => {
                     Some(gpui::IntoElement::into_any_element(view.clone()))
                 },
                 None => None,
@@ -78,11 +67,9 @@ impl Render for NebulaWorkspace {
         let settings_wallpaper =
             settings_content && crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
         let top_tabs = self.tabs_position == pebrel_settings::TabsPositionName::Top;
-        let reader_focus = self.reader_focus_active(cx);
         let sidebar_collapsed =
             self.settings_restore_sidebar_collapsed.unwrap_or(self.sidebar_collapsed);
-        let wallpaper_sidebar =
-            (!top_tabs && !reader_focus && !sidebar_collapsed).then_some(self.sidebar_width);
+        let wallpaper_sidebar = (!top_tabs && !sidebar_collapsed).then_some(self.sidebar_width);
         let workspace_strip = self
             .window_backdrop
             .wallpaper
@@ -331,7 +318,7 @@ impl Render for NebulaWorkspace {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .when(!top_tabs && !settings_active && !reader_focus, |row| {
+                    .when(!top_tabs && !settings_active, |row| {
                         row.child(self.render_sidebar_slot(window, cx))
                     })
                     .child(if settings_active {
@@ -410,7 +397,7 @@ impl Render for NebulaWorkspace {
                                 .inset_0(),
                             )
                     })
-                    .when(!settings_active && !reader_focus, |row| {
+                    .when(!settings_active, |row| {
                         row.child(self.render_side_panel_slot(window, cx))
                     }),
             )

@@ -1,5 +1,5 @@
-//! 视频、背景 shader 和终端后处理共享同一组惰性预算，避免每种效果另开额度。
-use gpui::{App, StreamImageBudget, StreamImageBudgets};
+//! GIF 与视频共用解码、CPU 和 GPU 预算。
+use gpui::{App, StreamImageBudget};
 use std::sync::Arc;
 pub(in crate::gpui_shell::wallpaper) struct GlobalBudgets {
     pub(in crate::gpui_shell::wallpaper) cpu: Arc<StreamImageBudget>,
@@ -17,17 +17,4 @@ pub(in crate::gpui_shell::wallpaper) fn gpu_budget(cx: &mut App) -> Arc<StreamIm
         });
     }
     cx.global::<GlobalBudgets>().gpu.clone()
-}
-
-struct CompileBudget(Arc<StreamImageBudget>);
-impl gpui::Global for CompileBudget {}
-
-pub(in crate::gpui_shell::wallpaper) fn compiler_budget(cx: &mut App) -> StreamImageBudgets {
-    if !cx.has_global::<CompileBudget>() {
-        cx.set_global(CompileBudget(StreamImageBudget::with_allocation_limit(1, 1)));
-    }
-    StreamImageBudgets::new(
-        StreamImageBudget::with_allocation_limit(1, 1),
-        cx.global::<CompileBudget>().0.clone(),
-    )
 }

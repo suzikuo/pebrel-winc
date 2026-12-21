@@ -21,7 +21,7 @@ use gpui_component::menu::PopupMenuItem;
 use crate::gpui_shell::prelude::*;
 use crate::i18n::Message;
 
-use super::NebulaWorkspace;
+use super::{NebulaWorkspace, open_in_file_manager};
 
 mod path_bar;
 mod sticky;
@@ -386,13 +386,14 @@ impl NebulaWorkspace {
                             }
                             return;
                         }
-                        // 与旧壳 chrome 同合同：应用内能读的（图片/可读文本）
-                        // 开查看 tab，其余交系统处理器。WSL 行先映射为官方 UNC
-                        // 形式，不能把 `/home/...` 直接交给 Windows 文件 API。
+                        // 内置编辑器已移除，文件交系统默认程序打开。
+                        // WSL 行先映射为官方 UNC 形式，不能把 `/home/...`
+                        // 直接交给 Windows 文件 API。
                         if let Some(guest) = open_guest_path.clone() {
-                            this.open_wsl_document_path(guest, window, cx);
+                            this.open_wsl_path_external(guest, window, cx);
                         } else {
-                            this.open_document_path(open_path.clone(), window, cx);
+                            let _ = &window;
+                            open_in_file_manager(&open_path);
                         }
                     }))
                 })
@@ -860,17 +861,17 @@ impl NebulaWorkspace {
         )
     }
 
-    /// WSL 文件树行只携带来宾路径；发行版身份来自当前树根。通过
-    /// `\\wsl.localhost` 交给现有文档/系统打开路由，保持文件类型行为一致。
-    fn open_wsl_document_path(
+    /// WSL 文件树行只携带来宾路径；发行版身份来自当前树根。映射为
+    /// `\\wsl.localhost` UNC 后交给系统默认程序打开。
+    fn open_wsl_path_external(
         &mut self,
         guest_path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) {
         let Some(root) = self.side_panel.file_wsl_root() else { return };
         let path = crate::shell_detect::wsl_unc_path(&root.distro, &guest_path);
-        self.open_document_path(path, window, cx);
+        open_in_file_manager(&path);
     }
 
     /// `wsl.exe --cd` 不执行指定命令，因此仍由来宾 `/etc/passwd` 选择 zsh/fish；
@@ -1051,7 +1052,7 @@ fn file_tree_popup_menu(
                 move |_, window, cx| {
                     if let Some(workspace) = open.upgrade() {
                         workspace.update(cx, |this, cx| {
-                            this.open_wsl_document_path(open_guest.clone(), window, cx);
+                            this.open_wsl_path_external(open_guest.clone(), window, cx);
                         });
                     }
                 },
@@ -1082,15 +1083,10 @@ fn file_tree_popup_menu(
                 }
             })
     } else {
-        let open = workspace.clone();
         let file = path.clone();
         PopupMenuItem::new(language.text(Message::CommonOpen)).icon(IconName::File).on_click(
-            move |_, window, cx| {
-                if let Some(workspace) = open.upgrade() {
-                    workspace.update(cx, |this, cx| {
-                        this.open_document_path(file.clone(), window, cx);
-                    });
-                }
+            move |_, _window, _cx| {
+                open_in_file_manager(&file);
             },
         )
     };

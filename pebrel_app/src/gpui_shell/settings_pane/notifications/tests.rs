@@ -8,7 +8,6 @@ fn duration_control_is_searchable_keyboard_accessible_and_keeps_the_delivery_swi
     cx.update(|cx| {
         gpui_component::init(cx);
         let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::EnUs;
         settings.ai_toasts = false;
         cx.set_global(settings);
     });
@@ -57,7 +56,7 @@ fn duration_control_is_searchable_keyboard_accessible_and_keeps_the_delivery_swi
 
 #[test]
 fn duration_options_have_localized_labels_and_stable_persisted_values() {
-    for language in [crate::display::UiLanguage::EnUs, crate::display::UiLanguage::ZhCn] {
+    for language in [crate::display::UiLanguage::ZhCn] {
         let labels = localized_select_labels(
             "notification_duration",
             pebrel_settings::NotificationDuration::VALUES,

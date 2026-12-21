@@ -23,14 +23,17 @@ impl SettingsPane {
                 cx,
             ))
             .child(self.background_image_row(cx))
-            .child(self.select_row(
-                "background_shader_preset",
-                language.text(crate::i18n::Message::WallpaperShader),
-                language.text(crate::i18n::Message::WallpaperShaderDescription),
-                cx,
-            ))
-            .when(self.shader_custom_open || self.runtime.background_effects.wgsl, |group| {
-                group.child(self.shader_source_row(cx))
+            .when(self.runtime.background_image.is_some(), |group| {
+                group.child(crate::gpui_shell::wallpaper::preview::layer(&self.runtime, cx))
+            })
+            .when(!self.runtime.background_media_kind.is_animated(), |group| {
+                group.child(self.switch_row(
+                    "background_image_blur",
+                    language.text(crate::i18n::Message::WallpaperBlur),
+                    language.text(crate::i18n::Message::WallpaperBlurDescription),
+                    self.runtime.background_image_blur,
+                    cx,
+                ))
             })
             .child(self.select_row(
                 "background_image_fit",
@@ -57,8 +60,7 @@ impl SettingsPane {
                 help("background_image_cover_chrome", language),
                 self.runtime.background_image_cover_chrome,
                 cx,
-            ))
-            .child(self.custom_effect_settings(window, cx));
+            ));
         let cursor = self
             .group(language.text(crate::i18n::Message::CommonCursor), cx)
             .child(self.select_row(
@@ -101,12 +103,6 @@ impl SettingsPane {
                 language.text(crate::i18n::Message::SettingsAppearanceShowTabCloseButtons),
                 help("tab_close_visible", language),
                 self.runtime.tab_close_visible,
-                cx,
-            ))
-            .child(self.select_row(
-                "language",
-                language.text(crate::i18n::Message::CommonLanguage),
-                help("language", language),
                 cx,
             ))
             .child(self.select_row(
@@ -211,42 +207,5 @@ impl SettingsPane {
                 self.show_appearance_section(AppearanceSection::Background, cx)
                     .then_some(custom_background),
             )
-    }
-
-    pub(super) fn custom_effect_settings(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        use crate::i18n::Message;
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let expanded = self.effect_settings_open;
-        // 展开状态只属于设置页；收起高级入口不能停用或改写用户的效果配置。
-        v_flex()
-            .w_full()
-            .child(
-                Button::new("custom-effects-disclosure")
-                    .debug_selector(|| "custom-effects-disclosure".to_owned())
-                    .ghost()
-                    .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .label(language.text(if self.runtime.terminal_effects.enabled {
-                        Message::TerminalEffectAdvancedActive
-                    } else {
-                        Message::TerminalEffectAdvanced
-                    }))
-                    .toggled(expanded)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.effect_settings_open = !this.effect_settings_open;
-                        cx.notify();
-                    })),
-            )
-            .when(expanded, |group| {
-                group.child(self.terminal_effect_row(window, cx)).child(self.select_row(
-                    "terminal_effect_animation",
-                    language.text(Message::TerminalEffectAnimation),
-                    language.text(Message::TerminalEffectAnimationDescription),
-                    cx,
-                ))
-            })
     }
 }

@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeProviderFailure {
+    pub context: String,
+    pub seq: u64,
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentsParams {

@@ -20,10 +20,15 @@ pub(super) enum FeedbackKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FeedbackSource {
     Decision,
+    ApprovalRecovery,
     Control,
     Restart,
+    QuotaRetry,
     Bind,
     Stop,
+    Approval,
+    Chat,
+    Member,
     Notice,
     Snapshot,
 }
@@ -108,9 +113,17 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
             Message::WorkspaceTeamsApprovalFailed,
             &[("error", &feedback.detail)],
         ),
+        FeedbackSource::ApprovalRecovery => language.format(
+            Message::WorkspaceTeamsApprovalRecoverFailed,
+            &[("error", &feedback.detail)],
+        ),
         FeedbackSource::Control => language.format(
             Message::WorkspaceTeamsControlFailed,
             &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::QuotaRetry => language.format(
+            Message::WorkspaceTeamsQuotaRetryFailed,
+            &[("detail", &feedback.detail)],
         ),
         FeedbackSource::Restart => language.format(
             Message::WorkspaceTeamsRestartFailed,
@@ -123,6 +136,18 @@ pub(super) fn feedback_text(language: crate::display::UiLanguage, feedback: &Fee
         FeedbackSource::Stop => language.format(
             Message::WorkspaceTeamsStopFailed,
             &[("detail", &feedback.detail)],
+        ),
+        FeedbackSource::Approval => language.format(
+            Message::WorkspaceTeamsApprovalControlFailed,
+            &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::Chat => language.format(
+            Message::WorkspaceTeamsChatFailed,
+            &[("error", &feedback.detail)],
+        ),
+        FeedbackSource::Member => language.format(
+            Message::WorkspaceTeamsMemberActionFailed,
+            &[("error", &feedback.detail)],
         ),
         FeedbackSource::Notice | FeedbackSource::Snapshot => feedback.detail.clone(),
     }

@@ -131,10 +131,7 @@ pub(crate) fn toast_actionable(
     let mut notification = notify_rust::Notification::new();
     notification.appname(crate::brand::NAME).summary(title).body(body);
     if activation.is_some() {
-        let language = crate::i18n::LanguagePreference::from(
-            pebrel_settings::RuntimeSettings::load().language,
-        )
-        .resolved();
+        let language = crate::i18n::UiLanguage::ZhCn;
         notification.action("default", language.text(crate::i18n::Message::CommonOpen));
     }
     for (index, action) in actions.iter().enumerate() {

@@ -67,9 +67,7 @@ impl SettingsPane {
     fn confirmation_shortcuts_search_text(language: crate::display::UiLanguage) -> String {
         let message = crate::i18n::Message::CommonConfirmationDialogShortcuts;
         format!(
-            "{} {} {} Enter / Esc",
-            crate::i18n::UiLanguage::ZhCn.text(message),
-            crate::i18n::UiLanguage::EnUs.text(message),
+            "{} Enter / Esc",
             language.text(message),
         )
         .to_lowercase()
@@ -869,12 +867,11 @@ mod tests {
     #[gpui::test]
     fn localized_copy_search_preserves_aliases_and_custom_keys(cx: &mut gpui::TestAppContext) {
         use super::*;
-        use crate::display::{UiLanguage, keymap};
+        use crate::display::keymap;
 
         cx.update(|cx| {
             gpui_component::init(cx);
-            let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-            settings.ui_language = UiLanguage::JaJp;
+            let settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
             cx.set_global(settings);
         });
         let mut pane = None;
@@ -893,27 +890,20 @@ mod tests {
             pane.update(cx, |pane, cx| {
                 pane.keymap_binds = vec![("ctrl+alt+y".into(), "Copy".into())];
                 let matching_combo =
-                    format!("コピー {}", keymap::display_stored_combo("ctrl+alt+y"));
-                for query in ["コピー", "COPY", "复制", &matching_combo] {
+                    format!("复制 {}", keymap::display_stored_combo("ctrl+alt+y"));
+                for query in ["复制", "COPY", &matching_combo] {
                     pane.settings_search_input
                         .update(cx, |input, cx| input.set_value(query, window, cx));
                     assert_eq!(pane.keymap_visible(cx), vec![copy_row], "{query}");
                     assert!(pane.matching_settings_sections(cx).contains(&7), "{query}");
                 }
                 let different_combo =
-                    format!("コピー {}", keymap::display_stored_combo("ctrl+alt+z"));
+                    format!("复制 {}", keymap::display_stored_combo("ctrl+alt+z"));
                 pane.settings_search_input
                     .update(cx, |input, cx| input.set_value(different_combo, window, cx));
                 assert!(pane.keymap_visible(cx).is_empty());
                 assert!(!pane.matching_settings_sections(cx).contains(&7));
 
-                // The same pane uses the current language without a cached search index.
-                cx.global_mut::<crate::gpui_shell::config::Settings>().ui_language =
-                    UiLanguage::FrFr;
-                pane.settings_search_input
-                    .update(cx, |input, cx| input.set_value("Copier", window, cx));
-                assert_eq!(pane.keymap_visible(cx), vec![copy_row]);
-                assert!(pane.matching_settings_sections(cx).contains(&7));
             });
         });
     }

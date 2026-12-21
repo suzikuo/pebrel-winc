@@ -262,6 +262,7 @@ pub(super) fn local_options(
         }
         crate::platform::environment::prepare_local_pty(&mut options);
     }
+    crate::platform::launch_directory::verify_wsl_directory(&mut options);
     options.env.insert("PEBREL_NATIVE_RESULTS".into(), "1".into());
     // WSL tab 的命令边界（OSC 133;D/A）与 cwd（OSC 7）：来宾登录 shell 默认
     // 不发，Agent 生命周期、目录树与 Git 视图都会失去来宾侧事实。只对
@@ -350,42 +351,6 @@ pub fn spawn(
             notifier,
             native_prompt,
             shell_pid,
-            remote_connection,
-            resume_target: Default::default(),
-            tmux_activity: Default::default(),
-            multiplexer_client: Default::default(),
-            automatic_command_views,
-        },
-        rx,
-        stage_rx,
-    ))
-}
-
-/// 启动一个串口会话：无 PTY，字节流直接进入 grid。端口打开失败由调用方展示。
-pub fn spawn_serial(
-    destination: &str,
-    window_size: WindowSize,
-    term_config: Config,
-    automatic_command_views: Arc<AtomicBool>,
-) -> std::io::Result<SpawnedSession> {
-    let term_config = crate::ssh_session::terminal_config(term_config);
-    let (proxy, rx, stage_rx) = EventProxy::channel(Arc::clone(&automatic_command_views));
-
-    let grid = GridSize {
-        columns: window_size.num_cols as usize,
-        screen_lines: window_size.num_lines as usize,
-    };
-    let term = Arc::new(FairMutex::new(Term::new(term_config, &grid, proxy.clone())));
-    let native_prompt = proxy.events.native_prompt.clone();
-    let remote_connection = proxy.remote_connection.clone();
-    let sender = crate::serial_session::spawn_session(destination, Arc::clone(&term), proxy)?;
-
-    Ok((
-        TerminalSession {
-            term,
-            notifier: Notifier(sender),
-            native_prompt,
-            shell_pid: 0,
             remote_connection,
             resume_target: Default::default(),
             tmux_activity: Default::default(),

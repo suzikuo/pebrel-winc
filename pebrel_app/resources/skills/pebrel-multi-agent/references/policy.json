@@ -19,14 +19,13 @@
   "approval_layers": {
     "llm_cache_ms": 600000,
     "unattended_timeout_sec": 180,
-    "conpty_timeout_ms": 18000,
     "preauth_single_readonly": true,
     "preauth_worktree_build": true,
     "readonly_commands": ["cd", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr", "sed", "find", "echo", "printf", "cut", "tr", "diff", "cmp", "which", "where", "test", "git", "select-string", "get-content", "get-childitem", "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object", "sort-object", "format-table", "get-process", "get-itemproperty", "get-ciminstance", "get-command", "get-module", "measure-object", "group-object", "compare-object", "convertto-json", "out-string", "format-list", "format-wide", "write-output"],
     "preauth_commands": ["git", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr", "sed", "find", "unzip", "command", "which", "where", "test", "echo", "printf", "cut", "tr", "diff", "cmp", "select-string", "get-content", "get-childitem", "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object", "sort-object", "measure-object", "format-table", "format-list", "out-string"],
     "readonly_git_subcommands": ["status", "diff", "log", "show", "rev-parse", "ls-tree", "ls-files", "blame", "describe", "cat-file", "show-ref", "for-each-ref"]
   },
-  "session_reset": {"cache_ttl_ms": 300000, "cross_run": true, "on_expiry": true, "approver_turns": 20},
+  "session_reset": {"cache_ttl_ms": 300000, "cache_expiry_lead_ms": 30000, "cross_run": true, "on_expiry": true},
   "keepalive": {"enabled": true, "interval_ms": 240000, "max_count": 3},
   "recovery": {
     "resident_roles": ["pm"],

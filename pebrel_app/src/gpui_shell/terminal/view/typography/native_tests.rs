@@ -73,7 +73,6 @@ fn native_character_grid_preserves_art_text_and_viewport() {
     gpui_platform::application().with_assets(crate::gpui_shell::assets::NebulaAssets).run(move |cx| {
         crate::gpui_shell::register_bundled_fonts(cx);
         gpui_component::init(cx);
-        crate::gpui_shell::scientific_render::init(cx);
         let mut settings = Settings::load(pebrel_settings::ThemeName::Nord);
         let font_size = std::env::var("PEBREL_GRID_QA_FONT_SIZE")
             .map(|value| value.parse::<f32>().expect("finite fixture font size"))

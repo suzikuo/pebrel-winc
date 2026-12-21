@@ -252,12 +252,13 @@
       "aliases": [
         "antigravity"
       ],
-      "version": "1.5.24",
+      "version": "1.5.30",
       "launch": {"managed_kind": "antigravity", "resident_args": ["--mode", "plan", "--project", "_pebrel-approver"]},
+      "acp": {"args": ["acp", "--stdio"], "transport": "stdio", "protocol_version": 1, "add_dir_flag": "--add-dir", "agent_flag": "--agent"},
       "worker_guardrails": {
         "agent_flag": "--agent",
         "agent_directory": [".gemini", "config", "agents"],
-        "allowed_tools": ["read_file", "write_file", "edit_file", "view_file", "replace_file_content", "multi_replace_file_content", "view_file_outline", "view_code_item", "list_directory", "list_dir", "grep_search", "find_by_name", "search_web", "read_url", "read_url_content", "run_command", "manage_task", "schedule", "call_mcp_tool", "list_resources", "read_resource", "send_message", "generate_image"],
+        "allowed_tools": ["read_file", "write_file", "edit_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content", "run_command", "manage_task", "schedule", "send_message"],
         "wsl_allowed_tools": ["read_file", "write_file", "edit_file", "list_dir", "grep_search", "find_by_name", "run_command", "manage_task", "send_message"]
       },
       "models_format": "tab_labels",
@@ -270,6 +271,7 @@
         "items": [
           {
             "id": "gemini-4-hydrogen-low",
+            "context_limit_tokens": 1000000,
             "label": "Gemini 4 Hydrogen (Low)",
             "tags": [
               "guard",
@@ -494,7 +496,9 @@
       }
     },
     "claude": {
+      "context_limit_tokens": 200000,
       "launch": {"managed_kind": "claude", "permission_passthrough": true},
+      "acp": {"command": "claude-agent-acp", "args": [], "transport": "stdio", "protocol_version": 1},
       "flags": {"model": "--model", "mode": "--permission-mode", "add_dir": "--add-dir"},
       "hooks": {"native": true},
       "mcp": {"config_flag": "--mcp-config"},
@@ -505,8 +509,34 @@
       "launch": {"managed_kind": "cursor"},
       "tui": {"clear": null, "exit": null}
     },
-    "codex": {"launch": {"managed_kind": "codex"}, "tui": {"clear": null}},
-    "opencode": {"launch": {"managed_kind": "opencode", "display_name": "ocode"}, "tui": {"clear": null}},
+    "codex": {
+      "context_limit_tokens": 400000,
+      "launch": {"managed_kind": "codex"},
+      "acp": {"command": "codex-acp", "args": [], "transport": "stdio", "protocol_version": 1},
+      "tui": {"clear": null}
+    },
+    "opencode": {
+      "launch": {"managed_kind": "opencode", "display_name": "ocode"},
+      "acp": {"args": ["acp"], "transport": "stdio", "protocol_version": 1},
+      "tui": {"clear": null}
+    },
+    "gemini": {
+      "context_limit_tokens": 1000000,
+      "aliases": ["gemini-cli"],
+      "acp": {"args": ["--acp"], "transport": "stdio", "protocol_version": 1, "add_dir_flag": "--include-directories"},
+      "flags": {"model": "--model", "mode": "--approval-mode", "add_dir": "--include-directories"},
+      "permissions": {
+        "flag": "--approval-mode",
+        "yolo_flag": "--yolo",
+        "modes": {
+          "default": {"value": "default", "prompts": "normal"},
+          "accept_edits": {"value": "auto_edit", "aliases": ["accept-edits", "acceptEdits"], "prompts": "fewer"},
+          "plan": {"value": "plan", "prompts": "normal", "readonly": true},
+          "yolo": {"value": "yolo", "yolo": true, "prompts": "none"}
+        }
+      },
+      "tui": {"clear": "/clear", "exit": "/quit"}
+    },
     "omp": {"launch": {"managed_kind": "omp"}, "tui": {"clear": null}},
     "kimi": {"launch": {"managed_kind": "kimi"}, "tui": {"clear": null}},
     "pi": {
@@ -563,6 +593,7 @@
           },
           {
             "id": "magpie/muyuan/gpt-6.2-sol",
+            "context_limit_tokens": 1000000,
             "provider": "magpie",
             "model": "muyuan/gpt-6.2-sol",
             "context": "256K",
@@ -1101,7 +1132,7 @@
     {
       "id": "readonly-chain-and-cache",
       "date": "2026-12-04",
-      "summary": "preauth.mjs allows deterministic read-only chains in 0ms; approver-daemon caches LLM allows for 10 minutes.",
+      "summary": "deterministic read-only chains are evaluated by `v2/approval-preauth.mjs` and `v2/approver.mjs` before the optional guard; cached decisions expire after 10 minutes.",
       "rules": [
         "Do not weaken hard red lines (rm, push, reset --hard, secrets, out-of-scope).",
         "Cache key is policy|worktree|command; dangerous commands still re-checked."
@@ -1112,7 +1143,7 @@
       "date": "2026-12-04",
       "summary": "Git Bash and CLI shims have Windows-specific behaviors that break naive scripting.",
       "rules": [
-        "pi needs a powershell shim for direct spawn (team.mjs handles it).",
+        "pi needs a PowerShell shim for direct spawn (`v2/team.mjs` handles it).",
         "MSYS_NO_PATHCONV=1 is required when sending /exit; prefer /quit.",
         "pebrel pane close refuses while an agent is running; exit the TUI first."
       ]

@@ -6,7 +6,7 @@
 //! 权威来源，优先级高于 `nebula.toml` 的对应字段。
 //!
 //! 同步事实（记录在案）：
-//! - `pebrel_app/src/display/ui/theme.rs` 是旧壳体内的既有实现；本 crate 的
+//! - `pebrel_app/src/shared_ui/ui/theme.rs` 是旧壳体内的既有实现；本 crate 的
 //!   色值与其逐字一致。旧壳按 P4 裁定冻结保留，新 UI 一律读这里；改主题
 //!   色值时两处同步，直到 P3 接入完成后旧壳引用此 crate。
 //! - `pebrel_terminal::tty::windows` 里有一份私有的同款路径/键值读取；引擎
@@ -46,7 +46,8 @@ pub use custom_theme::{
     ThemeLayout, ThemeTypography, ThemeUiColors, ThemeValidationError, foreground_recommendations,
     meets_wcag_aa, wcag_contrast_ratio,
 };
-mod language;
+mod chat_preferences;
+pub use chat_preferences::MultiMentionDefault;
 mod ligatures;
 pub use ligatures::Ligatures;
 mod text_antialiasing;
@@ -66,7 +67,6 @@ pub use scrolling::{
 mod tab_sleep;
 pub use tab_sleep::TabSleep;
 mod themes;
-pub use language::{LanguageInfo, LanguagePref};
 pub use quick_terminal::{QuickTerminalMode, QuickTerminalSize};
 pub use themes::{FreshPalette, ReviewedPalette};
 mod reset;
@@ -870,7 +870,6 @@ impl ProxyModeName {
 /// 回退（如 font_family 回落 nebula.toml）。
 #[derive(Clone)]
 pub struct RuntimeSettings {
-    pub language: LanguagePref,
     pub theme: ThemeName,
     pub app_icon: AppIconName,
     /// 系统外观变化时自动在主题家族的深浅成员间切换（默认关，尊重显式选择）。
@@ -987,6 +986,8 @@ pub struct RuntimeSettings {
     pub background_media_kind: BackgroundMediaKind,
     /// 壁纸自身透明度，独立于窗口 opacity（保文字对比度，旧壳同语义）。
     pub background_image_opacity: f32,
+    /// Select the cached soft image independently of the native window material.
+    pub background_image_blur: bool,
     pub background_image_fit: Option<String>,
     pub background_image_alignment: Option<String>,
     /// 壁纸铺满整窗（含侧栏/标题栏）而非仅终端卡。
@@ -1079,10 +1080,6 @@ impl RuntimeSettings {
         let opacity_explicit = raw.f32("opacity").is_some();
 
         Self {
-            language: raw
-                .value("language")
-                .and_then(LanguagePref::from_settings)
-                .unwrap_or_default(),
             theme: raw.value("theme").and_then(ThemeName::from_prompt_name).unwrap_or_default(),
             app_icon: raw
                 .value("app_icon")
@@ -1202,6 +1199,7 @@ impl RuntimeSettings {
                 .f32("background_image_opacity")
                 .map(|o| o.clamp(0.0, 1.0))
                 .unwrap_or(DEFAULT_BACKGROUND_IMAGE_OPACITY),
+            background_image_blur: raw.bool_on("background_image_blur").unwrap_or(false),
             background_image_fit: raw.value("background_image_fit").map(str::to_owned),
             background_image_alignment: raw.value("background_image_alignment").map(str::to_owned),
             background_image_cover_chrome: raw
@@ -1459,7 +1457,6 @@ mod tests {
              startup_directory=\n",
         );
         let settings = RuntimeSettings::from_raw(&raw);
-        assert_eq!(settings.language, LanguagePref::ZhCn);
         assert_eq!(settings.theme, ThemeName::SilverLight);
         assert_eq!(settings.font_family.as_deref(), Some("Maple Mono Normal NF CN"));
         assert_eq!(settings.font_family_cjk.as_deref(), Some("PingFang SC"));
@@ -1508,7 +1505,6 @@ mod tests {
     fn defaults_when_file_content_is_absent_or_junk() {
         let settings = RuntimeSettings::from_raw(&RawSettings::from_text("theme=NoSuchTheme\n"));
         // 出厂默认逐项对照旧壳 nebula_settings_load。
-        assert_eq!(settings.language, LanguagePref::System);
         assert_eq!(settings.theme, ThemeName::Nord);
         assert_eq!(settings.font_family, None);
         assert_eq!(settings.font_family_cjk, None);

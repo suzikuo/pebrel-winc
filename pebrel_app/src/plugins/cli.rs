@@ -6,8 +6,8 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use super::install::Library;
-use super::package::{Grant, Output, identifier};
-use super::{Error, MAX_JSON_BYTES, Package, themes};
+use super::package::{Grant, identifier};
+use super::{Error, MAX_JSON_BYTES, Package};
 
 #[derive(Args, Debug)]
 pub(crate) struct Options {
@@ -20,9 +20,9 @@ pub(crate) struct Options {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Validate package metadata and entry paths without executing Luau.
+    /// Validate package metadata and legacy entry paths without executing scripts.
     Check { path: PathBuf },
-    /// Invoke one declared native or Luau command; no resident plugin is started.
+    /// Invoke one declared native command; legacy Luau handlers report unsupported.
     Run {
         /// A package directory, or the ID of an installed plugin when no such path exists.
         path: PathBuf,
@@ -40,13 +40,13 @@ pub(crate) enum Command {
         #[clap(long = "grant", value_parser = parse_grant)]
         grants: Vec<Grant>,
     },
-    /// List installed plugins, their grants and theme commands.
+    /// List installed plugins and their grants.
     List,
     /// Let an installed plugin run again.
     Enable { id: String },
     /// Stop an installed plugin from running; its files and themes stay.
     Disable { id: String },
-    /// Remove an installed plugin. Themes it added stay in the theme library.
+    /// Remove an installed plugin.
     Uninstall { id: String },
 }
 
@@ -99,39 +99,24 @@ fn execute(command: &Command) -> super::Result<Value> {
             let args = serde_json::from_str(args)
                 .map_err(|error| Error::new("invalid_arguments", error))?;
             // 只有已安装插件带着安装时的授权；直接运行包目录永远没有授权。
-            let (package, grants) = match path.to_str() {
+            let package = match path.to_str() {
                 Some(id) if !path.exists() && identifier(id) => {
-                    let (package, grants) = library.open_enabled(id)?;
-                    (package, Some(grants))
+                    library.open_enabled(id)?.0
                 },
-                _ => (Package::open(path)?, None),
+                _ => Package::open(path)?,
             };
-            let mut execution = super::execute(
+            let execution = super::execute(
                 &package,
                 command,
                 args,
                 Duration::from_millis(*timeout_ms),
                 &mut super::runtime_call,
             )?;
-            if package
-                .manifest
-                .commands
-                .iter()
-                .any(|item| item.id == *command && item.output == Output::Theme)
-            {
-                execution.result = themes::finish_for_user(
-                    execution.result,
-                    &package,
-                    command,
-                    grants.as_deref(),
-                )?;
-            }
             Ok(json!({ "plugin": package.manifest.id, "command": command, "execution": execution }))
         },
         Command::Install { path, grants } => {
             let plugin = library.install(path, grants)?;
-            let themes = themes::install_bundled_for_user(&library, &plugin.id)?;
-            Ok(json!({ "plugin": plugin, "themes": themes }))
+            Ok(json!({ "plugin": plugin, "themes": [] }))
         },
         Command::List => Ok(serde_json::to_value(library.list()?).expect("listing is JSON")),
         Command::Enable { id } => Ok(json!({ "plugin": library.set_enabled(id, true)? })),

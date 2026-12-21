@@ -100,7 +100,7 @@ impl Request {
         if effects.kind.is_animated() || !layout.cover_chrome || layout.opacity <= 0.0 {
             return None;
         }
-        let source = wallpaper.images.as_ref()?.sharp.clone();
+        let source = wallpaper.images.as_ref()?.surface(layout).clone();
         let viewport = window.viewport_size();
         let scale = window.scale_factor().max(0.5);
         let width = f32::from(viewport.width);

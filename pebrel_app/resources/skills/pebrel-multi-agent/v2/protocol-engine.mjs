@@ -126,9 +126,35 @@ export class ProtocolEngine {
       WHERE threads.run_id = ?`).get(runId);
   }
 
+  openObligations(threadId) {
+    return this.db.prepare(`SELECT id, member_id, state, actions_json, generation FROM obligations
+      WHERE kind = 'protocol' AND thread_id = ? AND state IN ('open','escalated') ORDER BY created_at`).all(threadId)
+      .map((row) => ({ id: row.id, member_id: row.member_id, state: row.state, actions: JSON.parse(row.actions_json),
+        generation: row.generation }));
+  }
+
   describe(row) {
+    const definition = JSON.parse(row.definition_json);
+    const participants = JSON.parse(row.participants_json);
+    const visits = JSON.parse(row.visits_json || "{}");
+    const thread = this.store.getThread(row.thread_id);
+    const state = Object.hasOwn(definition.states, row.state) ? definition.states[row.state] : null;
+    const ownersByState = {};
+    for (const [name, candidate] of Object.entries(definition.states)) ownersByState[name] = owners(row, candidate);
+    const current = state
+      ? { owner: state.owner ?? null, executor: state.executor ?? null, quorum: state.quorum ?? "any:1",
+        owners: owners(row, state), allowed_actions: state.allowed_actions ?? [], transitions: state.transitions,
+        max_rounds: state.max_rounds ?? null, timeout_ms: state.timeout_ms ?? null, visits: visits[row.state] ?? 0 }
+      : { terminal: true, owners: [], allowed_actions: [], transitions: {} };
     return { thread_id: row.thread_id, state: row.state, revision: row.revision, paused: Boolean(row.paused),
-      protocol: JSON.parse(row.definition_json).id, participants: JSON.parse(row.participants_json), moderator: row.moderator };
+      protocol: definition.id, participants, moderator: row.moderator, run_id: thread?.run_id ?? null,
+      title: thread?.title ?? null, context_mode: definition.context_mode, entered_at: row.entered_at,
+      initial: definition.initial, terminals: definition.terminals, states: definition.states,
+      visits, owners_by_state: ownersByState, current, obligations: this.openObligations(row.thread_id) };
+  }
+
+  list() {
+    return this.db.prepare("SELECT * FROM thread_protocols ORDER BY entered_at DESC").all().map((row) => this.describe(row));
   }
 
   enter(emit, row, next, override = false) {
@@ -209,7 +235,10 @@ export class ProtocolEngine {
             continue;
           }
         }
-        if (state.timeout_ms && row.entered_at + state.timeout_ms <= this.ledger.now()) this.outcome(emit, row, state.on_timeout, "timeout");
+        if (state.timeout_ms && row.entered_at + state.timeout_ms <= this.ledger.now() &&
+            !this.db.prepare("SELECT 1 FROM quota_protocol_clock WHERE thread_id = ? AND revision = ?").get(row.thread_id, row.revision)) {
+          this.outcome(emit, row, state.on_timeout, "timeout");
+        }
       }
     });
   }
@@ -221,14 +250,35 @@ export class ProtocolEngine {
 
   override(threadId, { state, participants, moderator, revision }) {
     return this.store.withTx((emit) => {
-      const row = this.get(threadId);
+      let row = this.get(threadId);
+      // Older team chats have no protocol row. Attach the same revisioned roster
+      // on first edit, without starting a workflow or assigning obligations.
+      if (!row && revision === 0 && threadId !== 'general' && !threadId.startsWith('run:')) {
+        const thread = this.store.getThread(threadId);
+        if (thread && !thread.run_id && ['team', 'chat', 'discussion'].includes(thread.kind)) {
+          const definition = { id: 'chat', context_mode: 'sticky', initial: 'active', states: { active: {} }, terminals: ['aborted'] };
+          this.db.prepare(`INSERT INTO thread_protocols (thread_id, definition_json, participants_json, state, revision, entered_at, visits_json)
+            VALUES (?, ?, '{}', 'active', 0, ?, '{}')`).run(threadId, JSON.stringify(definition), this.ledger.now());
+          row = this.get(threadId);
+        }
+      }
       if (!row) throw collaborationError("protocol_thread_not_found", 404);
       if (row.revision !== revision) throw collaborationError("stale_protocol_revision");
       if (participants !== undefined || moderator !== undefined) {
         const chosen = moderator === undefined ? row.moderator : moderator;
         const roster = this.participants(participants ?? JSON.parse(row.participants_json), chosen, JSON.parse(row.definition_json), false);
+        this.db.prepare(`UPDATE threads SET pinned_target_id = NULL WHERE id = ?
+          AND pinned_target_id NOT IN (SELECT key FROM json_each(?))`).run(threadId, JSON.stringify(roster));
         this.db.prepare("UPDATE thread_protocols SET participants_json = ?, moderator = ? WHERE thread_id = ?")
           .run(JSON.stringify(roster), chosen, threadId);
+      }
+      if (participants !== undefined || state === 'aborted') {
+        // Only prune the original recipients. Joining never subscribes to past broadcasts.
+        this.db.prepare(`UPDATE messages SET receipts_json = (
+          SELECT json_group_object(key, value) FROM json_each(messages.receipts_json)
+          WHERE value <> 'queued' OR key IN (SELECT key FROM json_each(?)))
+          WHERE thread_id = ? AND receipts_json IS NOT NULL`)
+          .run(JSON.stringify(state === 'aborted' ? {} : participants), threadId);
       }
       emit("protocol.overridden", "thread", threadId, { from: row.state, to: state ?? row.state });
       return this.enter(emit, this.get(threadId), state ?? row.state, true);

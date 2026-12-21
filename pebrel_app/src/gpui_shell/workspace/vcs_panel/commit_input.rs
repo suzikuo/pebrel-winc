@@ -1,14 +1,13 @@
-//! Keep the commit draft while refreshing its placeholder after a language change.
+//! Keep the commit draft and selection across redraws.
 
 use gpui::{App, AppContext as _, Entity, Window};
 use gpui_component::input::InputState;
 
 use crate::gpui_shell::config::ui_language;
-use crate::i18n::{Message, UiLanguage};
+use crate::i18n::Message;
 
 pub(in crate::gpui_shell::workspace) struct CommitInput {
     pub(in crate::gpui_shell::workspace) input: Entity<InputState>,
-    language: UiLanguage,
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -26,10 +25,9 @@ mod tests {
     impl Render for CommitInputProbe {
         fn render(
             &mut self,
-            window: &mut Window,
-            cx: &mut gpui::Context<Self>,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            self.commit.sync_language(window, cx);
             let input = self.commit.input.clone();
             let placeholder = self.placeholder.clone();
             div().on_prepaint(move |_, window, cx| {
@@ -42,13 +40,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn commit_placeholder_tracks_language_without_replacing_the_draft(
+    fn commit_placeholder_keeps_the_draft_across_settings_initialization(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(gpui_component::init);
         let placeholder = Arc::new(Mutex::new(None));
         let captured = placeholder.clone();
-        // The early-startup fallback is English even before Settings is registered.
         let (probe, cx) = cx.add_window_view(|window, cx| CommitInputProbe {
             commit: CommitInput::new(window, cx),
             placeholder,
@@ -56,7 +53,7 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert_eq!(captured.lock().unwrap().as_deref(), Some("Commit message..."));
+        assert_eq!(captured.lock().unwrap().as_deref(), Some("提交信息…"));
         let input = probe.read_with(cx, |probe, _| probe.commit.input.clone());
         cx.update(|window, cx| {
             input.update(cx, |input, cx| {
@@ -68,21 +65,15 @@ mod tests {
         let original_cursor = input.read_with(cx, |input, _| input.cursor_position());
         let original_selection = input.read_with(cx, |input, _| input.selected_value());
         assert_eq!(original_selection, "fix");
-        for (language, expected) in [
-            (UiLanguage::ZhCn, "提交信息…"),
-            (UiLanguage::for_locale(Some("en-GB")), "Commit message..."),
-            (UiLanguage::FrFr, "Commit message..."),
-            (UiLanguage::ZhCn, "提交信息…"),
-        ] {
+        {
             cx.update(|window, cx| {
-                let mut settings =
+                let settings =
                     crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
-                settings.ui_language = language;
                 cx.set_global(settings);
                 probe.update(cx, |_, cx| cx.notify());
                 let _ = window.draw(cx);
             });
-            assert_eq!(captured.lock().unwrap().as_deref(), Some(expected));
+            assert_eq!(captured.lock().unwrap().as_deref(), Some("提交信息…"));
             assert_eq!(probe.read_with(cx, |probe, _| probe.commit.input.entity_id()), original_id);
             assert_eq!(input.read_with(cx, |input, _| input.value()), "fix: 保留 draft");
             assert_eq!(input.read_with(cx, |input, _| input.cursor_position()), original_cursor);
@@ -97,19 +88,10 @@ impl CommitInput {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language.text(Message::VcsCommitPlaceholder))
         });
-        Self { input, language }
+        Self { input }
     }
 
-    pub(super) fn sync_language(&mut self, window: &mut Window, cx: &mut App) {
-        let language = ui_language(cx);
-        if self.language == language {
-            return;
-        }
-        self.input.update(cx, |input, cx| {
-            input.set_placeholder(language.text(Message::VcsCommitPlaceholder), window, cx);
-        });
-        self.language = language;
-    }
+
 }
 
 impl super::NebulaWorkspace {

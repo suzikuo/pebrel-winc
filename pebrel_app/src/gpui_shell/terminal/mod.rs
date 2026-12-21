@@ -3,26 +3,18 @@
 //! 边界：本模块之外不出现 pebrel_terminal 类型；pebrel_terminal 之内不出现
 //! GPUI 类型。会话生命周期归 `session`，绘制归 `element`，交互归 `view`。
 
-mod answer_reader;
 mod character_art;
 pub mod colors;
 mod completion_viewport;
 pub(super) mod confirmation;
 mod cursor_motion;
 mod cursor_painter;
-#[cfg(feature = "shader-background")]
-mod effects;
-#[cfg(not(feature = "shader-background"))]
-#[path = "effects/unavailable.rs"]
-mod effects;
 pub mod element;
 mod event_mailbox;
 mod inline_image;
 pub mod keymap;
 mod ligatures;
 mod link_underline;
-pub mod math_overlay;
-mod molecule_overlay;
 pub mod mouse_protocol;
 mod native_results;
 mod osc_links;

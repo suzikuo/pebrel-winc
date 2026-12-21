@@ -7,7 +7,7 @@ fn builtin_ids() -> HashSet<String> {
     [Windows, Mac, Posix]
         .into_iter()
         .flat_map(|platform| {
-            builtins::commands(crate::i18n::UiLanguage::EnUs, platform)
+            builtins::commands(crate::i18n::UiLanguage::ZhCn, platform)
                 .into_iter()
                 .map(|command| command.id)
         })
@@ -117,7 +117,7 @@ mod tests {
             builtins::CommandPlatform::Mac,
             builtins::CommandPlatform::Posix,
         ] {
-            assert!(saved.builtin_commands(crate::i18n::UiLanguage::EnUs, platform).is_empty());
+            assert!(saved.builtin_commands(crate::i18n::UiLanguage::ZhCn, platform).is_empty());
         }
         saved.restore_builtin_commands().unwrap();
         assert!(saved.deleted_builtins.is_empty());

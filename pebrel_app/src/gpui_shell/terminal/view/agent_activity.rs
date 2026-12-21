@@ -88,6 +88,28 @@ impl TerminalView {
             return false;
         }
         self.agent_activity.apply_hook(event);
+        if event.pane == Some(self.pane_id) {
+            match event.kind {
+                AiHookKind::SessionStart | AiHookKind::PromptSubmit | AiHookKind::SessionEnd => {
+                    self.provider_failure = None;
+                },
+                AiHookKind::TurnDone if event.active_background_tasks() == 0 => {
+                    self.provider_failure = match (&event.session_id, &event.message) {
+                        (Some(context), Some(message))
+                            if event.turn_outcome == crate::ai_hook::AiTurnOutcome::Failed =>
+                        {
+                            Some(crate::runtime_api::RuntimeProviderFailure {
+                                context: context.clone(),
+                                seq: event.received_sequence,
+                                message: message.chars().take(512).collect(),
+                            })
+                        },
+                        _ => None,
+                    };
+                },
+                _ => {},
+            }
+        }
         self.observe_agent_image_lifetime(event, cx);
         if matches!(
             event.kind,
@@ -118,19 +140,6 @@ impl TerminalView {
             }
         }
 
-        // Only the owner may publish answers or replace the resumable identity.
-        if self.ssh_destination.is_none()
-            && self.exited.is_none()
-            && self.answers.observe(event, self.pane_id)
-            && let Some(reader) = &self.answer_reader
-        {
-            reader.update(cx, |reader, cx| reader.answer_arrived(cx));
-        }
-        if event.kind == AiHookKind::NeedsAttention
-            && let Some(reader) = &self.answer_reader
-        {
-            reader.update(cx, |reader, cx| reader.needs_attention(cx));
-        }
         if let Some(id) = event.session_id.as_deref()
             && let Err(error) =
                 crate::ai_sessions::record_hook_session(&event.source, id, &self.cwd, None)

@@ -1,4 +1,4 @@
-//! 后处理的窗口活动快照；跨平台动画只由实际绘制续期，不靠失焦轮询探测合成器状态。
+//! 壁纸播放的窗口活动快照；跨平台动画只由实际绘制续期，不靠失焦轮询探测合成器状态。
 use gpui::Window;
 
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ impl EffectActivity {
             active: window.is_window_active(),
             #[cfg(windows)]
             native: {
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 HasWindowHandle::window_handle(window)
                     .ok()
                     .and_then(|handle| {
@@ -62,8 +62,4 @@ impl EffectActivity {
             false
         }
     }
-}
-
-pub(crate) fn supported(window: &Window) -> bool {
-    cfg!(feature = "shader-background") && window.supports_postprocess_wgsl()
 }

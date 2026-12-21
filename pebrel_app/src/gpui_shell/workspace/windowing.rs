@@ -20,6 +20,8 @@ pub(super) mod startup_geometry;
 pub(super) use startup_geometry::prepare_initial_grid;
 
 mod elevated_launch;
+#[cfg(windows)]
+mod native_back;
 mod update_recovery;
 use update_recovery::{open_update_windows, ready_update_windows};
 
@@ -115,6 +117,8 @@ mod runtime_resize_tests;
 mod tab_launch_tests;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod transfer_tests;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tray_tests;
 
 /// 新窗口的首帧内容。只有进程的第一个窗口恢复全局 session；其它窗口必须
 /// 明确创建一个新终端或暂时保持空白，不能把同一份 session 重放多次。
@@ -453,14 +457,6 @@ fn open_workspace_window_with_visibility(
             )
         });
         workspace.update(cx, |workspace, _| workspace.window_hidden = start_hidden);
-        if runtime_window_id == 1
-            && let Ok(path) = std::env::var("PEBREL_GPUI_OPEN_DOC")
-            && !path.is_empty()
-        {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_document_at_startup(path.into(), window, cx);
-            });
-        }
         *workspace_out.borrow_mut() = Some(workspace.clone());
         // Workspace surfaces already supply their own alpha. Root's default
         // theme fill would composite a second copy behind every surface.
@@ -470,6 +466,12 @@ fn open_workspace_window_with_visibility(
         workspace_slot.borrow_mut().take().expect("window builder must publish its workspace");
     let handle: AnyWindowHandle = handle.into();
     let native_hwnd = *hwnd_slot.borrow();
+    #[cfg(windows)]
+    if native_hwnd != 0
+        && let Some(sender) = crate::gpui_shell::shell_event_sender()
+    {
+        native_back::install(native_hwnd, sender);
+    }
     let registry = cx.global_mut::<WindowRegistry>();
     registry.activation_sequence = registry.activation_sequence.saturating_add(1);
     let last_activated = registry.activation_sequence;
@@ -884,6 +886,19 @@ pub(crate) fn dispatch_shell_events(events: Vec<GpuiShellEvent>, cx: &mut App) {
                     }
                 }
             },
+            GpuiShellEvent::LocalBack { native_hwnd } => {
+                let entries = entries_by_mru(cx);
+                let handle = entries
+                    .iter()
+                    .find(|entry| entry.native_hwnd == native_hwnd)
+                    .or_else(|| entries.first())
+                    .map(|entry| entry.handle);
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.dispatch_action(Box::new(super::BackChatDetail), cx);
+                    });
+                }
+            },
         }
     }
     publish_runtime_snapshot(cx);
@@ -1077,9 +1092,6 @@ fn dispatch_runtime(dispatch: Arc<RuntimeDispatch>, cx: &mut App) {
             return;
         },
     };
-    if super::runtime_tabs::dispatch_read(&dispatch, &entry.workspace, cx) {
-        return;
-    }
     if super::runtime_conversation::dispatch_read(&dispatch, &entry.workspace, cx) {
         return;
     }
@@ -1527,7 +1539,7 @@ impl NebulaWorkspace {
 
 #[cfg(windows)]
 pub(super) fn native_hwnd(window: &Window) -> Option<isize> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
     Some(handle.hwnd.get())

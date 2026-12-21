@@ -48,7 +48,7 @@ class PebrelBrandingTests(unittest.TestCase):
             entry = self.source(f'packaging/linux/{desktop}.desktop')
             self.assertIn(f'StartupWMClass={desktop}', entry.splitlines())
             self.assertIn(f'Icon={desktop}', entry.splitlines())
-        welcome = self.source("pebrel_app/src/window_context/welcome.rs")
+        welcome = self.source("pebrel_app/src/shared_ui/window_context/welcome.rs")
         self.assertIn('crate::brand::NAME', welcome)
         self.assertNotIn('Nebula Terminal', welcome)
 

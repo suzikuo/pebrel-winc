@@ -171,7 +171,7 @@ pub(super) fn pick_folder_with_wsl_places(
     window: &Window,
     title: &'static str,
 ) -> futures::channel::oneshot::Receiver<Option<std::path::PathBuf>> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let owner = HasWindowHandle::window_handle(window)
         .ok()

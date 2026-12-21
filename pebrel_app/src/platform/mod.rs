@@ -20,7 +20,7 @@ pub mod capabilities;
 pub mod credentials;
 pub mod dirs;
 pub(crate) mod distribution;
-#[cfg(feature = "gpui-shell")]
+#[cfg(feature = "video-background")]
 pub(crate) mod effect_activity;
 pub(crate) mod elevation;
 pub(crate) mod environment;
@@ -51,7 +51,6 @@ pub(crate) mod quick_window;
 #[cfg_attr(target_os = "linux", path = "reduced_motion/linux.rs")]
 mod reduced_motion;
 pub(crate) mod regular_file;
-pub(crate) mod serial_port;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod session_end;
 pub(crate) mod session_storage;
@@ -66,7 +65,7 @@ pub mod startup;
 #[cfg(unix)]
 pub(crate) mod tray_native;
 pub(crate) mod update_installation;
-#[cfg(feature = "gpui-shell")]
+#[cfg(all(not(windows), feature = "video-background"))]
 pub(crate) mod video_underlay;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod window_capture;

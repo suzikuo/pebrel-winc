@@ -1,9 +1,8 @@
-//! 正式 GPUI 产品仍会复用少量与 OpenGL 无关的显示值类型。
+//! GPUI 产品需要的图片布局数据合同与 straight-alpha 颜色类型。
 //!
-//! 这里刻意不暴露旧 `Renderer`、GL shader 或 crossfont 栅格器；这些类型
-//! 只是配置和布局合同，供 GPUI 与 `legacy-shell` 各自的绘制后端消费。
+//! 旧 OpenGL `Renderer`、GL shader 与 crossfont 栅格器不属于此 facade。
 
-#[path = "renderer/image_layout.rs"]
+#[path = "shared_ui/image_layout.rs"]
 pub mod image;
 
 pub mod ui {

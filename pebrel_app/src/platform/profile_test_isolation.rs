@@ -45,8 +45,6 @@ pub(crate) fn run_exact_child(filter: &str, artifact: Option<(&str, usize)>) -> 
         .env_remove("NEBULA_CONFIG_FILE")
         .env_remove("PEBREL_GPUI_CONFIG")
         .env_remove("NEBULA_GPUI_CONFIG")
-        .env_remove("NEBULA_GPUI_OPEN_DOC")
-        .env_remove("PEBREL_GPUI_OPEN_DOC")
         .env_remove("PEBREL_PROFILE_ENV_QA")
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("PEBREL_SSH_CONFIG")
@@ -104,8 +102,6 @@ pub(crate) fn assert_isolated() {
     assert!(crate::ssh::ssh_config_hosts().is_empty());
     for name in [
         "SSH_AUTH_SOCK",
-        "NEBULA_GPUI_OPEN_DOC",
-        "PEBREL_GPUI_OPEN_DOC",
         "NEBULA_PTY_RECORD",
         "PEBREL_PTY_RECORD",
         "PEBREL_RUNTIME_ENDPOINT",

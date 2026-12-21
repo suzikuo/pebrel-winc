@@ -29,7 +29,7 @@ pub(in crate::gpui_shell::wallpaper) fn configure(
     cx: &mut App,
 ) {
     let decodes = background_media::decodes(rt.background_media_kind);
-    // A decoded GIF also clears a previous native underlay and updates shader settings.
+    // A decoded GIF also clears a previous native underlay.
     implementation::configure(rt, changed && !decodes, cx);
     if !decodes {
         cx.global_mut::<VisualEffects>().scene_media = Sources::default();
@@ -43,7 +43,7 @@ pub(in crate::gpui_shell::wallpaper) fn configure(
 
 pub(super) fn refresh_visibility(cx: &mut App) {
     let Some(effects) = cx.try_global::<VisualEffects>() else { return };
-    let enabled = effects.layout.opacity > 0.0 && !implementation::shader_ready(cx);
+    let enabled = effects.layout.opacity > 0.0;
     if let Some(source) = effects.scene_media.current.clone() {
         source.update(cx, |state, cx| state.set_enabled(enabled, cx));
     }

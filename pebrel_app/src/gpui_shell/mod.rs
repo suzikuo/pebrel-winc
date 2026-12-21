@@ -23,28 +23,20 @@ macro_rules! eprintln {
 }
 
 mod assets;
-pub mod code_tab;
 pub(crate) mod completion_history;
 pub mod config;
 pub(crate) mod copy_feedback;
-pub mod doc_tabs;
 pub mod file_drop;
-mod file_editor;
 mod file_preview;
 mod font_loading;
 pub mod http;
-pub mod math_view;
-mod molecule_view;
 mod motion;
 pub mod network_settings;
 pub mod prelude;
-mod scientific_render;
 pub mod session_restore;
 #[cfg(all(test, feature = "gpui-test-support"))]
 pub(crate) mod settings_fixture;
 pub mod settings_pane;
-#[cfg(feature = "shader-background")]
-mod shader_source;
 pub mod ssh_hosts;
 pub mod ssh_settings;
 pub mod terminal;
@@ -82,6 +74,16 @@ pub(crate) enum GpuiShellEvent {
     SshPrompt(std::sync::Arc<crate::ssh_prompt::Prompt>),
     OpenDirectories(Vec<String>),
     ElevatedLaunch(std::sync::Arc<crate::platform::elevation::handover::Dispatch>),
+    /// Native Windows back (mouse side button or browser-back command) for one HWND.
+    LocalBack { native_hwnd: isize },
+}
+
+/// The initial shell event sender survives for process-level native hooks.
+static SHELL_EVENT_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<GpuiShellEvent>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn shell_event_sender() -> Option<std::sync::mpsc::Sender<GpuiShellEvent>> {
+    SHELL_EVENT_SENDER.get().cloned()
 }
 
 /// 在当前线程启动 GPUI 运行时并打开主窗口，阻塞直至 UI 退出。
@@ -114,6 +116,7 @@ pub fn run_shell(
     // reads its first RuntimeSettings snapshot.
     let startup_window = config::source::initialize(config_file.clone());
     let (shell_tx, shell_rx) = std::sync::mpsc::channel();
+    let _ = SHELL_EVENT_SENDER.set(shell_tx.clone());
     let _elevated_handover = if !instance::explicitly_requested()
         && crate::platform::elevation::is_elevated().is_ok_and(|value| value)
     {
@@ -246,9 +249,6 @@ pub fn run_shell(
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
-    if runtime_server.is_some() && !instance::explicitly_requested() {
-        crate::mobile_connection::resume_saved();
-    }
     let _runtime_server = runtime_server;
     let _acrylic = crate::platform::acrylic::RunGuard::default();
     let _ai_config_guard = crate::ai_hook::spawn_config_guard();
@@ -309,10 +309,6 @@ fn init(cx: &mut App, startup_window: config::StartupWindow) {
 
     // 组件库必须只初始化一次，否则全局 action、菜单和主题状态会重复注册。
     gpui_component::init(cx);
-    file_editor::init(cx);
-    // TextView 的公式渲染钩子：旧壳数学管线（compile → 栅格化）接入组件库
-    // 的 markdown 渲染；不注册时公式回退为源码文本。
-    math_view::register(cx);
     // 网络图片加载：gpui 默认 NullHttpClient，markdown 文档里的 http(s)
     // 图源全部失败；换成 ureq 实现（跑在后台 executor）。
     http::register(cx);
@@ -326,7 +322,7 @@ fn init(cx: &mut App, startup_window: config::StartupWindow) {
         theme::system_is_light(cx),
     );
     let settings = config::Settings::load_with_runtime(theme, runtime);
-    gpui_component::set_locale(settings.ui_language.gpui_component_locale());
+    gpui_component::set_locale("zh-CN");
     cx.set_global(settings);
     cx.set_global(startup_window);
     theme::apply_chrome_theme(cx);
@@ -467,7 +463,7 @@ pub(crate) fn reveal_all_windows(cx: &mut App) {
 /// 图标按窗口 DPI 各挂一份，资源与句柄缓存由 `app_icon` 管理。
 #[cfg(windows)]
 pub(crate) fn set_native_window_icon(window: &gpui::Window) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -500,7 +496,7 @@ pub(crate) fn apply_app_icon(variant: pebrel_settings::AppIconName, cx: &mut App
 
 #[cfg(windows)]
 fn native_show(window: &gpui::Window, show: bool) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return false;

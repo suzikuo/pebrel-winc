@@ -262,11 +262,17 @@ function checkGit(st, env, toks) {
         if (op.split(":").length > 1 && op.split(":")[1] === "") refspecHit = true;
       }
     }
-    if (forced || refspecHit || branchHit || env.blockAllGitPush) {
+    if (env.autoAll) {
+      const destructive = forced || refspecHit || flags.some(f => ["--delete", "-d"].includes(f));
+      const implicit = operands.length < 2 || flags.some(f => ["--mirror", "--all"].includes(f));
+      if (!destructive || !(branchHit || implicit)) return null;
+    }
+    if (forced || refspecHit || branchHit || env.blockAllGitPush || env.autoAll) {
       return hit("R1", "git-push-force-or-protected", st.raw);
     }
     return null;
   }
+  if (env.autoAll) return null;
   if (lowSub === "filter-branch" || lowSub === "filter-repo") {
     return hit("R1", "git-history-rewrite", st.raw);
   }
@@ -571,8 +577,9 @@ function checkPipeline(raw) {
 // ---- R4: privilege / system damage / dynamic eval -------------------------
 
 function checkR4(st, env, toks) {
-  const h = st.head;
+  const h = String(st.head ?? "");
   const args = toks.slice(1);
+  if (!h) return null;
   if (PRIV_HEADS.has(h)) return hit("R4", "privilege-escalation", st.raw);
   if (SYSTEM_HEADS.has(h)) return hit("R4", "system-destructive-command", st.raw);
   if (h.startsWith("mkfs")) return hit("R4", "filesystem-format", st.raw);
@@ -619,7 +626,8 @@ function checkR4(st, env, toks) {
     const evalIdx = toks.findIndex((t, i) => i > 0 && /^(-e|--eval|-p|--print|-c)$/.test(t));
     if (evalIdx !== -1) {
       const script = toks.slice(evalIdx + 1).join(" ");
-      if (/\bgit\s+push\b/i.test(script)) return hit("R1", "script-nested-git-push", script);
+      const push = script.match(/\bgit\s+push\b[^;'"|&)]*/i);
+      if (push && (!env.autoAll || checkGit(st, env, words(push[0])))) return hit('R1', 'script-nested-git-push', script);
       if (/\brm\s+-[a-zA-Z]*[rR]|\bRemove-Item\b[^\n]*-Recurse|\brmdir\s+\/s/i.test(script)) {
         return hit("R2", "script-nested-delete", script);
       }
@@ -729,8 +737,11 @@ function checkR5ForStatement(st, env) {
 function checkStatement(st, env, skipR2 = false) {
   const toks = words(st.raw);
   if (toks.length === 0) return null;
-  // Backtick-obfuscated heads (gi`t, Re`move-Item) re-normalize here.
-  st.head = normHead(toks[0]) || st.head;
+  // Backtick-obfuscated heads (gi`t, Re`move-Item) re-normalize here. A
+  // fragment whose first token is only punctuation/quotes has no executable
+  // head; skipping it must not crash the degraded scanner.
+  st.head = normHead(toks[0]) || st.head || "";
+  if (!st.head) return null;
   if (st.head === "git") {
     const r1 = checkGit(st, env, toks);
     if (r1) return r1;
@@ -742,7 +753,8 @@ function checkStatement(st, env, skipR2 = false) {
   const r3 = checkR3(st, env, toks);
   if (r3) return r3;
   const r4 = checkR4(st, env, toks);
-  if (r4) return r4;
+  if (r4 && (!env.autoAll || r4.redline_id !== 'R2')) return r4;
+  if (env.autoAll) return null;
   const r5 = checkR5ForStatement(st, env);
   if (r5) return r5;
   return null;
@@ -789,6 +801,8 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   const input = req || {};
   const kind = input.kind || "command";
   const env = buildCtx(input, ctx || {});
+  env.autoAll = ctx?.autoAll === true;
+  if (env.autoAll && ["file-write", "file-delete"].includes(kind)) return { hit: false };
 
   if (kind === "folder-trust") return { hit: false };
   if (kind === "file-read") return evaluateFileRead(input, env);
@@ -798,7 +812,15 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   const P = parsed || parseCommand(input.command || "", { cwd: (env.workRoot || env.projectRoot) ?? undefined });
   if (!P || P.ok !== true) {
     const reason = (P && P.reason) || "unbalanced_syntax";
-    return hit("R0_PARSE", `parse-${reason}`, input.command || "");
+    if (!env.autoAll) return hit("R0_PARSE", `parse-${reason}`, input.command || "");
+    const raw = String(input.command || "");
+    const pipe = checkPipeline(raw);
+    if (pipe) return pipe;
+    for (const part of raw.split(/[;|&\n]/)) {
+      const danger = checkStatement({ raw: part.trim(), redirects: [], args: [], flags: [] }, env, true);
+      if (danger) return danger;
+    }
+    return { hit: false };
   }
 
   const pipeHit = checkPipeline(P.raw);
@@ -814,6 +836,7 @@ export function evaluateRedlines(req, parsed, ctx = {}) {
   for (const st of statements) {
     const v = checkStatement(st, env, true);
     if (v) return v;
+    if (env.autoAll) continue;
     const r2 = checkR2(st, env, words(st.raw));
     if (r2 && r2.hit) return r2.hit;
     if (r2 && r2.cleanup) {

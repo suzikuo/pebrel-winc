@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "schema_version": {"const": 1},
-    "approval_mode": {"enum": ["auto-safe", "smart", "manual"]},
+    "approval_mode": {"enum": ["auto-safe", "auto-all", "smart", "manual"]},
     "approval": {"$ref": "#/$defs/approval"},
     "approval_layers": {"$ref": "#/$defs/approvalLayers"},
     "session_reset": {"$ref": "#/$defs/sessionReset"},
@@ -33,6 +33,11 @@
       }
     },
     "positiveInteger": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "nonNegativeInteger": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "cacheTtlMap": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/positiveInteger"}
+    },
     "commandList": {"type": "array", "items": {"type": "string", "minLength": 1}},
     "approvalLayers": {
       "type": "object",
@@ -40,7 +45,6 @@
       "properties": {
         "llm_cache_ms": {"$ref": "#/$defs/positiveInteger"},
         "unattended_timeout_sec": {"$ref": "#/$defs/positiveInteger"},
-        "conpty_timeout_ms": {"$ref": "#/$defs/positiveInteger"},
         "preauth_single_readonly": {"type": "boolean"},
         "preauth_worktree_build": {"type": "boolean"},
         "readonly_commands": {"$ref": "#/$defs/commandList"},
@@ -53,9 +57,11 @@
       "additionalProperties": false,
       "properties": {
         "cache_ttl_ms": {"$ref": "#/$defs/positiveInteger"},
+        "cache_expiry_lead_ms": {"$ref": "#/$defs/nonNegativeInteger"},
+        "cache_ttl_by_cli": {"$ref": "#/$defs/cacheTtlMap"},
+        "cache_ttl_by_model": {"$ref": "#/$defs/cacheTtlMap"},
         "cross_run": {"type": "boolean"},
-        "on_expiry": {"type": "boolean"},
-        "approver_turns": {"$ref": "#/$defs/positiveInteger"}
+        "on_expiry": {"type": "boolean"}
       }
     },
     "keepalive": {

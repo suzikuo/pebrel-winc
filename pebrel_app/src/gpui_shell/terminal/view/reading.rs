@@ -19,7 +19,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.is_none() || self.answer_reader.is_some() {
+        if self.session.is_none() {
             return;
         }
         self.clear_output_hover(cx);

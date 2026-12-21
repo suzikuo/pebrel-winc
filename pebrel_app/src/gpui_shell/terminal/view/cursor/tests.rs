@@ -174,9 +174,11 @@ fn hidden_cursor_stops_frame_demand_and_invalidates_changed_surface(cx: &mut Tes
             view.visual_cursor(snap.cursor.as_ref(), 4, g, true, window, cx);
             view.visual_cursor(None, 0, g, true, window, cx);
             assert!(view.cursor_animation.hidden_since.is_some());
-        });
-        window.simulate_next_frame(cx);
+            assert!(view.cursor_animation.frame_pending);
+        })
     });
+    window.background_executor.advance_clock(INTERPOLATION_NOTIFY_INTERVAL);
+    window.run_until_parked();
     window.update(|window, cx| {
         view.update(cx, |view, cx| {
             assert!(!view.cursor_animation.frame_pending);
@@ -212,13 +214,45 @@ fn blink_phase_does_not_reset_motion_and_frame_requests_are_single_flight(cx: &m
             view.set_output_visible(false, cx);
         })
     });
-    window.update(|window, cx| {
-        window.simulate_next_frame(cx);
-    });
+    window.background_executor.advance_clock(INTERPOLATION_NOTIFY_INTERVAL);
+    window.run_until_parked();
     view.read_with(window, |view, _| {
         assert!(!view.cursor_animation.frame_pending);
         assert!(!view.cursor_animation.motion.active());
     });
+}
+
+#[gpui::test]
+fn interpolation_notifications_wait_for_the_notify_interval(cx: &mut TestAppContext) {
+    use futures::{FutureExt as _, StreamExt as _};
+    let (view, window, _) = open(cx);
+    let mut notifications = window.notifications(&view);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            cx.global_mut::<Settings>().cursor_motion = pebrel_settings::CursorMotion::Smooth;
+            let snap = capture(view);
+            let g = geometry(snap.cursor.as_ref().unwrap().shape);
+            view.visual_cursor(snap.cursor.as_ref(), 0, g, true, window, cx);
+            view.visual_cursor(snap.cursor.as_ref(), 4, g, true, window, cx);
+            assert!(view.cursor_animation.motion.active());
+            assert!(view.cursor_animation.frame_pending);
+        })
+    });
+    while notifications.next().now_or_never().is_some() {}
+    window
+        .background_executor
+        .advance_clock(INTERPOLATION_NOTIFY_INTERVAL - Duration::from_millis(1));
+    window.run_until_parked();
+    assert!(
+        notifications.next().now_or_never().is_none(),
+        "interpolation must not notify before the interval elapses"
+    );
+    window.background_executor.advance_clock(Duration::from_millis(1));
+    window.run_until_parked();
+    assert!(
+        matches!(notifications.next().now_or_never(), Some(Some(()))),
+        "the armed interpolation timer must notify once the interval elapses"
+    );
 }
 
 #[gpui::test]

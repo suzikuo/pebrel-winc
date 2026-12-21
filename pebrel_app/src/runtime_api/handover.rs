@@ -17,10 +17,7 @@ pub(super) fn open(method: &str, params: Value) -> bool {
         Outcome::Unavailable => false,
         Outcome::Confirmed => true,
         Outcome::Unconfirmed => {
-            let language = crate::i18n::LanguagePreference::from(
-                pebrel_settings::RuntimeSettings::load().language,
-            )
-            .resolved();
+            let language = crate::i18n::UiLanguage::ZhCn;
             let message = language.text(crate::i18n::Message::StartupHandoverUnconfirmed);
             log::warn!("{message}");
             eprintln!("{message}");

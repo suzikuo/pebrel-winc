@@ -84,7 +84,7 @@ fn hover(window: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixel
     });
 }
 
-fn open_split_fixture(
+pub(in super::super) fn open_split_fixture(
     cx: &mut TestAppContext,
     mode: pebrel_settings::TabsPositionName,
     directory: &std::path::Path,
@@ -93,8 +93,6 @@ fn open_split_fixture(
     let hub = crate::runtime_api::RuntimeHub::new();
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         super::super::windowing::initialize(cx, hub.clone());
         cx.set_reduce_motion(true);

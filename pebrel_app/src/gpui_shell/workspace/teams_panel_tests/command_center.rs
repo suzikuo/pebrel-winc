@@ -1,4 +1,5 @@
 use super::*;
+use crate::teams::ApprovalDecisionOutcome;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -48,8 +49,12 @@ fn serve_command_center()
             } else if route.starts_with("/api/approvals?") {
                 serde_json::json!({"approvals":[{"id":"pending","project_id":"alpha","project_name":"Alpha","status":"pending","command":"echo ready"}]})
             } else if route.starts_with("/api/inbox?") {
-                serde_json::json!({"messages":[{"id":"r1","project_id":"alpha","project_name":"Alpha",
-                    "from_id":"pm","body":"QA complete","created_at":"2026-12-09T15:00:00.000Z","unread":!read}]})
+                serde_json::json!({"messages":[
+                    {"id":"r1","project_id":"alpha","project_name":"Alpha","thread_id":"release",
+                     "from_id":"pm","body":"QA complete","created_at":"2026-12-09T15:00:00.000Z","unread":!read},
+                    {"id":"r2","project_id":"beta","project_name":"Beta","thread_id":"ops",
+                     "from_id":"lead","body":"ops ping","created_at":"2026-12-09T14:00:00.000Z","unread":!read}
+                ]})
             } else {
                 let mut bytes = vec![0; len];
                 reader.read_exact(&mut bytes).unwrap();
@@ -86,6 +91,29 @@ fn click(window: &mut VisualTestContext, id: &'static str) {
     draw(window);
 }
 
+fn wait_labeled(
+    window: &mut VisualTestContext,
+    label: &str,
+    mut predicate: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        draw(window);
+        if predicate(window) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn click_labeled(window: &mut VisualTestContext, label: &str, id: &'static str) {
+    wait_labeled(window, label, |window| window.debug_bounds(id).is_some());
+    let target = window.debug_bounds(id).unwrap().center();
+    window.simulate_click(target, Modifiers::default());
+    draw(window);
+}
+
 #[gpui::test]
 fn command_center_routes_global_actions_and_opens_an_unrelated_project(cx: &mut TestAppContext) {
     let (endpoint, requests, _stop) = serve_command_center();
@@ -103,7 +131,7 @@ fn command_center_routes_global_actions_and_opens_an_unrelated_project(cx: &mut 
         });
         panel.decide_fn = Arc::new(move |_, project, approval, decision| {
             decisions.send((project.to_owned(), approval.to_owned(), decision)).unwrap();
-            Ok(())
+            Ok(ApprovalDecisionOutcome::default())
         });
         panel.set_active(true, Some(PathBuf::from("/current/unregistered")), cx);
     });
@@ -139,4 +167,192 @@ fn command_center_routes_global_actions_and_opens_an_unrelated_project(cx: &mut 
     click(window, "command-project-alpha");
     wait(window, |window| window.debug_bounds("teams-command-view").is_none());
     panel.update(window, |panel, _| assert_eq!(panel.selected_project.as_deref(), Some("alpha")));
+}
+
+
+fn reminder_snapshot(
+    project_id: &str,
+    root: &str,
+    threads: Vec<crate::teams::ThreadInfo>,
+    active: &str,
+    messages: Vec<TeamMessage>,
+    anchor: Option<u64>,
+) -> TeamsSnapshot {
+    let mut data = project_snapshot(project_id, root);
+    data.all_projects = vec![project("alpha", "/work/alpha"), project("beta", "/work/beta")];
+    data.threads = threads;
+    data.active_thread_id = Some(active.to_owned());
+    data.thread_messages = messages;
+    data.thread_anchor_rowid = anchor;
+    data
+}
+
+fn thread(id: &str, unread: u64, first_id: Option<&str>, first_rowid: Option<u64>) -> crate::teams::ThreadInfo {
+    crate::teams::ThreadInfo {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        kind: "team".to_owned(),
+        unread_count: unread,
+        first_unread_id: first_id.map(str::to_owned),
+        first_unread_rowid: first_rowid,
+        ..Default::default()
+    }
+}
+
+fn chat_message(seq: u64, id: &str, thread_id: &str, body: &str) -> TeamMessage {
+    TeamMessage {
+        seq,
+        id: id.to_owned(),
+        thread_id: thread_id.to_owned(),
+        from_id: "pm".to_owned(),
+        to_id: "all".to_owned(),
+        kind: "chat".to_owned(),
+        body: body.to_owned(),
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn reminder_jump_opens_its_original_project_and_channel_at_first_unread(
+    cx: &mut TestAppContext,
+) {
+    let (endpoint, _requests, _stop) = serve_command_center();
+    let (panel, window) = open(cx);
+    let queries: Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>, Option<u64>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reads: Arc<std::sync::Mutex<Vec<(String, String, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_queries = queries.clone();
+    let recorded_reads = reads.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = Arc::new(move |query: TeamsFetchQuery| {
+            recorded_queries.lock().unwrap().push((
+                query.project_id.clone(),
+                query.thread_id.clone(),
+                query.thread_anchor_rowid,
+            ));
+            let some_project = query.project_id.clone().unwrap_or_else(|| "beta".to_owned());
+            let snapshot = match (
+                some_project.as_str(),
+                query.thread_id.as_deref(),
+                query.thread_anchor_rowid,
+            ) {
+                ("alpha", Some("release"), Some(42)) => reminder_snapshot(
+                    "alpha",
+                    "/work/alpha",
+                    vec![thread("general", 0, None, None), thread("release", 3, Some("u1"), Some(42))],
+                    "release",
+                    vec![
+                        chat_message(42, "u1", "release", "first unread"),
+                        chat_message(43, "u2", "release", "later"),
+                    ],
+                    Some(42),
+                ),
+                ("alpha", Some("release"), None) => reminder_snapshot(
+                    "alpha",
+                    "/work/alpha",
+                    vec![thread("general", 0, None, None), thread("release", 3, Some("u1"), Some(42))],
+                    "release",
+                    vec![chat_message(60, "newest", "release", "newest page")],
+                    None,
+                ),
+                ("beta", Some("ops"), Some(7)) => reminder_snapshot(
+                    "beta",
+                    "/work/beta",
+                    vec![thread("general", 0, None, None), thread("ops", 1, Some("b1"), Some(7))],
+                    "ops",
+                    vec![chat_message(7, "b1", "ops", "ops first unread")],
+                    Some(7),
+                ),
+                ("beta", Some("ops"), None) => reminder_snapshot(
+                    "beta",
+                    "/work/beta",
+                    vec![thread("general", 0, None, None), thread("ops", 1, Some("b1"), Some(7))],
+                    "ops",
+                    vec![chat_message(19, "bnewest", "ops", "ops newest page")],
+                    None,
+                ),
+                _ => reminder_snapshot(
+                    "beta",
+                    "/work/beta",
+                    vec![
+                        thread("general", 0, None, None),
+                        thread("ops", 1, Some("b1"), Some(7)),
+                        thread("release", 3, Some("u1"), Some(42)),
+                    ],
+                    "general",
+                    vec![chat_message(1, "bgeneral", "general", "beta general")],
+                    None,
+                ),
+            };
+            TeamsFetchResult {
+                endpoint: Some(endpoint.clone()),
+                online: true,
+                snapshot: Ok(snapshot),
+                matches: Vec::new(),
+            }
+        });
+        panel.mark_thread_read_fn = Arc::new(move |project, thread, _member, tail| {
+            recorded_reads.lock().unwrap().push((project.to_owned(), thread.to_owned(), tail));
+            Ok(crate::teams::ThreadReadCursor {
+                thread_id: thread.to_owned(),
+                member_id: "human".to_owned(),
+                last_rowid: tail,
+                updated_at: None,
+                unread_count: 0,
+            })
+        });
+        panel.set_active(true, Some(PathBuf::from("/work/beta")), cx);
+    });
+    wait_labeled(window, "initial overview", |window| {
+        window.debug_bounds("teams-create-empty").is_some() || window.debug_bounds("teams-hero").is_some()
+    });
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("beta"));
+        assert_eq!(panel.selected_thread_id, "general");
+    });
+
+    // Cross-project + cross-channel reminder: alpha's release channel.
+    click_labeled(window, "open command center", "teams-command-center");
+    click_labeled(window, "first reminder jump", "command-open-alpha-r1");
+    wait_labeled(window, "anchored first unread", |window| window.debug_bounds("teams-message-u1").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("alpha"));
+        assert_eq!(panel.selected_thread_id, "release");
+        assert_eq!(panel.segment, Segment::Messages);
+        assert!(panel.in_conversation);
+        assert_eq!(panel.chat_anchor_rowid, Some(42));
+        assert_eq!(panel.data.thread_anchor_rowid, Some(42));
+        assert_eq!(panel.data.active_thread_id.as_deref(), Some("release"));
+        assert!(!panel.chat_at_tail, "an anchored page is not the live tail");
+        let thread = panel.data.threads.iter().find(|t| t.id == "release").unwrap();
+        assert_eq!(thread.unread_count, 3, "the anchored first-unread page keeps unread");
+        // The jump fetched project alpha (not the current beta) and then its
+        // anchored page starting at rowid 42, beyond the newest page.
+        let queries = queries.lock().unwrap();
+        assert!(queries.iter().any(|(project, thread, anchor)| {
+            project.as_deref() == Some("alpha")
+                && thread.as_deref() == Some("release")
+                && *anchor == Some(42)
+        }));
+    });
+    assert!(
+        window.debug_bounds("teams-message-newest").is_none(),
+        "the newest page is replaced by the anchored page"
+    );
+    assert!(reads.lock().unwrap().is_empty(), "revealing unread must not clear it");
+
+    // Leave the conversation for the list (the right-sidebar header returns)
+    // and jump again to beta's ops channel from the same reminder entry.
+    click_labeled(window, "back to discussion list", "teams-chat-back");
+    click_labeled(window, "open command center again", "teams-command-center");
+    click_labeled(window, "second reminder jump", "command-open-beta-r2");
+    wait_labeled(window, "same-project anchored first unread", |window| window.debug_bounds("teams-message-b1").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("beta"));
+        assert_eq!(panel.selected_thread_id, "ops");
+        assert_eq!(panel.chat_anchor_rowid, Some(7));
+        assert_eq!(panel.data.active_thread_id.as_deref(), Some("ops"));
+        assert!(!panel.chat_at_tail);
+    });
+    assert!(reads.lock().unwrap().is_empty(), "reminder jumps keep unread until the live tail is read");
 }

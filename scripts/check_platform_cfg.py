@@ -19,16 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "pebrel_app" / "src"
 BUDGET_FILE = ROOT / "scripts" / "platform_cfg_budget.txt"
 
-# 只数平台维度的 cfg：windows / unix / target_os。feature 维度（legacy-shell、
-# gpui-shell）不是本脚本的对象。`cfg!(...)`、`#[cfg(...)]`、`cfg_attr(...)`、
+# 只数平台维度的 cfg：windows / unix / target_os。feature 维度不算。
+# `cfg!(...)`、`#[cfg(...)]`、`cfg_attr(...)`、
 # `all(...)`/`any(...)`/`not(...)` 里嵌套的都算一次。
 PLATFORM_CFG = re.compile(r'\b(?:windows\b|unix\b|target_os\s*=\s*"[a-z0-9_]+")')
 CFG_CONTEXT = re.compile(r"cfg(?:_attr)?!?\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)")
 
-# 旧壳（legacy-shell）代码不在预算内：它只在显式 feature 下编译，也不是三端
-# 发布对象。目录清单与 main.rs 的 `#[cfg(feature = "legacy-shell")] mod` 对应。
-EXEMPT_DIRS = {"platform", "display", "renderer", "window_context", "input", "product_ui"}
-EXEMPT_FILES = {"event.rs", "polling"}
+# 只豁免平台边界与共享纯数据 facade；业务代码不应新增平台分支。
+EXEMPT_DIRS = {"platform", "product_ui"}
+EXEMPT_FILES: set[str] = set()
 
 
 def count_platform_cfgs(path: Path) -> int:

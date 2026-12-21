@@ -339,8 +339,8 @@ fn open_classified_link(kind: LinkTargetKind) -> Option<Result<(), LocalLinkErro
     }
 }
 
-/// Outcome of handling a hint command in legacy event contexts.
-#[cfg(any(test, feature = "legacy-shell"))]
+/// Outcome of handling a hint command in shell event tests.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum LegacyHintOutcome {
     Handled,
@@ -348,8 +348,8 @@ pub enum LegacyHintOutcome {
     Failed(String),
 }
 
-/// Dispatch a hint command string in legacy event contexts with user-visible notification on failure.
-#[cfg(any(test, feature = "legacy-shell"))]
+/// Dispatch a hint command string in shell event tests with user-visible notification on failure.
+#[cfg(test)]
 pub fn handle_legacy_hint_command(
     text: &str,
     default_args: &[String],
@@ -960,9 +960,9 @@ mod tests {
 
     #[test]
     fn terminal_line_count_annotations_open_the_unannotated_file() {
+        use crate::input_types::BindingModifiers as ModifiersState;
         use pebrel_terminal::index::{Column, Line, Point};
         use pebrel_terminal::term::test::mock_term;
-        use winit::keyboard::ModifiersState;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("清单_录入工具用.md");

@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 // V2 Resident Dual-Mode Approval Engine (0 black-window flashes).
 // Decision pipeline (P16): member switch -> redline parser (R1~R5) -> MEMORY.md guard
-//   -> Fail-Closed screen guards -> session allowlist -> approval_mode dispatch:
+//   -> Fail-Closed request guards -> session allowlist -> approval_mode dispatch:
 //     auto-safe: 0ms local closure (no LLM, no child procs)
 //     manual   : human queue
-//     smart    : enhanced readonly chain -> preauth -> 10-min cache -> HTTP LLM -> ConPTY
-// Unified interface for both CLI Native Hooks (`source: "hook"`) and Pebrel screen fallback (`source: "screen"`).
+//     smart    : enhanced readonly chain -> preauth -> 10-min cache -> HTTP LLM -> human review
+// Native Hooks and structured agent permissions share the same policy.
 
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { evaluatePreauth, isPathInsideRoot } from "../scripts/preauth.mjs";
+import { evaluatePreauth, isPathInsideRoot } from "./approval-preauth.mjs";
 import { parseCommand } from "./shell-parser.mjs";
 import { evaluateRedlines } from "./redlines.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
@@ -266,21 +266,18 @@ export function loadApproverConfig(configPath = null) {
   let fileCfg = {};
   if (configPath && fs.existsSync(configPath)) {
     try {
-      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) || {};
     } catch {}
   }
   const apiBase = (process.env.ORCH_APPROVER_API_BASE || fileCfg.api_base || "").trim().replace(/\/+$/, "");
   const apiKey = (process.env.ORCH_APPROVER_API_KEY || fileCfg.api_key || "").trim();
   const model = (process.env.ORCH_APPROVER_MODEL || fileCfg.model || "deepseek-chat").trim();
   const timeoutMs = Number(process.env.ORCH_APPROVER_TIMEOUT_MS || fileCfg.timeout_ms || 12000);
-  const conptyPaneId = fileCfg.conpty_pane_id != null ? Number(fileCfg.conpty_pane_id) : null;
   return {
     apiBase,
     apiKey,
     model,
     timeoutMs,
-    conptyPaneId,
-    guardSpec: typeof fileCfg.guard_spec === "string" ? fileCfg.guard_spec.trim() : null,
     httpEnabled: Boolean(apiBase && apiKey),
     mode: fileCfg.mode ? String(fileCfg.mode) : null,
     policy: fileCfg.policy && typeof fileCfg.policy === "object" ? fileCfg.policy : null,
@@ -291,7 +288,6 @@ export class ResidentApprover {
   constructor({
     configPath = null,
     allowedRoots = [],
-    conptyJudgeFn = null,
     fetchImpl = globalThis.fetch,
     mode = null,
     policy = null,
@@ -303,7 +299,6 @@ export class ResidentApprover {
     this.configPath = configPath;
     this.config = loadApproverConfig(configPath);
     this.allowedRoots = allowedRoots.map((r) => path.resolve(String(r)));
-    this.conptyJudgeFn = conptyJudgeFn;
     this.fetchImpl = fetchImpl;
     this.busDir = busDir ? path.resolve(String(busDir)) : null;
     this.projectRoot = projectRoot
@@ -314,6 +309,7 @@ export class ResidentApprover {
     this.statsListener = statsListener;
     this._stats = {
       allowed_auto_safe: 0,
+      allowed_auto_all: 0,
       allowed_safe_cleanup: 0,
       allowed_session_rule: 0,
       escalated_redline: 0,
@@ -484,8 +480,8 @@ export class ResidentApprover {
     const policy = req.policy || (req.worktree ? "worktree" : "mailbox");
     const roots = [...this.allowedRoots, ...(req.worktree ? [path.resolve(req.worktree)] : [])];
 
-    // 0. Member-level switch — always human, never auto-allowed.
-    if (this._memberApproveOff(req)) {
+    // auto-all skips discretionary review, never the system guards below.
+    if (this.mode !== "auto-all" && this._memberApproveOff(req)) {
       this._bump("escalated_human");
       return this._escalate(
         "L2-member-approve",
@@ -508,7 +504,8 @@ export class ResidentApprover {
     // 1. Cross-shell parse + hard red lines (R0~R5) — absolute, never cached.
     let parsed = null;
     if (kind === "command") parsed = this._parseForEval(command, req);
-    const rl = evaluateRedlines(req, parsed, this._redlineCtx(req));
+    const redlineKind = kind === 'file_write' ? 'file-write' : ['read', 'file_read'].includes(kind) ? 'file-read' : kind;
+    const rl = evaluateRedlines({ ...req, kind: redlineKind }, parsed, { ...this._redlineCtx(req), autoAll: this.mode === "auto-all" });
     if (rl && rl.hit) {
       this._bump("escalated_redline");
       const out = {
@@ -522,6 +519,13 @@ export class ResidentApprover {
         evidence: rl.evidence,
       };
       return out;
+    }
+    if (this.mode === "auto-all") {
+      this._bump("allowed_auto_all");
+      return {
+        decision: "allow", layer: "L2-auto-all", rule: "auto-all-pass", risk: "low",
+        summary_zh: "自动审批已放行，无需等待人工确认",
+      };
     }
     let cleanup = null;
     if (rl && rl.safe_cleanup) {
@@ -540,14 +544,14 @@ export class ResidentApprover {
       cleanup = { cleanup_targets: rl.cleanup_targets };
     }
 
-    // 2. Truncated / unknown screens — Fail-Closed in every mode.
-    if (req.truncated === true || req.screen_kind === "unknown" || kind === "unknown") {
+    // Unrecognized prompts require manual confirmation outside auto-all.
+    if (req.truncated === true || kind === "unknown") {
       this._bump("escalated_human");
       return this._escalate(
         "L2-fail-closed",
-        req.truncated === true ? "truncated_screen" : "unknown_screen",
+        req.truncated === true ? 'truncated_request' : 'unknown_request',
         "high",
-        "屏幕截断或无法识别，Fail-Closed 转人工确认",
+        '请求内容不完整或无法识别，转人工确认',
         req,
         parsed,
       );
@@ -661,22 +665,6 @@ export class ResidentApprover {
           summary_zh: httpRes.summary_zh || httpRes.reason,
         };
       }
-    }
-
-    if (this.conptyJudgeFn && this.config.conptyPaneId != null) {
-      try {
-        const fbRes = await this.conptyJudgeFn(this.config.conptyPaneId, req, this.config.guardSpec);
-        if (fbRes?.ok) {
-          if (fbRes.decision === "allow") this._cacheSet(cacheKey);
-          return {
-            decision: fbRes.decision,
-            layer: "L3-conpty",
-            rule: `conpty:${fbRes.reason || "ok"}`,
-            risk: fbRes.risk || "low",
-            summary_zh: fbRes.summary_zh || fbRes.reason || "常驻审批面板裁决",
-          };
-        }
-      } catch {}
     }
 
     this._bump("escalated_human");

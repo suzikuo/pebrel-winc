@@ -30,6 +30,30 @@ pub(super) struct CommandCenter {
     action_task: Option<Task<()>>,
 }
 
+impl CommandCenter {
+    pub(super) fn find_approval(&self, project_id: &str, approval_id: &str) -> Option<Approval> {
+        self.approvals
+            .iter()
+            .find(|approval| approval.project_id == project_id && approval.id == approval_id)
+            .cloned()
+    }
+
+    pub(super) fn store_approval(&mut self, approval: Approval) {
+        if let Some(existing) = self.approvals.iter_mut().find(|existing| {
+            existing.project_id == approval.project_id && existing.id == approval.id
+        }) {
+            *existing = approval;
+        } else {
+            self.approvals.push(approval);
+        }
+    }
+
+    pub(super) fn remove_approval(&mut self, project_id: &str, approval_id: &str) {
+        self.approvals
+            .retain(|approval| approval.project_id != project_id || approval.id != approval_id);
+    }
+}
+
 fn project_online(project: &ProjectSummary) -> bool {
     project.daemon.as_ref().is_some_and(|daemon| daemon.online)
 }
@@ -81,7 +105,7 @@ impl TeamsPanel {
             let client = HubClient::new(endpoint.clone());
             let data = client.list_projects().map(|projects| CommandSnapshot {
                 projects,
-                approvals: client.list_pending_approvals().map_err(|error| error.to_string()),
+                approvals: client.list_actionable_approvals().map_err(|error| error.to_string()),
                 inbox: client
                     .inbox(online, group.as_deref(), cursor.as_deref())
                     .map_err(|error| error.to_string()),
@@ -132,6 +156,36 @@ impl TeamsPanel {
         self.resolve_pending = false;
         self.segment = Segment::Overview;
         self.show_project(project, cx);
+        cx.notify();
+    }
+
+    /// Jump from a reminder to its original team and channel, then reveal the
+    /// channel's first unread message even when it sits outside the newest page.
+    fn open_command_channel(&mut self, message: InboxMessage, cx: &mut Context<Self>) {
+        let thread_id = if message.thread_id.trim().is_empty() {
+            "general".to_owned()
+        } else {
+            message.thread_id.trim().to_owned()
+        };
+        self.command_center = None;
+        self.reset_for_project(message.project_id.clone(), cx);
+        self.segment = Segment::Messages;
+        self.in_conversation = true;
+        self.selected_thread_id = thread_id.clone();
+        let draft = self
+            .drafts
+            .get(&(message.project_id.clone(), thread_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.pending_draft_restore = Some(draft);
+        self.remember_channel();
+        self.pending_reminder_jump = Some(ReminderJump {
+            project_id: message.project_id,
+            thread_id,
+        });
+        self.pending_chat_bottom = false;
+        self.chat_at_tail = false;
+        self.start_fetch(cx);
         cx.notify();
     }
 
@@ -499,8 +553,10 @@ impl TeamsPanel {
                     .any(|project| project.id == message.project_id && project_online(project));
             let reply = message.clone();
             let ack = message.clone();
+            let jump = message.clone();
             let reply_id = format!("command-reply-{key}");
             let ack_id = format!("command-ack-{key}");
+            let open_id = format!("command-open-{key}");
             let mut row = v_flex()
                 .gap_1()
                 .p_2()
@@ -513,7 +569,7 @@ impl TeamsPanel {
                         .child(format!(
                             "[{}] {} · {}",
                             message.project_name,
-                            message.from_id,
+                            participant_label(language, &self.data.members, &message.from_id),
                             short_time(&message.created_at),
                         )),
                 )
@@ -522,6 +578,16 @@ impl TeamsPanel {
                     h_flex()
                         .gap_1()
                         .flex_wrap()
+                        .child(
+                            Button::new(SharedString::from(open_id.clone()))
+                                .xsmall()
+                                .ghost()
+                                .debug_selector(move || open_id.clone())
+                                .label("前往频道")
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.open_command_channel(jump.clone(), cx)
+                                })),
+                        )
                         .when(message.unread, |buttons| {
                             buttons.child(
                                 Button::new(SharedString::from(ack_id.clone()))

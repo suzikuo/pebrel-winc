@@ -142,6 +142,7 @@ fn loading_yields_and_layout_opacity_refreshes_reuse_the_same_image(cx: &mut Tes
         (images.sharp.clone(), images.blurred.clone(), images.mica.clone())
     });
     rt.background_image_opacity = 0.75;
+    rt.background_image_blur = true;
     rt.background_image_fit = Some("contain".into());
     rt.background_image_cover_chrome = true;
     cx.update(|cx| update_wallpaper(&rt, 0.8, BlurModeName::None, cx));
@@ -152,6 +153,7 @@ fn loading_yields_and_layout_opacity_refreshes_reuse_the_same_image(cx: &mut Tes
         assert!(Arc::ptr_eq(&sharp, &wp.images.as_ref().unwrap().sharp));
         assert!(Arc::ptr_eq(&blurred, &wp.images.as_ref().unwrap().blurred));
         assert!(Arc::ptr_eq(&mica, &wp.images.as_ref().unwrap().mica));
+        assert!(Arc::ptr_eq(&blurred, wp.images.as_ref().unwrap().surface(effects.layout)));
         assert_eq!(effects.layout.opacity, 0.75);
         assert_eq!(effects.layout.fit, BackgroundImageFit::Uniform);
         assert_eq!(chrome_surface_opacity(cx), 0.0);
@@ -199,7 +201,13 @@ fn translucent_extended_wallpaper_keeps_settings_opaque_until_opt_in(cx: &mut Te
     });
     cx.run_until_parked();
     cx.update(|cx| {
-        assert_eq!(card_surface_opacity(cx), 0.78, "the extended terminal wallpaper is ready");
+        assert!(unified_workspace_backdrop(cx));
+        assert_eq!(card_surface_opacity(cx), 0.0, "the shared base owns inherited opacity");
+        assert_eq!(window_opacity(cx), 1.0);
+        runtime.tab_bar_material.opacity = Some(0.65);
+        update_wallpaper(&runtime, 1.0, BlurModeName::None, cx);
+        assert!(!unified_workspace_backdrop(cx));
+        assert_eq!(card_surface_opacity(cx), 0.78, "custom material retains the card scrim");
         assert_eq!(theme::settings_window_bg(cx), theme::settings_panel_bg(cx));
         set_opacity_live(0.5, cx);
         assert_eq!(theme::settings_window_bg(cx).a, 1.0);
@@ -253,6 +261,7 @@ fn card_and_chrome_share_the_window_anchor_and_preserve_native_physical_size() {
         fit: BackgroundImageFit::UniformToFill,
         alignment: BackgroundImageAlignment::Center,
         cover_chrome: true,
+        blur_image: false,
         opacity: 0.38,
     };
     let anchor = Bounds::new(point(px(0.0), px(0.0)), size(px(600.0), px(600.0)));

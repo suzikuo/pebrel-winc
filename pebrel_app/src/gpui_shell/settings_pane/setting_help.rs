@@ -42,10 +42,6 @@ pub(super) fn help(key: &str, language: UiLanguage) -> SettingHelp {
         "tab_close_visible" => {
             (language.text(crate::i18n::Message::SettingsHelpMiddleClickStillClosesTabs), None)
         },
-        "language" => (
-            language.text(crate::i18n::Message::SettingsHelpChangesOnlyTheApplicationInterface),
-            Some(language.text(crate::i18n::Message::SettingsHelpProgramsInsideTheTerminalChoose)),
-        ),
         "density" => (
             language.text(crate::i18n::Message::SettingsHelpAdjustsInterfaceSpacingWithoutChanging),
             None,
@@ -167,7 +163,6 @@ mod tests {
             "cursor_shape",
             "cursor_blink",
             "tab_close_visible",
-            "language",
             "density",
             "opacity",
             "blur",
@@ -199,9 +194,9 @@ mod tests {
             "tray",
         ];
         for key in keys {
-            for language in [UiLanguage::ZhCn, UiLanguage::EnUs] {
+            for language in [UiLanguage::ZhCn] {
                 let description = help(key, language);
-                let limit = if language == UiLanguage::ZhCn { 32 } else { 100 };
+                let limit = 32;
                 assert!(description.summary.chars().count() <= limit, "long summary: {key}");
                 assert!(description.details.is_none_or(|details| !details.is_empty()));
             }

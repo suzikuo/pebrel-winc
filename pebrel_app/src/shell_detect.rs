@@ -646,7 +646,7 @@ pub fn shell_short_tag(name_or_id: &str) -> String {
 /// 让调用方保持现状，也不猜一个可能错的发行版去拼路径。非 WSL 程序同样
 /// 返回 `None`（按 `file_stem` 判断，`wsl.exe` / 全路径都认）。
 ///
-/// 旧壳 `window_context::focused_wsl_cwd` 的判定原样固化在这里，两壳共用。
+/// 按 launch 参数识别 WSL 发行版。
 /// 需要「这个 pane 实际进了哪个发行版」时用 [`wsl_spawn_distro`]。
 pub fn wsl_launch_distro<'a>(program: &str, args: &'a [String]) -> Option<&'a str> {
     wsl_launch(program, args)?.distro
@@ -915,7 +915,7 @@ fn wsl_args_with_directory(
 /// 来宾绝对路径 → `\\wsl.localhost\<发行版>\…` 形式的宿主 UNC 路径（纯拼接，
 /// 不碰文件系统，便于单测）。
 ///
-/// 用 `\\wsl.localhost\` 而非旧壳的 `\\wsl$\`：后者是 WSL 早期形式，新版
+/// 用 `\\wsl.localhost\` 而非 WSL 早期形式的 `\\wsl$\`：新版
 /// Windows 只保留 `wsl.localhost` 作为正式名（`wsl_distro_names` 的注释里
 /// 早就写明目录选择器钉的是 `\\wsl.localhost\<名>`）。两种形式在不支持
 /// 9P 重定向的机器上都不可达，见 [`wsl_unc_cwd`]。
@@ -956,15 +956,15 @@ pub(crate) fn wsl_exec_command(distro: &str, user: Option<&str>) -> std::process
 /// 刻意**不**验证目录存在：宿主无法可靠地看到来宾文件系统，能验证的地方只有
 /// 来宾里——而那正是调用方紧接着要跑的那条命令本身。
 ///
-/// 只剩旧壳按 launch 参数识别；新壳 pane 用 spawn 时的 [`wsl_spawn_distro`] 快照。
-#[cfg_attr(not(feature = "legacy-shell"), allow(dead_code))]
+/// 按 launch 参数识别；GPUI pane 用 spawn 时的 [`wsl_spawn_distro`] 快照。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn wsl_cwd(cwd: &str, program: &str, args: &[String]) -> Option<WslCwd> {
     let guest = wsl_guest_cwd(cwd)?;
     let distro = wsl_launch_distro(program, args)?;
     Some(WslCwd { distro: distro.to_owned(), guest: guest.to_owned() })
 }
 
-/// [`WslCwd`] → 宿主可见的 UNC 路径，**且确认它真的可达**。两壳的抽屉都经这
+/// [`WslCwd`] → 宿主可见的 UNC 路径，**且确认它真的可达**。GPUI 抽屉经这
 /// 一个入口，`is_dir` 把关只写一遍。
 ///
 /// # 为什么必须 `is_dir()` 把关
@@ -1506,8 +1506,8 @@ mod tests {
         }
     }
 
-    /// UNC 形式必须是 `\\wsl.localhost\<发行版>\…`：旧壳原来拼的 `\\wsl$\` 是
-    /// WSL 早期形式，新版 Windows 只保证 `wsl.localhost` 这个名字。
+    /// UNC 形式必须是 `\\wsl.localhost\<发行版>\…`：WSL 早期形式的 `\\wsl$\`
+    /// 已不被新版 Windows 保证，这里固定用 `wsl.localhost` 这个名字。
     #[test]
     fn wsl_unc_path_uses_the_localhost_form_with_backslashes() {
         assert_eq!(

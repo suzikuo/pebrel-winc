@@ -106,7 +106,6 @@ fn move_over(cx: &mut VisualTestContext, button: Option<MouseButton>) {
 
 #[gpui::test]
 fn character_art_drag_maps_visual_rows_back_to_exact_source_text(cx: &mut TestAppContext) {
-    cx.update(crate::gpui_shell::scientific_render::init);
     let (probe, mut cx) = open(cx);
     let terminal = probe.read_with(&cx, |probe, _| probe.terminal.clone());
     let receiver = terminal.update(&mut cx, |view, cx| {
@@ -223,7 +222,6 @@ fn link_fixture(
     cx: &mut TestAppContext,
     text: &[u8],
 ) -> (Entity<TerminalView>, VisualTestContext, std::sync::mpsc::Receiver<Msg>) {
-    cx.update(crate::gpui_shell::math_view::register);
     let (probe, mut cx) = open(cx);
     let terminal = probe.read_with(&cx, |probe, _| probe.terminal.clone());
     let receiver = terminal.update(&mut cx, |view, cx| {
@@ -382,57 +380,6 @@ fn right_click_in_mouse_reporting_apps_still_reaches_the_application(cx: &mut Te
 }
 
 #[gpui::test]
-fn dragging_across_a_rendered_formula_keeps_hit_mapping_and_copies_source(cx: &mut TestAppContext) {
-    let (terminal, mut cx, _) = link_fixture(cx, b"$x^2$ suffix\r\n\r\nprompt> ");
-    let visual_suffix = |terminal: &Entity<TerminalView>, cx: &VisualTestContext| {
-        terminal.read_with(cx, |view, _| {
-            let origin = view.session.as_ref().unwrap().term.lock().viewport_origin_for(view.rows);
-            (0..view.cols)
-                .find(|column| {
-                    view.math.source_point(
-                        TermPoint::new(origin, Column(*column)),
-                        Side::Left,
-                        origin,
-                    ) == (TermPoint::new(origin, Column(5)), Side::Left)
-                })
-                .unwrap()
-        })
-    };
-    // Layout and rasterization run on the owned background executor. Advance
-    // real frames until their cache results become paintable, without sleeping.
-    let mut suffix = 5;
-    for _ in 0..8 {
-        draw(&mut cx);
-        suffix = visual_suffix(&terminal, &cx);
-        if suffix < 5 {
-            break;
-        }
-    }
-    assert!(suffix < 5, "the real rendered frame must compact the formula before selection");
-    let (start, end) = terminal.read_with(&cx, |view, _| {
-        (
-            point(view.origin.x + view.cell_width * 0.25, view.origin.y + view.line_height * 0.5),
-            point(
-                view.origin.x + view.cell_width * (suffix as f32 + 3.75),
-                view.origin.y + view.line_height * 0.5,
-            ),
-        )
-    });
-    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
-    draw(&mut cx);
-    assert_eq!(visual_suffix(&terminal, &cx), suffix, "selection must not move the suffix");
-    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-    draw(&mut cx);
-    cx.update(|window, cx| {
-        terminal.update(cx, |view, cx| {
-            assert!(view.copy_selection(true, window, cx));
-        });
-    });
-    assert_eq!(clipboard(&mut cx).as_deref(), Some("$x^2$ suf"));
-}
-
-#[gpui::test]
 fn link_gesture_opens_regex_files_and_osc8_with_or_without_mouse_reporting(
     cx: &mut TestAppContext,
 ) {
@@ -521,16 +468,11 @@ fn mouse_reporting_still_receives_ordinary_and_non_link_clicks(cx: &mut TestAppC
 
 #[gpui::test]
 fn link_hover_uses_current_language_and_platform(cx: &mut TestAppContext) {
-    use crate::i18n::UiLanguage;
     let (view, mut window, _) = link_fixture(cx, b"https://example.com");
     let position = cell(&view, &window, 1);
     let modifier = if link_modifiers().platform { "Command" } else { "Ctrl" };
-    for (language, suffix) in [
-        (UiLanguage::ZhCn, "+左键跳转"),
-        (UiLanguage::EnUs, "+left click to open"),
-        (UiLanguage::KoKr, "+왼쪽 클릭으로 열기"),
-    ] {
-        window.update(|_, cx| cx.global_mut::<Settings>().ui_language = language);
+    {
+        let suffix = "+左键跳转";
         window.simulate_mouse_move(position, None, Modifiers::default());
         let preview =
             view.read_with(&window, |view, _| view.link_hover.as_ref().unwrap().preview.clone());
@@ -549,7 +491,7 @@ fn explicit_link_gesture_respects_disabled_hints_and_required_modifiers(cx: &mut
             let hint = Arc::make_mut(&mut config.hints.enabled[0]);
             let mouse = hint.mouse.as_mut().unwrap();
             mouse.enabled = enabled;
-            mouse.mods.0 = winit::keyboard::ModifiersState::SHIFT;
+            mouse.mods.0 = crate::input_types::BindingModifiers::SHIFT;
         });
         window.simulate_mouse_down(position, MouseButton::Left, link_modifiers());
         window.simulate_mouse_up(position, MouseButton::Left, link_modifiers());
@@ -563,7 +505,6 @@ fn explicit_link_gesture_respects_disabled_hints_and_required_modifiers(cx: &mut
 
 /// 真实终端元素 + 可回滚的历史，滚轮手势才有可观察的落点。
 fn terminal_with_history(cx: &mut TestAppContext) -> (Entity<TerminalView>, VisualTestContext) {
-    cx.update(crate::gpui_shell::math_view::register);
     let (probe, mut cx) = open(cx);
     let terminal = probe.read_with(&cx, |probe, _| probe.terminal.clone());
     terminal.update(&mut cx, |view, cx| {
@@ -595,7 +536,6 @@ fn wheel_over_terminal(cx: &mut VisualTestContext, delta_y: f32, control: bool) 
 
 #[gpui::test]
 fn pi_wheel_pages_remote_fullscreen_without_mouse_reporting(cx: &mut TestAppContext) {
-    cx.update(crate::gpui_shell::math_view::register);
     let (probe, mut cx) = open(cx);
     let terminal = probe.read_with(&cx, |probe, _| probe.terminal.clone());
     let (receiver, proxy) = terminal.update(&mut cx, |view, cx| {
@@ -895,53 +835,4 @@ fn scrollbar_modes_never_capture_without_history_and_hover_clears_on_leave(
         draw(&mut window);
         assert!(!terminal.read_with(&window, |view, _| view.scrollbar_hovered));
     }
-}
-
-#[gpui::test]
-fn compaction_gap_before_fixed_sidebar_does_not_hover_or_open_shifted_link(
-    cx: &mut TestAppContext,
-) {
-    let wire = concat!(
-        "\x1b[?1049h",
-        r"\(x^2\) trailing prose link",
-        "\x1b]8;;https://example.com/sidebar-edge\x1b\\X\x1b]8;;\x1b\\",
-        "\x1b[44mSSSSSSSS\x1b[0m\r\n\r\nprompt> ",
-    );
-    let (view, mut window, _) = link_fixture(cx, wire.as_bytes());
-    let mut shifted_col = 27;
-    for _ in 0..8 {
-        draw(&mut window);
-        shifted_col = view.read_with(&window, |view, _| {
-            let origin = view.session.as_ref().unwrap().term.lock().viewport_origin_for(view.rows);
-            (0..view.cols)
-                .find(|&column| {
-                    view.math.source_cell(TermPoint::new(origin, Column(column)), origin)
-                        == Some(TermPoint::new(origin, Column(27)))
-                })
-                .unwrap_or(27)
-        });
-        if shifted_col < 27 {
-            break;
-        }
-    }
-    assert!(shifted_col < 27, "rendered formula must compact the OSC 8 link left of column 27");
-
-    for gap_col in (shifted_col + 1)..28 {
-        let gap_pos = cell(&view, &window, gap_col);
-        window.simulate_mouse_move(gap_pos, None, link_modifiers());
-        assert!(
-            view.read_with(&window, |view, _| view.link_hover.is_none()),
-            "blank compaction gap column {gap_col} must not hover the shifted link"
-        );
-        window.simulate_mouse_down(gap_pos, MouseButton::Left, link_modifiers());
-        window.simulate_mouse_up(gap_pos, MouseButton::Left, link_modifiers());
-        assert_eq!(clipboard(&mut window).as_deref(), Some("before"));
-    }
-
-    let shifted_pos = cell(&view, &window, shifted_col);
-    window.simulate_mouse_move(shifted_pos, None, link_modifiers());
-    assert!(view.read_with(&window, |view, _| view.link_hover.is_some()));
-    window.simulate_mouse_down(shifted_pos, MouseButton::Left, link_modifiers());
-    window.simulate_mouse_up(shifted_pos, MouseButton::Left, Modifiers::default());
-    assert_eq!(clipboard(&mut window).as_deref(), Some("https://example.com/sidebar-edge"));
 }

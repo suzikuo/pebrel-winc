@@ -1,5 +1,5 @@
 // WSL adapter layer (zero-dependency, pure helpers).
-// Shared by scripts/team.mjs, v2/orch-daemon.mjs, v2/board.mjs (and later Wave2
+// Shared by v2/team.mjs, v2/orch-daemon.mjs, v2/board.mjs (and later Wave2
 // orch-hub/orch-mcp). All Windows behaviour is preserved byte-for-byte: every
 // WSL-specific branch is gated behind isWsl()/opts.wsl.
 
@@ -19,7 +19,10 @@ export const WSL_UNC_PREFIX = "\\\\wsl.localhost\\";
 // PATH bootstrap lives in interactive ~/.bashrc, publishes OSC 7 so Pebrel learns
 // view.cwd, then execs the real command with positional args (zero escaping).
 const LOGIN_PATH_SCRIPT = [
-  'for _d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.nvm/current/bin" "${PEBREL_WSL_BIN_DIR:-}"; do',
+  'for _d in "$HOME"/.nvm/versions/node/*/bin; do',
+  '  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d" ;; esac;',
+  'done',
+  'for _d in "$HOME/.bun/bin" "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.nvm/current/bin" "${PEBREL_WSL_BIN_DIR:-}"; do',
   '  [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$_d:$PATH" ;; esac;',
   "done",
   "export PATH",

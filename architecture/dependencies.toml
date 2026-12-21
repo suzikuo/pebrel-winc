@@ -1,9 +1,9 @@
 version = 1
-renderer_packages = ["gpui", "gpui_platform", "gpui-component", "gpui-component-assets", "winit", "glutin", "crossfont"]
+renderer_packages = ["gpui", "gpui_platform", "gpui-component", "gpui-component-assets"]
 
 [crates.pebrel_app]
 layer = "application"
-dependencies = ["pebrel_terminal", "pebrel_config", "pebrel_config_derive", "pebrel_settings", "pebrel_split", "pebrel-completions", "mobile/link"]
+dependencies = ["pebrel_terminal", "pebrel_config", "pebrel_config_derive", "pebrel_settings", "pebrel_split", "pebrel-completions"]
 build-dependencies = ["pebrel_settings"]
 dev-dependencies = []
 

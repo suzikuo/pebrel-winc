@@ -163,7 +163,7 @@ for required in "$plist_source" "$icon_source" "$repo/README.md" \
   "$repo/README.zh-CN.md" \
   "$repo/CHANGELOG.md" "$repo/INSTALL.md" "$repo/LICENSE" \
   "$repo/THIRD-PARTY-NOTICES" "$repo/licenses/LICENSE-LUA" \
-  "$repo/licenses/LICENSE-MLUA" "$repo/licenses/LICENSE-LATIN-MODERN-MATH"; do
+  "$repo/licenses/LICENSE-MLUA"; do
   if [[ ! -f "$required" ]]; then
     echo "required package input is missing: $required" >&2
     exit 1
@@ -269,8 +269,6 @@ install -m 0644 "$repo/LICENSE" "$resources/licenses/LICENSE"
 install -m 0644 "$repo/THIRD-PARTY-NOTICES" "$resources/licenses/THIRD-PARTY-NOTICES"
 install -m 0644 "$repo/licenses/LICENSE-LUA" "$resources/licenses/LICENSE-LUA"
 install -m 0644 "$repo/licenses/LICENSE-MLUA" "$resources/licenses/LICENSE-MLUA"
-install -m 0644 "$repo/licenses/LICENSE-LATIN-MODERN-MATH" \
-  "$resources/licenses/LICENSE-LATIN-MODERN-MATH"
 
 keychain_args=()
 if [[ -n "$signing_keychain" ]]; then

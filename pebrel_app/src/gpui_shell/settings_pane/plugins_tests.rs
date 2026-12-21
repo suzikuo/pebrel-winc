@@ -1,9 +1,8 @@
-//! 插件页：授权确认、安装、生成主题、停用与卸载，都经由渲染出的真实控件点击。
+//! 插件页：授权确认、安装、停用与卸载，都经由渲染出的真实控件点击。
 
 use super::plugins::{Pending, PluginsState};
 use super::*;
 use crate::plugins::install::Library;
-use crate::theme_library::ThemeLibraryStore;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
 
 const MANIFEST: &str = r#"
@@ -20,13 +19,7 @@ handler = "generate"
 output = "theme"
 "#;
 
-const SOURCE: &str = r##"
-return {
-    generate = function()
-        return { base = "Nord", name = "Ocean fixture", terminal = { background = "#001122" } }
-    end,
-}
-"##;
+const SOURCE: &str = "return { generate = function() return {} end }\n";
 
 struct Fixture {
     package: tempfile::TempDir,
@@ -39,10 +32,6 @@ impl Fixture {
         std::fs::write(package.path().join("plugin.toml"), MANIFEST).unwrap();
         std::fs::write(package.path().join("init.luau"), SOURCE).unwrap();
         Self { package, config: tempfile::tempdir().unwrap() }
-    }
-
-    fn store(&self) -> ThemeLibraryStore {
-        ThemeLibraryStore::new(self.config.path().join("themes"))
     }
 
     fn pending(&self) -> Pending {
@@ -62,13 +51,13 @@ fn open<'a>(
         gpui_component::init(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(ThemeName::Nord));
     });
-    let roots = (fixture.config.path().join("plugins"), fixture.config.path().join("themes"));
+    let root = fixture.config.path().join("plugins");
     let mut pane = None;
     let (_, window) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| SettingsPane::new(window, cx));
         view.update(cx, |pane, _| {
             pane.active_section = PLUGINS_SECTION;
-            pane.plugins = PluginsState::with_roots(roots.0, roots.1);
+            pane.plugins = PluginsState::with_roots(root);
         });
         pane = Some(view.clone());
         gpui_component::Root::new(view, window, cx)
@@ -170,7 +159,7 @@ fn cancelling_the_grant_installs_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn granted_install_then_generate_adds_a_theme_without_applying_it(cx: &mut TestAppContext) {
+fn granted_install_adds_plugin_without_generating_a_theme(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (pane, window) = open(cx, &fixture);
     pane.update(window, |pane, cx| {
@@ -184,20 +173,12 @@ fn granted_install_then_generate_adds_a_theme_without_applying_it(cx: &mut TestA
     redraw(window);
     assert!(window.debug_bounds("plugin-row-0").is_some());
     assert!(window.debug_bounds("plugins-install").is_some());
-
-    let theme_before = pane.read_with(window, |pane, _| pane.runtime.custom_theme.clone());
-    click("plugin-generate-0-0", window);
-    assert!(feedback(&pane, window).unwrap().contains("Ocean fixture"));
-    redraw(window);
-    assert!(window.debug_bounds("plugin-feedback-0").is_some());
-    let custom = fixture.store().list().unwrap().custom;
-    assert_eq!(custom.len(), 1);
-    assert_eq!(custom[0].name(), "Ocean fixture");
-    assert_eq!(pane.read_with(window, |pane, _| pane.runtime.custom_theme.clone()), theme_before);
+    assert!(window.debug_bounds("plugin-generate-0-0").is_none());
+    assert!(!fixture.config.path().join("themes/ocean").exists());
 }
 
 #[gpui::test]
-fn disabling_blocks_generation_and_uninstall_keeps_generated_themes(cx: &mut TestAppContext) {
+fn disabling_and_uninstalling_a_plugin_updates_the_row_and_files(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (pane, window) = open(cx, &fixture);
     pane.update(window, |pane, cx| {
@@ -205,26 +186,16 @@ fn disabling_blocks_generation_and_uninstall_keeps_generated_themes(cx: &mut Tes
         cx.notify();
     });
     click("plugins-grant-allow", window);
-    click("plugin-generate-0-0", window);
-    assert_eq!(fixture.store().list().unwrap().custom.len(), 1);
+    assert!(window.debug_bounds("plugin-row-0").is_some());
 
     click("plugin-enabled-0", window);
     pane.read_with(window, |pane, _| {
         let listing = pane.plugins.listing.as_ref().unwrap().as_ref().unwrap();
         assert!(!listing.plugins[0].enabled);
     });
-    // 停用后生成按钮不可点；直接调用也会被安装库拒绝。
-    click("plugin-generate-0-0", window);
-    assert_eq!(fixture.store().list().unwrap().custom.len(), 1);
-    pane.update(window, |pane, cx| {
-        pane.generate_plugin_theme("example.ocean".into(), "generate".into(), cx)
-    });
-    window.run_until_parked();
-    assert!(feedback(&pane, window).unwrap_err().contains("disabled"));
 
     click("plugin-uninstall-0", window);
     redraw(window);
     assert!(window.debug_bounds("plugins-empty").is_some());
     assert!(!fixture.config.path().join("plugins/example.ocean").exists());
-    assert_eq!(fixture.store().list().unwrap().custom.len(), 1);
 }

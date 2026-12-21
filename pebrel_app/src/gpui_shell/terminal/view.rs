@@ -197,8 +197,7 @@ fn paste_needs_confirmation(text: &str, mode: TermMode) -> bool {
 /// 当前 UI 语言。`RuntimeSettings` 每次读盘，所以只在用户动作（复制提示、
 /// 粘贴确认）时取，不进渲染热路径。
 fn ui_language() -> crate::display::UiLanguage {
-    crate::display::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 /// 终端视图对宿主（Panel/Workspace）暴露的状态变化。
@@ -310,17 +309,12 @@ pub enum SidebarActivity {
 pub struct TerminalView {
     pub(super) native_results: super::native_results::Views,
     pub(super) character_art: super::character_art::Layout,
-    pub(super) answers: crate::assistant_answer::AnswerInbox,
     confirmation: super::confirmation::ConfirmationState,
-    pub(super) answer_reader: Option<gpui::Entity<super::answer_reader::AnswerReader>>,
     pub(super) reading: super::reading::ReadingState,
     pub pane_id: u64,
     pub session: Option<TerminalSession>,
     pub focus_handle: FocusHandle,
-    /// 公式覆盖层（探测/持久化状态复用旧壳 `terminal_math`，每 pane 一份）。
-    pub math: super::math_overlay::MathOverlay,
 
-    pub(super) effect: Option<gpui::Entity<super::effects::TerminalEffect>>,
     pub font: Font,
     pub font_bold: Font,
     pub font_italic: Font,
@@ -541,6 +535,7 @@ pub struct TerminalView {
     /// （`mark_command_running`）——徽章说的是「最近那条失败了」，不是「这个
     /// pane 坏了」，后者是 `SidebarActivity::Failed`。
     last_command_failed: bool,
+    pub(crate) provider_failure: Option<crate::runtime_api::RuntimeProviderFailure>,
     /// 进入 `Finished` 的时刻。`COMPLETION_FLASH` 之内画对勾，之后沉降为圆点
     /// 两段式反馈先确认「刚成功」，再退化成「有结果没看」。
     completed_at: Option<std::time::Instant>,
@@ -601,14 +596,6 @@ impl TerminalView {
         typography::startup_cell_metrics_at_scale(scale, cx)
     }
 
-    pub(super) fn effect_output_visible(&self) -> bool {
-        self.output_visible && self.answer_reader.is_none()
-    }
-
-    pub(super) fn effect_pane_focused(&self) -> bool {
-        self.cursor_pane_focused
-    }
-
     pub(in crate::gpui_shell) fn set_output_visible(
         &mut self,
         visible: bool,
@@ -627,8 +614,6 @@ impl TerminalView {
                 // 的首批输出并入隐藏前遗留的合并窗口，白等一个尾帧才上屏。
                 self.last_output_frame = None;
             }
-
-            super::effects::visibility_changed(self, cx);
         }
         if std::mem::replace(&mut self.output_visible, visible) != visible && visible {
             // Hidden output deliberately did not invalidate the cached view.
@@ -911,6 +896,10 @@ impl TerminalView {
     }
 
     /// `Exited` 只对宿主发一次；重复的退出信号（ChildExit 之后必然跟 Exit）只更新文案。
+    pub(in crate::gpui_shell) fn has_live_session(&self) -> bool {
+        self.session.is_some() && self.exited.is_none()
+    }
+
     fn mark_exited(&mut self, message: String, exit_code: Option<i32>, cx: &mut Context<Self>) {
         self.shell_pointer.revoke();
         self.application_mouse = None;
@@ -1450,7 +1439,7 @@ impl TerminalView {
         if !self.focus_handle.is_focused(window) {
             return;
         }
-        if self.exited.is_some() || self.answer_reader.is_some() {
+        if self.exited.is_some() {
             return;
         }
         // IME 组合和 Windows 原生窗口快捷键不编码、不拦截。GPUI Windows
@@ -1645,15 +1634,10 @@ impl Drop for TerminalView {
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.answer_reader.as_ref().map_or_else(
-            || {
-                // 工作区会在分屏聚焦或标签恢复后延迟设置焦点，搜索输入仍须拥有它。
-                self.reading.panel.as_ref().map_or_else(
-                    || self.focus_handle.clone(),
-                    |panel| panel.input.read(cx).focus_handle(cx),
-                )
-            },
-            |reader| reader.read(cx).focus_handle.clone(),
+        // 工作区会在分屏聚焦或标签恢复后延迟设置焦点，搜索输入仍须拥有它。
+        self.reading.panel.as_ref().map_or_else(
+            || self.focus_handle.clone(),
+            |panel| panel.input.read(cx).focus_handle(cx),
         )
     }
 }
@@ -1703,7 +1687,7 @@ impl gpui::EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.answer_reader.is_some() || !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) {
             return;
         }
         let had_marked_text = self.marked_text.take().is_some();
@@ -1727,7 +1711,7 @@ impl gpui::EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.answer_reader.is_some() || !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) {
             return;
         }
         let marked_text = if new_text.is_empty() { None } else { Some(new_text.to_string()) };
@@ -1761,9 +1745,6 @@ impl gpui::EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(reader) = &self.answer_reader {
-            return div().size_full().child(reader.clone()).into_any_element();
-        }
         // 文件树拖到终端时的落点高亮：强调色压到很低的不透明度，与 hover 的
         // 中性灰区分开——用户要能一眼看出"松手会落在这里"。
         let drop_highlight = cx.theme().accent.opacity(0.18);
@@ -1898,33 +1879,6 @@ impl Render for TerminalView {
     }
 }
 
-impl TerminalView {
-    fn open_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_output_hover(cx);
-        self.reading.cancel_query();
-        self.reading.cancel_copy();
-        self.reading.panel = None;
-        let Some(snapshot) = self.answers.latest.clone() else { return };
-        let reader = cx.new(|cx| super::answer_reader::AnswerReader::new(snapshot, cx));
-        if self.agent_activity.status() == crate::ai_agents::AgentStatus::Blocked {
-            reader.update(cx, |reader, cx| reader.needs_attention(cx));
-        }
-        cx.subscribe_in(
-            &reader,
-            window,
-            |view, _, _: &super::answer_reader::ReaderEvent, window, cx| {
-                view.answer_reader = None;
-                window.focus(&view.focus_handle, cx);
-                cx.notify();
-            },
-        )
-        .detach();
-        let focus = reader.read(cx).focus_handle.clone();
-        window.focus(&focus, cx);
-        self.answer_reader = Some(reader);
-        cx.notify();
-    }
-}
 
 #[cfg(test)]
 mod tests;

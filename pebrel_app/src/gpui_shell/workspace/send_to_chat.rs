@@ -195,30 +195,6 @@ impl NebulaWorkspace {
         self.open_selection_context_menu(position, selection.into(), items, window, cx);
     }
 
-    pub(super) fn open_document_selection_context_menu(
-        &mut self,
-        position: Point<Pixels>,
-        selection: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let language = workspace_ui_language();
-        let selection: Arc<str> = selection.into();
-        let copy_selection = selection.clone();
-        let copy_item = PopupMenuItem::new(language.pick("复制选区", "Copy Selection"))
-            .icon(IconName::Copy)
-            .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_selection.to_string()));
-                crate::gpui_shell::toast::toast(
-                    window,
-                    cx,
-                    crate::display::ToastKind::Info,
-                    language.pick("选区已复制", "Selection copied"),
-                );
-            });
-        self.open_selection_context_menu(position, selection, vec![copy_item], window, cx);
-    }
-
     fn open_selection_context_menu(
         &mut self,
         position: Point<Pixels>,

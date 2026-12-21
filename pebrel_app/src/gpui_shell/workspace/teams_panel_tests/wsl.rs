@@ -25,6 +25,54 @@ fn wsl_project(id: &str, roots: &[&str]) -> ProjectSummary {
     project
 }
 
+#[test]
+fn pane_binding_beats_another_projects_worktree_group_and_root() {
+    let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
+        {"id":"other","group":"other","root":"/repo","member_bindings":[{"worktree":"/repo/wt"}]},
+        {"id":"owner","member_bindings":[{"pane_id":42}]}
+    ]"#).unwrap();
+    let query = fetch::TeamsFetchQuery {
+        pane_id: Some(42),
+        group: Some("other".into()),
+        cwd: Some("/repo/wt/src".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+}
+
+#[test]
+fn worktree_matches_whole_components_then_falls_back_to_group_and_roots() {
+    let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
+        {"id":"repo","root":"/repo"},
+        {"id":"group","group":"dev"},
+        {"id":"owner","member_bindings":[{"worktree":"/repo/wt"}]}
+    ]"#).unwrap();
+    let mut query = fetch::TeamsFetchQuery {
+        cwd: Some("/repo/wt/src".into()),
+        group: Some("dev".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    query.cwd = Some("/repo/wt2".into());
+    assert_eq!(fetch::follow_project(&query, &projects), Some("group"));
+    query.group = None;
+    assert_eq!(fetch::follow_project(&query, &projects), None);
+    assert_eq!(fetch::select_project(query.cwd.as_deref(), &projects), Some(0));
+}
+
+#[test]
+fn previous_pane_owner_is_only_used_for_legacy_summaries() {
+    let mut projects = [wsl_project("owner", &["/repo"])];
+    let query = fetch::TeamsFetchQuery {
+        pane_id: Some(42),
+        previous_owner: Some("owner".into()),
+        ..Default::default()
+    };
+    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    projects[0].member_bindings = Some(Vec::new());
+    assert_eq!(fetch::follow_project(&query, &projects), None);
+}
+
 fn root_hit(cwd: &str, project: &ProjectSummary) -> bool {
     fetch::match_project_roots(Path::new(cwd), project).is_some()
 }
@@ -137,12 +185,12 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
     let runs = vec![ReportRun {
         run_id: "run1".to_owned(),
         reports: vec![ReportFile {
-            name: "dev.md".to_owned(),
+            name: "report-final.md".to_owned(),
             size: 10,
             mtime: None,
-            path: "/home/a/app/.agent-bus/v2/runs/run1/dev.md".to_owned(),
+            path: "/home/a/app/.agent-bus/v2/runs/run1/report-final.md".to_owned(),
             host_path: Some(
-                "\\\\wsl.localhost\\Ubuntu\\home\\a\\app-worktrees\\dev\\.agent-bus\\dev.md"
+                "\\\\wsl.localhost\\Ubuntu\\home\\a\\app-worktrees\\dev\\.agent-bus\\report-final.md"
                     .to_owned(),
             ),
         }],
@@ -181,7 +229,7 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
     assert!(window.debug_bounds("teams-report-preview-proxy").is_some(), "badge must name the hub");
     assert_eq!(
         *asked.lock().unwrap(),
-        vec![("proj".to_owned(), "run1".to_owned(), "dev.md".to_owned())]
+        vec![("proj".to_owned(), "run1".to_owned(), "report-final.md".to_owned())]
     );
     let preview = panel
         .read_with(window, |panel, _| {
@@ -190,7 +238,7 @@ fn wsl_report_falls_back_to_the_hub_read_only_preview(cx: &mut TestAppContext) {
             })
         })
         .expect("preview state");
-    assert_eq!(preview.0, "dev.md");
+    assert_eq!(preview.0, "report-final.md");
     assert!(preview.1.contains("Dev report"));
     assert_eq!(preview.2, None);
 
@@ -225,6 +273,10 @@ fn wsl_report_preview_reports_hub_failures(cx: &mut TestAppContext) {
     draw(window);
     let reports = window.debug_bounds("teams-segment-reports").unwrap();
     window.simulate_click(reports.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-report-0-0").is_none());
+    let internal = window.debug_bounds("teams-internal-0").expect("internal documents");
+    window.simulate_click(internal.center(), Modifiers::default());
     draw(window);
     let row = window.debug_bounds("teams-report-0-0").unwrap();
     window.simulate_click(row.center(), Modifiers::default());

@@ -9,7 +9,8 @@
 //! [`super::ensure_official_skills`] (atomic writes, `.bak-<secs>` protection),
 //! then `wsl.exe --exec node -` with a stdin script when 9P is unreachable.
 //! The guest scripts mirror `sync_one()` exactly: version gate, per-file hash
-//! comparison, backup, temp-file rename, `.pebrel-managed` rewrite.
+//! comparison, backup, trusted fixed-path retirement, temp-file rename, and
+//! `.pebrel-managed` rewrite.
 //!
 //! Only `~/.agents/skills/{pebrel-runtime,pebrel-multi-agent}` is written; no
 //! optional CLI roots are created implicitly.
@@ -112,7 +113,14 @@ fn parse_guest_report(raw: &[u8]) -> Result<SyncReport, String> {
         updated: strings("updated"),
         up_to_date: strings("up_to_date"),
         backups: strings("backups").into_iter().map(std::path::PathBuf::from).collect(),
+        warnings: strings("warnings"),
     })
+}
+
+fn log_report_warnings(context: &str, report: &SyncReport) {
+    for warning in &report.warnings {
+        log::warn!("official skills: {context}: {warning}");
+    }
 }
 
 #[cfg(windows)]
@@ -128,26 +136,29 @@ mod platform {
     use super::*;
 
     pub(crate) fn spawn_startup_official_sync() {
-        let spawned = std::thread::Builder::new()
-            .name("pebrel-wsl-skills-start".into())
-            .spawn(|| {
+        let spawned =
+            std::thread::Builder::new().name("pebrel-wsl-skills-start".into()).spawn(|| {
                 // Let the first frame win; startup sync is never urgent.
                 std::thread::sleep(Duration::from_millis(800));
                 if let Some(home) = crate::platform::dirs::home_dir() {
                     let root = super::super::default_skill_roots(&home).primary;
-                    if let Err(error) = super::super::ensure_official_skills(&root, false) {
-                        log::warn!("official skills: host sync failed: {error}");
+                    match super::super::ensure_official_skills(&root, false) {
+                        Ok(report) => log_report_warnings("host", &report),
+                        Err(error) => log::warn!("official skills: host sync failed: {error}"),
                     }
                 }
                 for distro in running_distros() {
                     let target = WslSkillTarget { distro, user: None };
                     let outcome = sync_official_to_wsl(&target, false);
                     match outcome.report {
-                        Ok(_) => log::debug!(
-                            "official skills: synced {} via {:?}",
-                            outcome.distro,
-                            outcome.transport
-                        ),
+                        Ok(report) => {
+                            log_report_warnings(&outcome.distro, &report);
+                            log::debug!(
+                                "official skills: synced {} via {:?}",
+                                outcome.distro,
+                                outcome.transport
+                            );
+                        },
                         Err(error) => log::warn!(
                             "official skills: WSL sync failed for {}: {error}",
                             outcome.distro
@@ -214,11 +225,14 @@ mod platform {
                             attempted.insert(target.clone(), Instant::now());
                             let outcome = sync_official_to_wsl(&target, false);
                             match outcome.report {
-                                Ok(_) => log::debug!(
-                                    "official skills: synced {} via {:?}",
-                                    outcome.distro,
-                                    outcome.transport
-                                ),
+                                Ok(report) => {
+                                    log_report_warnings(&outcome.distro, &report);
+                                    log::debug!(
+                                        "official skills: synced {} via {:?}",
+                                        outcome.distro,
+                                        outcome.transport
+                                    );
+                                },
                                 Err(error) => log::warn!(
                                     "official skills: WSL sync failed for {}: {error}",
                                     outcome.distro
@@ -357,18 +371,17 @@ mod platform {
                     &|| false,
                 )
                 .map_err(|python_error| {
-                    format!(
-                        "guest sync unavailable: node ({node_error}); python3 ({python_error})"
-                    )
+                    format!("guest sync unavailable: node ({node_error}); python3 ({python_error})")
                 })?;
                 parse_guest_report(&raw)
             },
         }
     }
 
-    fn payload(force: bool) -> Result<Vec<u8>, String> {
-        let manifest: serde_json::Value = serde_json::from_str(super::super::official::MANIFEST_JSON)
-            .map_err(|error| format!("embedded manifest: {error}"))?;
+    pub(super) fn payload(force: bool) -> Result<Vec<u8>, String> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(super::super::official::MANIFEST_JSON)
+                .map_err(|error| format!("embedded manifest: {error}"))?;
         let mut files: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
         for (skill, relative, bytes) in super::super::official::EMBEDDED {
             files
@@ -376,8 +389,25 @@ mod platform {
                 .or_default()
                 .insert(*relative, base64::engine::general_purpose::STANDARD.encode(bytes));
         }
-        serde_json::to_vec(&json!({ "force": force, "manifest": manifest, "skills": files }))
-            .map_err(|error| format!("embedded skill payload: {error}"))
+        let retired_manifests = super::super::official::RETIRED_MANIFESTS
+            .iter()
+            .map(|source| {
+                let files = source
+                    .files
+                    .iter()
+                    .map(|file| (file.path, file.sha256))
+                    .collect::<BTreeMap<_, _>>();
+                json!({ "version": source.version, "files": files })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&json!({
+            "force": force,
+            "manifest": manifest,
+            "skills": files,
+            "retired_paths": super::super::official::RETIRED_PATHS,
+            "retired_manifests": retired_manifests,
+        }))
+        .map_err(|error| format!("embedded skill payload: {error}"))
     }
 
     const GUEST_JS: &str = r#"const fs=require("fs"),path=require("path"),crypto=require("crypto");
@@ -388,22 +418,25 @@ const newer=(a,b)=>{const c=ver(a);if(!c)return false;const i=ver(b);if(!i)retur
 const guestHome=process.env.HOME;
 if(!guestHome||guestHome[0]!=="/"){process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"HOME is not absolute"})+"\n");process.exit(0);}
 const home=path.resolve(guestHome);
-const report={installed:[],updated:[],up_to_date:[],backups:[]};
+const report={installed:[],updated:[],up_to_date:[],backups:[],warnings:[]};
 const root=path.join(home,".agents","skills");
-const rejectLinks=(file)=>{
+const linkedPath=file=>{
   for(let current=file;current!==home;current=path.dirname(current)){
-    try { if(fs.lstatSync(current).isSymbolicLink()) {
-      process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"linked skill path: "+current})+"\n");
-      process.exit(0);
-    } }
+    try { if(fs.lstatSync(current).isSymbolicLink()) return current; }
     catch(error) { if(error.code!=="ENOENT") throw error; }
   }
+  return null;
+};
+const rejectLinks=file=>{
+  const linked=linkedPath(file);
+  if(linked){process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify({error:"linked skill path: "+linked})+"\n");process.exit(0);}
 };
 const atomic=(file,data)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=path.join(path.dirname(file),"."+path.basename(file)+".pebrel-tmp-"+process.pid+"-"+Math.random().toString(36).slice(2));fs.writeFileSync(tmp,data);fs.renameSync(tmp,file);};
 for(const skill of P.manifest.skills){
   const name=skill.name,target=path.join(root,name);
   rejectLinks(path.join(target,".pebrel-managed"));
   let marker=null;try{marker=JSON.parse(fs.readFileSync(path.join(target,".pebrel-managed"),"utf8"));}catch{}
+  const oldMarkerFiles=marker&&marker.files&&typeof marker.files==="object"?marker.files:{};
   const exists=fs.existsSync(target);
   if(!P.force&&exists&&!newer(skill.version,marker&&marker.version?marker.version:"")){report.up_to_date.push(name);continue;}
   const files=P.skills[name]||{},markerFiles={};
@@ -412,8 +445,8 @@ for(const skill of P.manifest.skills){
     const abs=path.join(target,rel),data=Buffer.from(files[rel],"base64");
     rejectLinks(abs);
     if(fs.existsSync(abs)){
-      const current=sha(fs.readFileSync(abs));
-      if(!(marker&&marker.files&&marker.files[rel]===current)){
+      const previous=fs.readFileSync(abs),current=sha(previous);
+      if(oldMarkerFiles[rel]!==current&&!previous.equals(data)){
         const stamp=Math.floor(Date.now()/1000);let backup=abs+".bak-"+stamp,n=0;
         for (;;) {
           try { fs.copyFileSync(abs,backup,fs.constants.COPYFILE_EXCL); break; }
@@ -425,13 +458,44 @@ for(const skill of P.manifest.skills){
     }
     atomic(abs,data);markerFiles[rel]=sha(data);
   }
+  if(name==="pebrel-multi-agent"){
+    const warn=message=>report.warnings.push(name+": "+message);
+    for(const rel of Object.keys(oldMarkerFiles)){
+      if(!Object.prototype.hasOwnProperty.call(files,rel)&&!P.retired_paths.includes(rel))
+        warn("preserved unrecognized old marker path "+JSON.stringify(rel)+"; it is outside the retired-path allowlist");
+    }
+    for(const rel of P.retired_paths){
+      if(Object.prototype.hasOwnProperty.call(files,rel))continue;
+      if(rel.startsWith("/")||rel.includes("\\")||rel.includes(":")||rel.split("/").some(p=>!p||p==="."||p===".."))throw new Error("unsafe retired path "+rel);
+      const abs=path.join(target,...rel.split("/"));
+      const linked=linkedPath(abs);
+      if(linked){warn("preserved retired path "+rel+": linked path "+linked);continue;}
+      let st;try{st=fs.lstatSync(abs);}catch(error){if(error.code==="ENOENT")continue;throw error;}
+      if(!st.isFile()){warn("preserved non-regular retired path "+rel);continue;}
+      if(!marker){warn("preserved untracked retired path "+rel+"; no official marker is available");continue;}
+      const tracked=oldMarkerFiles[rel];
+      if(typeof tracked!=="string"){warn("preserved untracked retired path "+rel);continue;}
+      const source=(P.retired_manifests||[]).find(item=>item.version===marker.version);
+      if(!source){warn("preserved retired path "+rel+"; marker version has no trusted history");continue;}
+      const trusted=source.files&&source.files[rel];
+      if(typeof trusted!=="string"){warn("preserved retired path "+rel+"; no historical hash is recorded for marker version "+marker.version);continue;}
+      const current=sha(fs.readFileSync(abs));
+      if(current!==tracked){warn("preserved modified retired path "+rel+"; its contents differ from the marker");continue;}
+      if(current!==trusted){warn("preserved retired path "+rel+"; its hash is not trusted for marker version "+marker.version);continue;}
+      const finalLink=linkedPath(abs);
+      if(finalLink){warn("preserved retired path "+rel+": linked path "+finalLink);continue;}
+      let finalStat;try{finalStat=fs.lstatSync(abs);}catch(error){if(error.code==="ENOENT")continue;throw error;}
+      if(!finalStat.isFile()){warn("preserved non-regular retired path "+rel);continue;}
+      fs.unlinkSync(abs);
+    }
+  }
   atomic(path.join(target,".pebrel-managed"),JSON.stringify({version:skill.version,files:markerFiles},null,2)+"\n");
   (exists?report.updated:report.installed).push(name);
 }
 process.stdout.write("PEBREL_SKILL_SYNC="+JSON.stringify(report)+"\n");
 "#;
 
-    const GUEST_PY: &str = r#"import base64, hashlib, json, os, sys, time
+    const GUEST_PY: &str = r#"import base64, hashlib, json, os, stat, sys, time
 P = json.loads(base64.b64decode("__PAYLOAD__").decode("utf-8"))
 def ver(v):
     if not isinstance(v, str): return None
@@ -457,20 +521,28 @@ home = os.environ.get("HOME", "")
 if not home.startswith("/"): report_error("HOME is not absolute")
 home = os.path.normpath(home)
 root = os.path.join(home, ".agents", "skills")
-def reject_links(path):
+def linked_path(path):
     while path != home:
-        if os.path.islink(path): report_error("linked skill path: " + path)
+        try:
+            if os.path.islink(path): return path
+        except OSError:
+            pass
         path = os.path.dirname(path)
-report = {"installed": [], "updated": [], "up_to_date": [], "backups": []}
+    return None
+def reject_links(path):
+    linked = linked_path(path)
+    if linked: report_error("linked skill path: " + linked)
+report = {"installed": [], "updated": [], "up_to_date": [], "backups": [], "warnings": []}
 for skill in P["manifest"]["skills"]:
     name = skill["name"]; target = os.path.join(root, name)
     reject_links(os.path.join(target, ".pebrel-managed"))
-    marker = {}
+    marker = None
     try:
         with open(os.path.join(target, ".pebrel-managed"), "r", encoding="utf-8") as f: marker = json.load(f)
-    except Exception: marker = {}
+    except Exception: marker = None
+    old_marker_files = marker.get("files") if isinstance(marker, dict) and isinstance(marker.get("files"), dict) else {}
     exists = os.path.isdir(target)
-    if not P["force"] and exists and not newer(skill["version"], marker.get("version", "")):
+    if not P["force"] and exists and not newer(skill["version"], marker.get("version", "") if isinstance(marker, dict) else ""):
         report["up_to_date"].append(name); continue
     files = P["skills"].get(name, {}); marker_files = {}
     for rel, encoded in files.items():
@@ -480,8 +552,9 @@ for skill in P["manifest"]["skills"]:
         abs_path = os.path.join(target, *parts); data = base64.b64decode(encoded)
         reject_links(abs_path)
         if os.path.isfile(abs_path):
-            with open(abs_path, "rb") as f: current = hashlib.sha256(f.read()).hexdigest()
-            if (marker.get("files") or {}).get(rel) != current:
+            with open(abs_path, "rb") as f: previous = f.read()
+            current = hashlib.sha256(previous).hexdigest()
+            if old_marker_files.get(rel) != current and previous != data:
                 stamp = int(time.time()); backup = abs_path + ".bak-" + str(stamp); n = 0
                 while True:
                     try:
@@ -491,6 +564,48 @@ for skill in P["manifest"]["skills"]:
                         n += 1; backup = abs_path + ".bak-" + str(stamp) + "-" + str(n)
                 report["backups"].append(backup)
         atomic(abs_path, data); marker_files[rel] = hashlib.sha256(data).hexdigest()
+    if name == "pebrel-multi-agent":
+        def warn(message): report["warnings"].append(name + ": " + message)
+        for rel in old_marker_files:
+            if rel not in files and rel not in P["retired_paths"]:
+                warn("preserved unrecognized old marker path %r; it is outside the retired-path allowlist" % rel)
+        for rel in P["retired_paths"]:
+            if rel in files: continue
+            parts = rel.split("/")
+            if rel.startswith("/") or "\\" in rel or ":" in rel or any(p in ("", ".", "..") for p in parts):
+                raise SystemExit("unsafe retired path " + rel)
+            abs_path = os.path.join(target, *parts)
+            linked = linked_path(abs_path)
+            if linked:
+                warn("preserved retired path " + rel + ": linked path " + linked); continue
+            try: current_stat = os.lstat(abs_path)
+            except FileNotFoundError: continue
+            if not stat.S_ISREG(current_stat.st_mode):
+                warn("preserved non-regular retired path " + rel); continue
+            if not isinstance(marker, dict):
+                warn("preserved untracked retired path " + rel + "; no official marker is available"); continue
+            tracked = old_marker_files.get(rel)
+            if not isinstance(tracked, str):
+                warn("preserved untracked retired path " + rel); continue
+            source = next((item for item in P.get("retired_manifests", []) if item.get("version") == marker.get("version")), None)
+            if source is None:
+                warn("preserved retired path " + rel + "; marker version has no trusted history"); continue
+            trusted = (source.get("files") or {}).get(rel)
+            if not isinstance(trusted, str):
+                warn("preserved retired path " + rel + "; no historical hash is recorded for marker version " + str(marker.get("version"))); continue
+            with open(abs_path, "rb") as f: current = hashlib.sha256(f.read()).hexdigest()
+            if current != tracked:
+                warn("preserved modified retired path " + rel + "; its contents differ from the marker"); continue
+            if current != trusted:
+                warn("preserved retired path " + rel + "; its hash is not trusted for marker version " + str(marker.get("version"))); continue
+            linked = linked_path(abs_path)
+            if linked:
+                warn("preserved retired path " + rel + ": linked path " + linked); continue
+            try: final_stat = os.lstat(abs_path)
+            except FileNotFoundError: continue
+            if not stat.S_ISREG(final_stat.st_mode):
+                warn("preserved non-regular retired path " + rel); continue
+            os.unlink(abs_path)
     atomic(os.path.join(target, ".pebrel-managed"), (json.dumps({"version": skill["version"], "files": marker_files}, indent=2) + "\n").encode("utf-8"))
     (report["updated"] if exists else report["installed"]).append(name)
 sys.stdout.write("PEBREL_SKILL_SYNC=" + json.dumps(report) + "\n")
@@ -507,10 +622,7 @@ pub(crate) fn spawn_startup_official_sync() {}
 pub(crate) fn notify_wsl_tab_opened(_distro: String, _user: Option<String>) {}
 
 #[cfg(not(windows))]
-pub(crate) fn sync_official_to_wsl(
-    target: &WslSkillTarget,
-    _force: bool,
-) -> WslDistroSyncReport {
+pub(crate) fn sync_official_to_wsl(target: &WslSkillTarget, _force: bool) -> WslDistroSyncReport {
     WslDistroSyncReport {
         distro: target.distro.clone(),
         transport: None,
@@ -562,12 +674,31 @@ mod tests {
 
     #[test]
     fn guest_report_round_trips() {
-        let raw = b"noise\nPEBREL_SKILL_SYNC={\"installed\":[\"pebrel-runtime\"],\"updated\":[],\"up_to_date\":[\"pebrel-multi-agent\"],\"backups\":[\"/home/a/.agents/skills/x/SKILL.md.bak-1\"]}\n";
+        let raw = b"noise\nPEBREL_SKILL_SYNC={\"installed\":[\"pebrel-runtime\"],\"updated\":[],\"up_to_date\":[\"pebrel-multi-agent\"],\"backups\":[\"/home/a/.agents/skills/x/SKILL.md.bak-1\"],\"warnings\":[\"preserved retired file\"]}\n";
         let report = parse_guest_report(raw).expect("report");
         assert_eq!(report.installed, ["pebrel-runtime"]);
         assert_eq!(report.up_to_date, ["pebrel-multi-agent"]);
         assert_eq!(report.backups.len(), 1);
+        assert_eq!(report.warnings, ["preserved retired file"]);
         assert!(parse_guest_report(b"nothing").is_err());
         assert!(parse_guest_report(br#"PEBREL_SKILL_SYNC={"error":"node missing"}"#).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guest_payload_includes_retired_paths_and_historical_manifests() {
+        let raw = platform::payload(false).expect("payload");
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).expect("payload json");
+        let retired_paths = parsed["retired_paths"].as_array().expect("retired_paths");
+        assert_eq!(retired_paths.len(), 7);
+        assert!(retired_paths.iter().any(|item| item == "scripts/coord-wait.mjs"));
+        let manifests = parsed["retired_manifests"].as_array().expect("retired_manifests");
+        assert_eq!(manifests.len(), 2);
+        assert_eq!(manifests[0]["version"], "2.8.9");
+        assert_eq!(manifests[1]["version"], "2.8.10");
+        assert_eq!(
+            manifests[1]["files"]["scripts/coord-wait.mjs"],
+            "07b16e59d9c7ba2b6044fc69ed733631728c9cc63c4c151802cb89040751aacf"
+        );
     }
 }

@@ -8,7 +8,7 @@ fn appearance_theme_catalog_matches_the_approved_gallery_order() {
     let labels: Vec<_> = themes
         .choices(0)
         .into_iter()
-        .map(|choice| choice.label(crate::display::UiLanguage::EnUs))
+        .map(|choice| choice.label(crate::display::UiLanguage::ZhCn))
         .collect();
     assert_eq!(
         labels,

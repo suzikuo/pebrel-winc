@@ -18,9 +18,8 @@ fn native_cursor_motion_menu_keeps_all_choices_visible() {
     );
     let theme = std::env::var("PEBREL_CURSOR_QA_THEME").unwrap_or_else(|_| "Nord".into());
     let theme = ThemeName::from_prompt_name(&theme).expect("built-in theme");
-    let chinese = std::env::var("PEBREL_CURSOR_QA_LANGUAGE").is_ok_and(|value| value == "zh-CN");
     let expected_language =
-        if chinese { crate::display::UiLanguage::ZhCn } else { crate::display::UiLanguage::EnUs };
+        crate::display::UiLanguage::ZhCn;
     let ready = output.join("ready.json");
     assert!(!ready.exists(), "use a fresh QA output directory");
     let result = Arc::new(Mutex::new(None));
@@ -107,7 +106,7 @@ fn native_cursor_motion_menu_keeps_all_choices_visible() {
                         &ready,
                         serde_json::to_vec(&serde_json::json!({
                             "pid": std::process::id(), "theme": theme.prompt_name(),
-                            "language": if chinese { "zh-CN" } else { "en-US" },
+                            "language": "zh-CN",
                             "selected_mode": "smooth", "ai_toasts_enabled": false,
                         }))
                         .unwrap(),

@@ -168,7 +168,7 @@ Tab 打开列表，再次按 Tab 轮换候选，Enter 插入选中项但不执�
 
 - Claude Code、Codex 等可识别的 CLI 显示各自图标与活动状态；受支持的 hook 事件提供更准确的进度和待处理信号。
 - 通知跟随来源窗格，点击即可返回对应终端。
-- 已捕获的 Claude Code 与 Codex 回答可在阅读器中打开，支持 Markdown、公式、原文和本地图片预览。
+- 已捕获的 Claude Code 与 Codex 回答可在阅读器中打开，支持 Markdown 原文和本地图片预览。
   阅读器控件与提示随所选语言显示；复制原文保留完整回答。详见[阅读器语言说明](docs/answer-reader-language.md)。
 - 剪贴板图片会保存为 PNG，并把路径插入本地、WSL 或 SSH 会话。每个窗格可暂存 128 MiB。
   接收图片的命令或 Agent 回合结束后，文件至少再保留两分钟。关闭窗格会删除本地临时图片。
@@ -187,11 +187,7 @@ Tab 打开列表，再次按 Tab 轮换候选，Enter 插入选中项但不执�
 - 工作区对话框、命令操作反馈、Git/SVN 控件与默认通知随所选语言显示；切换语言保留
   命令搜索内容与选区。详见[多语言说明](docs/internationalization.md)。
 - 可搜索的设置、命令面板，以及支持检查和热重载的 Lua 配置；已有 TOML 配置仍可使用。
-- Markdown 文档标签与原生数学公式排版，不依赖 WebView。
-
-<p align="center">
-  <img src="docs/screenshots/native-math-rendering.png" alt="原生公式排版" width="1040" />
-</p>
+- Markdown 文档标签提供富文本预览与源码编辑，不依赖 WebView。
 
 <p align="center">
   <img src="docs/screenshots/themes.png" alt="应用主题" width="1040" />

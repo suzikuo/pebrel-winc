@@ -84,7 +84,7 @@ pub enum LaunchSession {
     Ssh {
         host: String,
     },
-    /// A serial port (`serial:COM3,115200,8N1`); restoring reopens it.
+    /// A legacy serial port (`serial:COM3,115200,8N1`); restoring reports unsupported.
     Serial {
         destination: String,
     },

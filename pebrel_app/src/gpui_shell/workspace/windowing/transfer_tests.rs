@@ -6,8 +6,6 @@ use gpui::{TestAppContext, size};
 pub(super) fn initialize_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         initialize(cx, crate::runtime_api::RuntimeHub::new());
     });

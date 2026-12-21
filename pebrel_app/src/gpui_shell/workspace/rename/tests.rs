@@ -31,8 +31,6 @@ impl RenameFixture {
         let hub = crate::runtime_api::RuntimeHub::new();
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::gpui_shell::math_view::register(cx);
-            crate::gpui_shell::file_editor::init(cx);
             super::super::init(cx);
             windowing::initialize(cx, hub.clone());
         });

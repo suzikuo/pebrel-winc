@@ -113,6 +113,9 @@ fn window_minimized(_window: &Window) -> bool {
     false
 }
 
+/// 运行徽章只需约 15 FPS；跟随显示器逐帧重绘会在高刷屏上白烧整窗提交。
+pub(super) const ACTIVITY_SPINNER_INTERVAL: Duration = Duration::from_millis(66);
+
 impl NebulaWorkspace {
     pub(super) fn arm_activity_spinner_frame(&self, window: &mut Window, cx: &mut Context<Self>) {
         const PERIOD_SECS: f32 = 1.0;
@@ -124,9 +127,18 @@ impl NebulaWorkspace {
             return;
         }
         self.spinner_frame_pending.set(true);
-        let workspace = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
+        let executor = cx.background_executor().clone();
+        let elapsed = executor.now().saturating_duration_since(self.spinner_last);
+        // 停帧后重新可见时仍等一个完整节拍，避免 0 延迟补帧在下一轮消息泵
+        // 形成二次提交；相位差会照常计入下一次 delta。
+        let wait = if elapsed >= ACTIVITY_SPINNER_INTERVAL {
+            ACTIVITY_SPINNER_INTERVAL
+        } else {
+            ACTIVITY_SPINNER_INTERVAL - elapsed
+        };
+        cx.spawn_in(window, async move |workspace, cx| {
+            executor.timer(wait).await;
+            let _ = workspace.update_in(cx, |workspace, window, cx| {
                 workspace.spinner_frame_pending.set(false);
                 if !workspace.spinner_visible.get() || workspace.spinner_offscreen(window) {
                     return;
@@ -138,7 +150,8 @@ impl NebulaWorkspace {
                     (workspace.spinner_phase + delta.as_secs_f32() / PERIOD_SECS).rem_euclid(1.0);
                 cx.notify();
             });
-        });
+        })
+        .detach();
     }
 
     /// 转圈没有观众只有两种情况：托盘隐藏（Nebula 自己记账）和最小化。

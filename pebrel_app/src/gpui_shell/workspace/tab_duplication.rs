@@ -99,6 +99,9 @@ impl<'a> PaneOrigin<'a> {
     /// resolves `/` against the current drive, and a UNC probe would block the
     /// UI thread).
     pub(super) fn of(view: &'a crate::gpui_shell::terminal::view::TerminalView) -> Self {
+        if let Some(remote) = Self::remote(view.ssh_destination.as_deref(), &view.session_launch) {
+            return remote;
+        }
         let context = view.exec_context.as_ref();
         let is_wsl = context.is_some_and(|context| context.wsl_distribution().is_some());
         let host_cwd = match crate::shell_detect::wsl_guest_cwd(&view.cwd).filter(|_| is_wsl) {
@@ -114,6 +117,12 @@ impl<'a> PaneOrigin<'a> {
             Some(FocusedGuest { distro: context.wsl_distribution()??, user: context.wsl_user() })
         });
         Self { guest, cwd: &view.cwd, host_cwd }
+    }
+
+    // Remote OSC 7 paths have no meaning on the host or in a local WSL distro.
+    fn remote(destination: Option<&str>, launch: &LaunchSession) -> Option<Self> {
+        (destination.is_some() || matches!(launch, LaunchSession::Ssh { .. }))
+            .then_some(Self { guest: None, cwd: "", host_cwd: None })
     }
 }
 
@@ -391,6 +400,18 @@ mod tests {
         match launch {
             LaunchSession::Shell { args, .. } | LaunchSession::Profile { args, .. } => args,
             _ => &[],
+        }
+    }
+
+    #[test]
+    fn ssh_origin_cannot_supply_a_local_wsl_directory() {
+        for origin in [
+            PaneOrigin::remote(Some("server"), &LaunchSession::Default),
+            PaneOrigin::remote(None, &LaunchSession::Ssh { host: "server".into() }),
+        ] {
+            let (launch, cwd) = copy_launch(wsl("Ubuntu"), CopyKind::NewTab, origin.unwrap());
+            assert!(cwd.is_none());
+            assert_eq!(args(&launch), &["-d", "Ubuntu"]);
         }
     }
 

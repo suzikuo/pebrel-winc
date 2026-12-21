@@ -56,16 +56,22 @@ pub fn init_gpui(on_command: impl Fn(GpuiTrayCommand) + Send + Sync + 'static) {
     }));
     #[cfg(target_os = "linux")]
     worker::start();
+    // 初始化前已记录的启停/agent 状态在回调就绪后补一次渲染。
+    refresh();
 }
 
 pub fn set_enabled(enabled: bool) {
     {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if state.enabled == enabled {
+        // 语言热应用也会经 set_enabled 落到这里；启用时重建菜单以更新文案。
+        if state.enabled == enabled && state.enabled {
+            state.revision = state.revision.wrapping_add(1);
+        } else if state.enabled != enabled {
+            state.enabled = enabled;
+            state.revision = state.revision.wrapping_add(1);
+        } else {
             return;
         }
-        state.enabled = enabled;
-        state.revision = state.revision.wrapping_add(1);
     }
     refresh();
 }

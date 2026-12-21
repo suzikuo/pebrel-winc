@@ -230,7 +230,6 @@ fn open(cx: &mut TestAppContext) -> Fixture {
                     broadcast: false,
                 });
             }
-            workspace.details_panel.section = None;
             workspace.side_panel.open = true;
             workspace.side_panel.view = crate::display::side_panel::PanelView::Files;
             workspace.sync_side_panel_to_active(false, cx);

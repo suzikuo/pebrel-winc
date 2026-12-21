@@ -9,17 +9,21 @@ import { startDaemon } from "./orch-daemon.mjs";
 import { handleProjectInit } from "./project-init.mjs";
 import { linuxToWslUnc, wslDistro } from "./wsl-env.mjs";
 
-async function fixture(t) {
+async function fixture(t, paneId = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-project-init-"));
   const registryPath = path.join(dir, "registry.json");
-  const hub = await startHub({ port: 0, quiet: true, registryPath, pebrelRunner: () => ({ ok: true, result: { panes: [] } }) });
   const root = path.join(dir, "Sample with spaces");
+  const instance = { process_id: 123, instance_generation: "project-init" };
+  const pane = { id: paneId, pane_id: paneId, window_id: 1, cwd: root };
+  const hub = await startHub({ port: 0, quiet: true, registryPath, pebrelRunner: () => ({ ok: true, result: {
+    ...instance, windows: paneId == null ? [] : [{ id: 1, tabs: [{ panes: [pane] }] }],
+  } }) });
   fs.mkdirSync(root);
   t.after(async () => {
     await hub.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { hub, root, registryPath, teamPath: path.join(root, ".agent-bus", "team.json") };
+  return { hub, root, registryPath, teamPath: path.join(root, ".agent-bus", "team.json"), instance, pane };
 }
 
 async function init(hub, body) {
@@ -124,12 +128,12 @@ test("WSL UNC roots retain the distro and store a guest-side project path", { sk
 });
 
 test("start_now binds the explicit coordinator after an idempotent init", async (t) => {
-  const { hub, root, teamPath } = await fixture(t);
+  const { hub, root, teamPath, instance, pane } = await fixture(t, 42);
   const [status, project] = await init(hub, { root, template: "lean", members: [{ id: "helper", on_leave: true }] });
   assert.equal(status, 201);
   const daemon = await startDaemon({ busDir: path.dirname(teamPath), projectRoot: root, port: 0,
     enablePebrel: false, hubUrl: hub.meta.url, hubToken: hub.hubToken, hubProjectId: project.project.id,
-    pebrelListFn: () => ({ ok: false, error: "no_panes_in_fixture" }) });
+    pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [pane] } }) });
   try {
     const [status, response] = await init(hub, { root, start_now: true, coordinator_pane_id: 42 });
     assert.equal(status, 200, JSON.stringify(response));

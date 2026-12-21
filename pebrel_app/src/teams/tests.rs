@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient, HubEndpoint, HubError,
-    HttpResponse, READ_TIMEOUT, ProjectSummary, StartOptions, Transport, WRITE_TIMEOUT,
-    board_tab_command_for, discover_hub, hub_tab_command_for, timeouts_for,
+    ThreadChange,
+    ApprovalConfigUpdate, ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient,
+    HubEndpoint, HubError, HttpResponse, NewTeamMember, READ_TIMEOUT, ProjectSummary, StartOptions,
+    Transport, WRITE_TIMEOUT, board_tab_command_for, discover_hub, hub_tab_command_for,
+    timeouts_for, valid_member_id,
 };
 
 #[derive(Clone, Default)]
@@ -43,6 +45,108 @@ impl Transport for MockTransport {
     }
 }
 
+#[test]
+fn mark_thread_read_posts_rendered_tail_and_parses_cursor() {
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"cursor":{"thread_id":"a/b","member_id":"human","last_rowid":42,"updated_at":"2026-12-18T10:00:00.000Z","unread_count":0}}"#),
+        ok_json(r#"{"ok":true,"cursor":{"thread_id":"other","member_id":"human","last_rowid":1,"unread_count":0}}"#),
+        ok_json(r#"{"ok":true,"messages":[{"id":"m2","seq":42,"thread_id":"a/b"},{"id":"m3","seq":43,"thread_id":"a/b"}]}"#),
+    ]);
+    let cursor = client.mark_thread_read("p", "a/b", "human", 42).unwrap();
+    assert_eq!(cursor.thread_id, "a/b");
+    assert_eq!(cursor.member_id, "human");
+    assert_eq!(cursor.last_rowid, 42);
+    assert_eq!(cursor.unread_count, 0);
+    let requests = calls.requests();
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/projects/p/threads/a%2Fb/read"));
+    let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"member_id":"human","upto_rowid":42}));
+    // A cursor for another channel is rejected instead of being applied blindly.
+    assert!(client.mark_thread_read("p", "a/b", "human", 42).is_err());
+    // Missing tail or empty identifiers never reach the transport.
+    assert!(client.mark_thread_read("p", "a/b", "  ", 42).is_err());
+    assert!(client.mark_thread_read("p", "a/b", "human", 0).is_err());
+    assert_eq!(calls.requests().len(), 2);
+    let around = client.list_thread_messages_around("p", "a/b", 42).unwrap();
+    assert_eq!(around.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![42, 43]);
+    assert!(calls.requests()[2].1.ends_with("/api/projects/p/threads/a%2Fb/messages?around_rowid=42"));
+}
+
+#[test]
+fn patch_group_settings_distinguishes_automatic_and_unchanged() {
+    use super::ThreadPatch;
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b","title":"设计","pinned_target_id":"pm"}}"#),
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b"}}"#),
+        ok_json(r#"{"ok":true,"thread":{"id":"a/b"}}"#),
+    ]);
+    let result = client.patch_thread("p", "a/b", &ThreadPatch {
+        title: Some("设计".into()), pinned_target_id: Some(Some("pm".into())),
+    }).unwrap();
+    assert_eq!(result.pinned_target_id.as_deref(), Some("pm"));
+    assert_eq!(result.title, "设计");
+    client.patch_thread("p", "a/b", &ThreadPatch {
+        pinned_target_id: Some(None), ..Default::default()
+    }).unwrap();
+    client.patch_thread("p", "a/b", &ThreadPatch {
+        title: Some("新名称".into()), ..Default::default()
+    }).unwrap();
+    let requests = calls.requests();
+    let payload = |i: usize| serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap();
+    assert_eq!(requests[0].0, "PATCH");
+    assert!(requests[0].1.ends_with("/api/projects/p/threads/a%2Fb"));
+    assert_eq!(payload(0), serde_json::json!({"title":"设计","pinned_target_id":"pm"}));
+    assert_eq!(payload(1), serde_json::json!({"pinned_target_id":null}));
+    assert_eq!(payload(2), serde_json::json!({"title":"新名称"}));
+}
+
+#[test]
+fn messages_accept_historical_context_or_missing_usage() {
+    let old: super::Message = serde_json::from_str("{}").unwrap();
+    assert_eq!((old.sender_ctx_tokens, old.sender_ctx_limit), (None, None));
+    let msg: super::Message = serde_json::from_str(r#"{"sender_ctx_tokens":175000,"sender_ctx_limit":512000}"#).unwrap();
+    assert_eq!((msg.sender_ctx_tokens, msg.sender_ctx_limit), (Some(175000), Some(512000)));
+}
+
+#[test]
+fn member_stream_requests_tail_only_for_initial_cursor() {
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"member_id":"dev","seq":240,"events":[{"seq":240,"type":"text_delta"}]}"#),
+        ok_json(r#"{"member_id":"dev","seq":310,"events":[{"seq":241,"type":"text_delta"}]}"#),
+    ]);
+    let first = client.member_stream("p", "dev", 0).unwrap();
+    assert_eq!((first.seq, first.events[0].seq), (240, 240));
+    let next = client.member_stream("p", "dev", first.seq).unwrap();
+    assert_eq!((next.seq, next.events[0].seq), (310, 241));
+    let requests = calls.requests();
+    assert!(requests[0].1.ends_with("/members/dev/stream?since_seq=0&limit=200&tail=1"));
+    assert!(requests[1].1.ends_with("/members/dev/stream?since_seq=240&limit=50"));
+}
+
+#[test]
+fn routing_and_context_fields_are_optional_and_reset_checks_identity() {
+    let old: super::ThreadInfo = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.default_target_id, None);
+    let thread: super::ThreadInfo = serde_json::from_str(r#"{"default_target_id":"dev"}"#).unwrap();
+    assert_eq!(thread.default_target_id.as_deref(), Some("dev"));
+    let json = r#"{"last_input_tokens":28000,"context_limit_tokens":64000}"#;
+    let member: super::Member = serde_json::from_str(json).unwrap();
+    let page: super::StreamPage = serde_json::from_str(json).unwrap();
+    assert_eq!((page.last_input_tokens, page.context_limit_tokens), (Some(28000), Some(64000)));
+    assert_eq!((member.last_input_tokens, member.context_limit_tokens), (Some(28000), Some(64000)));
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"member_id":"dev"}"#),
+        ok_json(r#"{"ok":true,"member_id":"pm"}"#),
+        Ok(HttpResponse { status: 409, body: br#"{"error":"member_busy"}"#.to_vec() }),
+    ]);
+    client.reset_session("p", "dev").unwrap();
+    assert_eq!(calls.requests()[0], ("POST".into(),
+        "http://127.0.0.1:4318/api/projects/p/members/dev/reset-session".into(), Some(b"{}".to_vec())));
+    assert!(matches!(client.reset_session("p", "dev"), Err(HubError::Decode(_))));
+    assert!(matches!(client.reset_session("p", "dev"), Err(HubError::Rejected { status: 409, .. })));
+}
+
 fn ok_json(body: &str) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec() })
 }
@@ -50,6 +154,41 @@ fn ok_json(body: &str) -> Result<HttpResponse, String> {
 fn client_with(response: Result<HttpResponse, String>) -> (HubClient, Recorded) {
     let recorded = Recorded::default();
     let transport = Arc::new(MockTransport { response, recorded: recorded.clone() });
+    let endpoint = HubEndpoint { url: "http://127.0.0.1:4318/".to_owned() };
+    (HubClient::with_transport(endpoint, transport), recorded)
+}
+
+struct ScriptedTransport {
+    responses: Mutex<std::collections::VecDeque<Result<HttpResponse, String>>>,
+    recorded: Recorded,
+}
+
+impl Transport for ScriptedTransport {
+    fn execute(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
+        self.recorded.0.lock().expect("recorded requests").push((
+            method.to_owned(),
+            url.to_owned(),
+            body.map(<[u8]>::to_vec),
+        ));
+        self.responses
+            .lock()
+            .expect("scripted responses")
+            .pop_front()
+            .unwrap_or_else(|| Err("unexpected request".to_owned()))
+    }
+}
+
+fn scripted_client(responses: Vec<Result<HttpResponse, String>>) -> (HubClient, Recorded) {
+    let recorded = Recorded::default();
+    let transport = Arc::new(ScriptedTransport {
+        responses: Mutex::new(responses.into_iter().collect()),
+        recorded: recorded.clone(),
+    });
     let endpoint = HubEndpoint { url: "http://127.0.0.1:4318/".to_owned() };
     (HubClient::with_transport(endpoint, transport), recorded)
 }
@@ -105,6 +244,42 @@ fn discovery_rejects_missing_corrupt_or_non_loopback() {
 
     write_hub(home.path(), r#"{"url":"ftp://127.0.0.1:4318"}"#);
     assert!(discover_hub(Some(home.path())).is_none());
+}
+
+#[test]
+fn ephemeral_teams_decode_old_projects_and_only_use_temporary_routes() {
+    let old: ProjectSummary = serde_json::from_str(r#"{"id":"legacy"}"#).unwrap();
+    assert!(!old.ephemeral);
+    let pane = super::EphemeralPaneInput {
+        pane_id: 7,
+        window_id: Some(2),
+        ..Default::default()
+    };
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"project_id":"a/b","project":{"id":"a/b","ephemeral":true}}"#),
+        ok_json(r#"{"ok":true,"project_id":"a/b"}"#),
+        ok_json(r#"{"ok":true,"project_id":"a/b","disbanded":true}"#),
+        ok_json(r#"{"ok":true,"project_id":"other","disbanded":true}"#),
+    ]);
+    let team = client.create_ephemeral_team(None, &[pane], None).unwrap();
+    assert!(team.ephemeral);
+    let extra = super::EphemeralPaneInput { pane_id: 9, ..Default::default() };
+    client.add_ephemeral_pane(&team.id, &extra).unwrap();
+    client.disband_ephemeral_team(&team.id).unwrap();
+    assert!(client.disband_ephemeral_team(&team.id).is_err());
+    let requests = calls.requests();
+    let body = |i: usize| {
+        serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/ephemeral-teams"));
+    assert_eq!(body(0), serde_json::json!({"panes":[{"pane_id":7,"window_id":2}]}));
+    assert_eq!(requests[1].0, "POST");
+    assert!(requests[1].1.ends_with("/api/ephemeral-teams/a%2Fb/panes"));
+    assert_eq!(body(1), serde_json::json!({"panes":[{"pane_id":9}]}));
+    assert_eq!(requests[2].0, "DELETE");
+    assert!(requests[2].1.ends_with("/api/ephemeral-teams/a%2Fb"));
+    assert!(requests[2].2.is_none());
 }
 
 #[test]
@@ -277,6 +452,27 @@ fn snapshot_decodes_runs_recent_messages_and_rich_jobs() {
     assert_eq!(job.updated_at.as_deref(), Some("u"));
     assert_eq!(job.assigned_at, None);
     assert_eq!(job.depends_on, ["j7", "j8"]);
+}
+
+#[test]
+fn snapshot_decodes_member_transport_fields_and_approval_escalation() {
+    let (client, _) = client_with(ok_json(
+        r#"{"members":[{"id":"be","role":"研发","state":"running","rpc":true,
+            "cli":"claude","model":"claude-sonnet-4"}],"jobs":[]}"#,
+    ));
+    let snapshot = client.snapshot("p").expect("snapshot");
+    assert_eq!(snapshot.members[0].cli, "claude");
+    assert_eq!(snapshot.members[0].model, "claude-sonnet-4");
+    let (client, _) = client_with(ok_json(
+        r#"{"ok":true,"mode":"auto-all","approval_mode":"auto-all",
+            "escalation":{"timeout_sec":120,"unattended_mode":true,
+            "effective_sec":120,"timeout_action":"deny"}}"#,
+    ));
+    let config = client.approval_config("p").expect("config");
+    assert_eq!(config.mode, "auto-all");
+    assert_eq!(config.escalation.timeout_sec, 120);
+    assert!(config.escalation.unattended_mode);
+    assert_eq!(config.escalation.timeout_action, "deny");
 }
 
 #[test]
@@ -813,6 +1009,217 @@ fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
 }
 
 #[test]
+fn mentions_and_reply_share_one_thread_message() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.send_thread_message("p", "review", "all", "@pm @dev 同步", "chat", Some("m1"), &["图.png".into()]).unwrap();
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body["attachments"], serde_json::json!(["图.png"]));
+    assert_eq!(body["reply_to"], "m1");
+    assert_eq!(body["to_id"], "all");
+    assert_eq!(body["body"], "@pm @dev 同步");
+}
+
+#[test]
+fn chat_message_posts_human_interjection_to_general_thread() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"message":{"id":"m1"}}"#));
+    client.send_chat_message("proj 1", "be", "  hello team  ").expect("send");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    let (method, url, body) = &requests[0];
+    assert_eq!(method, "POST");
+    assert!(url.ends_with("/api/projects/proj%201/messages"), "{url}");
+    let payload: serde_json::Value =
+        serde_json::from_slice(body.as_ref().expect("body")).expect("json");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "thread_id": "general",
+            "from_id": "human",
+            "to_id": "be",
+            "kind": "chat",
+            "body": "hello team",
+        })
+    );
+    assert!(matches!(
+        client.send_chat_message("p", "be", "   "),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(matches!(
+        client.send_chat_message("p", " ", "hi"),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert_eq!(recorded.requests().len(), 1, "empty messages never reach the hub");
+}
+
+#[test]
+fn approval_config_update_puts_mode_and_policy() {
+    let config = r#"{"ok":true,"mode":"auto-all","approval_mode":"auto-all",
+        "escalation":{"timeout_sec":90,"unattended_mode":true,"effective_sec":90,
+        "timeout_action":"deny"}}"#;
+    let (client, recorded) = client_with(ok_json(config));
+    let updated = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate {
+                mode: Some("auto-all".to_owned()),
+                timeout_sec: Some(90),
+                unattended_mode: Some(true),
+            },
+        )
+        .expect("update");
+    assert_eq!(updated.mode, "auto-all");
+    assert_eq!(updated.escalation.timeout_sec, 90);
+    assert!(updated.escalation.unattended_mode);
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "PUT");
+    assert!(requests[0].1.ends_with("/api/projects/proj/approval/config"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "mode": "auto-all",
+            "policy": {"escalation_timeout_sec": 90, "unattended_mode": true},
+        })
+    );
+
+    let (client, recorded) = client_with(ok_json(config));
+    client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("manual".to_owned()), ..Default::default() },
+        )
+        .expect("mode only");
+    let requests = recorded.requests();
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"mode": "manual"}));
+
+    let (client, recorded) = client_with(ok_json(config));
+    client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { timeout_sec: Some(0), ..Default::default() },
+        )
+        .expect("timeout only");
+    let payload: serde_json::Value = serde_json::from_slice(
+        recorded.requests()[0].2.as_ref().expect("body"),
+    )
+    .expect("json");
+    assert_eq!(payload, serde_json::json!({"policy": {"escalation_timeout_sec": 0}}));
+
+    let (client, recorded) = client_with(ok_json(config));
+    assert!(matches!(
+        client.set_approval_config("proj", &ApprovalConfigUpdate::default()),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(recorded.requests().is_empty());
+}
+
+#[test]
+fn add_team_member_preserves_roster_and_binds_requested_pane() {
+    let roster = r#"{"ok":true,"team":{"team_name":"Alpha","custom_flag":true,
+        "members":[{"id":"lead","role":"CEO","cli":"claude","mode":"auto","effort":"high"}]}}"#;
+    let (client, recorded) = scripted_client(vec![
+        ok_json(roster),
+        ok_json(r#"{"ok":true,"team":{"members":[]}}"#),
+        ok_json(r#"{"ok":true,"member":{"id":"be"}}"#),
+    ]);
+    client
+        .add_team_member(
+            "proj",
+            &NewTeamMember {
+                id: " be ".to_owned(),
+                role: "研发".to_owned(),
+                cli: "qodercli".to_owned(),
+                model: " default ".to_owned(),
+                pane_id: Some(12),
+                window_id: None,
+            },
+        )
+        .expect("add member");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0, "GET");
+    assert!(requests[0].1.ends_with("/api/projects/proj/team"));
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.ends_with("/api/projects/proj/team"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[1].2.as_ref().expect("team body")).expect("json");
+    let team = &payload["team"];
+    assert_eq!(team["team_name"], "Alpha");
+    assert_eq!(team["custom_flag"], true);
+    let members = team["members"].as_array().expect("members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["id"], "lead");
+    let added = &members[1];
+    assert_eq!(added["id"], "be");
+    assert_eq!(added["role"], "研发");
+    assert_eq!(added["cli"], "qodercli");
+    assert_eq!(added["model"], "default");
+    assert_eq!(added["mode"], "default");
+    assert_eq!(added["effort"], "medium");
+    assert_eq!(added["is_coordinator"], false);
+    assert_eq!(added["is_approver"], false);
+    assert_eq!(added["pane_id"], serde_json::Value::Null);
+    assert_eq!(requests[2].0, "POST");
+    assert!(requests[2].1.ends_with("/api/projects/proj/members/be/bind"));
+    let bind_payload: serde_json::Value =
+        serde_json::from_slice(requests[2].2.as_ref().expect("bind body")).expect("json");
+    assert_eq!(bind_payload, serde_json::json!({"pane_id": 12}));
+}
+
+#[test]
+fn add_team_member_roster_only_skips_bind_and_rejects_bad_input() {
+    let roster = r#"{"ok":true,"team":{"team_name":"Alpha",
+        "members":[{"id":"lead","role":"CEO","cli":"claude"}]}}"#;
+    let member = NewTeamMember {
+        id: "fe".to_owned(),
+        role: "前端".to_owned(),
+        cli: "qodercli".to_owned(),
+        model: "default".to_owned(),
+        pane_id: None,
+        window_id: None,
+    };
+    let (client, recorded) = scripted_client(vec![ok_json(roster), ok_json(r#"{"ok":true}"#)]);
+    client.add_team_member("proj", &member).expect("roster add");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0, "PUT");
+    assert!(requests[1].1.ends_with("/api/projects/proj/team"));
+
+    let (client, recorded) = scripted_client(vec![ok_json(roster)]);
+    let duplicate = NewTeamMember { id: "lead".to_owned(), ..member.clone() };
+    assert!(matches!(
+        client.add_team_member("proj", &duplicate),
+        Err(HubError::Rejected { status: 409, .. })
+    ));
+    assert_eq!(recorded.requests().len(), 1, "duplicate ids never rewrite the roster");
+
+    assert!(valid_member_id("dev-1_x"));
+    assert!(!valid_member_id(""));
+    assert!(!valid_member_id("bad id"));
+    assert!(!valid_member_id("成员"));
+    assert!(!valid_member_id(&"a".repeat(33)));
+
+    let (client, recorded) = scripted_client(vec![]);
+    let invalid = NewTeamMember { id: "bad id".to_owned(), ..member.clone() };
+    assert!(matches!(
+        client.add_team_member("proj", &invalid),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    let zero_pane = NewTeamMember { id: "new".to_owned(), pane_id: Some(0), ..member };
+    assert!(matches!(
+        client.add_team_member("proj", &zero_pane),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+    assert!(recorded.requests().is_empty());
+}
+
+#[test]
 fn hub_tab_runs_the_skill_script_in_the_foreground_without_a_console_launcher() {
     let node = Path::new("C:/fake/node.exe");
     let script = Path::new("C:/fake/orch.mjs");
@@ -833,3 +1240,243 @@ fn hub_tab_runs_the_skill_script_in_the_foreground_without_a_console_launcher() 
         "no cmd.exe in the launch argv, got {args:?}"
     );
 }
+
+#[test]
+fn channel_and_im_fields_support_old_and_new_snapshots() {
+    let member: super::Member = serde_json::from_str(r#"{"id":"lead","is_coordinator":true,"channel":"acp","supported_channels":["acp","pty"]}"#).unwrap();
+    assert_eq!(member.channel.as_deref(), Some("acp"));
+    assert_eq!(member.supported_channels, ["acp", "pty"]);
+    let thread: super::ThreadInfo = serde_json::from_str(r#"{"unread_count":2,"last_message_preview":"你好","last_activity_at":"today"}"#).unwrap();
+    assert_eq!(thread.unread_count, 2);
+    assert_eq!(thread.last_message_preview.as_deref(), Some("你好"));
+    assert_eq!(serde_json::from_str::<super::ThreadInfo>("{}").unwrap().unread_count, 0);
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.set_member_channel("proj 1", "lead", "acp", true).unwrap();
+    let calls = recorded.requests();
+    assert_eq!(calls[0].0, "POST");
+    assert!(calls[0].1.ends_with("/projects/proj%201/members/lead/channel"));
+    let body: serde_json::Value = serde_json::from_slice(calls[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"channel":"acp", "restart":true}));
+}
+
+#[test]
+fn thread_create_builds_protocol_participants_and_validates_inputs() {
+    let roster = vec![
+        super::Member {
+            id: "lead".to_owned(),
+            role: "CEO".to_owned(),
+            is_coordinator: true,
+            ..Default::default()
+        },
+        super::Member {
+            id: "dev".to_owned(),
+            role: "研发".to_owned(),
+            ..Default::default()
+        },
+        super::Member {
+            id: "qa".to_owned(),
+            role: "测试".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let (pair_roles, pair_mod) = super::build_protocol_participants(
+        super::ThreadPreset::PairChat,
+        &["lead".to_owned(), "dev".to_owned()],
+        &roster,
+    )
+    .expect("pair-chat roles");
+    assert_eq!(pair_roles.get("lead").map(String::as_str), Some("first"));
+    assert_eq!(pair_roles.get("dev").map(String::as_str), Some("second"));
+    assert_eq!(pair_mod, None);
+
+    let (rev_roles, _) = super::build_protocol_participants(
+        super::ThreadPreset::ReviewPair,
+        &["dev".to_owned(), "qa".to_owned()],
+        &roster,
+    )
+    .expect("review-pair roles");
+    assert_eq!(rev_roles.get("dev").map(String::as_str), Some("impl"));
+    assert_eq!(rev_roles.get("qa").map(String::as_str), Some("review"));
+
+    let (brain_roles, brain_mod) = super::build_protocol_participants(
+        super::ThreadPreset::Brainstorm,
+        &["dev".to_owned(), "lead".to_owned()],
+        &roster,
+    )
+    .expect("brainstorm roles");
+    assert_eq!(brain_roles.get("dev").map(String::as_str), Some("participant"));
+    assert_eq!(brain_mod.as_deref(), Some("lead"));
+
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,"thread":{"id":"arch-1","title":"架构评审","kind":"protocol"},"protocol":{"thread_id":"arch-1","state":"implementing","revision":1,"protocol":"review-pair","terminals":["approved","aborted"],"current":{"owners":["dev"]}}}"#,
+    ));
+    let outcome = client
+        .create_thread(
+            "proj",
+            &super::CreateThreadRequest {
+                title: "架构评审".to_owned(),
+                participant_ids: vec!["dev".to_owned(), "qa".to_owned()],
+            },
+            &roster,
+        )
+        .expect("create thread");
+    assert_eq!(outcome.thread.id, "arch-1");
+    assert_eq!(outcome.protocol.expect("protocol").state, "implementing");
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/projects/proj/threads"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert!(payload.get("protocol").is_none());
+    assert_eq!(payload["auto_start"], true);
+    assert_eq!(payload["members"], serde_json::json!(["dev", "qa"]));
+
+    assert!(matches!(
+        client.create_thread(
+            "proj",
+            &super::CreateThreadRequest {
+                title: "   ".to_owned(),
+                participant_ids: vec!["dev".to_owned()],
+            },
+            &roster,
+        ),
+        Err(HubError::Rejected { status: 400, .. })
+    ));
+}
+
+#[test]
+fn human_override_edits_roster_and_guards_general() {
+    let (client, recorded) = scripted_client(vec![ok_json(
+        r#"{"ok":true,"protocol":{"thread_id":"chat","revision":5,"participants":{"qa":"participant"}}}"#,
+    )]);
+    let change = ThreadChange::Members {
+        participants: [("qa".into(), "participant".into())].into(),
+        moderator: Some("qa".into()),
+    };
+    let updated = client.human_override_thread("proj", "chat", 4, &change).unwrap();
+    assert_eq!(updated.participants["qa"], "participant");
+    let abort = ThreadChange::Decision { state: "aborted".into(), note: None };
+    assert!(client.human_override_thread("proj", "general", 0, &abort).is_err());
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.ends_with("/threads/chat/human_override"));
+    let payload: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"revision":4,"participants":{"qa":"participant"},"moderator":"qa"}));
+    let (client, recorded) = client_with(ok_json(r#"{"protocol":{"thread_id":"chat","revision":6}}"#));
+    let invite = ThreadChange::Invite { members: vec!["dev".into()], remove: vec![] };
+    client.human_override_thread("proj", "chat", 5, &invite).unwrap();
+    let calls = recorded.requests();
+    assert!(calls[0].1.ends_with("/threads/chat/members"));
+    let body: serde_json::Value = serde_json::from_slice(calls[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"revision":5,"members":["dev"],"auto_start":true}));
+}
+
+#[test]
+fn human_override_submits_revision_and_surfaces_conflict_errors() {
+    let (client, recorded) = scripted_client(vec![
+        ok_json(
+            r#"{"ok":true,"protocol":{"thread_id":"t1","state":"approved","revision":5,"protocol":"review-pair","terminals":["approved","aborted"],"current":{"terminal":true,"owners":[]}}}"#,
+        ),
+        ok_json(r#"{"ok":true,"message":{"id":"m9"}}"#),
+    ]);
+    let updated = client
+        .human_override_thread("proj", "t1", 4, &ThreadChange::Decision { state: "approved".into(), note: Some("确认采用方案 B".into()) })
+        .expect("override");
+    assert_eq!(updated.state, "approved");
+    assert!(updated.is_terminal());
+    let requests = recorded.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].1.ends_with("/api/projects/proj/threads/t1/human_override"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"revision": 4, "state": "approved"}));
+    assert!(requests[1].1.ends_with("/api/projects/proj/messages"));
+    let msg_payload: serde_json::Value =
+        serde_json::from_slice(requests[1].2.as_ref().expect("body")).expect("json");
+    assert_eq!(msg_payload["thread_id"], "t1");
+    assert_eq!(msg_payload["kind"], "decision");
+    assert_eq!(msg_payload["to_id"], "all");
+    assert_eq!(msg_payload["body"], "确认采用方案 B");
+
+    let (client, recorded) = client_with(Ok(HttpResponse {
+        status: 409,
+        body: br#"{"ok":false,"error":"stale_protocol_revision"}"#.to_vec(),
+    }));
+    let err = client
+        .human_override_thread("proj", "t1", 3, &ThreadChange::Decision { state: "approved".into(), note: Some("not sent".into()) })
+        .expect_err("stale revision must fail");
+    assert_eq!(
+        err,
+        HubError::Rejected { status: 409, message: "stale_protocol_revision".to_owned() }
+    );
+    assert_eq!(recorded.requests().len(), 1, "conflict must not post decision message");
+}
+
+#[test]
+fn approval_config_and_member_model_updates_handle_applied_and_rejections() {
+    let config = r#"{"ok":true,"mode":"auto-safe","approval_mode":"auto-safe","applied":"next_start","daemon_offline":true}"#;
+    let (client, _) = client_with(ok_json(config));
+    let updated = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("auto-safe".to_owned()), ..Default::default() },
+        )
+        .expect("offline update");
+    assert_eq!(updated.applied.as_deref(), Some("next_start"));
+
+    let (client, _) = client_with(Ok(HttpResponse {
+        status: 404,
+        body: br#"{"ok":false,"error":"unknown_route"}"#.to_vec(),
+    }));
+    let err = client
+        .set_approval_config(
+            "proj",
+            &ApprovalConfigUpdate { mode: Some("manual".to_owned()), ..Default::default() },
+        )
+        .expect_err("404 must fail");
+    assert_eq!(
+        err,
+        HubError::Rejected { status: 404, message: "unknown_route".to_owned() }
+    );
+
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.switch_member_model("proj", "dev", "codex", "gpt-5.2").expect("switch");
+    let requests = recorded.requests();
+    assert!(requests[0].1.ends_with("/api/projects/proj/members/dev/switch-agent"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(requests[0].2.as_ref().expect("body")).expect("json");
+    assert_eq!(payload, serde_json::json!({"cli": "codex", "model": "gpt-5.2"}));
+}
+
+#[test]
+fn switch_cli_with_default_model_and_save_offline_roster() {
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
+    client.switch_member_model("proj", "dev", "pi", "default").unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(recorded.requests()[0].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload, serde_json::json!({"cli":"pi", "model":"default"}));
+
+    for cli in ["pi", "codex"] {
+        let (client, recorded) = scripted_client(vec![
+            ok_json(r#"{"team":{"members":[{"id":"dev","cli":"codex","model":"old","channel":"acp","rpc":false,"effort":"high","role":"dev"},{"id":"qa"}]}}"#),
+            ok_json(r#"{"applied_to_daemon":false}"#),
+        ]);
+        let result = client.update_member_model_roster("proj", "dev", cli, "new").unwrap();
+        assert!(matches!(result, super::MemberModelUpdateOutcome::SavedNextStart));
+        let requests = recorded.requests();
+        assert_eq!(requests[1].0, "PUT");
+        let payload: serde_json::Value =
+            serde_json::from_slice(requests[1].2.as_ref().unwrap()).unwrap();
+        let members = &payload["team"]["members"];
+        assert_eq!(members[0]["cli"], cli);
+        assert_eq!(members[0]["model"], "new");
+        assert_eq!(members[0]["role"], "dev");
+        for key in ["channel", "rpc", "effort"] {
+            assert_eq!(members[0].get(key).is_some(), cli == "codex");
+        }
+        assert_eq!(members[1], serde_json::json!({"id":"qa"}));
+    }
+}
+
+mod approval_recovery;

@@ -43,13 +43,11 @@ mod appearance_advanced;
 mod appearance_picker;
 #[path = "background_color.rs"]
 mod background_color;
-mod background_shader;
 mod backup;
 mod command_history;
 mod cursor_motion;
 mod design;
 mod font_picker;
-mod providers;
 mod reset;
 mod scratch_terminal;
 mod scrolling;
@@ -57,14 +55,12 @@ mod search_header;
 mod segmented;
 mod setting_help;
 mod sidebar_spacing;
-mod terminal_effect;
 mod theme_picker;
 
 mod initialization;
 mod keymap;
 mod launcher_actions;
 mod localization;
-mod mobile;
 mod navigation;
 mod notifications;
 mod plugins;
@@ -72,6 +68,8 @@ mod plugins_community;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod plugins_tests;
 mod plugins_view;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod settings_opacity_tests;
 mod shell_picker;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod shell_picker_tests;
@@ -81,26 +79,14 @@ mod skills_tests;
 mod skills_view;
 mod sponsor;
 mod status;
-mod theme_advanced;
-mod theme_community;
-mod theme_community_view;
-mod theme_editor;
 mod theme_foreground;
-mod theme_package;
-mod theme_package_view;
-#[cfg(all(test, feature = "gpui-test-support"))]
-mod theme_studio_tests;
-mod theme_transfer;
-mod theme_transfer_view;
 
 use localization::*;
 pub(super) use navigation::SETTINGS_NAV_WIDTH;
 use navigation::*;
 use shell_picker::*;
 pub(super) use status::SshStatus;
-use status::{
-    AboutUpdateState, BackupCompletion, BackupStatus, ProviderStatus, TerminalImportError,
-};
+use status::{AboutUpdateState, BackupCompletion, BackupStatus, TerminalImportError};
 
 /// 宿主（workspace）监听：设置已写盘 / 终端目录已变 / 请求打开 SSH 会话。
 pub enum SettingsPaneEvent {
@@ -131,22 +117,12 @@ pub struct SettingsPane {
     /// 当前分区（`SECTIONS` 下标）；默认落在应用主页。
     active_section: usize,
     agents: agents::AgentSettingsState,
-    mobile: mobile::MobileState,
     plugins: plugins::PluginsState,
     skills: skills::SkillsState,
     appearance_picker: Option<appearance_picker::AppearancePicker>,
     appearance_picker_seq: u64,
-    shader_picker: Option<Task<()>>,
-    terminal_effect_picker: Option<Task<()>>,
-    shader_custom_open: bool,
-    effect_settings_open: bool,
     media_picker: Option<Task<()>>,
     media_picker_generation: u64,
-    pub(super) theme_editor: Option<theme_editor::ThemeEditor>,
-    theme_editor_seq: u64,
-    pub(super) theme_transfer: theme_transfer::ThemeTransferState,
-    pub(super) theme_package: Option<theme_package::PackageTransfer>,
-    theme_package_seq: u64,
     theme_picker_trigger: FocusHandle,
     icon_picker_trigger: FocusHandle,
     expanded_setting_help: std::collections::HashSet<&'static str>,
@@ -192,16 +168,6 @@ pub struct SettingsPane {
     pub(super) proxy_protocol_select: SharedSelect,
     pub(super) proxy_test_seq: u64,
     pub(super) proxy_test_status: crate::display::ProxyTestStatus,
-    provider_store: crate::ai_providers::ProviderStore,
-    provider_ui: providers::ProviderUi,
-    /// Name / note / website / endpoint / model. Auth JSON is an ephemeral
-    /// editor draft owned by ProviderUi; secrets never enter ProviderStore.
-    provider_inputs: Vec<Entity<InputState>>,
-    provider_status: Option<ProviderStatus>,
-    provider_test_seq: u64,
-    provider_test_running: bool,
-    provider_key_task: Option<Task<()>>,
-    provider_codex_confirm: Option<String>,
     /// SSH 主机列表（共享三键 + merge 权威）；操作后整体重载防漂移。
     /// SSH 区的行为实现拆在 `ssh_settings.rs`（同类型第二个 impl 块）。
     pub(super) ssh_library: super::ssh_settings::library::HostLibraryState,
@@ -312,21 +278,6 @@ impl SettingsPane {
         Ok(())
     }
 
-    /// Persist a related group of preferences against the bytes observed just
-    /// before the editor action. Theme application uses this boundary so an
-    /// external settings writer cannot be silently overwritten after the
-    /// theme document has been saved.
-    pub(super) fn try_persist_checked(
-        &mut self,
-        updates: &[(&str, String)],
-        cx: &mut Context<Self>,
-    ) -> std::io::Result<()> {
-        let revision = crate::theme_library::preferences::load()?;
-        crate::theme_library::preferences::save(&revision, updates)?;
-        self.apply_persisted_runtime(updates, cx);
-        Ok(())
-    }
-
     fn apply_persisted_runtime(&mut self, updates: &[(&str, String)], cx: &mut Context<Self>) {
         let runtime = RuntimeSettings::load();
         let theme = crate::gpui_shell::theme::resolve_theme_name(
@@ -336,57 +287,11 @@ impl SettingsPane {
         );
         self.runtime = runtime.clone();
         let settings = crate::gpui_shell::config::Settings::load_with_runtime(theme, runtime);
-        gpui_component::set_locale(settings.ui_language.gpui_component_locale());
         cx.set_global(settings);
         if updates.iter().any(|(key, _)| matches!(*key, "ssh_proxy_mode" | "ssh_proxy_url")) {
             self.invalidate_proxy_test();
         }
         cx.emit(SettingsPaneEvent::Changed);
-        cx.notify();
-    }
-
-    /// 语言切换不重建输入/下拉实体：重建会丢焦点、编辑值、undo 和订阅。
-    /// 固定候选按稳定 value 保留索引，随后仅替换显示项与 placeholder。
-    fn refresh_localized_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        for (key, select, values) in &self.selects {
-            let selected = select.read(cx).selected_index(cx);
-            let items = localized_select_labels(key, values, language);
-            select.update(cx, |state, cx| {
-                state.set_items(items, window, cx);
-                state.set_selected_index(selected, window, cx);
-            });
-        }
-        self.refresh_shell_items(window, cx);
-
-        for (input, placeholder) in
-            self.provider_inputs.iter().zip(provider_input_placeholders(language))
-        {
-            input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
-        }
-        for (input, key) in [
-            (&self.ssh_label_input, "ssh_label"),
-            (&self.ssh_password_input, "ssh_password"),
-            (&self.ssh_proxy_username_input, "ssh_proxy_username"),
-            (&self.ssh_proxy_password_input, "ssh_proxy_password"),
-            (&self.ssh_jump_host_input, "ssh_jump_host"),
-            (&self.ssh_icon_filter_input, "ssh_icon_filter"),
-            (&self.font_family_input, "font_family"),
-            (&self.font_family_cjk_input, "font_family"),
-            (&self.ui_font_family_input, "font_family"),
-            (&self.backup_pass_input, "backup_password"),
-            (&self.backup_secret_input, "backup_secret"),
-        ] {
-            let placeholder = localized_input_placeholder(key, language);
-            input.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
-        }
-        self.settings_search_input.update(cx, |state, cx| {
-            state.set_placeholder(
-                language.text(crate::i18n::Message::CommonSearchSettings),
-                window,
-                cx,
-            )
-        });
         cx.notify();
     }
 
@@ -440,6 +345,7 @@ impl SettingsPane {
                 | "refresh_environment"
                 | "automatic_command_views"
                 | "settings_follow_opacity"
+                | "background_image_blur"
                 | pebrel_settings::ScratchTerminal::INHERIT_DIRECTORY
                 | pebrel_settings::ScratchTerminal::ESCAPE_TO_HIDE
         ) {
@@ -482,8 +388,11 @@ impl SettingsPane {
             confirm_dialog(
                 dialog,
                 window,
-                language.tr("settings.appearance.background_cover_title"),
-                SharedString::from(language.tr("settings.appearance.background_cover_description")),
+                language.text(crate::i18n::Message::SettingsAppearanceBackgroundCoverTitle),
+                SharedString::from(
+                    language
+                        .text(crate::i18n::Message::SettingsAppearanceBackgroundCoverDescription),
+                ),
                 language.pick("开启", "Enable"),
                 language.pick("取消", "Cancel"),
                 ButtonVariant::Primary,
@@ -562,9 +471,7 @@ impl SettingsPane {
         );
     }
 
-    /// 背景图透明度是**烘焙进纹理**的（decode + 长边压到 2560 + 逐像素乘
-    /// alpha），没有便宜的实时路径：每帧重烘焙一次会直接卡死。所以拖拽期间
-    /// 只让滑块跟手，图面在停手后随一次落盘统一重建。
+    /// 拖动时仅更新合成透明度，释放或失焦后再合并写盘。
     fn set_wallpaper_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
         let opacity = opacity.clamp(0.05, 1.0);
         if (self.runtime.background_image_opacity - opacity).abs() < 1e-4 {
@@ -870,16 +777,9 @@ impl SettingsPane {
             "resume_ai" => flag!(resume_ai),
             "tray" => flag!(tray),
             "panel_resize" => flag!(panel_resize),
+            "background_image_blur" => flag!(background_image_blur),
             "background_image_cover_chrome" => flag!(background_image_cover_chrome),
             "background_media_kind" => pick!(background_media_kind),
-            "terminal_effect_animation" => Some((
-                cur.terminal_effects.animation != def.terminal_effects.animation,
-                def.terminal_effects.animation.settings_value().to_owned(),
-            )),
-            "background_shader_preset" => {
-                Some((cur.background_effects.preset() != "off", "off".to_owned()))
-            },
-            "language" => pick!(language),
             "accept" => pick!(accept),
             "completion_style" => pick!(completion_style),
             "tabs_position" => pick!(tabs_position),
@@ -958,11 +858,6 @@ impl SettingsPane {
                         }
                         if key == "background_media_kind" {
                             this.set_background_kind(&factory, window, cx);
-                            this.sync_select(key, &factory, window, cx);
-                            return;
-                        }
-                        if key == "background_shader_preset" {
-                            this.set_shader_preset(&factory, window, cx);
                             return;
                         }
                         this.persist(&[(key, factory.clone())], cx);
@@ -1201,7 +1096,7 @@ impl SettingsPane {
                 } else if kind == pebrel_settings::BackgroundMediaKind::Video {
                     language.text(crate::i18n::Message::WallpaperVideoPrompt)
                 } else {
-                    language.text(crate::i18n::Message::ThemeEditorChooseImage)
+                    language.text(crate::i18n::Message::WallpaperChooseImage)
                 }
                 .into(),
             ),
@@ -1301,7 +1196,7 @@ impl SettingsPane {
                         } else if video {
                             language.text(crate::i18n::Message::WallpaperChooseVideo)
                         } else {
-                            language.text(crate::i18n::Message::ThemeEditorChooseImage)
+                            language.text(crate::i18n::Message::WallpaperChooseImage)
                         })
                         .disabled(
                             self.media_picker.is_some()
@@ -1628,14 +1523,12 @@ impl SettingsPane {
             0 => self.section_home(window, cx),
             1 => self.section_appearance(window, cx),
             2 => self.section_profiles(window, cx),
-            3 => self.section_providers(window, cx),
             4 => self.section_ssh(window, cx),
             5 => self.section_network(cx),
             6 => self.section_interaction(cx),
             7 => self.section_keymap(cx),
             8 => self.section_advanced(cx),
             10 => self.section_agents(window, cx),
-            MOBILE_SECTION => self.section_mobile(window, cx),
             PLUGINS_SECTION => self.section_plugins(cx),
             SKILLS_SECTION => self.section_skills(window, cx),
             _ => self.section_backup(window, cx),
@@ -1665,15 +1558,8 @@ impl Render for SettingsPane {
         let bg_dragging = self.bg_picker_drag.is_some();
         let ssh_editor_modal = self.ssh_editor_modal(window, cx);
         let appearance_picker_modal = self.appearance_picker_modal(window, cx);
-        let theme_editor_modal = self.theme_editor_modal(window, cx);
-        let theme_transfer_modal = self.theme_transfer_modal(window, cx);
-        let theme_package_modal = self.theme_package_modal(window, cx);
         let backup_drawer = self.backup_drawer(window, cx);
-        let mobile_relay_modal = self.mobile_relay_modal(cx);
-        let mobile_proxy_modal = self.mobile_proxy_modal(cx);
-        let provider_drawer = self.provider_drawer(window, cx);
         let application_page = self.active_section == 0;
-        let mobile_page = self.active_section == MOBILE_SECTION;
         let plugins_page = self.active_section == PLUGINS_SECTION;
         let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
         let peeking = self.wallpaper_peeking();
@@ -1762,7 +1648,7 @@ impl Render for SettingsPane {
                                 content.pt(px(28.0)).pb(px(30.0))
                             })
                             .when(plugins_page, |content| content.pt_4())
-                            .when(mobile_page || self.active_section == 3, |content| content.p_0())
+                            .when(self.active_section == 3, |content| content.p_0())
                             .overflow_y_scrollbar()
                             // Scrollable wraps the content in a block; the full-width flex
                             // column keeps cards aligned when the window is resized.
@@ -1782,7 +1668,7 @@ impl Render for SettingsPane {
                                                     .pt(px(design::CONTENT_PAD_TOP))
                                                     .pb(px(design::CONTENT_PAD_BOTTOM))
                                             })
-                                            .when(matches!(self.active_section, 4 | 9 | 10 | MOBILE_SECTION | PLUGINS_SECTION), |content| {
+                                            .when(matches!(self.active_section, 4 | 9 | 10 | PLUGINS_SECTION), |content| {
                                                 content.items_center()
                                             })
                                             .when(application_page, |content| content.max_w(px(960.0)))
@@ -1792,14 +1678,8 @@ impl Render for SettingsPane {
                     ),
             )
             .when_some(backup_drawer, |root, drawer| root.child(drawer))
-            .when_some(provider_drawer, |root, drawer| root.child(drawer))
             .when_some(ssh_editor_modal, |root, modal| root.child(modal))
             .when_some(appearance_picker_modal, |root, modal| root.child(modal))
-            .when_some(theme_editor_modal, |root, modal| root.child(modal))
-            .when_some(theme_transfer_modal, |root, modal| root.child(modal))
-            .when_some(theme_package_modal, |root, modal| root.child(modal))
-            .when_some(mobile_relay_modal, |root, modal| root.child(modal))
-            .when_some(mobile_proxy_modal, |root, modal| root.child(modal))
             .when(font_picker_open, |root| {
                 root
                     // 搜索框是当前焦点时 Escape 仍沿元素树冒泡到设置根；

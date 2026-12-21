@@ -38,6 +38,21 @@ pub(super) struct TabDrag {
     pub(super) sidebar_group_drop: Option<super::tab_groups::SidebarGroupDrop>,
 }
 
+impl TabDrag {
+    fn local_source_lost(&self, workspace: &NebulaWorkspace) -> bool {
+        // 群聊没有 PTY。拖动中若原位置已变成终端，取消手势，避免移动或合并邻居。
+        self.cross_window.is_none()
+            && workspace.tabs.get(self.source).is_none_or(WorkspaceTab::is_terminal)
+    }
+
+    fn group_source(&self, workspace: &NebulaWorkspace) -> Option<usize> {
+        match &self.cross_window {
+            Some(payload) => payload.source_tab_index(workspace),
+            None => Some(self.source),
+        }
+    }
+}
+
 impl NebulaWorkspace {
     /// 根节点只负责把移出 tab hitbox 的待命拖拽继续交给状态机。
     /// GPUI 的元素监听离开 hover 后不再派发 move，因此这里不能只挂在 tab 行。
@@ -111,8 +126,36 @@ impl NebulaWorkspace {
         if active && outside_window(position, window) && self.tear_out_active_tab_drag(cx) {
             return true;
         }
+        if active && self.over_ephemeral_bar(position, cx) {
+            let drag = self.tab_drag.take().expect("active drag checked above");
+            windowing::clear_cross_window_drag_target(drag.cross_window_target, cx);
+            if let Some(source) = drag.cross_window
+                && source.source_tab_index(self).is_some()
+            {
+                self.drop_team_pane(source.pane_id, cx);
+            }
+            cx.notify();
+            return true;
+        }
         self.release_tab_drag(window, cx);
         active
+    }
+
+    pub(super) fn over_ephemeral_bar(&self, position: Point<Pixels>, cx: &Context<Self>) -> bool {
+        self.details_panel.teams.as_ref().is_some_and(|panel| panel.read(cx).ephemeral_hit(position))
+    }
+
+    pub(super) fn drop_team_pane(&self, pane_id: u64, cx: &mut Context<Self>) {
+        let Some(panel) = self.details_panel.teams.clone() else { return };
+        let Ok(id) = i64::try_from(pane_id) else { return };
+        // The live pane picker reads this workspace, so release its update borrow first.
+        cx.defer(move |cx| {
+            panel.update(cx, |panel, cx| {
+                if panel.active {
+                    panel.drop_ephemeral_pane(id, cx);
+                }
+            });
+        });
     }
 
     pub(super) fn pointer_drag_active(&self) -> bool {
@@ -312,6 +355,11 @@ impl NebulaWorkspace {
         force_tear_out: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.tab_drag.as_ref().is_some_and(|drag| drag.local_source_lost(self)) {
+            self.tab_drag = None;
+            cx.notify();
+            return;
+        }
         let len = self.tabs.len();
         // dock 必须在可变借用 drag 前计算；只有两个 Terminal tab 之间允许。
         // Alt 强制撕出时跳过 dock 求解，避免显示会被撕出覆盖的并入预览。
@@ -327,7 +375,7 @@ impl NebulaWorkspace {
             if drag.axis != TabDragAxis::Vertical || force_tear_out || dock.is_some() {
                 return None;
             }
-            let source = drag.cross_window.as_ref()?.source_tab_index(self)?;
+            let source = drag.group_source(self)?;
             self.sidebar_group_drop_at(source, x, y)
         });
         let (before, after) = self.tab_drag.as_ref().map_or((0, 0), |drag| match drag.axis {
@@ -359,13 +407,11 @@ impl NebulaWorkspace {
     pub(super) fn finish_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.tab_drag.take() else { return };
         windowing::clear_cross_window_drag_target(drag.cross_window_target, cx);
-        if drag.active {
+        if drag.active && !drag.local_source_lost(self) {
             if let Some(nav) = drag.dock {
                 self.dock_tab_into_active(drag.source, nav, window, cx);
             } else if let Some(destination) = drag.sidebar_group_drop {
-                if let Some(source) =
-                    drag.cross_window.and_then(|payload| payload.source_tab_index(self))
-                {
+                if let Some(source) = drag.group_source(self) {
                     self.drop_tab_in_group(source, destination, window, cx);
                 }
             } else {

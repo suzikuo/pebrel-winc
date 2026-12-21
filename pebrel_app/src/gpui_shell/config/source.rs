@@ -61,7 +61,7 @@ fn read(
         let raw = super::load_merged_toml(
             &source.primary_path,
             &mut notice,
-            crate::display::UiLanguage::EnUs,
+            crate::display::UiLanguage::ZhCn,
         );
         if let Some(error) = notice {
             return Err(error);

@@ -1,5 +1,6 @@
 //! Teams panel: injected hub snapshots, member focus events and poll lifetime.
 
+mod ephemeral;
 mod rpc_stream;
 
 use super::*;
@@ -47,13 +48,16 @@ fn job(id: &str, title: &str, state: &str) -> Job {
 fn message() -> TeamMessage {
     TeamMessage {
         id: "msg1".to_owned(),
-        thread_id: "run:run1".to_owned(),
+        thread_id: "general".to_owned(),
         from_id: "pm".to_owned(),
         to_id: "fe".to_owned(),
         kind: "dispatch".to_owned(),
         body: "Assigned job job1".to_owned(),
         status: "delivered".to_owned(),
+        reply_to: None,
+        receipts_json: None,
         created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+        ..Default::default()
     }
 }
 
@@ -71,7 +75,7 @@ fn snapshot() -> TeamsSnapshot {
             summary_zh: None,
             risk: "high".to_owned(),
             status: "pending".to_owned(),
-            created_at: None,
+            created_at: None, ..Approval::default()
         }],
         members: vec![Member {
             id: "m1".to_owned(),
@@ -81,14 +85,23 @@ fn snapshot() -> TeamsSnapshot {
             window_id: Some(1),
             current_job_id: Some("job1".to_owned()),
             is_coordinator: false,
+            is_approver: false,
             on_leave: false,
             rpc: false,
+            ..Member::default()
         }],
         jobs: vec![job("job1", "Ship it", "running")],
         runs: Vec::new(),
         recent_messages: vec![message()],
         recovery_summary: Default::default(),
         scripts_summary: Default::default(),
+        approval_config: Default::default(),
+        source: "daemon".to_owned(),
+        daemon_offline: false,
+        daemon_status: "online".to_owned(),
+        degraded: false,
+        degradation: Vec::new(),
+        ..TeamsSnapshot::default()
     }
 }
 
@@ -166,10 +179,11 @@ fn capsule_fetch(
             .project_id
             .clone()
             .or_else(|| matches.first().map(|matched| matched.project_id.clone()));
-        let snapshot = target
+        let mut snapshot = target
             .and_then(|id| matches.iter().find(|matched| matched.project_id == id))
             .map(|matched| project_snapshot(&matched.project_id, &matched.root))
             .unwrap_or_default();
+        snapshot.all_projects = matches.iter().map(|m| project(&m.project_id, &m.root)).collect();
         calls.lock().unwrap().push(query);
         TeamsFetchResult {
             endpoint: Some(endpoint()),
@@ -261,13 +275,24 @@ impl Render for PanelRoot {
 }
 
 fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTestContext) {
+    let (panel, window) = open_default(cx);
+    // Management fixtures exercise the overview. Launch tests use the product default.
+    panel.update(window, |panel, _| panel.segment = Segment::Overview);
+    (panel, window)
+}
+
+fn open_default(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
     });
     let mut panel = None;
     let (_, window) = cx.add_window_view(|window, cx| {
-        let view = cx.new(TeamsPanel::new);
+        let view = cx.new(|cx| {
+            let mut panel = TeamsPanel::new(cx);
+            panel.templates_fn = Arc::new(|| Err("offline catalog fixture".into()));
+            panel
+        });
         panel = Some(view.clone());
         let probe = cx.new(|_| PanelRoot { panel: view });
         gpui_component::Root::new(probe, window, cx)
@@ -275,6 +300,11 @@ fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTe
     window.simulate_resize(size(px(1000.0), px(900.0)));
     window.run_until_parked();
     (panel.unwrap(), window)
+}
+
+fn click_control(window: &mut VisualTestContext, selector: &'static str) {
+    let bounds = window.debug_bounds(selector).expect(selector);
+    window.simulate_click(bounds.center(), Modifiers::default());
 }
 
 fn draw(window: &mut VisualTestContext) {
@@ -421,7 +451,7 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     panel.update(window, |panel, _| {
         panel.decide_fn = Arc::new(move |_, project, approval, decision| {
             recorded.lock().unwrap().push((project.to_owned(), approval.to_owned(), decision));
-            Ok(())
+            Ok(Default::default())
         });
     });
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -449,7 +479,12 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
+    let thread_tab = window.debug_bounds("teams-chat-thread-general").unwrap();
+    window.simulate_click(thread_tab.center(), Modifiers::default());
+    draw(window);
     assert!(window.debug_bounds("teams-message-msg1").is_some());
+    click_control(window, "teams-chat-back");
+    draw(window);
     let overview = window.debug_bounds("teams-segment-overview").unwrap();
     window.simulate_click(overview.center(), Modifiers::default());
     draw(window);
@@ -459,6 +494,7 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
     window.run_until_parked();
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
 
+    let before_approve = calls.load(Ordering::SeqCst);
     let approve = window.debug_bounds("teams-approve-ap1").unwrap();
     window.simulate_click(approve.center(), Modifiers::default());
     window.run_until_parked();
@@ -467,7 +503,11 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
         *decisions.lock().unwrap(),
         vec![("proj".to_owned(), "ap1".to_owned(), ApprovalDecision::Allow)]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "a successful decision refetches the snapshot");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before_approve + 1,
+        "a successful decision refetches the snapshot"
+    );
 }
 
 #[gpui::test]
@@ -653,7 +693,7 @@ fn failed_restart_shows_the_restart_failed_notice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn member_rows_use_the_role_as_title_and_keep_the_id_below(cx: &mut TestAppContext) {
+fn member_rows_use_canonical_names_and_avatars(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
@@ -665,16 +705,16 @@ fn member_rows_use_the_role_as_title_and_keep_the_id_below(cx: &mut TestAppConte
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
     assert!(window.debug_bounds("teams-member-role-fe1").is_some());
-    assert!(window.debug_bounds("teams-member-id-fe1").is_some());
+    assert!(window.debug_bounds("teams-member-avatar-fe1").is_some());
     assert!(
         window.debug_bounds("teams-member-role-be1").is_some(),
         "an empty role falls back to the id as the row title"
     );
-    assert!(window.debug_bounds("teams-member-id-be1").is_some());
+    assert!(window.debug_bounds("teams-member-avatar-be1").is_some());
 }
 
 #[gpui::test]
-fn right_click_opens_a_focus_only_menu_for_online_members(cx: &mut TestAppContext) {
+fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -688,25 +728,32 @@ fn right_click_opens_a_focus_only_menu_for_online_members(cx: &mut TestAppContex
     draw(window);
     open_member_menu(window, "teams-member-m1");
     assert!(window.debug_bounds("teams-member-menu").is_some());
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-leave-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-dismiss-m1").is_some());
     assert!(
         window.debug_bounds("teams-restart-member-m1").is_none(),
-        "online members only focus"
+        "online members are not restarted from the menu"
     );
     assert!(
-        window.debug_bounds("teams-member-menu-bind-m1").is_none(),
-        "only the offline coordinator binds"
+        window.debug_bounds("teams-member-menu-bind-m1").is_some(),
+        "any member can be rebound to the current pane"
+    );
+    assert!(
+        window.debug_bounds("teams-member-menu-bind-specified-m1").is_some(),
+        "any member can be rebound to a typed pane"
     );
     assert!(events.borrow().is_empty(), "opening the menu must not focus the pane");
 
-    let focus = window.debug_bounds("teams-member-menu-focus-m1").unwrap();
-    window.simulate_click(focus.center(), Modifiers::default());
+    close_member_menu(&panel, window);
+    let row = window.debug_bounds("teams-member-m1").unwrap();
+    window.simulate_click(row.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
     assert!(
         window.debug_bounds("teams-member-menu").is_none(),
-        "acting closes the menu"
+        "row focus keeps the menu closed"
     );
 }
 
@@ -727,7 +774,8 @@ fn hover_button_opens_the_same_menu_without_focusing_the_row(cx: &mut TestAppCon
     window.simulate_click(button.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_some());
+    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
+    assert!(window.debug_bounds("teams-member-menu-bind-m1").is_some());
     assert!(events.borrow().is_empty(), "the ⋯ must not double as row focus");
 }
 
@@ -800,7 +848,7 @@ fn stop_item_shows_for_workers_only(cx: &mut TestAppContext) {
     open_member_menu(window, "teams-member-approver");
     assert!(
         window.debug_bounds("teams-member-menu-stop-approver").is_none(),
-        "the approver's ConPTY tab is daemon-owned"
+        "the built-in approval engine is not a user-managed member"
     );
 }
 
@@ -926,7 +974,7 @@ fn a_second_stop_while_the_first_is_in_flight_is_ignored(cx: &mut TestAppContext
     );
 }
 
-/// Two offline seats: the coordinator must offer "bind", the worker "restart".
+/// Two offline seats: both can bind or restart; only the coordinator skips restart.
 fn coordinator_offline_snapshot() -> TeamsSnapshot {
     let mut data = snapshot();
     data.members = vec![
@@ -972,8 +1020,12 @@ fn offline_coordinator_menu_binds_instead_of_restart(cx: &mut TestAppContext) {
         "workers still restart normally"
     );
     assert!(
-        window.debug_bounds("teams-member-menu-bind-dev").is_none(),
-        "only the coordinator binds a pane"
+        window.debug_bounds("teams-member-menu-bind-dev").is_some(),
+        "plain members bind too, not just the coordinator"
+    );
+    assert!(
+        window.debug_bounds("teams-member-menu-bind-specified-dev").is_some(),
+        "plain members can pick an explicit pane"
     );
 }
 
@@ -1017,15 +1069,23 @@ fn binding_the_coordinator_uses_the_active_pane_and_refetches(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn bind_without_an_active_pane_reports_a_clear_error(cx: &mut TestAppContext) {
+fn bind_without_an_active_pane_falls_back_to_the_hub_resolved_pane(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(coordinator_offline_snapshot()));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
+    let explicit = Arc::new(AtomicUsize::new(0));
+    let explicit_calls = explicit.clone();
     panel.update(window, |panel, _| {
         panel.bind_member_fn = Arc::new(move |_, _, _, _| {
-            counter.fetch_add(1, Ordering::SeqCst);
+            explicit_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        });
+    });
+    let resolved = Arc::new(AtomicUsize::new(0));
+    let resolved_calls = resolved.clone();
+    panel.update(window, |panel, _| {
+        panel.bind_current_member_fn = Arc::new(move |_, _| {
+            resolved_calls.fetch_add(1, Ordering::SeqCst);
+            Err("hub has no current pane".to_owned())
         });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
@@ -1035,11 +1095,75 @@ fn bind_without_an_active_pane_reports_a_clear_error(cx: &mut TestAppContext) {
     window.simulate_click(bind.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing is sent without a pane");
+    assert_eq!(explicit.load(Ordering::SeqCst), 0, "no pane id is fabricated");
+    assert_eq!(resolved.load(Ordering::SeqCst), 1, "the hub resolves the pane server-side");
     assert!(
         window.debug_bounds("teams-bind-error").is_some(),
-        "the missing pane is reported instead of pretending success"
+        "a server-side resolve failure is reported instead of pretending success"
     );
+}
+
+#[gpui::test]
+fn specified_pane_dialog_opens_for_a_plain_member(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    open_member_menu(window, "teams-member-m1");
+    let item = window
+        .debug_bounds("teams-member-menu-bind-specified-m1")
+        .expect("specified bind item");
+    window.simulate_click(item.center(), Modifiers::default());
+    window.run_until_parked();
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-bind-pane-input").is_some(),
+        "the dialog asks for a pane id"
+    );
+}
+
+#[gpui::test]
+fn specified_pane_bind_uses_the_typed_pane_and_refetches(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    panel.update(window, |panel, _| {
+        panel.fetch = counting_fetch(snapshot(), calls.clone());
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = recorded.clone();
+    panel.update(window, |panel, _| {
+        panel.bind_member_fn = Arc::new(move |project_id, member_id, pane_id, window_id| {
+            sink.lock().unwrap().push((
+                project_id.to_owned(),
+                member_id.to_owned(),
+                pane_id,
+                window_id,
+            ));
+            Ok(())
+        });
+    });
+    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.bind_member_to_pane("proj".to_owned(), "m1".to_owned(), 12, cx);
+    });
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        vec![("proj".to_owned(), "m1".to_owned(), 12, None)]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "a bind refetches the snapshot");
+}
+
+#[gpui::test]
+fn pane_ids_must_be_non_negative_integers() {
+    assert_eq!(parse_pane_id("7"), Some(7));
+    assert_eq!(parse_pane_id(" 12 "), Some(12));
+    assert_eq!(parse_pane_id("0"), Some(0));
+    assert_eq!(parse_pane_id("-1"), None);
+    assert_eq!(parse_pane_id("pane"), None);
+    assert_eq!(parse_pane_id(""), None);
 }
 
 #[gpui::test]
@@ -1126,6 +1250,40 @@ fn history_zone_is_collapsed_until_the_toggle_is_clicked(cx: &mut TestAppContext
     window.simulate_click(toggle.center(), Modifiers::default());
     draw(window);
     assert!(window.debug_bounds("teams-job-done1").is_some());
+}
+
+#[gpui::test]
+fn wide_chat_switches_projects_until_terminal_moves_outside_root(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = capsule_fetch(vec![
+            matched("a", "A", "F:/work/a"),
+            matched("b", "B", "F:/work/b"),
+        ], calls.clone());
+        panel.set_active(true, Some("F:/work/a".into()), cx);
+    });
+    draw(window);
+    click_control(window, "teams-switch");
+    draw(window);
+    click_control(window, "teams-project-b");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-wide").is_some());
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.selected_project.as_deref(), Some("b"));
+        panel.set_active(true, Some("F:/work/a".into()), cx);
+        panel.refresh(cx);
+    });
+    draw(window);
+    assert_eq!(calls.lock().unwrap().last().unwrap().project_id.as_deref(), Some("b"));
+    panel.update(window, |panel, cx| panel.set_active(true, Some("/mnt/f/work/b/src".into()), cx));
+    draw(window);
+    assert_eq!(calls.lock().unwrap().last().unwrap().project_id.as_deref(), Some("b"));
+    panel.update(window, |panel, cx| panel.set_active(true, Some("F:/work/a/src".into()), cx));
+    draw(window);
+    assert!(calls.lock().unwrap().last().unwrap().project_id.is_none());
+    assert_eq!(panel.read_with(window, |p, _| p.selected_project.clone()).as_deref(), Some("a"));
 }
 
 #[gpui::test]
@@ -1218,7 +1376,7 @@ fn reports_segment_fetches_on_open_and_opens_the_local_path(cx: &mut TestAppCont
 
     let runs = vec![ReportRun {
         run_id: "run1".to_owned(),
-        reports: vec![report_file("fe.md", "/bus/runs/run1/fe.md")],
+        reports: vec![report_file("report.md", "/bus/runs/run1/report.md")],
     }];
     let next_calls = Arc::new(AtomicUsize::new(0));
     panel.update(window, |panel, _| {
@@ -1231,7 +1389,7 @@ fn reports_segment_fetches_on_open_and_opens_the_local_path(cx: &mut TestAppCont
     let open = window.debug_bounds("teams-report-open-0-0").unwrap();
     window.simulate_click(open.center(), Modifiers::default());
     window.run_until_parked();
-    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/fe.md")]);
+    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/report.md")]);
 }
 
 #[gpui::test]
@@ -1322,7 +1480,7 @@ fn team_json_menu_opens_the_bus_path_and_disables_without_one(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestAppContext) {
+fn double_match_lists_both_teams_with_the_longest_prefix_selected(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let matches = vec![
@@ -1335,10 +1493,12 @@ fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestA
     });
     draw(window);
 
-    assert!(window.debug_bounds("teams-project-capsules").is_some());
-    assert!(window.debug_bounds("teams-project-capsule-narrow").is_some());
-    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
-    assert!(window.debug_bounds("teams-multi-repo-hint").is_some());
+    click_control(window, "teams-switch");
+    draw(window);
+    assert!(window.debug_bounds("teams-project-list").is_some());
+    assert!(window.debug_bounds("teams-project-narrow").is_some());
+    assert!(window.debug_bounds("teams-project-wide").is_some());
+    assert!(window.debug_bounds("teams-create-empty").is_some());
     let (selected, shown) = panel.read_with(window, |panel, _| {
         let shown = panel.data.project.as_ref().map(|project| project.id.clone());
         (panel.selected_project.clone(), shown)
@@ -1352,7 +1512,7 @@ fn double_match_renders_capsules_with_the_longest_prefix_selected(cx: &mut TestA
 }
 
 #[gpui::test]
-fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut TestAppContext) {
+fn choosing_another_team_fetches_that_snapshot_without_resolving(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let matches = vec![
@@ -1366,7 +1526,9 @@ fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut Tes
     draw(window);
     assert_eq!(calls.lock().unwrap().len(), 1, "opening the picker fetches once");
 
-    let wide = window.debug_bounds("teams-project-capsule-wide").expect("second capsule");
+    click_control(window, "teams-switch");
+    draw(window);
+    let wide = window.debug_bounds("teams-project-wide").expect("second team");
     window.simulate_click(wide.center(), Modifiers::default());
     window.run_until_parked();
     draw(window);
@@ -1379,7 +1541,7 @@ fn clicking_another_capsule_fetches_that_snapshot_without_resolving(cx: &mut Tes
     let shown =
         panel.read_with(window, |panel, _| panel.data.project.as_ref().map(|p| p.id.clone()));
     assert_eq!(shown.as_deref(), Some("wide"));
-    assert!(window.debug_bounds("teams-project-capsule-wide").is_some());
+    assert!(window.debug_bounds("teams-view-messages").is_some());
     assert!(window.debug_bounds("teams-control-error").is_none());
 }
 
@@ -1416,7 +1578,7 @@ fn skeleton_stacks_hero_approvals_segments_and_a_scrollable_body(cx: &mut TestAp
     assert!(window.debug_bounds("teams-panel-body").is_some());
     assert!(window.debug_bounds("teams-toolbar").is_some());
     assert!(window.debug_bounds("teams-more-menu").is_some());
-    assert!(window.debug_bounds("teams-open-console").is_some());
+    assert!(window.debug_bounds("teams-open-console").is_none());
 
     let segments = window.debug_bounds("teams-segments").unwrap();
     let body = window.debug_bounds("teams-panel-body").unwrap();
@@ -1534,6 +1696,8 @@ fn success_feedback_auto_dismisses_and_can_be_closed(cx: &mut TestAppContext) {
         "success notices fade out instead of stacking above the body"
     );
 
+    click_control(window, "teams-chat-back");
+    draw(window);
     let start = window.debug_bounds("teams-start-team").unwrap();
     window.simulate_click(start.center(), Modifiers::default());
     window.run_until_parked();
@@ -1553,8 +1717,10 @@ fn member(id: &str, state: &str, coordinator: bool, pane: Option<i64>) -> Member
         window_id: Some(1),
         current_job_id: None,
         is_coordinator: coordinator,
+        is_approver: false,
         on_leave: false,
         rpc: false,
+        ..Member::default()
     }
 }
 
@@ -1610,10 +1776,17 @@ fn overview_shows_run_progress_and_sorts_members(cx: &mut TestAppContext) {
     let pm = top("teams-member-pm", window);
     let be = top("teams-member-be", window);
     let fe = top("teams-member-fe", window);
-    let offline = top("teams-member-off", window);
     assert!(pm < be, "coordinator first, then busy");
     assert!(be < fe, "busy before idle");
-    assert!(fe < offline, "offline last");
+    assert!(
+        window.debug_bounds("teams-member-off").is_none(),
+        "offline/leave members are collapsed by default when active seats exist"
+    );
+    let toggle = window.debug_bounds("teams-offline-members-toggle").expect("offline toggle");
+    window.simulate_click(toggle.center(), Modifiers::default());
+    draw(window);
+    let offline = top("teams-member-off", window);
+    assert!(fe < offline, "offline last after expanding");
 }
 
 #[gpui::test]
@@ -1665,20 +1838,25 @@ fn job_cards_show_meta_and_flag_unmet_dependencies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppContext) {
+fn messages_show_latest_fifty_with_full_markdown_bodies(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let mut data = snapshot();
     data.approvals.clear();
-    data.recent_messages = (0..25)
+    data.recent_messages = (0..55)
         .map(|index| TeamMessage {
             id: format!("msg-{index:02}"),
-            thread_id: "run:run1".to_owned(),
+            thread_id: "general".to_owned(),
             from_id: "pm".to_owned(),
             to_id: "fe".to_owned(),
             kind: "report".to_owned(),
-            body: format!("line one {index}\nline two {index}\nline three {index}"),
+            body: format!(
+                "line one {index}\nline two {index}\nline three {index}\nline four {index}"
+            ),
             status: "delivered".to_owned(),
+            reply_to: None,
+            receipts_json: None,
             created_at: Some("2026-12-07T14:34:12.248Z".to_owned()),
+            ..Default::default()
         })
         .collect();
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(data));
@@ -1688,18 +1866,24 @@ fn messages_show_latest_twenty_and_expand_to_the_full_body(cx: &mut TestAppConte
     let messages = window.debug_bounds("teams-segment-messages").unwrap();
     window.simulate_click(messages.center(), Modifiers::default());
     draw(window);
-    assert!(window.debug_bounds("teams-message-msg-24").is_some());
+    let thread_tab = window.debug_bounds("teams-chat-thread-general").expect("all members");
+    window.simulate_click(thread_tab.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-message-msg-54").is_some());
     assert!(window.debug_bounds("teams-message-msg-05").is_some());
     assert!(
         window.debug_bounds("teams-message-msg-04").is_none(),
-        "only the newest 20 are rendered"
+        "only the newest 50 are rendered in the chat stream"
     );
-    assert!(window.debug_bounds("teams-message-full-msg-24").is_none());
+    assert!(window.debug_bounds("teams-message-full-msg-54").is_some());
 
-    let card = window.debug_bounds("teams-message-msg-24").unwrap();
-    window.simulate_click(card.center(), Modifiers::default());
+    panel.update(window, |panel, cx| {
+        assert!(panel.chat_scroll.max_offset().y > px(0.));
+        assert_eq!(panel.chat_scroll.offset().y, -panel.chat_scroll.max_offset().y);
+        cx.notify();
+    });
     draw(window);
-    assert!(window.debug_bounds("teams-message-full-msg-24").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-54").is_some());
 }
 
 #[gpui::test]
@@ -1708,11 +1892,11 @@ fn reports_fold_by_run_and_open_from_the_whole_row(cx: &mut TestAppContext) {
     let runs = vec![
         ReportRun {
             run_id: "run2".to_owned(),
-            reports: vec![report_file("latest.md", "/bus/runs/run2/latest.md")],
+            reports: vec![report_file("report-final.md", "/bus/runs/run2/report-final.md")],
         },
         ReportRun {
             run_id: "run1".to_owned(),
-            reports: vec![report_file("old.md", "/bus/runs/run1/old.md")],
+            reports: vec![report_file("summary.md", "/bus/runs/run1/summary.md")],
         },
     ];
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
@@ -1743,170 +1927,9 @@ fn reports_fold_by_run_and_open_from_the_whole_row(cx: &mut TestAppContext) {
     let old = window.debug_bounds("teams-report-1-0").unwrap();
     window.simulate_click(old.center(), Modifiers::default());
     window.run_until_parked();
-    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/old.md")]);
+    assert_eq!(*paths.borrow(), vec![PathBuf::from("/bus/runs/run1/summary.md")]);
 }
 
-#[gpui::test]
-fn disband_menu_opens_a_modal_with_cancel_focused_and_enter_sends_nothing(
-    cx: &mut TestAppContext,
-) {
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (panel, window) = open(cx);
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    panel.update(window, |panel, _| {
-        panel.fetch = snapshot_fetch(snapshot());
-        panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
-    });
-    panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
-        panel.set_active(true, None, cx);
-    });
-    draw(window);
-    open_disband_dialog(window);
-
-    assert!(window.debug_bounds("teams-disband-confirm").is_some());
-    assert!(window.debug_bounds("teams-disband-cancel").is_some());
-    assert!(window.debug_bounds("teams-disband-input").is_some());
-    assert!(window.debug_bounds("teams-disband-delete-bus").is_some());
-    let cancel_focus = panel
-        .read_with(window, |panel, _| panel.disband_cancel_focus.clone())
-        .expect("the dialog stores the cancel focus handle");
-    window.update(|window, _| {
-        assert!(cancel_focus.is_focused(window), "取消 must own the initial focus")
-    });
-
-    window.simulate_keystrokes("enter");
-    window.run_until_parked();
-    draw(window);
-    assert!(calls.lock().unwrap().is_empty(), "Enter must never disband");
-    assert!(
-        window.debug_bounds("teams-disband-confirm").is_some(),
-        "the dialog stays open after Enter"
-    );
-
-    window.simulate_keystrokes("escape");
-    window.run_until_parked();
-    draw(window);
-    assert!(window.debug_bounds("teams-disband-confirm").is_none());
-    assert!(calls.lock().unwrap().is_empty());
-    assert!(window.debug_bounds("teams-control-notice").is_none());
-}
-
-#[gpui::test]
-fn disband_confirm_requires_the_exact_id_and_sends_the_origin_pane(cx: &mut TestAppContext) {
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (panel, window) = open(cx);
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    panel.update(window, |panel, _| {
-        panel.fetch = snapshot_fetch(snapshot());
-        panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
-    });
-    panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
-        panel.set_active(true, None, cx);
-    });
-    draw(window);
-
-    // A wrong id cannot confirm: the button stays disabled and nothing is sent.
-    open_disband_dialog(window);
-    type_disband_id(window, "nope");
-    let confirm = window.debug_bounds("teams-disband-confirm").unwrap();
-    window.simulate_click(confirm.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-    assert!(calls.lock().unwrap().is_empty(), "a mismatching id must not disband");
-    assert!(window.debug_bounds("teams-disband-confirm").is_some());
-
-    // The exact id confirms with delete_bus off by default.
-    let input = window.debug_bounds("teams-disband-input").unwrap();
-    window.simulate_click(input.center(), Modifiers::default());
-    window.simulate_keystrokes("ctrl-a");
-    window.simulate_input("proj");
-    draw(window);
-    let confirm = window.debug_bounds("teams-disband-confirm").unwrap();
-    window.simulate_click(confirm.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-    assert_eq!(*calls.lock().unwrap(), vec![("proj".to_owned(), false, Some(42))]);
-    assert!(
-        window.debug_bounds("teams-disband-confirm").is_none(),
-        "a valid confirm closes the modal"
-    );
-    assert!(window.debug_bounds("teams-control-notice").is_some());
-    assert_eq!(
-        panel.read_with(window, |panel, _| panel.feedback.as_ref().map(|f| f.kind)),
-        Some(FeedbackKind::Success)
-    );
-}
-
-#[gpui::test]
-fn disband_checkbox_opts_into_deleting_the_bus(cx: &mut TestAppContext) {
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (panel, window) = open(cx);
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    panel.update(window, |panel, _| {
-        panel.fetch = snapshot_fetch(snapshot());
-        panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
-    });
-    panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
-        panel.set_active(true, None, cx);
-    });
-    draw(window);
-    open_disband_dialog(window);
-    assert!(
-        panel.read_with(window, |panel, _| panel.disband_cancel_focus.is_some()),
-        "the dialog is open"
-    );
-    let checkbox = window.debug_bounds("teams-disband-delete-bus").expect("delete bus checkbox");
-    window.simulate_click(checkbox.center(), Modifiers::default());
-    draw(window);
-    type_disband_id(window, "proj");
-    let confirm = window.debug_bounds("teams-disband-confirm").unwrap();
-    window.simulate_click(confirm.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-    assert_eq!(*calls.lock().unwrap(), vec![("proj".to_owned(), true, Some(42))]);
-}
-
-#[gpui::test]
-fn partial_disband_keeps_the_team_and_reports_close_errors(cx: &mut TestAppContext) {
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let (panel, window) = open(cx);
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let partial = DisbandResult {
-        ok: false,
-        partial: true,
-        close_errors: vec![DisbandPaneError {
-            pane_id: 42,
-            error: "window gone".to_owned(),
-        }],
-        ..DisbandResult::default()
-    };
-    panel.update(window, |panel, _| {
-        panel.fetch = snapshot_fetch(snapshot());
-        panel.disband_fn = disband_seam(partial, calls.clone());
-    });
-    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
-    draw(window);
-    open_disband_dialog(window);
-    type_disband_id(window, "proj");
-    let confirm = window.debug_bounds("teams-disband-confirm").unwrap();
-    window.simulate_click(confirm.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    assert!(window.debug_bounds("teams-control-notice").is_some());
-    assert_eq!(
-        panel.read_with(window, |panel, _| panel.feedback.as_ref().map(|f| f.kind)),
-        Some(FeedbackKind::Error)
-    );
-    assert!(
-        window.debug_bounds("teams-current-project").is_some(),
-        "a partial disband keeps the team registered"
-    );
-}
 
 
 #[gpui::test]
@@ -1930,7 +1953,7 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
             vec![ReportRun {
                 run_id: "run-with-a-long-identifier".to_owned(),
                 reports: vec![report_file(
-                    "a-very-long-report-file-name-that-needs-truncation-in-a-narrow-drawer.md",
+                    "report-final-a-very-long-report-file-name-that-needs-truncation-in-a-narrow-drawer.md",
                     "/bus/runs/report.md",
                 )],
             }],
@@ -1981,9 +2004,12 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
 }
 
 
+mod actions;
 mod board;
+mod chat;
 mod command_center;
 mod create;
+mod disband;
 mod overview;
 
 mod watchers;

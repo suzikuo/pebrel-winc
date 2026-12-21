@@ -2,10 +2,6 @@ use crate::ai_agents::{AgentKind, AgentStatus};
 use gpui::{Context, EventEmitter as _};
 
 impl super::TerminalView {
-    pub(crate) fn is_reading_answer(&self) -> bool {
-        self.answer_reader.is_some()
-    }
-
     pub(super) fn notify_command_done(&self, exit_code: Option<i32>, cx: &mut Context<Self>) {
         if let Some(started) = self.command_started
             && let Some(notification) = crate::notify::Notification::command_finished(

@@ -28,10 +28,6 @@ use super::local::helper_path;
 use crate::ai_hook::{
     AiHookEvent, HOOK_EXE_ENV, LEGACY_HOOK_EXE_ENV, LEGACY_PIPE_ENV, PIPE_ENV, parse_envelope,
 };
-#[cfg(feature = "legacy-shell")]
-use crate::event::{Event, EventType};
-#[cfg(feature = "legacy-shell")]
-use winit::event_loop::EventLoopProxy;
 
 const LISTEN_INSTANCES: usize = 8;
 const MAX_CONCURRENT_READERS: usize = 24;
@@ -98,15 +94,6 @@ impl Drop for Server {
 
 static SERVER: OnceLock<Mutex<Option<Server>>> = OnceLock::new();
 
-/// Create the per-instance pipe, export its name to future children, and
-/// start the accept loop. Must run before the first PTY spawns.
-#[cfg(feature = "legacy-shell")]
-pub fn spawn_server(proxy: EventLoopProxy<Event>) {
-    spawn_pipe_server(move |event| {
-        proxy.send_event(Event::new(EventType::AiHook(event), None)).is_ok()
-    });
-}
-
 /// GPUI owns a different event loop, but hook parsing and pipe ownership
 /// stay identical. The workspace drains this channel on its foreground
 /// executor and routes events by the same stable pane id contract.
@@ -123,7 +110,8 @@ pub(super) fn shutdown() {
     }
 }
 
-fn spawn_pipe_server(sink: impl Fn(AiHookEvent) -> bool + Send + 'static) {
+/// Start before the first PTY spawns so children inherit the per-instance pipe name.
+pub(crate) fn spawn_pipe_server(sink: impl Fn(AiHookEvent) -> bool + Send + 'static) {
     let name = format!(r"\\.\pipe\pebrel-notify-{}", std::process::id());
     // SAFETY: single-threaded startup; no other thread reads the env yet.
     unsafe {

@@ -10,8 +10,7 @@ fn draw(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn command_search_tracks_language_without_replacing_the_query(cx: &mut TestAppContext) {
-    use crate::i18n::UiLanguage;
+fn command_search_keeps_query_and_selection_on_refresh(cx: &mut TestAppContext) {
     use gpui::{Element as _, IntoElement as _, RenderOnce as _};
 
     let directory = tempfile::tempdir().unwrap();
@@ -28,15 +27,11 @@ fn command_search_tracks_language_without_replacing_the_query(cx: &mut TestAppCo
     });
     let original_id = input.entity_id();
     let original_cursor = input.read_with(&cx, |input, _| input.cursor_position());
-    for (language, expected) in [
-        (UiLanguage::EnUs, "Search saved commands…"),
-        (UiLanguage::ZhCn, "搜索已保存命令…"),
-        (UiLanguage::EnUs, "Search saved commands…"),
-    ] {
+    {
+        let expected = "搜索已保存命令…";
         cx.update(|window, cx| {
-            let mut settings =
+            let settings =
                 crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
-            settings.ui_language = language;
             cx.set_global(settings);
             workspace.update(cx, |_, cx| cx.notify());
             window.refresh();
@@ -61,8 +56,6 @@ fn open_manager(
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         super::super::init(cx);
         windowing::initialize(cx, hub.clone());
     });
@@ -477,7 +470,7 @@ fn builtin_delete_can_be_cancelled_and_stays_deleted_after_reopening(cx: &mut Te
     assert!(
         saved
             .builtin_commands(
-                crate::i18n::UiLanguage::EnUs,
+                crate::i18n::UiLanguage::ZhCn,
                 crate::saved_commands::builtins::CommandPlatform::Windows
             )
             .iter()

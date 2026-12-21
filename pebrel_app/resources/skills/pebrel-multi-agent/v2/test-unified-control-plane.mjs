@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import path from "node:path";
 import os from "node:os";
+import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { startAgentRuntimeHost } from './agent-runtime-host.mjs';
 import { startHub } from "./orch-hub.mjs";
 import { ProjectMounts } from "./project-mounts.mjs";
 import { startWslHost } from "./wsl-host.mjs";
@@ -20,6 +25,53 @@ async function project(dir, id, team = JSON.stringify({ members: roster })) {
   await writeFile(path.join(bus, "team.json"), team);
   return { id, root, bus, name: id, group: id };
 }
+
+test("mounted WSL proxy follows host health without a daemon beacon", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "orch-mounted-health-"));
+  const previous = process.env.ORCH_WSL_BEACON_POLL_MS;
+  let healthy = true;
+  let hub;
+  const host = createServer((req, res) => {
+    if (req.url === "/project/health" && !healthy) res.statusCode = 503;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: healthy, members: [] }));
+  });
+  t.after(async () => {
+    if (previous === undefined) delete process.env.ORCH_WSL_BEACON_POLL_MS;
+    else process.env.ORCH_WSL_BEACON_POLL_MS = previous;
+    await hub?.stop();
+    host.close();
+    host.closeAllConnections();
+    await rm(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  await new Promise(resolve => host.listen(0, "127.0.0.1", resolve));
+  const registryPath = path.join(dir, "registry.json");
+  const p = { ...await project(dir, "guest"), runtime: "wsl", control_plane: "mounted",
+    wsl: { distro: "Mock", linux_root: "/guest" } };
+  const daemon = { project_id: p.id, runtime: "wsl", status: "online", token: "mock",
+    url: `http://127.0.0.1:${host.address().port}/project` };
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p], daemons: [daemon] }));
+  process.env.ORCH_WSL_BEACON_POLL_MS = "80";
+  // Use the existing registration without launching a real distro at startup.
+  hub = await startHub({ port: 0, quiet: true, registryPath, unified: false });
+  const entry = () => hub.registry.daemons[0];
+  async function waitFor(status) {
+    for (let i = 0; i < 100; i++) {
+      if (entry()?.last_seen_at && entry().status === status) return;
+      await delay(25);
+    }
+    assert.fail(`expected ${status}, got ${entry()?.status} (${entry()?.offline_reason})`);
+  }
+  await waitFor("online");
+  const members = `${hub.meta.url}/api/projects/guest/members`;
+  assert.equal((await fetch(members)).status, 200);
+  healthy = false;
+  await waitFor("offline");
+  assert.equal(entry().offline_reason, "health_check_failed");
+  healthy = true;
+  await waitFor("online");
+  assert.equal((await fetch(members)).status, 200);
+});
 
 test("unified HTTP, SSE and project databases isolate data and degraded mounts", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-unified-"));
@@ -66,6 +118,134 @@ test("unified HTTP, SSE and project databases isolate data and degraded mounts",
   assert.equal(members.members[0].id, "alpha-only");
   assert.equal(await send(url("alpha", "unmount")).then((res) => res.status), 200);
   assert.equal(await fetch(url("beta", "members")).then((res) => res.status), 200);
+});
+
+test('mounted Hub persists channels and manages chat members and attachments', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orch-chat-'));
+  const registryPath = path.join(dir, 'registry.json');
+  const hostDir = path.join(dir, 'pi-runtime');
+  await mkdir(hostDir);
+  let hub;
+  const opened = [];
+  const host = await startAgentRuntimeHost({ dir: hostDir, createSession: ({ target }) => ({
+    target, id: target.member_id, ready: async () => { opened.push(target.member_id); }, close: async () => {},
+    snapshot: () => ({ id: target.member_id, target, pane: { ...target, task_state: 'idle', agent: { session_id: 'ctx' } } }),
+  }) });
+  t.after(async () => { await hub?.stop(); await host.stop(); await rm(dir, { recursive: true, force: true, maxRetries: 6 }); });
+  await writeFile(path.join(hostDir, 'host.json'), JSON.stringify(host.meta));
+  const p = await project(dir, 'alpha', JSON.stringify({ members: roster.map(m => ({ ...m, rpc: true })) }));
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p] }));
+  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false } });
+  const base = `${hub.meta.url}/api/projects/alpha`;
+  const request = async (route, body, method = body ? 'POST' : 'GET') => {
+    const res = await fetch(`${base}/${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const data = await res.json();
+    assert.ok(res.ok, JSON.stringify(data));
+    return data;
+  };
+  await request('mount', {});
+  assert.equal((await send(`${base}/members/lead/channel`, { channel: 'acp' })).status, 400);
+  const updated = await request('members/lead', { channel: 'rpc', restart: true }, 'PATCH');
+  assert.equal(updated.restarted, false);
+  assert.deepEqual(updated.member.supported_channels, ['rpc', 'pty']);
+  const legacy = await request('threads', { title: 'pre-protocol' });
+  const upgraded = await request(`threads/${legacy.thread.id}/members`, { revision: 0, members: ['lead'], auto_start: false });
+  assert.deepEqual(upgraded.protocol.participants, { lead: 'member' });
+  assert.deepEqual(upgraded.started_members, []);
+  const chat = await request('threads', { title: 'test', members: ['lead'] });
+  assert.deepEqual(chat.started_members, ['lead'], JSON.stringify(chat));
+  const thread = `threads/${chat.thread.id}`;
+  const renamed = await request(thread, { title: '  项目组 ', pinned_target_id: 'lead' }, 'PATCH');
+  assert.equal(renamed.thread.title, '项目组');
+  assert.equal(renamed.thread.pinned_target_id, 'lead');
+  assert.ok(Object.hasOwn(renamed.thread, 'default_target_id'));
+  for (const patch of [{ title: ' ' }, { pinned_target_id: 'other' }, { pinned_target_id: 'unknown' }]) {
+    const result = await fetch(`${base}/${thread}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    assert.equal(result.status, 400);
+  }
+  const add = await request(`${thread}/members`, { members: ['other'] });
+  assert.deepEqual(add.started_members, ['other'], JSON.stringify(add));
+  assert.deepEqual(opened, ['lead', 'other']);
+  const restart = await request('members/lead/channel', { channel: 'rpc', restart: true });
+  assert.equal(restart.restarted, true);
+  const files = ['C:/临时/a b.png'];
+  await request(`${thread}/messages`, { body: 'hello', attachments: files });
+  assert.deepEqual((await request(`${thread}/messages`)).messages.at(-1).attachments, files);
+  const summary = (await request('threads')).threads.find(entry => entry.id === chat.thread.id);
+  assert.equal(summary.title, '项目组');
+  assert.equal(summary.pinned_target_id, 'lead');
+  assert.equal(summary.last_message_preview, 'hello');
+  assert.ok(summary.last_activity_at && summary.unread_count === 0);
+  // Unread is per (channel, member): an agent reply to the human raises it,
+  // marking the channel read clears it, and a newer reply counts again.
+  await request(`${thread}/messages`, { from_id: 'lead', to_id: 'human', body: 'reply one' });
+  const unreadSummary = (await request('threads')).threads.find(entry => entry.id === chat.thread.id);
+  assert.equal(unreadSummary.unread_count, 1);
+  const one = (await request(`${thread}/messages`)).messages.at(-1);
+  assert.ok(Number.isSafeInteger(one.seq) && one.seq > 0, 'messages expose rowid seq');
+  assert.equal(unreadSummary.first_unread_id, one.id);
+  assert.equal(unreadSummary.first_unread_rowid, one.seq);
+  const missingTail = await send(`${base}/${thread}/read`, { member_id: 'human' });
+  assert.equal(missingTail.status, 400);
+  assert.equal((await missingTail.json()).error, 'read_tail_required');
+  const read = await request(`${thread}/read`, { member_id: 'human', upto_rowid: one.seq });
+  assert.equal(read.cursor.unread_count, 0);
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 0);
+  await request(`${thread}/messages`, { from_id: 'lead', to_id: 'human', body: 'reply two' });
+  const two = (await request(`${thread}/messages`)).messages.at(-1);
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 1);
+  const otherMember = await request(`${thread}/read`, { member_id: 'lead', upto_rowid: two.seq });
+  assert.equal(otherMember.cursor.member_id, 'lead');
+  assert.equal((await request('threads')).threads.find(entry => entry.id === chat.thread.id).unread_count, 1);
+  const badTail = await send(`${base}/${thread}/read`, { member_id: 'human', upto_rowid: 999999 });
+  assert.equal(badTail.status, 400);
+  assert.equal((await badTail.json()).error, 'invalid_read_tail');
+  const anchored = await request(`${thread}/messages?around_rowid=${one.seq}`);
+  assert.equal(anchored.messages[0].id, one.id);
+  assert.equal((await send(`${base}/${thread}/messages?around_rowid=x`)).status, 400);
+  assert.equal((await send(`${base}/${thread}/read`, { member_id: ' ' })).status, 400);
+  const removed = await request(`${thread}/members`, { members: ['other'], stop_members: ['other', 'lead'] }, 'DELETE');
+  assert.deepEqual(removed.stopped_members, ['other']);
+  assert.deepEqual((await request(thread, { stop_members: ['lead'] }, 'DELETE')).stopped_members, ['lead']);
+});
+
+test('Hub forwards member stream cursors and keeps each project scoped', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orch-stream-'));
+  let hub;
+  t.after(async () => { await hub?.stop(); await rm(dir, { recursive: true, force: true, maxRetries: 6 }); });
+  const registryPath = path.join(dir, 'registry.json');
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [await project(dir, 'alpha')] }));
+  const agentSessions = {
+    wantsRpc: () => true,
+    command: async (member_id, action, { since, limit }) => {
+      if (action === 'new_session' || since === Number.MAX_SAFE_INTEGER) {
+        return { ok: true, session: { id: 'rpc', pane: { task_state: 'idle', state_change_seq: 1,
+          agent: { session_id: action === 'new_session' ? 'fresh' : 'old' } } } };
+      }
+      assert.equal(action, 'snapshot');
+      assert.deepEqual([since, limit], [12, 2]);
+      return { ok: true, session: { last_seq: 13, events: [
+        { seq: 13, ts: 100, member_id, type: 'text_delta', data: { text: 'hello' } },
+      ] } };
+    },
+  };
+  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false, agentSessions } });
+  const base = `${hub.meta.url}/api/projects/alpha`;
+  for (const path of ['/', '/index.html', '/app.js']) {
+    const response = await fetch(`${hub.meta.url}${path}`);
+    assert.equal(response.status, 404);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+  }
+  await send(`${base}/mount`);
+  await send(`${base}/members`, { id: 'dev' });
+  const page = await (await fetch(`${base}/members/dev/stream?since_seq=12&limit=2`)).json();
+  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, last_input_tokens: null, context_limit_tokens: 512000, events: [
+    { seq: 13, ts: 100, member_id: 'dev', type: 'text_delta', data: { text: 'hello' } },
+  ] });
+  assert.equal((await fetch(`${base}/members/unknown/stream`)).status, 404);
+  const response = await fetch(`${base}/members/dev/reset-session`, { method: 'POST' });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, member_id: 'dev', context_id: 'fresh' });
 });
 
 test("explicit bind and launchSeat share pane ownership across projects and generations", async (t) => {
@@ -133,6 +313,63 @@ test("shared claims prevent collisions across independent runtime hosts", async 
   assert.throws(() => contexts[1].store.upsertMember({ id: "two", pane_id: 8 }), { code: "pane_already_bound" });
   contexts[0].store.stopMember("one");
   assert.equal(contexts[1].store.upsertMember({ id: "two", pane_id: 8 }).pane_id, 8);
+});
+
+test("WSL ensure reuses matching hosts and replaces stale code once under contention", { skip: process.platform !== "linux" }, async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "orch-host-upgrade-"));
+  const key = "0123456789abcdef";
+  const metadata = path.join(home, ".cache", "pebrel-orch", "hosts", key, "host.json");
+  const skill = path.join(home, "skill");
+  const script = path.join(skill, "v2", "wsl-host.mjs");
+  t.after(async () => {
+    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    if (record) {
+      const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").catch(() => "");
+      if (args.split("\0").includes(metadata)) process.kill(record.pid, "SIGTERM");
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  await cp(new URL("../", import.meta.url), skill, { recursive: true });
+  const ensure = async () => {
+    const { stdout } = await promisify(execFile)(process.execPath, [script, "ensure", key, path.join(home, "claims")], {
+      env: { ...process.env, HOME: home, ORCH_HUB_DISCOVERY: "0" }, timeout: 9000,
+    });
+    return JSON.parse(stdout.trim().split("ORCH_WSL_HOST=").at(-1));
+  };
+  const health = host => fetch(`${host.url}/host`, {
+    headers: { Authorization: `Bearer ${host.token}` }, signal: AbortSignal.timeout(1000),
+  }).then(res => res.json());
+  const first = await ensure();
+  assert.match(first.fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal((await health(first)).version, first.version);
+  assert.deepEqual(await ensure(), first);
+  await appendFile(path.join(skill, "v2", "orch-daemon.mjs"), "\n// upgraded routes\n");
+  const [second, concurrent] = await Promise.all([ensure(), ensure()]);
+  assert.deepEqual(second, concurrent);
+  assert.notEqual(second.pid, first.pid);
+  assert.notEqual(second.fingerprint, first.fingerprint);
+  assert.equal((await health(second)).fingerprint, second.fingerprint);
+  await assert.rejects(health(first));
+  await writeFile(metadata, JSON.stringify({ ...second, version: "old" }));
+  const third = await ensure();
+  assert.notEqual(third.pid, second.pid);
+  assert.equal(third.version, first.version);
+  const { version, fingerprint, ...legacy } = third;
+  await writeFile(metadata, JSON.stringify(legacy));
+  const upgraded = await ensure();
+  assert.notEqual(upgraded.pid, third.pid);
+  assert.equal(upgraded.version, version);
+  assert.equal(upgraded.fingerprint, fingerprint);
+  assert.deepEqual(await ensure(), upgraded);
+
+  let previous = upgraded;
+  for (const file of ["collaboration.mjs", "headless-guard.mjs"]) {
+    await appendFile(path.join(skill, "v2", file), "\n// same-version update\n");
+    const next = await ensure();
+    assert.notEqual(next.fingerprint, previous.fingerprint, file);
+    assert.notEqual(next.pid, previous.pid, file);
+    previous = next;
+  }
 });
 
 test("one guest Host mounts two Linux SQLite databases and survives client reattachment", { skip: process.platform !== "linux" }, async (t) => {

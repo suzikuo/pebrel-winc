@@ -88,21 +88,6 @@ async function hubRequest(baseUrl, method, apiPath, body = null, timeoutMs = 300
   return data;
 }
 
-function openBrowser(url) {
-  try {
-    if (process.platform === "win32") {
-      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    } else if (process.platform === "darwin") {
-      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
-    } else {
-      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function killPidTree(pid) {
   if (process.platform === "win32") {
     try {
@@ -197,7 +182,6 @@ async function hubStart(opts) {
     killPidTree(child.pid);
     return { ok: false, error: "hub_start_timeout", log: logTail };
   }
-  if (!opts["no-open"]) openBrowser(meta.url);
   return { ok: true, already_running: false, url: meta.url, port: meta.port, pid: meta.pid, registry: registryPath, log: logPath, background: true };
 }
 
@@ -254,13 +238,6 @@ async function hubPair(opts) {
   return hubRequest(url, "POST", "/api/auth/pair", body, 3000);
 }
 
-async function hubOpen(opts) {
-  const registryPath = hubRegistryPath(opts);
-  const meta = readHubJson(registryPath);
-  if (!meta?.url) throw new Error("hub is not running (missing hub.json)");
-  return { ok: openBrowser(meta.url), opened: meta.url };
-}
-
 async function hubCommand(sub, opts) {
   switch (sub) {
     case "start":
@@ -271,8 +248,6 @@ async function hubCommand(sub, opts) {
       return hubStop(opts);
     case "pair":
       return hubPair(opts);
-    case "open":
-      return hubOpen(opts);
     default:
       throw new Error(`unknown hub command: ${sub}`);
   }
@@ -711,11 +686,12 @@ async function gcCommand(busDir, opts) {
 }
 
 
-export function writeMcpConfigFile(busDir, memberId, { transport = "http", registration } = {}) {
+export function writeMcpConfigFile(busDir, memberId, { transport = "http", registration, sessionKey = null } = {}) {
   const absBus = path.resolve(busDir);
   const cfgDir = path.join(absBus, "v2", "mcp-configs");
   fs.mkdirSync(cfgDir, { recursive: true });
-  const cfgPath = path.join(cfgDir, `${memberId}.json`);
+  const fileBase = sessionKey ? `${memberId}-${sessionKey.slice(0, 12)}` : memberId;
+  const cfgPath = path.join(cfgDir, `${fileBase}.json`);
   const meta = readDaemonMeta(absBus);
 
   // Prefer Streamable HTTP MCP directly against orch-daemon (0 child node.exe processes, 0 Windows conhost black windows!)
@@ -736,12 +712,13 @@ export function writeMcpConfigFile(busDir, memberId, { transport = "http", regis
       env: {
         ORCH_BUS_DIR: absBus,
         ORCH_MEMBER_ID: memberId,
+        ...(sessionKey ? { ORCH_MEMBER_SESSION_KEY: sessionKey } : {}),
       },
     };
   }
 
   if (registration === "extension") {
-    const extension = path.join(cfgDir, `${memberId}.mjs`);
+    const extension = path.join(cfgDir, `${fileBase}.mjs`);
     const name = `pebrel-orch-${String(memberId).replace(/[^a-z0-9_-]/gi, "-")}`;
     const server = { ...serverEntry, exposure: "direct" };
     fs.writeFileSync(extension, `export default (api) => api.registerMcpServer(${JSON.stringify(name)}, ${JSON.stringify(server)});\n`, "utf8");
@@ -779,8 +756,8 @@ async function approvalCommand(sub, value, busDir, opts) {
       const body = {};
       const rawMode = value && !String(value).startsWith("-") ? String(value).trim().toLowerCase() : null;
       if (rawMode) {
-        if (!["auto-safe", "smart", "manual"].includes(rawMode)) {
-          throw new Error(`invalid approval mode: ${rawMode} (auto-safe|smart|manual)`);
+        if (!["auto-safe", "auto-all", "smart", "manual"].includes(rawMode)) {
+          throw new Error(`invalid approval mode: ${rawMode} (auto-safe|auto-all|smart|manual)`);
         }
         body.mode = rawMode;
       }
@@ -797,11 +774,6 @@ async function approvalCommand(sub, value, busDir, opts) {
         policy.max_consecutive_denies_per_job = n;
       }
       if (Object.keys(policy).length) body.policy = policy;
-      if (opts["pane-action"] !== undefined) {
-        const action = String(opts["pane-action"]).toLowerCase();
-        if (!["close", "park"].includes(action)) throw new Error("--pane-action must be close|park");
-        body.approver_pane_action = action;
-      }
       if (!body.mode && !body.policy) {
         const cfg = await api(busDir, "GET", "/approval/config");
         return opts.json ? cfg : humanApprovalConfig(cfg);
@@ -946,7 +918,7 @@ Commands:
   thread-create --file <json>                  (create a thread from a protocol and roster)
   thread-show --id <thread_id>
   thread-override --id <thread_id> --file <json> (apply a revision-bound human override)
-  ack --id <msg_id> [--member <id>]
+  ack <msg_id> | --id <msg_id> | --thread <thread_id> [--member <id>]
   run-create --id <id> --title <title> [--goal <text>] [--root <dir>]
   job-add --run <run_id> --id <job_id> --title <title> [--role dev] [--priority 50] [--depends a,b] [--brief <path>] [--report <path>]
   job-complete --id <job_id> [--status done] [--summary <text>] [--report <path>] [--merge]
@@ -955,16 +927,17 @@ Commands:
   job-edit   --id <job_id> [--title <t>] [--role <r>] [--priority <n>] [--depends a,b] [--brief <path>] [--report <path>] [--summary <text>]   (queued only)
   job-delete --id <job_id> [--reason <text>]   (queued only)
   approve --id <apr_id> [--decision allowed|denied|dismissed] [--similar] [--scope project|member] [--reason <text>]
-  approval mode [auto-safe|smart|manual] [--pane-action close|park] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
+  approval mode [auto-safe|auto-all|smart|manual] [--unattended on|off] [--timeout <sec>] [--max-consecutive-denies <n>] [--json]
   approval allowlist [list | revoke --id <alw_id> | clear]
   config show|validate [--cli <name>] [--offline]  (effective orchestration settings or validation errors)
   approval config [--json]   (print the daemon's effective approval configuration)
+  switch-agent --member <id> [--cli <cli>] [--model <model>] | --fallback-index <n>
+  retry-quota --member <id>
   mcp-config --member <id>   (writes --mcp-config JSON file for qodercli/claude)
-  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--no-open] [--legacy-daemons]
+  hub start [--port 4318] [--host 127.0.0.1] [--registry <path>] [--foreground] [--legacy-daemons]
   hub status [--registry <path>]
   hub stop   [--registry <path>]
   hub pair   [--registry <path>] [--base-url <url>] [--qr]   (prints pairing code + pair_url; --qr also renders ASCII QR on stderr)
-  hub open   [--registry <path>]
   recovery status                       (self-healing policy, breaker states, recent events)
   recovery toggle --on|--off [--member <id>]   (toggle recovery globally or per member)
   recovery reset [--job <id>] [--member <id>] [--all]   (clear breakers; --resume-now to re-evaluate)
@@ -1026,6 +999,16 @@ Commands:
     case "gc":
       out = await gcCommand(busDir, opts);
       break;
+    case "switch-agent":
+    case "retry-quota": {
+      const member = opts.member;
+      if (typeof member !== "string" || !member) throw new Error("--member is required");
+      const fallback = opts["fallback-index"];
+      const body = cmd === "switch-agent" ? { cli: opts.cli, model: opts.model,
+        ...(fallback == null ? {} : { fallback_index: /^\d+$/.test(String(fallback)) ? Number(fallback) : -1 }) } : {};
+      out = await api(busDir, "POST", `/members/${encodeURIComponent(member)}/${cmd}`, body);
+      break;
+    }
     case "member-add":
       out = await api(busDir, "POST", "/members", {
         id: opts.id,
@@ -1034,6 +1017,7 @@ Commands:
         model: opts.model || "default",
         mode: opts.mode || null,
         effort: opts.effort || null,
+        adapter_host: Boolean(opts['adapter-host']),
         pane_id: opts.pane != null ? Number(opts.pane) : null,
         window_id: opts.window != null ? Number(opts.window) : null,
         pebrel_generation: opts["pebrel-generation"],
@@ -1101,7 +1085,9 @@ Commands:
       );
       break;
     case "ack":
-      out = await api(busDir, "POST", `/messages/${encodeURIComponent(opts.id)}/ack`, {
+      if (!opts.thread && !opts.id && !pos[1]) throw new Error('ack requires a message id or --thread');
+      out = await api(busDir, "POST", opts.thread ? '/messages/ack-thread' : `/messages/${encodeURIComponent(opts.id || pos[1])}/ack`, {
+        thread_id: opts.thread,
         actor_id: opts.member || process.env.ORCH_MEMBER_ID || null,
       });
       break;

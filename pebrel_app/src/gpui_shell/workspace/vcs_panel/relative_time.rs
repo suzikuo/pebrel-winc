@@ -37,25 +37,4 @@ mod tests {
         assert_eq!(git_relative_time_at(now - 31_536_001, now, UiLanguage::ZhCn), "1 年前");
     }
 
-    #[test]
-    fn git_history_time_uses_the_active_language_and_english_fallback() {
-        let now = 100_000_000;
-        for (seconds, expected) in [
-            (-1, "just now"),
-            (59, "just now"),
-            (60, "1 minute ago"),
-            (120, "2 minutes ago"),
-            (3_600, "1 hour ago"),
-            (7_200, "2 hours ago"),
-            (86_400, "1 day ago"),
-            (172_800, "2 days ago"),
-            (2_592_001, "1 month ago"),
-            (5_184_000, "2 months ago"),
-            (31_536_001, "1 year ago"),
-            (63_072_000, "2 years ago"),
-        ] {
-            assert_eq!(git_relative_time_at(now - seconds, now, UiLanguage::EnUs), expected);
-            assert_eq!(git_relative_time_at(now - seconds, now, UiLanguage::FrFr), expected);
-        }
-    }
 }

@@ -13,6 +13,7 @@ use crate::renderer::ui::Rgba;
 use pebrel_settings::ThemeName;
 
 mod custom;
+pub(crate) mod document;
 mod syntax;
 
 #[cfg(all(test, feature = "gpui-test-support"))]

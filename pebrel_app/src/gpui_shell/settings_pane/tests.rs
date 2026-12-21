@@ -151,43 +151,6 @@ fn pasted_proxy_scheme_updates_the_visible_protocol_and_saved_url(cx: &mut gpui:
 
 #[cfg(feature = "gpui-test-support")]
 #[gpui::test]
-fn provider_key_dialog_blocks_clipboard_export_and_cancel_does_not_store(
-    cx: &mut gpui::TestAppContext,
-) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(crate::gpui_shell::config::Settings::load(ThemeName::Nord));
-    });
-    let mut pane = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| SettingsPane::new(window, cx));
-        pane = Some(view.clone());
-        gpui_component::Root::new(view, window, cx)
-    });
-    let pane = pane.unwrap();
-    cx.simulate_resize(gpui::size(px(1100.0), px(900.0)));
-    cx.update(|window, cx| pane.update(cx, |pane, cx| pane.prompt_provider_key(window, cx)));
-    cx.run_until_parked();
-    cx.simulate_input("test-secret-that-must-not-leave-input");
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string("clipboard sentinel".into()));
-    cx.update(|window, cx| {
-        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
-        window.dispatch_action(Box::new(gpui_component::input::Copy), cx);
-        window.dispatch_action(Box::new(gpui_component::input::Cut), cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("clipboard sentinel"));
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(pane.read_with(cx, |pane, _| pane.provider_key_task.is_none()));
-    assert!(pane.read_with(cx, |pane, _| !matches!(
-        pane.provider_status,
-        Some(ProviderStatus::ApiKeySaved)
-    )));
-}
-
-#[cfg(feature = "gpui-test-support")]
-#[gpui::test]
 fn rename_keymap_row_is_searchable_and_enters_capture(cx: &mut gpui::TestAppContext) {
     use crate::display::keymap;
     use crate::gpui_shell::settings_fixture::{
@@ -339,8 +302,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_reduce_motion(true);
-        let mut settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
-        settings.ui_language = crate::display::UiLanguage::JaJp;
+        let settings = crate::gpui_shell::config::Settings::load(ThemeName::Nord);
         cx.set_global(settings);
     });
     let mut pane = None;
@@ -353,12 +315,12 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     cx.simulate_resize(gpui::size(px(1280.0), px(1600.0)));
     let origin = pane.read_with(cx, |pane, _| pane.active_section);
     for (query, section, row) in [
-        ("コマンドパレット", 7, Some("settings-keymap-row-1")),
-        ("N 番目のタブを選択", 7, Some("settings-keymap-readonly-N 番目のタブを選択")),
-        ("確認ダイアログ", 7, Some("settings-keymap-readonly-確認ダイアログ: 確定／キャンセル")),
-        ("フォント", 1, None),
-        ("プロキシ", 5, None),
-        ("ショートカット", 7, Some("settings-keymap-row-4")),
+        ("命令面板", 7, Some("settings-keymap-row-1")),
+        ("切换到第 N 个标签页", 7, Some("settings-keymap-readonly-切换到第 N 个标签页")),
+        ("确认对话框", 7, Some("settings-keymap-readonly-确认对话框：确定 / 取消")),
+        ("字体", 1, None),
+        ("代理", 5, None),
+        ("快捷键", 7, Some("settings-keymap-row-4")),
         ("", origin, None),
     ] {
         cx.update(|window, cx| {
@@ -375,7 +337,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
         assert_eq!(pane.read_with(cx, |pane, _| pane.active_section), section, "{query}");
         if let Some(row) = row {
             assert!(cx.debug_bounds(row).is_some(), "{query}: {row} must be rendered");
-            if query != "ショートカット" {
+            if query != "快捷键" {
                 assert!(cx.debug_bounds("settings-keymap-row-4").is_none());
             }
         }
@@ -385,7 +347,7 @@ fn localized_search_routes_and_filters_shortcut_rows(cx: &mut gpui::TestAppConte
     // same word also names an Interaction setting. Other settings still route.
     cx.update(|_, cx| pane.update(cx, |pane, _| pane.active_section = 7));
     for (query, section) in
-        [("コピー", 7), ("COPY", 7), ("复制", 7), ("プロキシ", 5), ("コピー", 7), ("", 7)]
+        [("复制", 7), ("COPY", 7), ("代理", 5), ("复制", 7), ("", 7)]
     {
         cx.update(|window, cx| {
             pane.update(cx, |pane, cx| {
@@ -507,12 +469,12 @@ fn ctrl_wheel_font_zoom_setting_is_searchable_and_has_a_visible_switch(
 }
 
 #[test]
-fn settings_nav_hides_providers_without_changing_stable_routes() {
+fn settings_nav_keeps_stable_routes_without_removed_providers_or_mobile() {
     let visibility: Vec<_> = (0..SECTION_IDS.len()).map(is_nav_section_visible).collect();
     assert_eq!(
         visibility,
         vec![
-            true, true, true, false, true, true, true, true, true, true, true, true, true, true
+            true, true, true, false, true, true, true, true, true, true, true, false, true, true
         ]
     );
     assert!(!is_nav_section_visible(SECTION_IDS.len()));
@@ -523,7 +485,7 @@ fn settings_nav_hides_providers_without_changing_stable_routes() {
             "application",
             "appearance",
             "profiles",
-            "providers",
+            "",
             "ssh",
             "network",
             "interaction",
@@ -531,50 +493,11 @@ fn settings_nav_hides_providers_without_changing_stable_routes() {
             "advanced",
             "backup",
             "agents",
-            "mobile",
+            "",
             "plugins",
             "skills",
         ]
     );
-}
-
-#[cfg(feature = "gpui-test-support")]
-#[gpui::test]
-fn hidden_provider_navigation_keeps_prediction_search_reachable(cx: &mut gpui::TestAppContext) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(crate::gpui_shell::config::Settings::load(ThemeName::Nord));
-    });
-    let mut pane = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| SettingsPane::new(window, cx));
-        pane = Some(view.clone());
-        gpui_component::Root::new(view, window, cx)
-    });
-    let pane = pane.unwrap();
-    cx.simulate_resize(gpui::size(px(1200.0), px(900.0)));
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(cx.debug_bounds("settings-nav-3").is_none());
-    let origin = pane.read_with(cx, |pane, _| pane.active_section);
-    for (query, visible) in [("prediction", true), ("", false)] {
-        cx.update(|window, cx| {
-            pane.update(cx, |pane, cx| {
-                pane.settings_search_input
-                    .update(cx, |input, cx| input.replace_all(query, window, cx));
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        assert_eq!(cx.debug_bounds("settings-nav-3").is_some(), visible);
-        assert_eq!(
-            pane.read_with(cx, |pane, _| pane.active_section),
-            if visible { 3 } else { origin }
-        );
-    }
 }
 
 #[test]
@@ -582,7 +505,7 @@ fn settings_nav_starts_with_application_then_frequent_options() {
     let visible: Vec<_> = visible_nav_sections().collect();
     assert_eq!(
         visible,
-        vec![0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7, 4, 5, 11, 8, 9]
+        vec![0, 1, 2, 10, PLUGINS_SECTION, SKILLS_SECTION, 6, 7, 4, 5, 8, 9]
     );
     let zh_labels: Vec<_> = visible
         .iter()
@@ -601,31 +524,8 @@ fn settings_nav_starts_with_application_then_frequent_options() {
             "按键映射",
             "SSH",
             "网络",
-            "手机远程",
             "高级",
             "备份"
-        ]
-    );
-    let en_labels: Vec<_> = visible
-        .iter()
-        .map(|index| section_label(*index, crate::display::UiLanguage::EnUs))
-        .collect();
-    assert_eq!(
-        en_labels,
-        vec![
-            "Application",
-            "Appearance",
-            "Terminal",
-            "Agents",
-            "Plugins",
-            "Skills",
-            "Interaction",
-            "Key Bindings",
-            "SSH",
-            "Network",
-            "Phone Remote",
-            "Advanced",
-            "Backup",
         ]
     );
 }
@@ -633,7 +533,6 @@ fn settings_nav_starts_with_application_then_frequent_options() {
 #[test]
 fn localized_select_labels_keep_stable_value_cardinality() {
     let cases: &[(&str, &[&str])] = &[
-        ("language", pebrel_settings::LanguagePref::VALUES),
         ("cursor_shape", &["beam", "underline", "block", "hollow"]),
         ("tabs_position", &["sidebar", "top"]),
         ("bell", &["off", "visual", "sound", "both"]),
@@ -641,44 +540,23 @@ fn localized_select_labels_keep_stable_value_cardinality() {
         ("completion_style", &pebrel_settings::CompletionStyleName::VALUES),
     ];
     for (key, values) in cases {
-        for language in crate::display::UiLanguage::ALL {
+        for language in &[crate::display::UiLanguage::ZhCn] {
             assert_eq!(localized_select_labels(key, values, *language).len(), values.len());
         }
     }
     assert_eq!(
-        localized_select_labels("tabs_position", cases[2].1, crate::display::UiLanguage::EnUs),
-        vec![SharedString::from("Left sidebar"), SharedString::from("Top")]
+        localized_select_labels("tabs_position", cases[1].1, crate::display::UiLanguage::ZhCn),
+        vec![SharedString::from("左侧边栏"), SharedString::from("顶部")]
     );
-}
-
-#[test]
-fn language_picker_uses_native_names_and_translated_system_option() {
-    let labels = localized_select_labels(
-        "language",
-        pebrel_settings::LanguagePref::VALUES,
-        crate::display::UiLanguage::FrFr,
-    );
-    assert_eq!(labels[0], SharedString::from("Suivre le système"));
-    assert!(labels.contains(&SharedString::from("Français")));
-    assert!(labels.contains(&SharedString::from("日本語")));
 }
 
 #[test]
 fn cached_semantic_statuses_render_in_the_current_language() {
-    let provider = ProviderStatus::Saved;
-    assert_eq!(provider.text(crate::display::UiLanguage::ZhCn), "供应商配置已保存");
-    assert_eq!(provider.text(crate::display::UiLanguage::EnUs), "Provider settings saved");
-
     let backup = BackupStatus::CredentialSaved;
     assert_eq!(backup.text(crate::display::UiLanguage::ZhCn), "凭据已写入系统凭据管理器");
-    assert_eq!(
-        backup.text(crate::display::UiLanguage::EnUs),
-        "Credential saved to the system credential manager"
-    );
 
     let ssh = SshStatus::Opening("server.example".to_owned());
     assert_eq!(ssh.text(crate::display::UiLanguage::ZhCn), "正在打开 server.example…");
-    assert_eq!(ssh.text(crate::display::UiLanguage::EnUs), "Opening server.example…");
 }
 
 /// Every row, including the import action, has the same icon slot height.

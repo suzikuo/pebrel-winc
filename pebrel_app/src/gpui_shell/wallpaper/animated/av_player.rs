@@ -5,7 +5,7 @@
 //! 卡片底色按 [`super::super::underlay_composition`] 降低 alpha，使合成结果与
 //! 图片背景的 `w·V + a·(1-w)·B` 一致。所有 AppKit/AVFoundation 调用都在主线程。
 use super::super::{
-    VisualEffects, WallpaperLayout, refresh_surface_opacity, show_media_error, show_shader_error,
+    VisualEffects, WallpaperLayout, refresh_surface_opacity, show_media_error,
     underlay_layer_opacity,
 };
 use crate::platform::video_underlay::{Layout, NativeVideo};
@@ -15,7 +15,6 @@ use std::{path::PathBuf, time::Duration};
 const MONITOR_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(in crate::gpui_shell::wallpaper) struct Animated {
-    effect_config: pebrel_settings::BackgroundEffects,
     source: Option<Source>,
 }
 struct Source {
@@ -29,12 +28,6 @@ pub(in crate::gpui_shell::wallpaper) fn configure(
     source_changed: bool,
     cx: &mut App,
 ) {
-    let state = &mut cx.global_mut::<VisualEffects>().animated;
-    let effects_changed = state.effect_config != rt.background_effects;
-    state.effect_config = rt.background_effects.clone();
-    if effects_changed && rt.background_effects.preset() != "off" {
-        show_shader_error(cx);
-    }
     if rt.background_media_kind != pebrel_settings::BackgroundMediaKind::Video {
         if cx.global_mut::<VisualEffects>().animated.source.take().is_some() {
             cx.defer(refresh_surface_opacity);
@@ -115,9 +108,6 @@ fn tick(cx: &mut App) {
 pub(in crate::gpui_shell::wallpaper) fn source_failed(cx: &App) -> bool {
     cx.global::<VisualEffects>().animated.source.as_ref().is_some_and(|s| s.video.failed())
 }
-pub(in crate::gpui_shell::wallpaper) fn shader_ready(_: &App) -> bool {
-    false
-}
 pub(in crate::gpui_shell::wallpaper) fn media_ready(cx: &App) -> bool {
     underlay_ready(cx)
 }
@@ -128,9 +118,6 @@ pub(in crate::gpui_shell::wallpaper) fn underlay_ready(cx: &App) -> bool {
 }
 pub(in crate::gpui_shell::wallpaper) fn video_available() -> bool {
     NativeVideo::available()
-}
-pub(in crate::gpui_shell::wallpaper) fn shader_available() -> bool {
-    false
 }
 pub(in crate::gpui_shell::wallpaper) fn media_available(
     kind: pebrel_settings::BackgroundMediaKind,
@@ -180,7 +167,4 @@ pub(in crate::gpui_shell::wallpaper) fn reload_media(cx: &mut App) {
         restart(cx);
         cx.refresh_windows();
     }
-}
-pub(in crate::gpui_shell::wallpaper) fn reload_shader(cx: &mut App) {
-    show_shader_error(cx);
 }

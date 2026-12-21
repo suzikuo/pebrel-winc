@@ -3,13 +3,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { prepareWorkerAgent, buildResidentGuardArgs } from "../scripts/cli-catalog.mjs";
+import { hostIdentity } from "./agent-runtime-host.mjs";
 import { guestLoginArgv } from "./wsl-env.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, routeMountedProject } from "./project-mounts.mjs";
+
+const hash = createHash("sha256").update(hostIdentity.fingerprint);
+for (const file of [
+  "wsl-host", "wsl-env", "project-mounts", "project-agent-sessions",
+  "orch-daemon", "collaboration", "db", "headless-guard",
+]) {
+  hash.update(fs.readFileSync(new URL(`${file}.mjs`, import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+}
+const identity = { version: hostIdentity.version, fingerprint: hash.digest("hex") };
+const compatible = value => value.version === identity.version && value.fingerprint === identity.fingerprint;
 
 export function launchGuestCli(argv, { cwd, stdio = "inherit" } = {}) {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some((arg) => typeof arg !== "string")) {
@@ -59,7 +70,7 @@ export async function startWslHost({ token = randomBytes(24).toString("hex"), cl
         return response(res, 401, { ok: false, error: "unauthorized" });
       }
       if (req.method === "GET" && url.pathname === "/host") {
-        return response(res, 200, { ok: true, pid: process.pid, distro: process.env.WSL_DISTRO_NAME ?? null, user: os.userInfo().username });
+        return response(res, 200, { ok: true, ...identity, pid: process.pid, distro: process.env.WSL_DISTRO_NAME ?? null, user: os.userInfo().username });
       }
       if (req.method === "POST" && url.pathname === "/host/mount") {
         const { id, bus, root, group } = await readBody(req);
@@ -85,7 +96,7 @@ export async function startWslHost({ token = randomBytes(24).toString("hex"), cl
   });
   origin = `http://127.0.0.1:${server.address().port}`;
   return {
-    meta: { url: origin, token, pid: process.pid, user: os.userInfo().username },
+    meta: { url: origin, token, ...identity, pid: process.pid, user: os.userInfo().username },
     async stop() {
       await projects.stop();
       await new Promise((resolve) => server.close(resolve));
@@ -100,8 +111,31 @@ async function readHost(metadata) {
     const health = await fetch(`${record.url}/host`, {
       headers: { Authorization: `Bearer ${record.token}` }, signal: AbortSignal.timeout(500),
     });
-    return health.ok ? record : null;
+    if (!health.ok) return null;
+    const live = await health.json();
+    if (!live.ok || !Number.isSafeInteger(live.pid) || live.pid <= 1 || live.pid !== record.pid) return null;
+    return { record, current: compatible(record) && compatible(live) };
   } catch { return null; }
+}
+
+// Legacy hosts already drain mounted projects on SIGTERM. Bind the PID to this exact host slot.
+async function retireHost(pid, metadata) {
+  const command = `/proc/${pid}/cmdline`;
+  const args = fs.readFileSync(command, "utf8").split("\0");
+  if (path.basename(args[1] ?? "") !== "wsl-host.mjs" || args[2] !== "serve" || args[3] !== metadata) {
+    throw new Error("wsl_host_identity_mismatch");
+  }
+  process.kill(pid, "SIGTERM");
+  for (let i = 0; i < 60; i++) {
+    await delay(50);
+    try {
+      if (!fs.readFileSync(command).length) return;
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ESRCH") return;
+      throw error;
+    }
+  }
+  throw new Error("wsl_host_stop_timeout");
 }
 
 async function ensureHost(key, claimsDir) {
@@ -111,11 +145,15 @@ async function ensureHost(key, claimsDir) {
   const metadata = path.join(dir, "host.json");
   const lock = path.join(dir, "start.lock");
   for (let attempt = 0; attempt < 60; attempt++) {
-    const existing = await readHost(metadata);
-    if (existing) return existing;
     try {
       fs.mkdirSync(lock);
       try {
+        const existing = await readHost(metadata);
+        if (existing?.current) return existing.record;
+        if (existing) {
+          await retireHost(existing.record.pid, metadata);
+          fs.rmSync(metadata, { force: true });
+        }
         const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "serve", metadata, claimsDir], {
           detached: true, stdio: "ignore",
         });
@@ -123,13 +161,13 @@ async function ensureHost(key, claimsDir) {
         child.unref();
         for (let i = 0; i < 60; i++) {
           const started = await readHost(metadata);
-          if (started) return started;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          if (started?.current && started.record.pid === child.pid) return started.record;
+          await delay(50);
         }
         throw new Error("wsl_host_start_failed");
       } finally { fs.rmdirSync(lock); }
     } catch (error) { if (error.code !== "EEXIST") throw error; }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50);
   }
   throw new Error("wsl_host_start_timeout");
 }
@@ -152,14 +190,7 @@ if (isMain(import.meta.url)) {
       const child = launchGuestCli([arg, ...args]);
       child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
       child.on("exit", (code) => { process.exitCode = code ?? 1; });
-    } else if (command === "launch-resident") {
-      const [model, effort, ...extraArgs] = args;
-      const profile = prepareWorkerAgent(arg, "approver");
-      if (profile && process.env.ORCH_GUEST_PROFILE_REPORT === "1") console.error(`ORCH_GUEST_PROFILE=${profile}`);
-      const child = launchGuestCli([...buildResidentGuardArgs({ cli: arg, model, effort }), ...extraArgs]);
-      child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
-      child.on("exit", (code) => { process.exitCode = code ?? 1; });
-    } else throw new Error("expected ensure, serve, launch, or launch-resident");
+    } else throw new Error("expected ensure, serve, or launch");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

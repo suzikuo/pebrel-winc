@@ -2,7 +2,7 @@
 mod catalog_builder;
 #[path = "../src/i18n/mod.rs"]
 mod i18n;
-#[path = "../src/display/side_panel/notice.rs"]
+#[path = "../src/shared_ui/side_panel/notice.rs"]
 mod panel_notice;
 #[path = "../src/gpui_shell/workspace/vcs_panel/relative_time.rs"]
 mod vcs_relative_time;
@@ -49,7 +49,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn first_and_repeated_translation_lookups_allocate_nothing() {
     ALLOCATIONS.with(|count| count.set(0));
     TRACK_ALLOCATIONS.with(|tracking| tracking.set(true));
-    for language in i18n::UiLanguage::ALL {
+    {
+        let language = i18n::UiLanguage::ZhCn;
         for _ in 0..1_000 {
             black_box(language.text(black_box(i18n::Message::SettingsSidebarNetwork)));
             black_box(language.text(black_box(i18n::Message::VcsChanges)));
@@ -70,17 +71,12 @@ fn translation_lookup_fits_a_small_stack() {
         std::thread::Builder::new()
             .stack_size(64 * 1024)
             .spawn(|| {
-                for language in i18n::UiLanguage::ALL {
-                    assert!(
-                        !black_box(language).text(black_box(i18n::Message::VcsChanges)).is_empty()
-                    );
-                    assert!(!black_box(language).tr(black_box("vcs.changes")).is_empty());
-                    assert!(
-                        !black_box(language)
-                            .pick(black_box("紫罗兰"), black_box("Violet"))
-                            .is_empty()
-                    );
-                }
+                let language = i18n::UiLanguage::ZhCn;
+                assert!(!black_box(language).text(black_box(i18n::Message::VcsChanges)).is_empty());
+                assert!(!black_box(language).tr(black_box("vcs.changes")).is_empty());
+                assert!(
+                    !black_box(language).pick(black_box("紫罗兰"), black_box("Violet")).is_empty()
+                );
             })
             .unwrap()
             .join()
@@ -103,21 +99,25 @@ fn translation_lookup_fits_a_small_stack() {
 }
 
 #[test]
-fn embedded_translations_stay_within_the_initial_payload_budget() {
-    // 2026-12: the Teams panel parity work added 21 messages across 11 locales
-    // (~3.4 KiB), leaving the previous 256 KiB ceiling with no headroom.
-    assert!(i18n::TRANSLATED_BYTES < 272 * 1024);
-    assert!(i18n::MESSAGE_COUNT >= 200);
-}
-
-#[test]
-fn vcs_messages_follow_resolved_english_and_fall_back_for_partial_locales() {
-    let english = i18n::UiLanguage::for_locale(Some("en-GB"));
-    assert_eq!(english.tr("vcs.changes"), "Changes");
-    assert_eq!(english.tr("vcs.commit_placeholder"), "Commit message...");
-    assert_eq!(i18n::UiLanguage::ZhCn.tr("vcs.changes"), "变更");
-    assert_eq!(i18n::UiLanguage::FrFr.tr("vcs.changes"), "Changes");
-    assert_eq!(english.tr_args("vcs.refresh_status", &[("vcs", "Git")]), "Refresh Git status");
+fn only_chinese_is_shipped_and_legacy_language_does_not_reset_settings() {
+    use pebrel_settings::{RawSettings, RuntimeSettings};
+    let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/i18n"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["zh-CN.json"]);
+    for legacy in ["en-US", "zh-CN", "auto", "system", "fr-FR"] {
+        let raw = RawSettings::from_text(&format!("language={legacy}\nfont_size=19\n"));
+        let settings = RuntimeSettings::from_raw(&raw);
+        assert_eq!(settings.font_size_px, Some(19.0));
+        assert_eq!(i18n::UiLanguage::ZhCn.tr("vcs.changes"), "变更");
+    }
+    for source in [
+        include_str!("../src/gpui_shell/settings_pane/initialization.rs"),
+        include_str!("../src/gpui_shell/settings_pane/appearance_advanced.rs"),
+    ] {
+        assert!(!source.contains(r#""language""#));
+    }
 }
 
 #[test]

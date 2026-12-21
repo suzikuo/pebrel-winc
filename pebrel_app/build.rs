@@ -5,11 +5,6 @@ use std::process::Command;
 #[path = "build/i18n.rs"]
 mod i18n;
 
-#[cfg(feature = "legacy-shell")]
-use gl_generator::{Api, Fallbacks, GlobalGenerator, Profile, Registry};
-#[cfg(feature = "legacy-shell")]
-use std::fs::File;
-
 fn main() {
     i18n::generate(
         &Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("i18n"),
@@ -25,9 +20,6 @@ fn main() {
     }
     println!("cargo:rustc-env=VERSION={version}");
 
-    #[cfg(feature = "legacy-shell")]
-    generate_legacy_gl_bindings();
-
     // build script 里的 `cfg(windows)` 是**宿主**平台；交叉到 macOS/Linux 时
     // 宿主仍是 Windows，必须再看目标（`CARGO_CFG_WINDOWS` 只在目标是 Windows
     // 时设置），否则会往 Mach-O/ELF 里嵌 .rc 资源、给 Unix 包部署 ConPTY。
@@ -39,10 +31,9 @@ fn main() {
         // Nebula icon embedded in the exe. Declaring the .ico here fixes that.
         println!("cargo:rerun-if-changed=windows/nebula.ico");
         println!("cargo:rerun-if-changed=windows/nebula.rc");
-        println!("cargo:rerun-if-changed=windows/nebula.manifest");
-        let defines: &[&str] =
-            if cfg!(feature = "gpui-shell") { &["NEBULA_GPUI_MANIFEST"] } else { &[] };
-        embed_resource::compile("./windows/nebula.rc", defines).manifest_required().unwrap();
+        embed_resource::compile("./windows/nebula.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
 
         deploy_conpty();
 
@@ -62,7 +53,8 @@ fn main() {
 /// (R5) and the bytes hashed by the manifest are exactly the bytes compiled in.
 /// The generated `EMBEDDED` table is included by `src/skills/official.rs`.
 fn generate_official_skills() {
-    let manifest_dir = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("resources").join("skills");
+    let manifest_dir =
+        Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("resources").join("skills");
     let manifest_path = manifest_dir.join("manifest.json");
     println!("cargo:rerun-if-changed={}", manifest_path.display());
     let raw = std::fs::read_to_string(&manifest_path)
@@ -77,9 +69,10 @@ fn generate_official_skills() {
     let out_root = Path::new(&env::var("OUT_DIR").unwrap()).join("official-skills");
     let mut entries = Vec::new();
     for skill in skills {
-        let name = skill.get("name").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
-            panic!("{}: skill without name", manifest_path.display())
-        });
+        let name = skill
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("{}: skill without name", manifest_path.display()));
         validate_skill_component(name);
         let files = skill
             .get("files")
@@ -114,7 +107,8 @@ fn generate_official_skills() {
     }
     code.push_str("];\n");
     let target = Path::new(&env::var("OUT_DIR").unwrap()).join("official_skills_embedded.rs");
-    std::fs::write(&target, code).unwrap_or_else(|error| panic!("write {}: {error}", target.display()));
+    std::fs::write(&target, code)
+        .unwrap_or_else(|error| panic!("write {}: {error}", target.display()));
 }
 
 fn fold_lf(bytes: &[u8]) -> Vec<u8> {
@@ -132,10 +126,7 @@ fn fold_lf(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn validate_skill_component(name: &str) {
-    let safe = !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':']);
+    let safe = !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':']);
     assert!(safe, "unsafe skill name in manifest: {name:?}");
 }
 
@@ -146,22 +137,6 @@ fn validate_manifest_path(name: &str, raw: &str) {
         || raw.contains(':')
         || raw.split('/').any(|part| part.is_empty() || part == "." || part == "..");
     assert!(!unsafe_path, "unsafe manifest path for {name}: {raw:?}");
-}
-
-#[cfg(feature = "legacy-shell")]
-fn generate_legacy_gl_bindings() {
-    let dest = env::var("OUT_DIR").unwrap();
-    let mut file = File::create(Path::new(&dest).join("gl_bindings.rs")).unwrap();
-
-    Registry::new(
-        Api::Gl,
-        (3, 3),
-        Profile::Core,
-        Fallbacks::All,
-        ["GL_ARB_blend_func_extended", "GL_KHR_robustness", "GL_KHR_debug"],
-    )
-    .write_bindings(GlobalGenerator, &mut file)
-    .unwrap();
 }
 
 /// Copy the side-by-side new-ConPTY (`conpty.dll` + `OpenConsole.exe`) next to

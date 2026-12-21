@@ -7,40 +7,8 @@ pub(crate) mod community;
 pub(crate) mod directory;
 pub(crate) mod install;
 mod json;
-mod lua;
 mod package;
-#[cfg(feature = "gpui-shell")]
-pub(crate) mod themes;
 pub(crate) mod workspace;
-#[cfg(not(feature = "gpui-shell"))]
-mod themes {
-    //! 没有主题库的构建不接受需要主题授权的插件。
-    use super::{Error, Result};
-
-    pub(super) fn check_bundled(_: &std::path::Path, themes: &[String]) -> Result<()> {
-        if themes.is_empty() { Ok(()) } else { Err(unavailable()) }
-    }
-
-    pub(super) fn finish_for_user(
-        _: serde_json::Value,
-        _: &super::Package,
-        _: &str,
-        _: Option<&[super::package::Grant]>,
-    ) -> Result<serde_json::Value> {
-        Err(unavailable())
-    }
-
-    pub(super) fn install_bundled_for_user(
-        _: &super::install::Library,
-        _: &str,
-    ) -> Result<serde_json::Value> {
-        Ok(serde_json::json!([]))
-    }
-
-    fn unavailable() -> Error {
-        Error::new("theme_library_unavailable", "this build has no theme library")
-    }
-}
 
 use std::fmt;
 use std::time::Duration;
@@ -54,9 +22,6 @@ use package::Package;
 const MAX_JSON_BYTES: usize = 64 * 1024;
 const MAX_JSON_NODES: usize = 4096;
 const MAX_JSON_DEPTH: usize = 32;
-const MAX_LUA_MEMORY: usize = 8 * 1024 * 1024;
-const MAX_LUAU_INTERRUPTS: usize = 100_000;
-const MAX_RUNTIME_CALLS: usize = 16;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Error {
@@ -128,14 +93,8 @@ fn execute(
         return Ok(Execution { result, engine: "native", lua_memory_bytes: 0, interrupt_count: 0 });
     }
 
-    lua::execute(
-        package,
-        command.handler.as_deref().expect("validated Luau command"),
-        None,
-        parameters,
-        timeout,
-        call,
-    )
+    let _ = (parameters, timeout, call);
+    Err(Error::new("luau_unavailable", "Luau plugin execution is no longer available"))
 }
 
 /// The one-shot Runtime transport shared by the CLI and the settings page.

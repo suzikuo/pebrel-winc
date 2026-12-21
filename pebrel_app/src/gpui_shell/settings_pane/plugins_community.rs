@@ -174,11 +174,7 @@ impl SettingsPane {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let theme = cx.theme();
-        let (name, description) = if matches!(language, UiLanguage::ZhCn | UiLanguage::ZhTw) {
-            (&entry.name_zh, &entry.description_zh)
-        } else {
-            (&entry.name, &entry.description)
-        };
+        let (name, description) = (&entry.name_zh, &entry.description_zh);
         let plugin = entry.clone();
         let selector = format!("plugins-community-review-{}", entry.id);
         let action = if installed {

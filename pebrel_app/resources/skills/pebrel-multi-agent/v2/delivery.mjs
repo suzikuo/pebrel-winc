@@ -27,36 +27,74 @@ CREATE TABLE IF NOT EXISTS delivery_wakes (
   next_at INTEGER NOT NULL,
   PRIMARY KEY (kind, item_id)
 );
+CREATE TABLE IF NOT EXISTS delivery_replies (
+  member_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  ack_delivery_id TEXT NOT NULL,
+  reply_message_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (member_id, message_id),
+  UNIQUE (ack_delivery_id)
+);
 CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
 DROP VIEW IF EXISTS delivery_work;
 CREATE VIEW delivery_work AS
   SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
          thread_id, body, from_id, kind AS message_kind, status, NULL AS run_id, NULL AS title,
-         NULL AS lease_expires_at, 0 AS blocking
-    FROM messages WHERE status = 'queued' AND NOT EXISTS (
+         NULL AS lease_expires_at, 0 AS blocking, id AS wake_key
+    FROM messages WHERE status = 'queued' AND to_id <> 'all' AND actionable = 1 AND NOT EXISTS (
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
     )
   UNION ALL
+  SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
+         r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
+    FROM messages m, json_each(m.receipts_json) r
+    WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL AND m.actionable = 1
+  UNION ALL
   SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
-         'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0
+         'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0, id
     FROM jobs WHERE state = 'assigned' AND assigned_to IS NOT NULL
   UNION ALL
   SELECT 'obligation', id, member_id, generation || ':' || failed_turns, thread_id, NULL, NULL, kind, state,
-         NULL, subject_id, NULL, failed_turns + 1
+         NULL, subject_id, NULL, failed_turns + 1, id
     FROM obligations WHERE state = 'open' AND turn_epoch IS NULL;
 `;
 
-const generationMatch = `work.kind = wake.kind AND work.item_id = wake.item_id
+// Deterministic member-scoped fallback used when a delivery has no stable
+// transport key. The direct-reply path prefers the existing wake_key so
+// retries reuse the same identifier.
+export function directReplyAckId(memberId, messageId) {
+  return `ack_${createHash("sha256").update(JSON.stringify([String(memberId), String(messageId)])).digest("hex").slice(0, 24)}`;
+}
+
+export function deliveryAckId(memberId, message) {
+  if (!message) return null;
+  if (message.to_id === "all") return `${message.id}:${memberId}`;
+  if (message.to_id === memberId) return message.id;
+  return null;
+}
+
+export function allowedAckDeliveryIds(memberId, message) {
+  const ids = new Set([directReplyAckId(memberId, message.id)]);
+  const existing = deliveryAckId(memberId, message);
+  if (existing) ids.add(existing);
+  return ids;
+}
+
+// Keep retry keys per recipient without rewriting existing delivery_wakes tables.
+const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
   AND work.member_id = wake.member_id AND work.generation = wake.generation`;
 
-export function listDueWakes(store, { now, memberId = null, limit = -1 }) {
+export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
   return store.db.prepare(`
-    SELECT work.*, COALESCE(wake.attempts, 0) AS attempts
+    SELECT work.*, m.attachments_json, COALESCE(wake.attempts, 0) AS attempts
       FROM delivery_work AS work
+      LEFT JOIN messages m ON work.kind='message' AND work.item_id=m.id
       LEFT JOIN delivery_wakes AS wake ON ${generationMatch}
      WHERE (wake.next_at IS NULL OR wake.next_at <= ?)
        AND (work.lease_expires_at IS NULL OR work.lease_expires_at >= ?)
        ${memberId == null ? "" : "AND work.member_id = ?"}
+       ${excludePaused ? "AND NOT EXISTS (SELECT 1 FROM member_quota AS quota WHERE quota.member_id = work.member_id AND quota.phase <> 'active')" : ""}
      ORDER BY work.blocking DESC, work.generation ASC, work.item_id ASC
      LIMIT ?
   `).all(now, new Date(now).toISOString(),
@@ -71,7 +109,7 @@ export function pruneClosedWakes(store) {
 export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejected = false }) {
   const upsert = store.db.prepare(`
     INSERT INTO delivery_wakes (kind, item_id, member_id, generation, attempts, next_at)
-    SELECT kind, item_id, member_id, generation, ?, ? FROM delivery_work
+    SELECT kind, wake_key, member_id, generation, ?, ? FROM delivery_work
      WHERE kind = ? AND item_id = ? AND member_id = ? AND generation = ?
     ON CONFLICT(kind, item_id) DO UPDATE SET member_id = excluded.member_id,
       generation = excluded.generation, attempts = excluded.attempts, next_at = excluded.next_at
@@ -83,6 +121,12 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
     const persisted = upsert.run(Math.min(item.attempts + 1, 31), now + delay, kind, id, memberId, generation);
     if (!persisted.changes) continue;
     if (sent && kind === "message") {
+      if (item.wake_key !== id) {
+        // Never resurrect a receipt the human already recalled while the send was in flight.
+        store.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'delivered'))
+          WHERE id = ? AND json_extract(receipts_json, ?) = 'queued'`)
+          .run(memberId, id, `$."${String(memberId).replaceAll('"', '\\"')}"`);
+      }
       if (item.status === "queued") store.markMessageDelivered(id);
       else store.bumpMessageRetry(id);
     }
@@ -121,7 +165,62 @@ export function dispatchMessage(job, memberId, body, ts) {
   return { msgId, thread_id: `run:${job.run_id}`, from_id: "scheduler", to_id: memberId, kind: "dispatch", body, ts };
 }
 
-export function formatWake(items, { epoch, context, snapshot } = {}) {
+function attachmentContext(items) {
+  const files = items.flatMap(item => JSON.parse(item.attachments_json || '[]'));
+  return files.length ? `\n附件路径 ${JSON.stringify(files)}` : '';
+}
+
+// Re-reads the live queue for one running-turn injection. A wake snapshot may
+// be stale by the time an earlier RPC in the same batch returns: a human recall
+// may have tombstoned the message or withdrawn the recipient's receipt.
+export function messageDeliverableToRunning(store, item) {
+  if (item?.kind !== 'message' || !item.item_id || !item.member_id) return false;
+  const message = store.getMessage(item.item_id);
+  if (!message || message.revoked_at || message.status === 'revoked' || message.acked_at) return false;
+  if (message.to_id === 'all') {
+    let receipts;
+    try { receipts = JSON.parse(message.receipts_json || '{}'); } catch { return false; }
+    return receipts[item.member_id] === 'queued';
+  }
+  return message.to_id === item.member_id && message.status === 'queued';
+}
+
+export async function deliverRunning(store, sessions, pane, turn, items, now, deferred = new Set(), onDelivered, tracker = null) {
+  if (!turn || pane?.task_state !== 'running' || pane.rpc_paused || !pane.rpc_session ||
+      pane.agent?.session_id !== turn.session_id) return;
+  for (const item of items) {
+    if (deferred.has(item.wake_key) || item.kind !== 'message' || item.thread_id !== turn.thread_id || item.member_id !== turn.member_id ||
+        !['chat', 'reply', 'steer'].includes(item.message_kind)) continue;
+    // Check immediately before each RPC so a recall that landed while an earlier
+    // delivery was in flight never reaches the recipient.
+    if (!messageDeliverableToRunning(store, item)) continue;
+    const handle = tracker?.begin?.(item) ?? null;
+    const method = item.from_id === 'human' || item.message_kind === 'steer' ? 'steer' : 'follow_up';
+    const text = `[${item.thread_id} · ${item.from_id}] ${item.body}${attachmentContext([item])}`;
+    let result = null;
+    try {
+      result = await sessions.command(item.member_id, 'deliver_running', { id: pane.rpc_session,
+        expected_seq: pane.state_change_seq, method, text }).catch(() => null);
+    } catch {
+      result = null;
+    }
+    if (!result?.ok) {
+      handle?.settle?.(result);
+      deferred.add(item.wake_key);
+      break;
+    }
+    try {
+      onDelivered?.(item);
+      recordWakeAttempt(store, [item], { sent: true, now, maxDelayMs: 0 });
+    } finally {
+      // Resolve only after the turn association and delivery attempt are
+      // recorded, so a waiting recall observes the real delivery outcome.
+      handle?.settle?.(result);
+    }
+  }
+}
+
+export function formatWake(items, { epoch, context, snapshot, directReply = null } = {}) {
   const jobs = items.filter((item) => item.kind === "assigned");
   const obligations = items.filter((item) => item.kind === "obligation");
   const messages = items.filter((item) => item.kind === "message" &&
@@ -129,8 +228,13 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
   const label = [];
   const detail = [];
   if (messages.length) {
+    if (messages.length > 1) detail.push(`共 ${messages.length} 条积压未读，请结合最新上下文统一处理，勿逐条补回已过时寒暄`);
     label.push(`inbox(${messages.length})`);
-    detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
+    if (directReply) {
+      detail.push(`Message ${directReply.message_id} from ${directReply.from_id} in ${directReply.thread_id}: ${JSON.stringify(directReply.body)}`);
+    } else {
+      detail.push(`Messages [${messages.slice(0, 5).map((item) => item.item_id).join(",")}] from ${messages[0].from_id}: "${messages[0].body.replace(/\s+/g, " ").slice(0, 90)}"`);
+    }
   }
   if (jobs.length) {
     label.push(`job ${jobs[0].item_id}`);
@@ -141,9 +245,15 @@ export function formatWake(items, { epoch, context, snapshot } = {}) {
     label.push(corrections.length ? `correction(${corrections.length})` : `obligation(${obligations.length})`);
     detail.push(obligations.map((item) => `${item.message_kind} ${item.title} [${item.item_id}]`).join(", "));
   }
+  if (messages.some(item => item.from_id === 'human') && !directReply) detail.push('请用 team_send(to="human") 在原群回复客户。');
   if (epoch) detail.push(`Turn ${epoch}.`);
-  detail.push("Call team_inbox to read this thread and execute its pending actions.");
+  if (directReply) {
+    detail.push(`短消息直回: 无需先调 team_inbox，可直接调用 team_send(to=${JSON.stringify(directReply.from_id)}, reply_to=${JSON.stringify(directReply.message_id)}, ack_delivery_id=${JSON.stringify(directReply.ack_delivery_id)}, body="<回复内容>") 回复；回执会随回复原子确认。`);
+  } else {
+    detail.push("Call team_inbox to read this thread and execute its pending actions.");
+  }
   if (context) detail.push(`Thread ${items[0].thread_id}, context ${context}.`);
-  const prompt = `[orch · ${label.join("+")}] ${detail.join(" ")}`.replace(/\s+/g, " ");
-  return snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt;
+  const raw = `[orch · ${label.join("+")}] ${detail.join(" ")}`;
+  const prompt = directReply ? raw : raw.replace(/\s+/g, " ");
+  return (snapshot ? `${prompt} Working memory for this thread ${JSON.stringify(snapshot)}` : prompt) + (directReply ? "" : attachmentContext(messages));
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "description": "Reusable team presets for Pebrel Multi-Agent Orchestration. Copy/customize per project via `team.mjs init --root <project> --template <name>`.",
+  "description": "Reusable team presets for Pebrel Multi-Agent Orchestration. Copy/customize per project via `v2/team.mjs init --root <project> --template <name>`.",
   "templates": {
     "full-dev": {
       "team_name": "完整研发团队",

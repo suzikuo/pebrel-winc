@@ -191,7 +191,7 @@ fn prediction_command(options: &Options) -> Result<Command, String> {
 
 pub(crate) fn run(options: Options) -> i32 {
     let settings = pebrel_settings::RuntimeSettings::load();
-    let language = crate::i18n::LanguagePreference::from(settings.language).resolved();
+    let language = crate::i18n::UiLanguage::ZhCn;
     let command = if settings.prompt_suggestions.enabled {
         match prediction_command(&options) {
             Ok(command) => command,

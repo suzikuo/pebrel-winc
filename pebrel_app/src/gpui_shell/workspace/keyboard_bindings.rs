@@ -72,6 +72,10 @@ pub(super) fn init(cx: &mut App) {
         scratch_terminal::HideScratchTerminal,
         Some(scratch_terminal::ESCAPE_CONTEXT),
     )]);
+    // Chat detail navigation (Alt+← macro and Esc). Scoped to the detail key
+    // context so the terminal keeps Alt+← and the composer keeps Esc for its
+    // own IME/mention/reply handling.
+    cx.bind_keys(chat_detail_navigation_bindings());
     if let Some(binding) =
         scratch_terminal_binding(pebrel_settings::ScratchTerminal::DEFAULT_SHORTCUT)
     {
@@ -101,6 +105,19 @@ pub(super) fn init(cx: &mut App) {
     // 退出不属于任何视图，挂全局兜底：⌘Q 与用户自定义的 `keybind=…:Quit`
     // 都落到与托盘退出同一条「先落盘会话与草稿，再停 PTY」的路径。
     cx.on_action(|_: &QuitApp, cx: &mut App| cx.defer(super::windowing::quit_all));
+}
+
+/// 成员/任务详情内的局部返回键。只在详情区域的 key context 生效：
+/// 终端保持 Alt+←（词导航），输入框/中文输入法保持 Esc。
+pub(super) fn chat_detail_navigation_bindings() -> Vec<KeyBinding> {
+    let context = Some(super::teams_panel::chat_details::DETAIL_KEY_CONTEXT);
+    vec![
+        KeyBinding::new("escape", BackChatDetail, context),
+        KeyBinding::new("alt-left", BackChatDetail, context),
+        KeyBinding::new("up", ChatDetailPrevious, context),
+        KeyBinding::new("down", ChatDetailNext, context),
+        KeyBinding::new("enter", ChatDetailOpen, context),
+    ]
 }
 
 /// 工作区静态默认键位表；与 [`STATIC_DEFAULT_COMBOS`] 互为镜像。
@@ -187,7 +204,7 @@ pub(super) fn default_workspace_bindings() -> Vec<KeyBinding> {
                 let stroke = stroke.inner();
                 stroke.key.chars().count() != 1
                     || crate::display::keymap::gui_character_shortcut_enabled(
-                        crate::display::keymap::gpui_modifiers(&stroke.modifiers),
+                        crate::display::keymap::binding_modifiers(&stroke.modifiers),
                     )
             })
         })

@@ -23,8 +23,6 @@ fn terminal_menu_renders_without_a_selection_and_escape_restores_focus(cx: &mut 
     let hub = crate::runtime_api::RuntimeHub::new();
     cx.update(|cx| {
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, hub.clone());
     });

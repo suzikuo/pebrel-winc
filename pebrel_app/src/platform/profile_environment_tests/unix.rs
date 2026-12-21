@@ -68,8 +68,6 @@ fn local_profile_environment_real_ptys_preserve_independent_overlays_on_duplicat
     cx.update(|cx| {
         cx.set_global(crate::gpui_shell::terminal::LocalPtyPump::default());
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         cx.set_reduce_motion(true);
@@ -173,8 +171,6 @@ fn local_profile_cold_restore_uses_current_store_and_running_duplicates_keep_sna
     cx.update(|cx| {
         cx.set_global(crate::gpui_shell::terminal::LocalPtyPump::default());
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         cx.set_reduce_motion(true);
@@ -258,8 +254,6 @@ fn local_profile_split_real_pty_follows_reported_current_directory(cx: &mut Test
     cx.update(|cx| {
         cx.set_global(crate::gpui_shell::terminal::LocalPtyPump::default());
         gpui_component::init(cx);
-        crate::gpui_shell::math_view::register(cx);
-        crate::gpui_shell::file_editor::init(cx);
         crate::gpui_shell::workspace::init(cx);
         windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
         cx.set_reduce_motion(true);

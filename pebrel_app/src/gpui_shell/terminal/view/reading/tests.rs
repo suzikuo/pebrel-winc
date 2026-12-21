@@ -1300,7 +1300,6 @@ fn open_with_cache(
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::gpui_shell::terminal::init(cx);
-        crate::gpui_shell::math_view::register(cx);
         snapshot_probe::enable(cx);
         cx.set_global(Settings::load(pebrel_settings::ThemeName::Nord));
     });

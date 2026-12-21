@@ -6,6 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::config::UiConfig;
+use crate::config::ui_config::{HintAction, HintInternalAction, Program, default_hint_command};
+use crate::display::hint::{self, HintMatch};
+use crate::i18n::{Message, UiLanguage};
+use crate::platform::Platform;
 use gpui::{App, ClipboardItem, Window};
 use pebrel_terminal::event::EventListener;
 use pebrel_terminal::grid::Dimensions as _;
@@ -14,13 +19,6 @@ use pebrel_terminal::term::cell::Flags;
 use pebrel_terminal::term::{Term, point_to_viewport_from};
 use pebrel_terminal::vte::ansi::Color;
 use unicode_width::UnicodeWidthChar;
-use winit::keyboard::ModifiersState;
-
-use crate::config::UiConfig;
-use crate::config::ui_config::{HintAction, HintInternalAction, Program, default_hint_command};
-use crate::display::hint::{self, HintMatch};
-use crate::i18n::{Message, UiLanguage};
-use crate::platform::Platform;
 
 pub(super) fn link_modifier(mods: &gpui::Modifiers) -> bool {
     match Platform::current() {
@@ -40,23 +38,6 @@ pub(super) struct LinkHover {
 
 pub(super) fn hint_config() -> Arc<UiConfig> {
     Arc::new(UiConfig::default())
-}
-
-pub(super) fn winit_mouse_mods(mods: &gpui::Modifiers) -> ModifiersState {
-    let mut state = ModifiersState::empty();
-    if mods.shift {
-        state |= ModifiersState::SHIFT;
-    }
-    if mods.control {
-        state |= ModifiersState::CONTROL;
-    }
-    if mods.alt {
-        state |= ModifiersState::ALT;
-    }
-    if mods.platform {
-        state |= ModifiersState::SUPER;
-    }
-    state
 }
 
 /// 可见可点范围（OSC 8 + 正则 URL）映射到当前视口格子，供虚线下划线使用。
@@ -141,7 +122,7 @@ pub(super) fn highlighted_at<T: EventListener>(
         term,
         config,
         point,
-        winit_mouse_mods(mods),
+        crate::display::keymap::binding_modifiers(mods),
         link_modifier(mods),
     )
 }

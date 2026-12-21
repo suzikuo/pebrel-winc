@@ -11,7 +11,7 @@ use pebrel_settings::{BlurModeName, CursorShapeName, RuntimeSettings};
 use pebrel_terminal::vte::ansi::CursorShape;
 use serde::Deserialize;
 
-use crate::display::{LanguagePreference, UiLanguage};
+use crate::display::UiLanguage;
 use crate::gpui_shell::terminal::colors::Palette;
 
 pub(crate) mod source;
@@ -28,8 +28,6 @@ pub(crate) const fn effective_cursor_blink(configured: Option<bool>) -> bool {
 
 /// 应用启动时装载一次的全局设置。
 pub struct Settings {
-    /// 已解析的界面语言。GPUI 组件只读这个内存全局，渲染路径不得重复读盘。
-    pub ui_language: UiLanguage,
     pub panel_resize: bool,
     pub font_family: String,
     pub font_cjk: Option<[gpui::Font; 4]>,
@@ -112,10 +110,9 @@ pub struct Settings {
 
 impl Global for Settings {}
 
-/// GPUI 壳唯一的界面语言入口。应用初始化会先注册 [`Settings`]；测试或极早期
-/// 回调若尚未注册则回退英文，不能为取语言把磁盘 I/O 带进渲染路径。
-pub(crate) fn ui_language(cx: &App) -> UiLanguage {
-    cx.try_global::<Settings>().map(|settings| settings.ui_language).unwrap_or(UiLanguage::EnUs)
+/// 初始化前后始终使用简体中文，无需读取设置或系统区域。
+pub(crate) fn ui_language(_: &App) -> UiLanguage {
+    UiLanguage::ZhCn
 }
 
 pub(crate) fn panel_resize(cx: &App) -> bool {
@@ -139,11 +136,6 @@ pub(crate) fn ai_toasts_enabled(cx: &App) -> bool {
 /// 标签标题固定在目录/主机名上：只读内存快照，渲染路径不做磁盘 I/O。
 pub(crate) fn static_tab_titles(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|settings| settings.static_tab_titles)
-}
-
-#[inline]
-fn resolve_ui_language(preference: pebrel_settings::LanguagePref) -> UiLanguage {
-    LanguagePreference::from(preference).resolved()
 }
 
 fn effective_font_sizes(
@@ -201,7 +193,7 @@ impl Settings {
     pub fn load_with_runtime(theme: pebrel_settings::ThemeName, runtime: RuntimeSettings) -> Self {
         let resolved_theme =
             Arc::new(crate::gpui_shell::theme::ResolvedTheme::from_runtime(&runtime, theme));
-        let ui_language = resolve_ui_language(runtime.language);
+        let ui_language = UiLanguage::ZhCn;
         let mut load_notice = resolved_theme.notice.clone();
         let raw = source::raw(&mut load_notice).unwrap_or_else(|| {
             find_config_file()
@@ -268,7 +260,6 @@ impl Settings {
         );
 
         Settings {
-            ui_language,
             panel_resize: runtime.panel_resize,
             font_bold_family: secondary(&raw.font.bold),
             font_italic_family: secondary(&raw.font.italic),
@@ -481,9 +472,9 @@ fn default_font_family() -> &'static str {
 /// 显式窗口网格、物理坐标与首个普通窗口的冷启动恢复值。
 ///
 /// 单独驻留而不是并入 [`Settings`]，因为生命周期不同：`Settings` 随设置页写入
-/// 反复重载，启动网格按定义只在开窗时生效一次，而 Lua 配置求值不该出现在每次
-/// 保存设置的路径上。显式 `--config-file` 优先；否则复用主应用发现顺序（`pebrel.luau`
-/// 优先于 `pebrel.toml`，YAML 同路）和 `pebrel config check` 的同一解析器。
+/// 反复重载，启动网格按定义只在开窗时生效一次，而配置读取不该出现在每次
+/// 保存设置的路径上。显式 `--config-file` 优先；否则复用主应用发现顺序（`pebrel.toml`
+/// 优先于 `pebrel.yaml`）和 `pebrel config check` 的同一解析器。
 #[derive(Default)]
 pub(crate) struct StartupWindow {
     pub dimensions: Option<crate::config::window::Dimensions>,
@@ -866,14 +857,14 @@ fn build_palette(raw: &RawColors) -> Palette {
 mod tests {
     use super::{
         RawColors, Settings, StartupWindow, apply_resolved_theme, apply_theme, build_palette,
-        effective_font_sizes, effective_theme_line_height, resolve_ui_language, rgba8,
+        effective_font_sizes, effective_theme_line_height, rgba8,
         runtime_background, startup_grid,
     };
     use crate::config::window::Dimensions;
     use crate::display::UiLanguage;
     use crate::gpui_shell::terminal::colors::Palette;
     use pebrel_settings::{
-        BlurModeName, LanguagePref, RawSettings, RuntimeSettings, ThemeDefinition, ThemeName,
+        BlurModeName, RawSettings, RuntimeSettings, ThemeDefinition, ThemeName,
     };
 
     #[test]
@@ -898,24 +889,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn explicit_runtime_languages_resolve_without_reading_system_locale() {
-        assert_eq!(resolve_ui_language(LanguagePref::ZhCn), UiLanguage::ZhCn);
-        assert_eq!(resolve_ui_language(LanguagePref::EnUs), UiLanguage::EnUs);
-    }
 
     #[test]
     fn startup_window_uses_the_config_file_selected_by_cli() {
         use clap::Parser as _;
 
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("selected.lua");
+        let path = temp.path().join("selected.toml");
         std::fs::write(
             &path,
-            "local pebrel = require 'pebrel'\n\
-             local config = pebrel.config_builder()\n\
-             config.window = { dimensions = { columns = 123, lines = 37 }, position = { x = 197, y = 102 } }\n\
-             return config\n",
+            "[window]\ndimensions = { columns = 123, lines = 37 }\nposition = { x = 197, y = 102 }\n",
         )
         .unwrap();
         let options = crate::cli::Options::try_parse_from([
@@ -930,23 +913,13 @@ mod tests {
         assert_eq!(startup.position, Some(crate::config::ui_config::Delta { x: 197, y: 102 }));
     }
 
-    /// 用户写在 `pebrel.lua` 里的 `config.window.dimensions` 必须真的决定启动
-    /// 网格；过去它只被 `pebrel config check` 的同一套解析认下，壳从不读取。
     #[test]
-    fn lua_window_dimensions_reach_the_startup_grid() {
-        use crate::config::lua::runtime::ReloadSignal;
-
+    fn toml_window_dimensions_reach_the_startup_grid() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("pebrel.lua");
-        std::fs::write(
-            &path,
-            "local pebrel = require 'pebrel'\n\
-             local config = pebrel.config_builder()\n\
-             config.window = { dimensions = { columns = 155, lines = 43 } }\n\
-             return config\n",
-        )
-        .unwrap();
-        let loaded = crate::config::lua::load_lua_file(&path, ReloadSignal::default()).unwrap();
+        let path = temp.path().join("pebrel.toml");
+        std::fs::write(&path, "[window]\ndimensions = { columns = 155, lines = 43 }\n").unwrap();
+        let source = crate::config::source::source_for_path(path, true).unwrap();
+        let loaded = crate::config::load_source(&source).unwrap();
 
         assert_eq!(
             StartupWindow::from_config(&loaded.config).dimensions,
@@ -983,12 +956,11 @@ mod tests {
         cx.update(|cx| {
             for (theme, language, panel_resize) in [
                 (ThemeName::Nord, UiLanguage::ZhCn, false),
-                (ThemeName::Paper, UiLanguage::EnUs, true),
+                (ThemeName::Paper, UiLanguage::ZhCn, true),
             ] {
                 let mut runtime = RuntimeSettings::from_raw(&RawSettings::default());
                 runtime.panel_resize = panel_resize;
-                let mut settings = Settings::load_with_runtime(theme, runtime);
-                settings.ui_language = language;
+                let settings = Settings::load_with_runtime(theme, runtime);
                 cx.set_global(settings);
                 assert_eq!(super::ui_language(cx), language);
                 assert_eq!(super::panel_resize(cx), panel_resize);

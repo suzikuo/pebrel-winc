@@ -5,7 +5,7 @@
 //   2. Event-sourced SQLite WAL Store (`db.mjs`)
 //   3. Team & Messaging Outbox (queued -> delivered -> acked, retries & pane wake)
 //   4. Task Pool DAG Scheduler (auto-dispatches unlocked jobs to idle matching members)
-//   5. Resident Approval Engine (`approver.mjs`: Hook + Pebrel screen fallback, 0 black-window flash)
+//   5. Resident Approval Engine (`approver.mjs`: Hook + ACP/RPC)
 //   6. Pebrel `ctl subscribe` Event Bridge (push-driven + low-frequency fallback)
 
 import fs from "node:fs";
@@ -16,12 +16,14 @@ import crypto from "node:crypto";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
+import { OrchStore, newId, appendAuditMirror, messageRecipients } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
+import { headlessGuard } from './headless-guard.mjs';
 import { collaborationError } from "./turn-ledger.mjs";
-import { formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
+import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff, directReplyAckId, deliveryAckId } from "./delivery.mjs";
 import {
+  MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
   MAX_INJECTION_CHARS,
   readSkeleton,
@@ -32,21 +34,29 @@ import {
   extractReportCandidates,
   normalizeRole,
   tokenizeForSearchList,
+  detectSecrets,
 } from "./memory.mjs";
+import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
 import { ResidentApprover, computeFingerprint, APPROVAL_MODES } from "./approver.mjs";
+import { resolveRuntimeEndpoint } from "./pebrel-runtime-client.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
 import {
   PebrelEventBridge,
-  AttentionDispatcher,
   alternativeForRedline,
 } from "./attention-dispatcher.mjs";
-import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
+import { ProjectAgentSessions, streamSnapshotOptions } from "./project-agent-sessions.mjs";
+import { acpToolCallToEvalRequest } from "./acp-agent-session.mjs";
+import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
+import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
-import { parseAttentionScreen } from "../scripts/coord-wait.mjs";
-import { buildResidentGuardArgs, defaultApproverModel, getDefaultCliValue, getTuiCommand, hasNativeHooks, normalizeCliName, prepareWorkerAgent } from "../scripts/cli-catalog.mjs";
+import { persistApprovalConfig } from "./approval-config-http.mjs";
+import { channelInfo, getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
+import { dismissedRosterIds } from "./local-overview.mjs";
+import { createMemberManagement } from "./member-management.mjs";
+import { samePaneBinding } from "./runtime-pane-binding.mjs";
 import {
   isWsl,
   wslDistro,
@@ -62,15 +72,46 @@ import {
 import { resolveTargetRepo, syncWorktreeToBase, reclaimWorktree } from "./worktree.mjs";
 import { MergeWorker, recoverStaleMergeItems } from "./merge-worker.mjs";
 import { RecoveryEngine, planResidentRestart, validateRecoveryPolicy } from "./recovery-engine.mjs";
+import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
+import { ephemeralChat, ephemeralWake, updateEphemeralPanes } from './ephemeral-chat.mjs';
+import { createKeepaliveTick } from "./keepalive.mjs";
 import { ScriptSupervisor } from "./script-runner.mjs";
 import { TEMPLATES as SCRIPT_TEMPLATES } from "./script-templates.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-const DEFAULT_RESIDENT_GUARD = getDefaultCliValue("resident_guard_spec");
 
 // Extract a concrete run id from a thread id (`run:<id>`); anything else (e.g. `general`)
 // yields null so message wakes cannot be mistaken for a cross-run switch.
+export function needsThreadIsolation({ pmSeat, session, mode, thread, previous, explicit, finished, ttlReset }) {
+  // PM can reset only for cache expiry. A PTY without a session cannot confirm a reset.
+  if ((pmSeat && ttlReset) || !session) return false;
+  if (mode === 'sticky' && !thread.startsWith('run:')) return false;
+  return Boolean((previous && previous !== thread) || mode === 'clean' || (mode === 'snapshot' && previous)
+    || (explicit && !previous && finished));
+}
+
+const DIRECT_REPLY_MAX_CHARS = 500;
+const DIRECT_REPLY_MAX_BYTES = 1200;
+
+function directReplyPlan(store, memberId, target, item, pane) {
+  if (!item || item.kind !== "message" || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
+  const message = store.getMessage(item.item_id, memberId);
+  if (!message || Number(message.actionable) === 0) return null;
+  if (message.reply_to || (message.attachments && message.attachments.length)) return null;
+  if (!["human", "user"].includes(message.from_id) && !store.getMember(message.from_id)) return null;
+  const body = String(message.body ?? "");
+  if (!body.trim() || Array.from(body).length > DIRECT_REPLY_MAX_CHARS || Buffer.byteLength(body) > DIRECT_REPLY_MAX_BYTES) return null;
+  if (store.db.prepare("SELECT 1 FROM obligations WHERE member_id = ? AND state IN ('open','escalated') LIMIT 1").get(memberId)) return null;
+  if (target?.current_job_id) return null;
+  if (store.db.prepare("SELECT 1 FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running') LIMIT 1").get(memberId)) return null;
+  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2 });
+  if (unprocessed.length !== 1 || unprocessed[0].id !== message.id) return null;
+  if (pane && pane.exited === true) return null;
+  const ackDeliveryId = item.wake_key || deliveryAckId(memberId, message) || directReplyAckId(memberId, message.id);
+  return { message_id: message.id, thread_id: message.thread_id, from_id: message.from_id, body, ack_delivery_id: ackDeliveryId };
+}
+
 export function runIdFromThread(threadId) {
   const m = /^run:(.+)$/.exec(String(threadId || "").trim());
   return m ? m[1] : null;
@@ -104,15 +145,13 @@ function runPebrelJson(args, timeoutMs = 8000) {
   }
 }
 
-// Async twin of runPebrelJson for the daemon event loop: never blocks HTTP/reconcile.
-// Keep synchronous runPebrelJson only for startup/admin paths (`ensureApproverTab`,
-// whose synchronous contract is pinned by tests).
-function runPebrelJsonAsync(args, timeoutMs = 8000) {
+// Async twin of runPebrelJson for the daemon event loop.
+function runPebrelJsonAsync(args, timeoutMs = 8000, env = process.env) {
   return new Promise((resolve) => {
     execFile(
       getPebrelCli(),
       args,
-      { encoding: "utf8", windowsHide: true, timeout: timeoutMs },
+      { encoding: "utf8", windowsHide: true, timeout: timeoutMs, env },
       (err, stdout, stderr) => {
         try {
           const response = JSON.parse(stdout);
@@ -222,18 +261,6 @@ async function hubPost(hubUrl, hubToken, apiPath, body, timeoutMs = 3000) {
 }
 
 // ---------------- Wave2: WSL beacon + reports helpers ----------------
-
-function lastJsonObject(text) {
-  const s = String(text || "");
-  const end = s.lastIndexOf("}");
-  if (end < 0) return null;
-  for (let start = s.indexOf("{"); start >= 0 && start < end; start = s.indexOf("{", start + 1)) {
-    try {
-      return JSON.parse(s.slice(start, end + 1));
-    } catch {}
-  }
-  return null;
-}
 
 function writeFileAtomicMode(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
@@ -409,7 +436,7 @@ export async function startDaemon({
   pebrelReadFn = null,
   pebrelListFn = null,
   pebrelPaneCloseFn = null,
-  teamSpawnScript = path.join(path.dirname(SCRIPT_PATH), "..", "scripts", "team.mjs"),
+  teamSpawnScript = path.join(path.dirname(SCRIPT_PATH), "team.mjs"),
   pebrelSendKeyFn = null,
   pebrelWaitFn = null,
   leaseTtlMs = Number(process.env.ORCH_JOB_LEASE_MS) || 30_000,
@@ -425,17 +452,17 @@ export async function startDaemon({
   hubMetaDir = null,
   hubDir = null,
   group = null,
-  approverSpec = null,
-  approverGroup = null,
-  approverRunner = null,
   approvalMode = null,
   escalationTimeoutSec = null,
   unattended = null,
   sessionId = null,
   pebrelSnapshotFn = null,
+  memberAgentLaunch = null,
+  pebrelReadViewportFn = null,
   pebrelTabCloseFn = null,
   pebrelSubscribeFn = null,
   pebrelRuntimeClient = null,
+  agentSessions = null,
   attentionStaleMs = null,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (h) => clearTimeout(h),
@@ -480,10 +507,13 @@ export async function startDaemon({
   }
 
   const dbPath = path.join(v2Dir, "state.sqlite");
+  const ephemeral = config.team?.ephemeral === true;
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
+  const sendEphemeral = ephemeral && ephemeralChat(store, config.team.max_rounds);
+  if (ephemeral) store.ensureThread({ id: 'general', title: config.team.team_name, created_by: 'human' });
   const paneOwnership = mount?.paneOwnership;
   const unmountPanes = paneOwnership?.attach(store, mount.id);
-  const rpcSessions = mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null;
+  const rpcSessions = agentSessions ?? (mount?.runtimeHostDir ? new ProjectAgentSessions({ dir: mount.runtimeHostDir, bus: absBus, store, readTeam: readTeamJson }) : null);
   const refreshPaneOwnership = async () => {
     if (!paneOwnership) return;
     const response = await (ipc?.list() ?? invokePaneFn(pebrelListFn || defaultListPanes));
@@ -497,11 +527,97 @@ export async function startDaemon({
   };
   if (paneOwnership && ipc) ipc.on("instance", (instance) => paneOwnership.observe(instance));
   const maxWakeDelay = wakeBackoff(wakeMaxDelayMs);
-  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit });
+  const dueWakes = (memberId = null, limit = -1) => listDueWakes(store, { now: nowFn(), memberId, limit, excludePaused: true });
+  // Human recall removes the message/receipt from the delivery view; this guard
+  // also covers a wake snapshot taken just before the recall was recorded.
+  const isRecalledMessage = (store, item) => {
+    if (item?.kind !== 'message') return false;
+    const message = store.getMessage(item.item_id);
+    return !message || Boolean(message.revoked_at) || message.status === 'revoked';
+  };
+  // A turn is tied to the recalled message only through the durable wake
+  // association; guessing from the newest delivered message in the thread can
+  // pick a later turn that already replaced the original one.
+  const turnConsumesMessage = (turn, message) => ledger.turnAssociated(turn.turn_epoch, message.id);
+  // Interrupts only the still-active turn durably bound to the recalled message
+  // after verifying the live pane/session identity. When the binding cannot be
+  // verified, no key or cancel is sent and the caller records the actual state.
+  const interruptMemberTurn = async (memberId, turn, message, panes) => {
+    const bindingFailure = (detail, outcome = 'completed') => ({ ok: false, outcome, detail });
+    const member = store.getMember(memberId);
+    if (!member) return bindingFailure('member_not_found');
+    if (turn.member_id && turn.member_id !== memberId) return bindingFailure('turn_unverified', 'stop_failed');
+    const active = ledger.active(memberId);
+    if (!active || active.turn_epoch !== turn.turn_epoch) return bindingFailure('turn_ended');
+    if (!turnConsumesMessage(turn, message)) {
+      const previous = ledger.turnForMessage(message.id);
+      return bindingFailure(previous && previous.turn_epoch !== turn.turn_epoch ? 'turn_ended' : 'unrelated_turn');
+    }
+    if (!panes) return bindingFailure('pane_unavailable');
+    const paneKey = turn.pane_id ?? member.pane_id ?? (member.pane_id == null ? member.id : null);
+    if (paneKey == null) return bindingFailure('pane_unavailable');
+    const pane = panes.get(paneKey);
+    if (!pane || pane.ambiguous || pane.exited || pane.task_state === 'exited') return bindingFailure('pane_unavailable');
+    if (turn.pane_id != null && (member.pane_id !== turn.pane_id || pane.pane_id !== turn.pane_id)) {
+      return bindingFailure('pane_rebound');
+    }
+    if (turn.pane_id == null && member.pane_id != null) return bindingFailure('pane_rebound');
+    const liveSession = typeof pane.agent?.session_id === 'string' ? pane.agent.session_id : null;
+    if (!turn.session_id || liveSession == null) return bindingFailure('session_unverified', 'stop_failed');
+    if (liveSession !== turn.session_id) return bindingFailure('stale_turn_session');
+    const rpc = Boolean(rpcSessions && (pane.rpc_session || (member.pane_id == null && store.headless.has(memberId))));
+    if (rpc) {
+      if (turn.pane_id == null && pane.member_id != null && pane.member_id !== memberId) {
+        return bindingFailure('pane_rebound');
+      }
+      const result = await rpcSessions.command(memberId, 'cancel', {
+        id: pane.rpc_session ?? turn.session_id, expected_seq: pane.state_change_seq,
+      });
+      if (!result?.ok) {
+        const error = result?.error ?? 'cancel_failed';
+        if (['stale_agent_session', 'stale_pane_binding'].includes(error)) {
+          return bindingFailure('stale_turn_session');
+        }
+        return { ok: false, outcome: 'stop_failed', detail: error };
+      }
+      if (result.session) projectSessionPane(memberId, result.session);
+      dismissMemberAcpApprovals(memberId, 'permission_cancelled', {
+        sessionId: result.session?.id ?? pane.rpc_session ?? turn.session_id, trigger: 'chat_undo',
+      });
+      return { ok: true, via: 'agent_session' };
+    }
+    if (turn.pane_id == null) return bindingFailure('pane_unavailable');
+    const state = String(pane.task_state ?? '').toLowerCase();
+    if (!['running', 'attention', 'waiting-input'].includes(state)) {
+      return ['idle', 'finished'].includes(state)
+        ? bindingFailure('turn_ended') : bindingFailure('turn_unverified', 'stop_failed');
+    }
+    const result = await sendKeyToPane(turn.pane_id, pane.window_id ?? member.window_id, 'escape');
+    if (!result?.ok) return { ok: false, outcome: 'stop_failed', detail: result?.error || 'send_key_failed' };
+    return { ok: true, via: 'pane_key' };
+  };
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
+  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn, policyLimit: config.contextLimitTokens });
+  let contextRoster = Array.isArray(config.team?.members) ? config.team.members : [];
   const reviewRoute = () => route("review");
+  // PM seat identity is independent of collaboration_routes.review: that route is a
+  // workflow assignment (e.g. `review: qa`) and does not denote the PM seat, so it
+  // must not widen session protection to a QA/worker reviewer or drop the real PM.
+  const isPmRole = (member) =>
+    /^(?:product manager|pm|产研主管|产品经理)$/i.test(String(member?.role || ""));
+  // Session protection matches each seat independently: the stable `pm` id and an
+  // explicit PM role are both protected, so a coexisting `acting-pm` cannot take
+  // over the single-seat resolution and leave `pm` exposed to an auto reset.
+  const isPmSeat = (member) =>
+    Boolean(member) && (String(member.id) === "pm" || isPmRole(member));
+  // Single-PM selection kept for callers that need one seat; protection above does
+  // not use it because it can only ever return one of several PM seats.
+  const pmSeatId = () => {
+    const byRole = store.listMembers().find(isPmRole)?.id;
+    return byRole ?? store.getMember("pm")?.id ?? null;
+  };
   const token = crypto.randomBytes(24).toString("hex");
 
   // P22: members.repo_root was added by the P22-2 migration but upsertMember()
@@ -515,19 +631,7 @@ export async function startDaemon({
     } catch {}
   }
 
-  // Approver liveness: the approver tab is launched outside the team flow, so its
-  // pane binding lives in `approver.json`. Mirror it into the members table.
   const approverCfgPath = approverConfigPath || path.join(v2Dir, "approver.json");
-
-  function readApproverPaneId() {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8").replace(/^\uFEFF/, ""));
-      const id = Number(cfg?.conpty_pane_id);
-      return Number.isInteger(id) && id > 0 ? id : null;
-    } catch {
-      return null;
-    }
-  }
 
   function approverSeed() {
     try {
@@ -543,47 +647,7 @@ export async function startDaemon({
     return String(approverSeed()?.id || "approver");
   }
 
-  // Restart spec: explicit launch flag > last known guard_spec > team.json > default.
-  function approverRestartSpec() {
-    const explicit = String(approverSpec || "").trim();
-    if (explicit && explicit !== "off") return explicit;
-    try {
-      const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8"));
-      const guard = String(cfg?.guard_spec || "").trim();
-      if (guard) return guard;
-    } catch {}
-    try {
-      const team = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8"));
-      const guard = typeof team?.llm_guard === "string" ? team.llm_guard.trim() : "";
-      if (guard) return guard;
-    } catch {}
-    const seed = approverSeed();
-    if (seed) return `${seed.cli || parseGuardSpec().cli}:${seed.model || "default"}:${seed.effort || parseGuardSpec().effort}`;
-    return DEFAULT_RESIDENT_GUARD;
-  }
-
-  function approverRestartGroup() {
-    if (approverGroup) return String(approverGroup);
-    try {
-      const team = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8"));
-      if (team?.group) return String(team.group);
-    } catch {}
-    return path.basename(absRoot);
-  }
-
-  function approverMemberFields(paneId, windowId, id = "approver") {
-    const seed = approverSeed() || {};
-    return {
-      id,
-      role: seed.role || "approver",
-      cli: seed.cli || parseGuardSpec().cli,
-      model: seed.model || "default",
-      persona: seed.persona || "resident approver",
-      pane_id: paneId,
-      window_id: windowId,
-      state: paneId != null ? "idle" : "offline",
-    };
-  }
+  const isApproverSeat = (id) => id === "approver" || id === approverId();
 
   // PUT /team mirror: upsert every roster row, drop seats no longer listed.
   // The resident approver row and the coordinator are always preserved.
@@ -594,20 +658,18 @@ export async function startDaemon({
       if (!m || typeof m.id !== "string" || !m.id) continue;
       wanted.add(m.id);
       try {
+        const pinned = store.db.prepare("SELECT 1 FROM member_quota WHERE member_id = ? AND (phase <> 'active' OR active_key IS NOT NULL)").get(m.id);
         store.upsertMember({
           id: m.id,
           role: m.role,
-          cli: m.cli,
-          model: m.model || "default",
-          mode: m.mode ?? null,
-          effort: m.effort ?? null,
-          worktree: m.worktree ?? null,
-          branch: m.branch ?? null,
+          ...(!pinned ? { cli: m.cli, model: m.model || "default", mode: m.mode ?? null,
+            effort: m.effort ?? null, worktree: m.worktree ?? null, branch: m.branch ?? null } : {}),
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
-          ...(!mount && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
-          ...(!mount && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
+          ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
+          ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
+        store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channelInfo(m.cli, m).channel, m.id);
       } catch {}
     }
     const protect = new Set(["approver", approverId()]);
@@ -618,12 +680,6 @@ export async function startDaemon({
     setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
   }
 
-  let approverPaneId = mount ? null : readApproverPaneId();
-  if (approverPaneId != null) {
-    try {
-      store.upsertMember(approverMemberFields(approverPaneId, null));
-    } catch {}
-  }
   // Pane helpers are async: injected fns (tests) may return sync values or Promises;
   // thrown/rejected calls degrade to `{ok:false}` instead of escaping.
   async function invokePaneFn(fn, ...args) {
@@ -646,15 +702,34 @@ export async function startDaemon({
   const readPane = (paneId, windowId, lines = 80) => retryPaneTransport(() =>
     invokePaneFn(pebrelReadFn || defaultReadPane, paneId, windowId, lines));
   const fetchPanes = async () => {
+    if (rpcSessions && store.headless.size && store.listMembers().every(m => m.pane_id == null)) {
+      return { ok: true, result: { panes: await rpcSessions.decorate([]) } };
+    }
     const response = await invokePaneFn(pebrelListFn || defaultListPanes);
+    if (!response?.ok && rpcSessions) {
+      return { ok: true, result: { partial: true, panes: await rpcSessions.decorate([]) } };
+    }
     if (response?.ok) {
-      paneOwnership?.observe(response.result);
+      if (paneOwnership && response.result?.instance_generation && !paneOwnership.observe(response.result)) {
+        return { ok: false, error: "stale_pebrel_instance" };
+      }
       if (rpcSessions && response.result?.panes) response.result.panes = await rpcSessions.decorate(response.result.panes);
     }
     return response;
   };
   const listPanes = () => retryPaneTransport(fetchPanes);
   const sendKeyToPane = (paneId, windowId, key) => invokePaneFn(pebrelSendKeyFn || defaultSendKeyToPane, paneId, windowId, key);
+  const memberManagement = createMemberManagement({
+    store, readTeam: readTeamJson, approverId, rpcSessions, root: absRoot, reviewRoute,
+    writeTeam: (team) => writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(team, null, 2) + "\n", 0o644),
+    probe: async () => {
+      const listed = await invokePaneFn(pebrelListFn || defaultListPanes);
+      if (listed?.result?.instance_generation || pebrelListFn) return listed;
+      return runPebrelJsonAsync(["ctl", "snapshot"], 4000);
+    },
+    closePane: enablePebrel ? closeRecoveryPane : null, sendKeyToPane, reclaimMemberWorktree,
+    onChange: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})), emit: emitDaemonEvent,
+  });
   const waitPaneAdvance = (paneId, windowId, afterSeq, timeoutMs) =>
     invokePaneFn(pebrelWaitFn || defaultWaitPaneAdvance, paneId, windowId, afterSeq, timeoutMs);
 
@@ -671,41 +746,15 @@ export async function startDaemon({
     return Number.isFinite(n) ? n : 0;
   }
 
-  async function readPaneSeqFromList(paneId) {
-    const pr = await listPanes();
-    if (!pr?.ok) return 0;
-    const p = (pr.result?.panes || []).find((x) => Number(x.pane_id) === Number(paneId));
-    return paneStateChangeSeq(p);
-  }
-
-  async function paneIsAttention(paneId) {
-    const pr = await listPanes();
-    if (!pr?.ok) return null;
-    const p = (pr.result?.panes || []).find((x) => Number(x.pane_id) === Number(paneId));
-    if (!p) return null;
-    return ["attention", "waiting-input"].includes(String(p.task_state || "").toLowerCase());
-  }
-
-  async function verifyPaneLeftAttention(paneId, windowId, beforeSeq, timeoutMs = 1500) {
-    const waitRes = await waitPaneSeq(paneId, windowId, beforeSeq, timeoutMs);
-    let advanced = false;
-    if (waitRes?.ok) {
-      const after = Number(waitRes.result?.state_change_seq);
-      advanced = Number.isFinite(after) ? after > beforeSeq : false;
-    }
-    const stillAttention = await paneIsAttention(paneId);
-    return { verified: advanced || stillAttention === false, advanced, still_attention: stillAttention };
-  }
-
   // Limited-window cache keepalive: per-member counters, reset on inactivity/message wake.
   const keepalive = {
-    enabled: startupConfig.keepalive.enabled,
+    enabled: !ephemeral && startupConfig.keepalive.enabled,
     intervalMs: startupConfig.keepalive.interval_ms,
     maxCount: startupConfig.keepalive.max_count,
     counts: new Map(),
   };
   const isKeepaliveTarget = (m) => {
-    if (!m || m.state !== "idle" || m.current_job_id || m.pane_id == null) return false;
+    if (!m || String(m.id) === "lead" || m.state !== "idle" || m.current_job_id || (m.pane_id == null && !store.headless.has(m.id))) return false;
     return m.id === reviewRoute() && !m.is_coordinator && !ledger.active(m.id);
   };
 
@@ -720,79 +769,12 @@ export async function startDaemon({
     });
   }
 
-  // Reset the resident ConPTY approver after its configured turn budget.
-  let conptyTurns = 0;
-  let conptyInFlight = 0;
-  async function defaultConptyJudge(conptyPaneId, req, guardSpec) {
-    conptyInFlight += 1;
-    try {
-      return await conptyJudgeInner(conptyPaneId, req, guardSpec);
-    } finally {
-      conptyInFlight = Math.max(0, conptyInFlight - 1);
-    }
-  }
-
-  async function conptyJudgeInner(conptyPaneId, req, guardSpec) {
-    const reqTag = crypto.randomBytes(3).toString("hex");
-    if (conptyTurns > 0 && conptyTurns % startupConfig.session_reset.approver_turns === 0) {
-      // The persisted guard spec describes the actual pane even after a roster change.
-      const fallbackSpec = String(approverSpec || "").trim();
-      const spec = guardSpec || (fallbackSpec === "off" ? "" : fallbackSpec);
-      const cli = spec.split(":", 1)[0] || approverSeed()?.cli;
-      const command = getTuiCommand(cli, "clear");
-      if (command) {
-        const seq = await readPaneSeqFromList(conptyPaneId);
-        await sendToPane(conptyPaneId, null, command);
-        await waitPaneSeq(conptyPaneId, null, seq, 5000);
-      } else {
-        auditSkippedSessionReset("approver:conpty", String(conptyPaneId), cli, "periodic_reset");
-      }
-    }
-    conptyTurns += 1;
-    const cmdOneLine = String(req.command || req.target_path || "").replace(/\s+/g, " ").slice(0, 420);
-    const prompt = `[JUDGE:${reqTag}] Reply ONLY one raw JSON line: {"tag":"${reqTag}","decision":"allow"|"escalate","reason":"<=10 words","summary_zh":"<=20字中文","risk":"low"|"medium"|"high"}. Role=${req.member_role || "worker"} Policy=${req.policy || "mailbox"} Tool=${req.tool_name || "Bash"} Target=${cmdOneLine}`;
-    let seq = await readPaneSeqFromList(conptyPaneId);
-    const sent = await sendToPane(conptyPaneId, null, prompt);
-    if (!sent?.ok) return { ok: false, error: sent?.error || "conpty_send_failed" };
-
-    const deadline = Date.now() + startupConfig.approval_layers.conpty_timeout_ms;
-    const tagRe = new RegExp(`\\{[^{}]*"tag"\\s*:\\s*"${reqTag}"[^{}]*"decision"\\s*:\\s*"(?:allow|escalate)"[^{}]*\\}`, "i");
-    while (Date.now() < deadline) {
-      const r = await readPane(conptyPaneId, null, 30);
-      if (r?.ok) {
-        const text = String(r.result?.text || "");
-        const m = text.match(tagRe);
-        if (m) {
-          try {
-            const parsed = JSON.parse(m[0]);
-            const decision = String(parsed.decision || "").toLowerCase() === "allow" ? "allow" : "escalate";
-            return {
-              ok: true,
-              decision,
-              reason: String(parsed.reason || "conpty-judge").slice(0, 80),
-              summary_zh: String(parsed.summary_zh || "").slice(0, 80),
-              risk: ["low", "medium", "high"].includes(String(parsed.risk)) ? parsed.risk : "low",
-            };
-          } catch {}
-        }
-      }
-      const nowSeq = await readPaneSeqFromList(conptyPaneId);
-      if (nowSeq > seq) {
-        seq = nowSeq;
-        continue;
-      }
-      const remain = deadline - Date.now();
-      if (remain <= 0) break;
-      const wr = await waitPaneSeq(conptyPaneId, null, seq, Math.min(remain, 5000));
-      if (wr?.skipped) await new Promise((r) => setTimeout(r, 100));
-    }
-    return { ok: false, error: "conpty_timeout" };
-  }
-
   // ---- Approval mode / unattended policy (precedence: hot > CLI > env > team.json > default) ----
   function readTeamJson() {
     try {
-      return JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
+      const team = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
+      contextRoster = Array.isArray(team?.members) ? team.members : [];
+      return team;
     } catch {
       return null;
     }
@@ -858,7 +840,7 @@ export async function startDaemon({
     notifyMember: notifyMergeMember,
     notifyPm: notifyMergePm,
     // Reuse the existing events table/SSE stream (no second channel): the hub
-    // relays these as "daemon" events and the Web panel refreshes on merge.*.
+    // relays these as "daemon" events.
     onEvent: (name, evt) =>
       emitDaemonEvent(name, "merge", evt?.id ?? "", {
         id: evt?.id ?? null,
@@ -1035,6 +1017,7 @@ export async function startDaemon({
   function applyCompletion(emit, job, body, pre) {
     const comp = store._completeJob(emit, job.id, {
       status: body.status || "done", summary: body.summary || "", report_path: body.report_path || null,
+      actor: body.actor || null,
     });
     const merge = pre?.payload ? store._enqueueMergeItem(emit, pre.payload) : null;
     return { ...comp, merge, ...(pre?.skipped ? { merge_skipped: pre.skipped } : {}) };
@@ -1045,20 +1028,58 @@ export async function startDaemon({
     clearRecoveryForJob(result.job.id);
   }
 
-  async function completeJobWithPreflight(jobId, body = {}) {
+  async function completeJobWithPreflight(jobId, body = {}, actor = null) {
     const job = store.getJob(jobId);
     if (!job) throw new Error(`job not found: ${jobId}`);
-    const pre = await prepareCompletion(job, body);
-    const result = store.withTx((emit) => applyCompletion(emit, job, body, pre)).result;
+    const payload = actor ? { ...body, actor } : body;
+    const pre = await prepareCompletion(job, payload);
+    const result = store.withTx((emit) => applyCompletion(emit, job, payload, pre)).result;
     afterCompletion(result, pre);
     return result;
   }
 
   function notifyJobCompletion(job, actor = "scheduler") {
+    if (!job || job.state === "review" || job.state === "failed") return;
     const reviewer = collaboration.reviewer(job);
-    if (!reviewer || job.state === "review") return;
+    if (!reviewer) return;
     store.sendMessage({ thread_id: `run:${job.run_id}`, from_id: job.assigned_to || actor, to_id: reviewer, kind: "wake",
       body: `Job ${job.id} (${job.title}) finished with status=${job.state}. ${job.report_path ? `Report: ${job.report_path}` : ""} ${job.summary || ""}`.trim() });
+  }
+
+  // Single failure triage entry: every transition into `failed` (protocol
+  // submit_turn_artifact, legacy job_complete, direct store completion) emits
+  // job.failed, so the durable notice is produced here exactly once per
+  // generation. A rework changes the generation and may wake again.
+  function notifyJobFailure(job, actor = null) {
+    if (!job || job.state !== "failed") return;
+    // The member that actually submitted the failure outranks the assignee;
+    // legacy HTTP callers may complete a job assigned to someone else.
+    const submitter = actor || job.assigned_to || null;
+    const target = collaboration.triageTarget(job, submitter);
+    if (!target) return;
+    const blocked = store
+      .listJobs(job.run_id)
+      .filter((row) => Array.isArray(row.depends_on) && row.depends_on.includes(job.id)
+        && ["queued", "assigned", "running"].includes(row.state));
+    const blockedText = blocked.length
+      ? blocked.map((row) => `${row.id}「${row.title}」`).join("、")
+      : "无已登记下游";
+    const run = store.getRun(job.run_id);
+    const body = [
+      `[失败分诊] Run ${job.run_id}（${run?.title || job.run_id}）任务 ${job.id}「${job.title}」已失败。`,
+      `提交者: ${submitter || "unknown"}；失败摘要: ${String(job.summary || "").trim() || "（未提供）"}。`,
+      job.report_path ? `报告: ${job.report_path}。` : "",
+      `阻塞下游: ${blockedText}。`,
+      `请在 run:${job.run_id} 会话内分诊（返工/升级/取消），并同步相关成员。`,
+    ].filter(Boolean).join(" ");
+    store.sendNotice({
+      dedupe_key: `job-failed:${job.id}:${JSON.stringify([job.created_at, job.assigned_at, job.rework_count])}`,
+      thread_id: `run:${job.run_id}`,
+      from_id: submitter || "system",
+      to_id: target,
+      kind: "wake",
+      body,
+    });
   }
 
   const modeInit = { mode: startupConfig.mode, source: startupConfig.mode_source };
@@ -1068,9 +1089,8 @@ export async function startDaemon({
   } catch {}
 
   const approver = new ResidentApprover({
-    configPath: approverConfigPath || path.join(v2Dir, "approver.json"),
+    configPath: approverCfgPath,
     allowedRoots: [absRoot, absBus, path.dirname(absRoot)],
-    conptyJudgeFn: defaultConptyJudge,
     fetchImpl,
     mode: modeInit.mode,
     policy: startupConfig.approval,
@@ -1177,7 +1197,7 @@ export async function startDaemon({
   }
 
   async function evaluateRequest(req) {
-    const rules = getSessionRules();
+    const rules = currentMode() === "auto-all" ? [] : getSessionRules();
     const evalRes = await approver.evaluate({ ...req, session_rules: rules });
     if (evalRes?.layer === "L2-session-allowlist") {
       const hit = rules.find((r) => r.pattern === evalRes.rule);
@@ -1188,12 +1208,6 @@ export async function startDaemon({
       }
     }
     return evalRes;
-  }
-
-  function emitDaemonEvent(kind, entityType, entityId, payload) {
-    try {
-      store.withTx((emit) => emit(kind, entityType, String(entityId), payload || {}));
-    } catch {}
   }
 
   // Circuit breaker: count consecutive AUTO denials per (member, current job).
@@ -1259,27 +1273,6 @@ export async function startDaemon({
   // Exact rebound protocol text (PM addendum §B.4); never silently drops the prompt.
   async function reboundDeniedApproval(row, { trigger, redlineId, reason }) {
     const suggestion = alternativeForRedline(redlineId);
-    if (row?.source === "screen" && row?.pane_id != null && enablePebrel) {
-      try {
-        const stillAttention = await paneIsAttention(Number(row.pane_id));
-        if (stillAttention !== false) {
-          const seq = await readPaneSeqFromList(Number(row.pane_id));
-          let screenText = "";
-          try {
-            const scr = await readPane(Number(row.pane_id), row.window_id, 60);
-            screenText = String(scr?.result?.text || "");
-          } catch {}
-          if (/\[y\/n\]/i.test(screenText)) {
-            // Classic `[y/n]` prompts need an explicit negative answer, not ESC.
-            await sendKeyToPane(Number(row.pane_id), row.window_id, "n");
-            await sendKeyToPane(Number(row.pane_id), row.window_id, "enter");
-          } else {
-            await sendKeyToPane(Number(row.pane_id), row.window_id, "escape");
-          }
-          await verifyPaneLeftAttention(Number(row.pane_id), row.window_id, seq, 1500);
-        }
-      } catch {}
-    }
     const cmdPreview = String(row?.command || row?.target_path || "").replace(/\s+/g, " ").slice(0, 80);
     if (row?.member_id) {
       try {
@@ -1299,7 +1292,7 @@ export async function startDaemon({
   }
 
   // Persist an escalate verdict; unattended redlines/fail-closed deny instantly (no pending).
-  function escalateVerdict({ req, evalRes, fingerprint, latency_ms = null, source = "screen" }) {
+  function escalateVerdict({ req, evalRes, fingerprint, latency_ms = null, source }) {
     const redlineId = evalRes.redline_id || (evalRes.rule && evalRes.hard_deny ? evalRes.rule : "") || "";
     const suggestion = alternativeForRedline(redlineId);
     const instant =
@@ -1326,7 +1319,7 @@ export async function startDaemon({
         meta: cleanupAuditMeta(evalRes.cleanup_targets),
       });
       const reason = evalRes.summary_zh || evalRes.rule || "unattended_deny";
-      // Fire-and-forget rebound (message + screen cancel); the row never exists in pending.
+      // Fire-and-forget rebound; the row never exists in pending.
       Promise.resolve()
         .then(() =>
           reboundDeniedApproval(
@@ -1362,6 +1355,1155 @@ export async function startDaemon({
     return { approval_id: pending.id, denied: false, pending, redline_id: redlineId, suggestion_zh: suggestion };
   }
 
+  const acpPermissions = new Map();
+  const acpApprovalBindings = new Map();
+  const acpPermissionKey = (sessionId, permissionId) => `${sessionId}:${permissionId}`;
+  const acpErrorText = (error) => String(error?.message || error || "unknown_error").replace(/\s+/g, " ").slice(0, 240);
+  const acpStatusFor = (status) => status === "allowed" ? "allowed" : status === "denied" ? "denied" : "dismissed";
+  const acpDecisionForStatus = (status) => status === "allowed" ? "allow" : status === "dismissed" || status === "cancelled" ? "cancel" : "deny";
+  const acpKeyFromFingerprint = (fingerprint) => {
+    const match = /^[0-9a-f]{16}:(.+)$/.exec(String(fingerprint || ""));
+    return match ? match[1] : null;
+  };
+  const acpTouch = (state) => { state.updatedAt = new Date(nowFn()).toISOString(); return state; };
+
+  function auditAcpEvent(action, state, decision, detail, extra = {}) {
+    auditApprovalDecision({
+      actor: extra.actor || "acp:delivery",
+      action,
+      target: state?.memberId || "",
+      member_id: state?.memberId,
+      pane_id: state?.paneId ?? null,
+      kind: state?.evalReq?.kind || "command",
+      command: state?.evalReq?.command || "",
+      target_path: state?.evalReq?.target_path || "",
+      decision,
+      rule: extra.rule || action,
+      layer: extra.layer || "L2-acp-approval",
+      risk: extra.risk || "medium",
+      source: "acp",
+      detail,
+      meta: {
+        approval_id: state?.approvalId ?? null,
+        session_id: state?.sessionId,
+        permission_id: state?.permissionId,
+        ...(extra.meta || {}),
+      },
+    });
+  }
+
+  function acpRecoveryActions(state, row = null) {
+    if (!state?.memberId) return [];
+    const base = {
+      session_id: state.sessionId,
+      permission_id: state.permissionId,
+      ...(state.approvalId ? { approval_id: state.approvalId } : {}),
+      ...(row?.id ? { approval_id: row.id } : {}),
+    };
+    const actions = [
+      {
+        action: "recover",
+        method: "POST",
+        path: `/members/${encodeURIComponent(state.memberId)}/permissions/recover`,
+        label_zh: "重试恢复：保留工作区与任务归属并投递原权限请求",
+        body: base,
+      },
+    ];
+    if (row?.id) {
+      actions.push({
+        action: "recover_approval",
+        method: "POST",
+        path: `/approvals/${encodeURIComponent(row.id)}/recover`,
+        label_zh: "重试此审批的投递",
+        body: {},
+      });
+      if (row.status === "pending") {
+        actions.push({
+          action: "allow",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/decide`,
+          label_zh: "允许并投递原请求",
+          body: { status: "allowed" },
+        });
+        actions.push({
+          action: "deny",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/decide`,
+          label_zh: "拒绝并投递原请求",
+          body: { status: "denied" },
+        });
+      }
+    }
+    actions.push({
+      action: "cancel_permission",
+      method: "POST",
+      path: `/members/${encodeURIComponent(state.memberId)}/permissions/recover`,
+      label_zh: "取消该权限请求（保留工作区与任务归属）",
+      body: { ...base, status: "dismissed", reason: "permission_cancelled_by_recovery" },
+    });
+    return actions;
+  }
+
+  function acpStateForRow(row) {
+    if (!row || row.source !== "acp") return null;
+    const bound = acpApprovalBindings.get(row.id);
+    if (bound) return bound;
+    const key = acpKeyFromFingerprint(row.fingerprint);
+    return key ? acpPermissions.get(key) ?? null : null;
+  }
+
+  function acpDeliveryView(row, explicitState = null) {
+    const state = explicitState || acpStateForRow(row);
+    if (!row && !state) return null;
+    if (!state) {
+      if (row?.source !== "acp") {
+        return { state: "not_applicable", bound: false, delivered: false, error: null, reason_zh: null, recovery_actions: [] };
+      }
+      return {
+        state: row.status === "pending" ? "awaiting_binding" : "no_delivery_target",
+        bound: false,
+        delivered: false,
+        decision: row.status === "allowed" ? "allow" : row.status === "pending" ? null : "deny",
+        status: row.status,
+        attempts: 0,
+        bind_attempts: 0,
+        error: null,
+        reason_zh: row.status === "pending" ? "审批请求尚未关联到工位权限请求" : null,
+        recovery_actions: row.member_id ? [{
+          action: "recover_approval",
+          method: "POST",
+          path: `/approvals/${encodeURIComponent(row.id)}/recover`,
+          label_zh: "恢复并投递此审批",
+          body: {},
+        }] : [],
+      };
+    }
+    let deliveryState = "awaiting_decision";
+    let reasonZh = null;
+    let error = null;
+    if (state.evaluationError) {
+      deliveryState = "evaluation_failed";
+      error = state.evaluationError;
+      reasonZh = `权限评估异常，审批卡片未能建立：${error}`;
+    } else if (state.bindingError) {
+      deliveryState = "bind_failed";
+      error = state.bindingError;
+      reasonZh = `审批卡片无法关联原权限请求：${error}`;
+    } else if (state.delivery?.state === "failed") {
+      deliveryState = "delivery_failed";
+      error = state.delivery.error || state.lastError;
+      reasonZh = `权限决定未能交付原请求：${error}`;
+    } else if (state.delivery?.state === "delivered") {
+      deliveryState = "delivered";
+    } else if (state.converged || state.delivery?.state === "gone") {
+      deliveryState = "converged";
+      reasonZh = "原权限请求或会话已结束，决定无需再交付";
+    } else if (state.decision) {
+      deliveryState = "delivering";
+    } else if (state.approvalId && state.bound) {
+      deliveryState = "awaiting_decision";
+    } else if (state.approvalId) {
+      deliveryState = "awaiting_binding";
+      reasonZh = "审批卡片已建立，等待关联原权限请求";
+    } else if (!state.approvalId && !state.phase?.startsWith("evaluation")) {
+      deliveryState = "unmanaged";
+      reasonZh = "等待中的权限请求尚未建立审批卡片";
+    } else {
+      deliveryState = "evaluating";
+    }
+    const blocked = ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding", "unmanaged"].includes(deliveryState)
+      || Boolean(row?.status === "pending" && state.approvalId && !state.bound && !state.bindingError);
+    return {
+      state: deliveryState,
+      bound: Boolean(state.bound),
+      delivered: state.delivery?.state === "delivered",
+      decision: state.decision || null,
+      status: state.status || null,
+      attempts: state.delivery?.attempts ?? 0,
+      bind_attempts: state.bindingAttempts ?? 0,
+      error,
+      last_error: error,
+      reason_zh: reasonZh,
+      updated_at: state.updatedAt ?? null,
+      recovery_actions: blocked ? acpRecoveryActions(state, row) : [],
+    };
+  }
+
+  function dismissAcpApprovalRow(approvalId, { reason = "acp_session_ended", actor = "daemon:auto-clear", trigger = "reconcile", status = "dismissed" } = {}) {
+    if (!approvalId) return null;
+    try {
+      const changed = store.decideApprovalIfPending(approvalId, { status, decided_by: actor, reason });
+      const row = changed?.row || store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
+      if (changed?.ok && row) {
+        auditApprovalDecision({
+          actor,
+          action: "approval_auto_dismiss",
+          target: row.member_id || "",
+          member_id: row.member_id,
+          pane_id: row.pane_id,
+          kind: row.kind,
+          command: row.command,
+          target_path: row.target_path,
+          decision: row.status,
+          rule: row.redline_id || "",
+          layer: "L0-auto-clear",
+          risk: row.risk || "medium",
+          source: row.source || "acp",
+          detail: `approval=${approvalId} reason=${reason} trigger=${trigger}`,
+        });
+      }
+      return row;
+    } catch {
+      return null;
+    }
+  }
+
+  function projectSessionPane(memberId, session) {
+    if (!session?.pane) return;
+    const member = store.getMember(memberId);
+    const pane = {
+      ...session.pane,
+      rpc_session: session.id,
+      rpc_paused: session.paused,
+      rpc_pending_permissions: session.pending_permissions ?? [],
+      member_id: member?.id ?? memberId,
+    };
+    if (member?.pane_id != null) {
+      const existing = latestPaneById.get(member.pane_id) || {};
+      latestPaneById.set(member.pane_id, { ...existing, ...pane, pane_id: member.pane_id, window_id: existing.window_id ?? member.window_id });
+    } else {
+      latestPaneById.set(memberId, pane);
+    }
+  }
+
+  async function attemptBindAcpApproval(state) {
+    if (!state?.approvalId) return { ok: false, error: "approval_missing", retryable: false };
+    if (state.bound) return { ok: true };
+    const command = state.evalReq?.command || state.evalReq?.target_path || state.evalReq?.tool_name || "";
+    const result = await rpcSessions?.command?.(state.memberId, "bind_approval", {
+      id: state.sessionId,
+      permission_id: state.permissionId,
+      approval_id: state.approvalId,
+      command,
+    }).catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    state.bindingAttempts = (state.bindingAttempts ?? 0) + 1;
+    acpTouch(state);
+    if (result?.ok) {
+      if (result.session) projectSessionPane(state.memberId, result.session);
+      state.bound = true;
+      state.bindingError = null;
+      state.lastAuditedBindError = null;
+      if (state.bindingAttempts > 1) {
+        auditAcpEvent("acp_permission_bind_recovered", state, "recovered", `approval=${state.approvalId} attempts=${state.bindingAttempts}`);
+      }
+      if (state.phase === "binding" || state.phase === "bind_failed") state.phase = state.decision ? "delivering" : "awaiting_decision";
+      return { ok: true };
+    }
+    const error = acpErrorText(result?.error || "agent_runtime_host_unavailable");
+    const terminal = ["unknown_permission_request", "stale_agent_session", "rpc_session_not_found"].includes(result?.error);
+    state.bindingError = error;
+    state.lastError = error;
+    state.phase = terminal ? "converged" : "bind_failed";
+    if (terminal) state.converged = true;
+    if (state.lastAuditedBindError !== error) {
+      state.lastAuditedBindError = error;
+      auditAcpEvent("acp_permission_bind_failed", state, "error", `approval=${state.approvalId} error=${error}`);
+    }
+    if (terminal && state.approvalId) {
+      dismissAcpApprovalRow(state.approvalId, { reason: "acp_permission_unavailable", trigger: "bind_failed" });
+    }
+    return { ok: false, error, retryable: !terminal, terminal };
+  }
+
+  async function attemptDeliverAcpPermission(state, { force = false } = {}) {
+    if (!state?.decision) return { ok: false, delivered: false, error: "no_decision", retryable: false };
+    if (state.delivery?.state === "delivered" && !state.converged) return { ok: true, delivered: true, attempts: state.delivery.attempts };
+    if (state.converged && !force) return { ok: false, delivered: false, error: state.lastError || "permission_gone", retryable: false, terminal: true };
+    const result = await rpcSessions?.command?.(state.memberId, "permission", {
+      id: state.sessionId,
+      permission_id: state.permissionId,
+      decision: state.decision,
+      status: state.status === "dismissed" ? "cancelled" : state.status || undefined,
+    }).catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    const attempts = (state.delivery?.attempts ?? 0) + 1;
+    state.deliveryAttempts = attempts;
+    acpTouch(state);
+    if (result?.ok) {
+      const recovered = state.delivery?.state === "failed" || state.delivery?.state === "gone";
+      state.delivery = { state: "delivered", attempts, error: null, delivered_at: state.updatedAt };
+      state.phase = "delivered";
+      state.converged = false;
+      state.deliveryError = null;
+      state.bindingError = null;
+      state.lastAuditedDeliveryError = null;
+      if (result.session) projectSessionPane(state.memberId, result.session);
+      if (recovered) {
+        auditAcpEvent("acp_permission_delivery_recovered", state, state.status || "delivered", `approval=${state.approvalId || "-"} attempts=${attempts}`);
+      }
+      return { ok: true, delivered: true, attempts };
+    }
+    const error = acpErrorText(result?.error || "agent_runtime_host_unavailable");
+    const terminal = ["unknown_permission_request", "stale_agent_session", "rpc_session_not_found"].includes(result?.error);
+    state.delivery = { state: terminal ? "gone" : "failed", attempts, error, retryable: !terminal, failed_at: state.updatedAt };
+    state.deliveryError = error;
+    state.phase = terminal ? "converged" : "delivery_failed";
+    state.converged = terminal;
+    if (terminal) {
+      state.lastError = error;
+      auditAcpEvent("acp_permission_delivery_converged", state, "converged", `approval=${state.approvalId || "-"} status=${state.status || "-"} error=${error}`);
+      if (state.approvalId) dismissAcpApprovalRow(state.approvalId, { reason: "acp_permission_unavailable", trigger: "delivery_converged" });
+    } else if (state.lastAuditedDeliveryError !== error) {
+      state.lastAuditedDeliveryError = error;
+      auditAcpEvent("acp_permission_delivery_failed", state, "error", `approval=${state.approvalId || "-"} status=${state.status || "-"} error=${error}`);
+    }
+    return { ok: false, delivered: false, error, retryable: !terminal, terminal, attempts };
+  }
+
+  async function driveAcpPermissionState(state) {
+    if (!state || state.phase === "evaluating" || state.phase === "evaluation_failed" || state.phase === "converged") return;
+    if (state.approvalId && !state.bound && !state.decision) {
+      const bound = await attemptBindAcpApproval(state);
+      if (!bound.ok) return;
+    }
+    if (state.approvalId && !state.decision) {
+      const row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId);
+      if (row && row.status !== "pending") {
+        state.status = row.status;
+        state.decision = acpDecisionForStatus(row.status);
+        state.phase = "delivering";
+      }
+    }
+    if (state.decision) {
+      if (state.delivery?.state === "delivered") return;
+      await attemptDeliverAcpPermission(state);
+    }
+  }
+
+  async function evaluateAcpPermissionState(pane, perm, state) {
+    state.phase = "evaluating";
+    state.lastPerm = perm;
+    state.lastPane = pane;
+    try {
+      const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
+      if (!member) throw new Error("member_not_found");
+      const seed = memberSeed(member.id);
+      const evalReq = acpToolCallToEvalRequest(
+        perm.tool_call ?? { title: perm.message },
+        { ...member, approve: seed?.approve },
+        member.id === reviewRoute(),
+      );
+      state.evalReq = evalReq;
+      state.paneId = pane.pane_id ?? null;
+      state.fingerprint = `${computeFingerprint(evalReq)}:${state.key}`;
+      const existing = store.db.prepare("SELECT * FROM approvals WHERE fingerprint = ? ORDER BY created_at DESC LIMIT 1").get(state.fingerprint);
+      if (existing) {
+        state.approvalId = existing.id;
+        acpApprovalBindings.set(existing.id, state);
+        if (existing.status === "pending") {
+          state.phase = "binding";
+          const bound = await attemptBindAcpApproval(state);
+          if (bound.ok) state.phase = "awaiting_decision";
+          auditAcpEvent("acp_permission_reused_pending", state, "pending", `approval=${existing.id}`);
+          return;
+        }
+        state.status = existing.status;
+        state.decision = acpDecisionForStatus(existing.status);
+        state.phase = "delivering";
+        auditAcpEvent("acp_permission_reused_decision", state, existing.status, `approval=${existing.id}`);
+        await attemptDeliverAcpPermission(state, { force: true });
+        return;
+      }
+      const evalRes = await evaluateRequest(evalReq);
+      state.evalRes = evalRes;
+      if (evalRes.decision === "allow") {
+        resetDenyStreak(evalReq.member_id);
+        auditApprovalDecision({
+          actor: `acp:${evalRes.layer}`,
+          action: "acp_permission",
+          target: evalReq.member_id,
+          member_id: evalReq.member_id,
+          pane_id: evalReq.pane_id,
+          kind: evalReq.kind,
+          command: evalReq.command,
+          target_path: evalReq.target_path,
+          decision: "allowed",
+          rule: evalRes.rule,
+          layer: evalRes.layer,
+          risk: evalRes.risk,
+          source: "acp",
+          detail: evalReq.command || evalReq.target_path || evalReq.tool_name,
+          meta: cleanupAuditMeta(evalRes.cleanup_targets),
+        });
+        state.decision = "allow";
+        state.status = "allowed";
+        state.phase = "delivering";
+        await attemptDeliverAcpPermission(state);
+        return;
+      }
+      const escalation = escalateVerdict({
+        req: evalReq,
+        evalRes,
+        fingerprint: state.fingerprint,
+        source: "acp",
+      });
+      if (escalation.denied) {
+        state.decision = "deny";
+        state.status = "denied";
+        state.phase = "delivering";
+        await attemptDeliverAcpPermission(state);
+        return;
+      }
+      if (escalation.approval_id) {
+        state.approvalId = escalation.approval_id;
+        acpApprovalBindings.set(state.approvalId, state);
+        state.phase = "binding";
+        const bound = await attemptBindAcpApproval(state);
+        if (bound.ok) state.phase = "awaiting_decision";
+        return;
+      }
+      throw new Error("approval_not_escalated");
+    } catch (error) {
+      const errorText = acpErrorText(error);
+      auditAcpEvent("acp_permission_evaluation_error", state, "error", `error=${errorText} fingerprint=${state.fingerprint || ""}`, {
+        rule: "evaluator_exception",
+        layer: "L2-fail-closed",
+        risk: "high",
+      });
+      if (state.approvalId) {
+        state.phase = state.bound ? "awaiting_decision" : "bind_failed";
+        return;
+      }
+      if (state.decision) {
+        state.phase = state.delivery?.state === "delivered" ? "delivered" : "delivery_failed";
+        return;
+      }
+      try {
+        const evalReq = state.evalReq || {
+          pane_id: pane?.pane_id ?? null,
+          window_id: pane?.window_id ?? null,
+          member_id: pane?.member_id || "unknown",
+          member_role: "worker",
+          kind: "command",
+          tool_name: perm?.tool_call?.name || "tool",
+          command: String(perm?.tool_call?.rawInput?.command || perm?.tool_call?.rawInput?.CommandLine || perm?.message || ""),
+          target_path: "",
+          worktree: null,
+          policy: "mailbox",
+          is_pm: false,
+        };
+        const fingerprint = state.fingerprint || `${computeFingerprint(evalReq)}:${state.key}`;
+        state.evalReq = evalReq;
+        state.fingerprint = fingerprint;
+        const fallback = escalateVerdict({
+          req: evalReq,
+          evalRes: {
+            decision: "escalate",
+            layer: "L2-fail-closed",
+            rule: "acp_evaluator_exception",
+            redline_id: "acp_evaluator_exception",
+            risk: "high",
+            summary_zh: `权限评估异常，已转人工确认：${errorText}`,
+            hard_deny: false,
+          },
+          fingerprint,
+          source: "acp",
+        });
+        if (fallback.denied) {
+          state.decision = "deny";
+          state.status = "denied";
+          state.phase = "delivering";
+          await attemptDeliverAcpPermission(state);
+          return;
+        }
+        if (fallback.approval_id) {
+          state.approvalId = fallback.approval_id;
+          acpApprovalBindings.set(state.approvalId, state);
+          state.phase = "binding";
+          const bound = await attemptBindAcpApproval(state);
+          if (bound.ok) {
+            state.phase = "awaiting_decision";
+            state.evaluationError = null;
+            state.fallbackReason = errorText;
+          }
+          return;
+        }
+      } catch (fallbackError) {
+        state.evaluationError = `${errorText}; fallback=${acpErrorText(fallbackError)}`;
+      }
+      state.phase = "evaluation_failed";
+      state.evaluationError = state.evaluationError || errorText;
+      state.retryAt = nowFn() + 5000;
+      acpTouch(state);
+    }
+  }
+
+  async function handleAcpPermission(pane, perm) {
+    const key = acpPermissionKey(pane.rpc_session, perm.id);
+    let state = acpPermissions.get(key);
+    if (!state) {
+      const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
+      if (!member) return null;
+      state = {
+        key,
+        memberId: member.id,
+        sessionId: pane.rpc_session,
+        permissionId: String(perm.id),
+        paneId: pane.pane_id ?? null,
+        phase: "evaluating",
+        createdAt: new Date(nowFn()).toISOString(),
+        updatedAt: new Date(nowFn()).toISOString(),
+        delivery: null,
+        bindingAttempts: 0,
+      };
+      acpPermissions.set(key, state);
+      await evaluateAcpPermissionState(pane, perm, state);
+      return state;
+    }
+    if (state.phase === "evaluating") return state;
+    if (state.phase === "evaluation_failed" && nowFn() >= (state.retryAt ?? 0)) {
+      await evaluateAcpPermissionState(pane, perm, state);
+      return state;
+    }
+    if (state.phase === "delivered" || state.phase === "converged") return state;
+    await driveAcpPermissionState(state);
+    return state;
+  }
+
+  function acpPermissionDiagnostic(pane, perm, fallbackMemberId = null) {
+    const key = acpPermissionKey(pane.rpc_session, perm.id);
+    const state = acpPermissions.get(key) ?? null;
+    const memberId = state?.memberId || pane.member_id || fallbackMemberId || (pane.pane_id != null ? store.getMemberByPane(pane.pane_id)?.id : null) || null;
+    const approvalId = state?.approvalId || null;
+    const row = approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(approvalId) : null;
+    const delivery = state ? acpDeliveryView(row, state) : {
+      state: "unmanaged",
+      bound: false,
+      delivered: false,
+      decision: null,
+      status: null,
+      attempts: 0,
+      bind_attempts: 0,
+      error: "pending_permission_unmanaged",
+      reason_zh: "检测到等待中的权限请求，但审批卡片尚未建立或已丢失",
+      recovery_actions: memberId ? acpRecoveryActions({
+        memberId,
+        sessionId: pane.rpc_session,
+        permissionId: String(perm.id),
+        approvalId: null,
+        evalReq: { command: perm.tool_call?.rawInput?.command || perm.message || "", kind: "command" },
+      }, null) : [],
+    };
+    const blocked = delivery.state === "unmanaged"
+      || ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding"].includes(delivery.state);
+    return {
+      member_id: memberId,
+      session_id: pane.rpc_session,
+      permission_id: String(perm.id),
+      key,
+      approval_id: approvalId,
+      approval_status: row?.status ?? null,
+      waiting_permission: true,
+      blocked,
+      state: delivery.state,
+      error: delivery.error,
+      reason: delivery.error,
+      reason_zh: delivery.reason_zh,
+      delivery,
+      recovery_actions: blocked ? delivery.recovery_actions : [],
+      tool_name: perm.tool_call?.name || "",
+      title: perm.message || perm.tool_call?.title || perm.tool_call?.name || "",
+      command: state?.evalReq?.command || "",
+      thread: "command",
+    };
+  }
+
+  function acpPermissionDiagnosticsForPane(pane, fallbackMemberId = null) {
+    if (!pane?.rpc_session) return [];
+    return (pane.rpc_pending_permissions ?? []).map((perm) => acpPermissionDiagnostic(pane, perm, fallbackMemberId));
+  }
+
+  function acpStateDiagnostic(state, fallbackMemberId = null) {
+    if (!state) return null;
+    const memberId = state.memberId || fallbackMemberId;
+    const row = state.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+    const delivery = acpDeliveryView(row, state);
+    const blocked = delivery.state === "unmanaged"
+      || ["evaluation_failed", "bind_failed", "delivery_failed", "awaiting_binding"].includes(delivery.state);
+    return {
+      member_id: memberId,
+      session_id: state.sessionId,
+      permission_id: String(state.permissionId),
+      key: state.key,
+      approval_id: state.approvalId ?? null,
+      approval_status: row?.status ?? null,
+      waiting_permission: !["delivered", "converged"].includes(state.phase),
+      blocked,
+      state: delivery.state,
+      error: delivery.error,
+      reason: delivery.error,
+      reason_zh: delivery.reason_zh,
+      delivery,
+      recovery_actions: blocked ? delivery.recovery_actions : [],
+      tool_name: state.lastPerm?.tool_call?.name || state.evalReq?.tool_name || "",
+      title: state.lastPerm?.message || state.lastPerm?.tool_call?.title || state.lastPerm?.tool_call?.name || "",
+      command: state.evalReq?.command || "",
+      thread: "command",
+    };
+  }
+
+  function acpMemberPermissionView(memberId, pane) {
+    const items = acpPermissionDiagnosticsForPane(pane, memberId);
+    const seen = new Set(items.map((item) => item.key));
+    for (const [key, state] of acpPermissions) {
+      if (state.memberId !== memberId || seen.has(key)) continue;
+      if (state.phase === "delivered" || state.phase === "converged") continue;
+      const item = acpStateDiagnostic(state, memberId);
+      if (item) {
+        items.push(item);
+        seen.add(key);
+      }
+    }
+    const issues = items.filter((item) => item.blocked);
+    const waiting = Boolean(pane?.waiting_permission || pane?.rpc_waiting_input || pane?.rpc_pending_permissions?.length || items.some((item) => item.waiting_permission));
+    const recovery = waiting && issues.length
+      ? issues.flatMap((item) => item.recovery_actions ?? [])
+      : waiting && !items.length
+        ? [{
+            action: "recover",
+            method: "POST",
+            path: `/members/${encodeURIComponent(memberId)}/permissions/recover`,
+            label_zh: "检查并恢复该工位的权限请求（保留工作区与任务归属）",
+            body: {},
+          }]
+        : [];
+    return {
+      waiting_permission: waiting,
+      permission_issues: issues,
+      recovery_actions: recovery,
+      acp_permissions: items,
+    };
+  }
+
+  function acpPermissionIssues(panesMap = latestPaneById) {
+    const items = [];
+    const seen = new Set();
+    if (panesMap?.values) {
+      for (const pane of panesMap.values()) {
+        for (const item of acpPermissionDiagnosticsForPane(pane)) {
+          seen.add(item.key);
+          if (item.blocked || item.approval_status === "pending") items.push(item);
+        }
+      }
+    }
+    for (const [key, state] of acpPermissions) {
+      if (seen.has(key) || state.phase === "delivered" || state.phase === "converged") continue;
+      const item = acpStateDiagnostic(state);
+      if (item && (item.blocked || item.approval_status === "pending")) items.push(item);
+    }
+    return items;
+  }
+
+  async function resolveAcpApproval(approvalId, status) {
+    const row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
+    let state = acpApprovalBindings.get(approvalId) || acpStateForRow(row);
+    if (!state) {
+      return {
+        ok: false,
+        delivered: false,
+        state: "no_delivery_target",
+        error: null,
+        reason_zh: "该审批没有关联的 ACP 权限请求（可能为 PTY hook 审批）",
+        recovery_actions: [],
+      };
+    }
+    const normalized = acpStatusFor(status);
+    state.status = normalized;
+    state.decision = acpDecisionForStatus(status);
+    state.converged = false;
+    state.deliveryError = null;
+    state.phase = "delivering";
+    acpTouch(state);
+    const delivery = await attemptDeliverAcpPermission(state, { force: true });
+    const latestRow = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || row;
+    const view = acpDeliveryView(latestRow, state);
+    return {
+      ...delivery,
+      ...view,
+      ok: Boolean(delivery.ok),
+      delivered: Boolean(delivery.delivered),
+      error: view?.error ?? delivery.error ?? null,
+      retryable: delivery.retryable ?? false,
+      terminal: delivery.terminal ?? false,
+      status: normalized,
+      decision: state.decision,
+    };
+  }
+
+  function reconcileAcpPermissions(panesMap) {
+    if (!rpcSessions || !panesMap) return;
+    const reliable = rpcSessions.sessionListOk !== false;
+    const pending = new Map();
+    for (const pane of panesMap.values()) {
+      if (!pane?.rpc_session) continue;
+      for (const perm of pane.rpc_pending_permissions ?? []) {
+        const key = acpPermissionKey(pane.rpc_session, perm.id);
+        pending.set(key, { pane, perm });
+        void handleAcpPermission(pane, perm).catch((error) => {
+          const state = acpPermissions.get(key);
+          if (state) {
+            state.lastError = acpErrorText(error);
+            acpTouch(state);
+          }
+        });
+      }
+    }
+    if (!reliable) return;
+    const gone = [];
+    for (const [key, state] of [...acpPermissions.entries()]) {
+      if (pending.has(key)) continue;
+      gone.push([key, state]);
+      acpPermissions.delete(key);
+      if (state.approvalId) acpApprovalBindings.delete(state.approvalId);
+    }
+    for (const [approvalId, state] of [...acpApprovalBindings.entries()]) {
+      if (!acpPermissions.has(state.key)) acpApprovalBindings.delete(approvalId);
+    }
+    for (const [key, state] of gone) {
+      if (state.approvalId) {
+        const row = dismissAcpApprovalRow(state.approvalId, {
+          reason: "acp_session_ended",
+          actor: "daemon:auto-clear",
+          trigger: state.delivery?.state === "failed" ? "session_ended_after_delivery_failure" : "session_ended",
+        });
+        if (!row || row.status !== "dismissed") {
+          if (state.delivery?.state === "failed" || state.bindingError || state.evaluationError) {
+            auditAcpEvent("acp_permission_converged", state, "converged", `approval=${state.approvalId} reason=acp_session_ended error=${state.delivery?.error || state.bindingError || state.evaluationError}`);
+          }
+        }
+      } else if (state.lastError || state.evaluationError) {
+        auditAcpEvent("acp_permission_converged", state, "converged", `key=${key} reason=acp_session_ended error=${state.lastError || state.evaluationError}`);
+      }
+    }
+    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp")) {
+      const key = acpKeyFromFingerprint(row.fingerprint);
+      if (!key) continue;
+      if (pending.has(key) || acpPermissions.has(key)) continue;
+      const bound = acpApprovalBindings.get(row.id);
+      if (bound) acpApprovalBindings.delete(row.id);
+      dismissAcpApprovalRow(row.id, {
+        reason: "acp_session_ended",
+        actor: "daemon:auto-clear",
+        trigger: "reconcile_missing_permission",
+      });
+    }
+  }
+
+  function dismissMemberAcpApprovals(memberId, reason, { sessionId = null, trigger = null } = {}) {
+    let dismissed = 0;
+    for (const [key, state] of [...acpPermissions.entries()]) {
+      if (state.memberId !== memberId) continue;
+      if (sessionId && state.sessionId !== sessionId) continue;
+      acpPermissions.delete(key);
+      if (state.approvalId) {
+        acpApprovalBindings.delete(state.approvalId);
+        const row = dismissAcpApprovalRow(state.approvalId, { reason, trigger: trigger || reason });
+        if (row?.status === "dismissed") dismissed += 1;
+      } else if (state.lastError || state.evaluationError) {
+        auditAcpEvent("acp_permission_converged", state, "converged", `reason=${reason}`);
+      }
+    }
+    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp" && item.member_id === memberId)) {
+      const key = acpKeyFromFingerprint(row.fingerprint);
+      if (sessionId && key && !key.startsWith(`${sessionId}:`)) continue;
+      if (acpApprovalBindings.has(row.id)) continue;
+      const changed = dismissAcpApprovalRow(row.id, { reason, trigger: trigger || reason });
+      if (changed?.status === "dismissed") dismissed += 1;
+    }
+    return dismissed;
+  }
+
+  async function liveMemberSnapshot(memberId) {
+    if (!rpcSessions) return { ok: false, error: "agent_session_unavailable" };
+    const result = await rpcSessions.command(memberId, "snapshot", { since: Number.MAX_SAFE_INTEGER })
+      .catch((error) => ({ ok: false, error: acpErrorText(error) }));
+    return result?.ok ? result : { ok: false, error: result?.error || "agent_session_unavailable" };
+  }
+
+  async function recoverAcpApproval(approvalId, body = {}) {
+    let row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId));
+    if (!row) return { status: 404, body: { ok: false, error: "approval_not_found" } };
+    if (row.source !== "acp") {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          approval: row,
+          outcome: "not_applicable",
+          recovered: false,
+          delivery: acpDeliveryView(row),
+          reason_zh: "该审批不需要 ACP 投递恢复",
+          recovery_actions: [],
+          workspace_preserved: true,
+        },
+      };
+    }
+    const actor = body.decided_by || "human:recovery";
+    const key = acpKeyFromFingerprint(row.fingerprint);
+    let state = acpApprovalBindings.get(row.id) || (key ? acpPermissions.get(key) : null) || acpStateForRow(row);
+    let outcome = "pending";
+    let delivery = null;
+    if (state) {
+      if (row.status === "pending" && body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+        const status = acpStatusFor(body.status);
+        const changed = store.decideApprovalIfPending(row.id, {
+          status,
+          decided_by: actor,
+          reason: body.reason || "approval_recovered",
+        });
+        if (changed?.ok && changed.row) {
+          row = changed.row;
+          auditApprovalDecision({
+            actor,
+            action: "approval_decide",
+            target: row.member_id || "",
+            member_id: row.member_id,
+            pane_id: row.pane_id,
+            kind: row.kind,
+            command: row.command,
+            target_path: row.target_path,
+            decision: status,
+            rule: row.redline_id || "",
+            layer: "L0-recovery",
+            risk: row.risk || "medium",
+            source: "acp",
+            detail: `approval=${row.id} status=${status} reason=${body.reason || "approval_recovered"}`,
+          });
+        }
+      }
+      if (row.status === "pending") {
+        if (!state.bound) await attemptBindAcpApproval(state);
+        if (state.phase === "evaluation_failed" && state.lastPerm) {
+          await evaluateAcpPermissionState(state.lastPane || { rpc_session: state.sessionId, pane_id: state.paneId, member_id: state.memberId }, state.lastPerm, state);
+          row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+        } else if (state.decision) {
+          await attemptDeliverAcpPermission(state, { force: true });
+        } else if (state.bound) {
+          state.phase = "awaiting_decision";
+        }
+        delivery = acpDeliveryView(row, state);
+        outcome = delivery.state;
+      } else {
+        const rowStatus = acpStatusFor(row.status);
+        const rowDecision = acpDecisionForStatus(rowStatus);
+        state.status = rowStatus;
+        state.decision = rowDecision;
+        state.converged = false;
+        state.phase = "delivering";
+        acpTouch(state);
+        if (!state.bound) await attemptBindAcpApproval(state);
+        await attemptDeliverAcpPermission(state, { force: true });
+        row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+        delivery = acpDeliveryView(row, state);
+        outcome = delivery.state;
+      }
+    } else {
+      const snap = await liveMemberSnapshot(row.member_id);
+      const fallbackSession = key ? key.split(":")[0] : null;
+      const fallbackPermission = key ? key.slice(key.indexOf(":") + 1) : null;
+      if (!snap.ok) {
+        delivery = {
+          state: "delivery_failed",
+          bound: false,
+          delivered: false,
+          error: snap.error,
+          reason_zh: `无法读取工位会话快照：${snap.error}`,
+          recovery_actions: fallbackSession ? acpRecoveryActions({
+            memberId: row.member_id,
+            sessionId: fallbackSession,
+            permissionId: fallbackPermission,
+            approvalId: row.id,
+            evalReq: { kind: row.kind, command: row.command, target_path: row.target_path, tool_name: row.tool_name },
+          }, row) : [],
+        };
+        outcome = "unavailable";
+      } else {
+        const session = snap.session;
+        const live = (session.pending_permissions ?? []).find((item) => String(item.id) === String(fallbackPermission));
+        if (!session || (fallbackSession && session.id !== fallbackSession) || !live) {
+          if (row.status === "pending") {
+            const closed = dismissAcpApprovalRow(row.id, {
+              reason: fallbackSession && session?.id && session.id !== fallbackSession ? "acp_session_replaced" : "acp_permission_gone",
+              actor,
+              trigger: "approval_recover",
+            });
+            if (closed) row = closed;
+          }
+          delivery = {
+            state: "converged",
+            bound: false,
+            delivered: false,
+            error: "permission_gone",
+            reason_zh: fallbackSession && session?.id && session.id !== fallbackSession ? "原会话已被替换，权限请求已结束" : "原权限请求已不再等待",
+            recovery_actions: [],
+          };
+          outcome = row.status === "pending" ? "dismissed" : "converged";
+        } else {
+          const pane = {
+            rpc_session: session.id,
+            pane_id: latestPaneById.get(row.member_id)?.pane_id ?? null,
+            window_id: latestPaneById.get(row.member_id)?.window_id ?? null,
+            member_id: row.member_id,
+            rpc_pending_permissions: session.pending_permissions,
+          };
+          state = {
+            key: acpPermissionKey(session.id, live.id),
+            memberId: row.member_id,
+            sessionId: session.id,
+            permissionId: String(live.id),
+            paneId: pane.pane_id,
+            approvalId: row.id,
+            bound: false,
+            decision: row.status === "pending" ? null : acpDecisionForStatus(row.status),
+            status: row.status === "pending" ? null : row.status,
+            evalReq: { kind: row.kind, command: row.command, target_path: row.target_path, tool_name: row.tool_name },
+            phase: row.status === "pending" ? "binding" : "delivering",
+            createdAt: new Date(nowFn()).toISOString(),
+            updatedAt: new Date(nowFn()).toISOString(),
+            delivery: null,
+            bindingAttempts: 0,
+            lastPerm: live,
+            lastPane: pane,
+          };
+          acpPermissions.set(state.key, state);
+          acpApprovalBindings.set(row.id, state);
+          if (row.status === "pending") {
+            if (body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+              const status = acpStatusFor(body.status);
+              const changed = store.decideApprovalIfPending(row.id, { status, decided_by: actor, reason: body.reason || "approval_recovered" });
+              if (changed?.ok && changed.row) {
+                row = changed.row;
+                auditApprovalDecision({
+                  actor,
+                  action: "approval_decide",
+                  target: row.member_id || "",
+                  member_id: row.member_id,
+                  pane_id: row.pane_id,
+                  kind: row.kind,
+                  command: row.command,
+                  target_path: row.target_path,
+                  decision: status,
+                  rule: row.redline_id || "",
+                  layer: "L0-recovery",
+                  risk: row.risk || "medium",
+                  source: "acp",
+                  detail: `approval=${row.id} status=${status} reason=${body.reason || "approval_recovered"}`,
+                });
+              }
+            }
+            if (row.status === "pending") {
+              const bound = await attemptBindAcpApproval(state);
+              if (bound.ok) state.phase = "awaiting_decision";
+              delivery = acpDeliveryView(row, state);
+              outcome = bound.ok ? "awaiting_decision" : delivery.state;
+            } else {
+              state.status = acpStatusFor(row.status);
+              state.decision = acpDecisionForStatus(state.status);
+              state.phase = "delivering";
+              await attemptBindAcpApproval(state);
+              await attemptDeliverAcpPermission(state, { force: true });
+              delivery = acpDeliveryView(row, state);
+              outcome = delivery.state;
+            }
+          } else {
+            await attemptBindAcpApproval(state);
+            await attemptDeliverAcpPermission(state, { force: true });
+            delivery = acpDeliveryView(row, state);
+            outcome = delivery.state;
+          }
+        }
+      }
+    }
+    row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id) || row;
+    delivery = delivery || acpDeliveryView(row, state);
+    const member = row.member_id ? store.getMember(row.member_id) : null;
+    const recovered = Boolean(delivery?.delivered || outcome === "awaiting_decision");
+    auditApprovalDecision({
+      actor,
+      action: "approval_recover",
+      target: row.member_id || "",
+      member_id: row.member_id,
+      pane_id: row.pane_id,
+      kind: row.kind,
+      command: row.command,
+      target_path: row.target_path,
+      decision: outcome,
+      rule: row.redline_id || "",
+      layer: "L0-recovery",
+      risk: row.risk || "medium",
+      source: "acp",
+      detail: `approval=${row.id} status=${row.status} outcome=${outcome} delivery=${delivery?.state || "unknown"}${delivery?.error ? ` error=${delivery.error}` : ""}`,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        approval: row,
+        recovered,
+        outcome,
+        delivery,
+        recovery_actions: delivery?.recovery_actions ?? [],
+        workspace_preserved: true,
+        member_id: row.member_id,
+        current_job_id: member?.current_job_id ?? null,
+        member_state: member?.state ?? null,
+      },
+    };
+  }
+
+  async function recoverMemberPermissions(memberId, body = {}) {
+    const member = store.getMember(memberId);
+    if (!member) return { status: 404, body: { ok: false, error: "member_not_found" } };
+    const snap = await liveMemberSnapshot(memberId);
+    if (!snap.ok) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: snap.error,
+          member_id: memberId,
+          workspace_preserved: true,
+          current_job_id: member.current_job_id ?? null,
+          member_state: member.state ?? null,
+        },
+      };
+    }
+    const session = snap.session;
+    const pane = {
+      ...(session.pane || {}),
+      rpc_session: session.id,
+      member_id: memberId,
+      pane_id: latestPaneById.get(memberId)?.pane_id ?? member.pane_id ?? null,
+      window_id: latestPaneById.get(memberId)?.window_id ?? member.window_id ?? null,
+      rpc_pending_permissions: session.pending_permissions ?? [],
+    };
+    const permissions = (session.pending_permissions ?? []).filter((perm) =>
+      !body.permission_id || String(perm.id) === String(body.permission_id));
+    const actor = body.decided_by || "human:recovery";
+    const results = [];
+    for (const perm of permissions) {
+      const key = acpPermissionKey(session.id, perm.id);
+      let state = acpPermissions.get(key);
+      if (!state) {
+        state = {
+          key,
+          memberId,
+          sessionId: session.id,
+          permissionId: String(perm.id),
+          paneId: pane.pane_id,
+          phase: "evaluating",
+          createdAt: new Date(nowFn()).toISOString(),
+          updatedAt: new Date(nowFn()).toISOString(),
+          delivery: null,
+          bindingAttempts: 0,
+        };
+        acpPermissions.set(key, state);
+        await evaluateAcpPermissionState(pane, perm, state);
+      } else if (state.phase !== "awaiting_decision" && state.phase !== "delivered") {
+        await driveAcpPermissionState(state);
+      }
+      if (body.status && ["allowed", "denied", "dismissed", "cancelled"].includes(String(body.status))) {
+        const status = acpStatusFor(body.status);
+        const decision = acpDecisionForStatus(body.status);
+        if (state.decision && state.decision !== decision) {
+          results.push({ ...acpPermissionDiagnostic(pane, perm, memberId), conflict: true, error: "permission_already_decided" });
+          continue;
+        }
+        let row = state.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+        if (row?.status === "pending") {
+          const changed = store.decideApprovalIfPending(row.id, {
+            status,
+            decided_by: actor,
+            reason: body.reason || "member_permission_recovered",
+          });
+          if (changed?.ok && changed.row) {
+            row = changed.row;
+            auditApprovalDecision({
+              actor,
+              action: "approval_decide",
+              target: memberId,
+              member_id: memberId,
+              pane_id: row.pane_id,
+              kind: row.kind,
+              command: row.command,
+              target_path: row.target_path,
+              decision: status,
+              rule: row.redline_id || "",
+              layer: "L0-recovery",
+              risk: row.risk || "medium",
+              source: "acp",
+              detail: `approval=${row.id} status=${status} reason=${body.reason || "member_permission_recovered"}`,
+            });
+          }
+        } else if (!row) {
+          auditApprovalDecision({
+            actor,
+            action: "agent_session_permission",
+            target: memberId,
+            member_id: memberId,
+            pane_id: pane.pane_id,
+            kind: state.evalReq?.kind || "command",
+            command: state.evalReq?.command || perm.tool_call?.rawInput?.command || perm.message || "",
+            target_path: state.evalReq?.target_path || "",
+            decision: status,
+            rule: "direct_permission_recovery",
+            layer: "L0-recovery",
+            risk: "medium",
+            source: "acp",
+            detail: `permission=${perm.id} session=${session.id} reason=${body.reason || "member_permission_recovered"}`,
+          });
+        }
+        state.status = status;
+        state.decision = decision;
+        state.phase = "delivering";
+        state.converged = false;
+        acpTouch(state);
+        await attemptDeliverAcpPermission(state, { force: true });
+      }
+      results.push(acpPermissionDiagnostic(pane, perm, memberId));
+    }
+    const issues = results.filter((item) => item.blocked);
+    auditApprovalDecision({
+      actor,
+      action: "permission_recover",
+      target: memberId,
+      member_id: memberId,
+      pane_id: pane.pane_id,
+      kind: "command",
+      command: body.command || "",
+      target_path: "",
+      decision: body.status ? acpStatusFor(body.status) : "checked",
+      rule: "member_permission_recover",
+      layer: "L0-recovery",
+      risk: "medium",
+      source: "acp",
+      detail: `session=${session.id} permissions=${results.length} issues=${issues.length}`,
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        member_id: memberId,
+        session_id: session.id,
+        permissions: results,
+        issues,
+        recovery_actions: issues.flatMap((item) => item.recovery_actions ?? []),
+        workspace_preserved: true,
+        current_job_id: member.current_job_id ?? null,
+        member_state: member.state ?? null,
+      },
+    };
+  }
+
   async function sweepApprovals() {
     const timeout = effectiveTimeoutSec();
     if (!(timeout > 0)) return { ok: true, checked: 0, denied: 0, timeout_sec: 0 };
@@ -1380,6 +2522,7 @@ export async function startDaemon({
         });
         if (!res?.ok) continue;
         denied += 1;
+        await resolveAcpApproval(row.id, "denied");
         const reason = res.row?.summary_zh || `超时 ${timeout}s 无人审批`;
         await reboundDeniedApproval(res.row, { trigger: "timeout", redlineId: res.row?.redline_id || "", reason });
         auditApprovalDecision({
@@ -1415,19 +2558,6 @@ export async function startDaemon({
     return { ok: true, checked: pending.length, denied, timeout_sec: timeout };
   }
 
-  function dismissPaneApprovals(paneId) {
-    let dismissed = 0;
-    for (const apr of store.listApprovals("pending")) {
-      if (apr.source === "screen" && apr.pane_id != null && Number(apr.pane_id) === Number(paneId)) {
-        try {
-          store.decideApproval(apr.id, { status: "dismissed", decided_by: "daemon:auto-clear", reason: "pane_left_attention" });
-          dismissed += 1;
-        } catch {}
-      }
-    }
-    return dismissed;
-  }
-
   // Cascade newly allowed "similar" rules over the remaining pending queue.
   // Only rows whose (hard_deny-free) derivation matches the new rule may flip.
   function cascadeAllowlist(rule) {
@@ -1452,6 +2582,7 @@ export async function startDaemon({
         });
         if (res?.ok) {
           ids.push(apr.id);
+          void resolveAcpApproval(apr.id, "allowed");
           auditApprovalDecision({
             actor: "approver:cascade",
             action: "approval_cascade_allow",
@@ -1496,7 +2627,6 @@ export async function startDaemon({
   function approvalConfigPayload() {
     const cfg = approver.getConfig();
     const timeout = effectiveTimeoutSec();
-    const paneId = readApproverPaneId();
     let bridgeStat = null;
     try {
       bridgeStat = attention.bridge_status();
@@ -1510,7 +2640,7 @@ export async function startDaemon({
       ok: true,
       mode: cfg.mode,
       approval_mode: cfg.mode,
-      mode_source: modeInit.source,
+      mode_source: hotMode ? "hot" : modeInit.source,
       policy: cfg.policy,
       approval_policy: cfg.policy,
       config: { mode: cfg.mode, policy: cfg.policy },
@@ -1521,71 +2651,12 @@ export async function startDaemon({
         timeout_action: "deny",
       },
       session_id: sessId,
-      conpty_pane_id: cfg.mode === "smart" ? paneId : null,
+      approval_engine: { state: "online", mode: cfg.mode },
       stats: { ...(cfg.stats || {}), attention: { bridge: bridgeStats } },
     };
   }
 
-  // Leaving `smart` disposes the approver Tab without touching guard_spec/HTTP config.
-  // State machine: single-pane tab -> close; multi-pane tab -> park; failures -> parked.
-  async function disposeApproverPane(targetMode) {
-    if (targetMode === "smart") {
-      if (enablePebrel && readApproverPaneId() == null) {
-        setImmediate(() => {
-          try {
-            ensureApproverTab({
-              root: absRoot,
-              bus: absBus,
-              group: approverRestartGroup(),
-              spec: approverRestartSpec(),
-            });
-          } catch (err) {
-            console.warn(`[orch-daemon] ensureApproverTab(smart): ${err?.message || err}`);
-          }
-        });
-        return { action: "launch_scheduled", pane_id: null };
-      }
-      return { action: "kept", pane_id: readApproverPaneId() };
-    }
-    const paneId = readApproverPaneId();
-    try {
-      const cfg = JSON.parse(fs.readFileSync(approverCfgPath, "utf8").replace(/^\uFEFF/, ""));
-      cfg.conpty_pane_id = null;
-      fs.writeFileSync(approverCfgPath, JSON.stringify(cfg, null, 2));
-    } catch {}
-    try {
-      store.upsertMember({ id: approverId(), state: "offline", pane_id: null, window_id: null });
-    } catch {}
-    if (paneId == null) return { action: "none", pane_id: null };
-    const deadline = Date.now() + 2000;
-    while (conptyInFlight > 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (!enablePebrel) return { action: "offline", pane_id: paneId };
-    let windowId = null;
-    let windowPaneCount = 0;
-    try {
-      const pr = await listPanes();
-      for (const p of pr?.result?.panes || []) {
-        if (Number(p.pane_id) === Number(paneId)) windowId = p.window_id ?? null;
-      }
-      if (windowId != null) {
-        windowPaneCount = (pr?.result?.panes || []).filter((p) => Number(p.window_id) === Number(windowId)).length;
-      }
-    } catch {}
-    if (windowId != null && windowPaneCount > 1) {
-      return { action: "multi_pane_tab_preserved", pane_id: paneId, window_id: windowId };
-    }
-    try {
-      const closeFn = pebrelTabCloseFn || null;
-      if (typeof closeFn === "function") {
-        const r = await invokePaneFn(closeFn, paneId, windowId);
-        if (r?.ok !== false) return { action: "closed", pane_id: paneId, window_id: windowId };
-      }
-    } catch {}
-    return { action: "close_failed_parked", pane_id: paneId, window_id: windowId };
-  }
-
+  let approverRuntimeCaps = null;
   // P16-4a fake-connection watchdog: a stale bridge re-enables the legacy pane scan
   // (reconcile round right away) and both transitions land on the dual audit channel.
   function onAttentionBridgeStale(evt = {}) {
@@ -1617,77 +2688,32 @@ export async function startDaemon({
     }
   }
 
-  // ---------------- Attention fast path (PebrelEventBridge + AttentionDispatcher) ----------------
   const attention = {
     enabled: Boolean(enablePebrel),
     bridge: null,
-    dispatcher: null,
     bridge_status: () => ({ connected: false, stale: false, stale_since: null, lastRevision: 0, last_revision_at: 0, reconnectAttempt: 0 }),
   };
   if (attention.enabled) {
-    attention.dispatcher = new AttentionDispatcher({
-      paneRead: (paneId, windowId, lines) => readPane(paneId, windowId, lines),
-      sendKey: (paneId, windowId, key) => sendKeyToPane(paneId, windowId, key),
-      verifyLeftAttention: (paneId, windowId, beforeSeq, timeoutMs) =>
-        verifyPaneLeftAttention(paneId, windowId, beforeSeq, timeoutMs),
-      readPaneSeq: (paneId) => readPaneSeqFromList(paneId),
-      evaluate: ({ req }) => evaluateRequest(req),
-      onVerdict: async (verdict, pane, ctx) => {
-        const { req, fp, verified, latency_ms, member } = ctx || {};
-        if (!req) return;
-        if (verdict.decision === "allow") {
-          resetDenyStreak(req.member_id);
-          auditApprovalDecision({
-            actor: `approver:${verdict.layer}`,
-            action: "auto_allow",
-            target: req.member_id || "",
-            member_id: req.member_id,
-            pane_id: req.pane_id,
-            kind: req.kind,
-            command: req.command,
-            target_path: req.target_path,
-            decision: "allowed",
-            rule: verdict.rule,
-            layer: verdict.layer,
-            risk: verdict.risk,
-            latency_ms,
-            verified,
-            source: "screen",
-            detail: `${req.command || req.target_path || req.kind} verified=${verified}`,
-          });
-          try {
-            store.touchMemberActivity?.(req.member_id, new Date(nowFn()).toISOString());
-          } catch {}
-          return;
-        }
-        await escalateVerdict({ req, evalRes: verdict, fingerprint: fp, latency_ms, source: "screen" });
-        void member;
-      },
-      onPaneLeftAttention: ({ pane_id }) => dismissPaneApprovals(pane_id),
-      getMembers: () =>
-        store
-          .listMembers()
-          .filter((m) => m.pane_id != null && !m.is_coordinator && m.id !== "lead" && !/^(?:ceo|主控)$/i.test(String(m.role || ""))),
-      debounceMs: Number(process.env.ORCH_ATTENTION_DEBOUNCE_MS) || undefined,
-      setTimer,
-      clearTimer,
-      nowFn,
-    });
     let observation = 0;
-    async function observePanes(paneMap, completeSnapshot = false) {
+    async function observePanes(paneMap, completeSnapshot = false, instance = {}) {
       const revision = ++observation;
+      const bindings = memberManagement.revision;
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
+      if (revision !== observation || bindings !== memberManagement.revision) return;
+      rememberPaneSnapshot(panes, instance);
+      reconcileAcpPermissions(latestPaneById);
+      await observeQuotaPanes(latestPaneById, instance);
       if (revision !== observation) return;
-      rememberPaneSnapshot(panes);
       collaboration.syncJobs();
-      ledger.observe(latestPaneById, { completeSnapshot });
-      attention.dispatcher.onPaneSnapshot(latestPaneById);
+      ledger.observe(latestPaneById, { completeSnapshot, skipMember: (id) => memberQuota.frozen(id) });
       try { engine?.onPaneSnapshot(latestPaneById); } catch {}
     }
     const legacyBridge = new PebrelEventBridge({
       spawnFn: pebrelSubscribeFn || spawn,
       getPebrelCli,
-      onPaneSnapshot: (panes, complete) => { void observePanes(panes, complete).catch(() => {}); },
+      onPaneSnapshot: (panes, complete, snapshot) => {
+        void observePanes(panes, complete, snapshot).catch(() => {});
+      },
       onScheduleReconcile: () => {
         setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
       },
@@ -1700,8 +2726,8 @@ export async function startDaemon({
       nowFn,
       ...(jitterFn ? { jitterFn } : {}),
     });
-    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed }) => {
-      void observePanes(panes, true).catch(() => {});
+    attention.bridge = ipc?.withLegacyBridge(legacyBridge, (panes, { changed, instance }) => {
+      void observePanes(panes, true, instance).catch(() => {});
       if (changed) setImmediate(() => reconcile({ scanPanes: true }).catch(() => {}));
     }) ?? legacyBridge;
     attention.bridge_status = () => attention.bridge.status;
@@ -1710,8 +2736,162 @@ export async function startDaemon({
   // ---------------- P26: native recovery engine + companion scripts ----------------
   // Wiring only; all logic lives in recovery-engine.mjs / script-runner.mjs (P26-2/P26-3).
   let latestPaneById = new Map();
-  function rememberPaneSnapshot(paneMap) {
+  store.senderContext = id => {
+    const member = store.getMember(id);
+    const seed = contextRoster.find(entry => entry?.id === id);
+    if (member || seed) return guard.view(latestPaneById.get(member?.pane_id ?? id), seed ?? member);
+  };
+  async function liveSenderContext(id) {
+    // team_send can arrive before the daemon's next pane poll. Read only the current snapshot.
+    if (!rpcSessions || !store.headless.has(id)) return;
+    try {
+      const snapshot = await rpcSessions.command(id, 'snapshot', { since: Number.MAX_SAFE_INTEGER });
+      if (snapshot.ok && snapshot.session?.pane) {
+        return guard.view(snapshot.session.pane, memberSeed(id) ?? store.getMember(id));
+      }
+    } catch {
+      // Keep delivery available with the last observed context if the host is unavailable.
+    }
+  }
+  let latestRuntimeInstance = {};
+  function memberSeed(id) { return readTeamJson()?.members?.find((entry) => entry.id === id); }
+  function ensureRosterMember(id, seed = memberSeed(id)) {
+    const existing = store.getMember(id);
+    if (existing || !seed) return existing;
+    return store.upsertMember({ id, role: seed.role, cli: seed.cli, model: seed.model, persona: seed.persona,
+      is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
+  }
+  function memberView(member, seed = memberSeed(member.id)) {
+    const pane = latestPaneById.get(member.pane_id ?? member.id);
+    const permissions = acpMemberPermissionView(member.id, pane);
+    return { ...memberQuota.view(member), ...guard.view(pane, seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
+      on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id),
+      waiting_permission: permissions.waiting_permission,
+      permission_issues: permissions.permission_issues,
+      recovery_actions: permissions.recovery_actions,
+      acp_permissions: permissions.acp_permissions };
+  }
+  function protectedMember(member) {
+    const seed = memberSeed(member.id);
+    return member.is_coordinator || seed?.is_coordinator || seed?.is_approver || seed?.on_leave ||
+      ["lead", "approver", approverId()].includes(member.id) || /^(?:ceo|主控)$/i.test(member.role);
+  }
+  function sameMemberBinding(member) {
+    const latest = store.getMember(member.id);
+    return latest && ["pane_id", "window_id", "pebrel_generation", "pebrel_process_id", "worktree", "cli", "model"]
+      .every((field) => latest[field] === member[field]);
+  }
+  async function liveScreen(pane) {
+    if (pebrelReadViewportFn) return pebrelReadViewportFn(pane);
+    if (!ipc || ipc.legacy) return null;
+    const result = await ipc.client.request("pane.read", { pane_id: pane.pane_id, window_id: pane.window_id, lines: 1, screen: true });
+    return result?.ok ? result.result?.screen?.rows?.map((row) => row.map(([text]) => text).join("")).join("\n") ?? null : null;
+  }
+  async function observeQuotaPanes(panes, instance) {
+    if (ephemeral) return;
+    const members = store.listMembers().filter(member => member.pane_id != null || store.headless.has(member.id));
+    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id ?? member.id), instance)));
+  }
+  const memberQuota = new MemberQuota({ store, now: nowFn, random: jitterFn ?? Math.random, runtime: {
+    seed: memberSeed,
+    protected: protectedMember,
+    currentPane: (member, pane, instance) => sameMemberBinding(member) && bindingMatches(member, instance, pane) &&
+      instance.instance_generation === latestRuntimeInstance.instance_generation && instance.process_id === latestRuntimeInstance.process_id &&
+      paneIdentity(latestPaneById.get(pane.pane_id ?? pane.member_id)) === paneIdentity(pane) &&
+      latestPaneById.get(pane.pane_id ?? pane.member_id)?.state_change_seq === pane.state_change_seq,
+    readViewport: liveScreen,
+    sameBinding: sameMemberBinding,
+    unbindTurn: (id) => {
+      const active = ledger.active(id);
+      if (active) ledger.end(id, active.turn_epoch, "member_suspended");
+    },
+    validate: (member, target) => {
+      if (!enablePebrel) throw memberOperationError("member_runtime_unavailable", 503);
+      const seed = memberSeed(member.id);
+      if (seed?.on_leave || (target && (!seed || protectedMember(member)))) {
+        throw memberOperationError("member_not_configured", 403);
+      }
+      if (memberManagement.isDismissing(member.id) || residentRecoveryInFlight.has(member.id)) throw memberOperationError("member_action_in_progress");
+      if (store.listApprovals("pending").some((item) => item.member_id === member.id || (member.pane_id != null && item.pane_id === member.pane_id))) {
+        throw memberOperationError("member_has_pending_approval");
+      }
+      const pane = latestPaneById.get(member.pane_id ?? member.id);
+      if (target && paneIdentity(pane) && ["running", "attention", "waiting-input"].includes(pane.task_state)) {
+        throw memberOperationError("member_agent_busy");
+      }
+    },
+    inspect: async (member, expectedIdentity) => {
+      const response = await listPanes();
+      if (!response?.ok || !Array.isArray(response.result?.panes)) throw memberOperationError("member_runtime_unavailable", 503);
+      const pane = uniquePaneIds(response.result.panes).get(member.pane_id ?? member.id);
+      if (pane?.ambiguous) throw memberOperationError("ambiguous_member_pane");
+      if (!pane || pane.exited || (response.result.instance_generation && member.pebrel_generation &&
+          response.result.instance_generation !== member.pebrel_generation) || isBareShell(pane)) return null;
+      if (!bindingMatches(member, response.result, pane) || !paneIdentity(pane) ||
+          (expectedIdentity && paneIdentity(pane) !== expectedIdentity) || normalizeCliName(pane.agent.kind) !== normalizeCliName(member.cli)) {
+        throw memberOperationError("stale_agent_session");
+      }
+      if (!settled(pane)) throw memberOperationError("member_agent_not_ready");
+      if (!pane.rpc_session) {
+        const screen = await liveScreen(pane);
+        if (!isTuiReady(member.cli, screen)) {
+          throw memberOperationError("member_agent_not_ready");
+        }
+      }
+      return { ...pane, pebrel_generation: response.result.instance_generation, pebrel_process_id: response.result.process_id };
+    },
+    launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
+      mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
+      rpcSessions, useRpc: usesAdapterHost(target?.cli ?? member.cli, memberSeed(member.id)), close: discardMemberAgent,
+      openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
+        ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
+    }),
+    bind: (member, candidate, commit) => store.upsertMember({ id: member.id, ...candidate.configuration,
+      pane_id: candidate.pane_id, window_id: candidate.window_id, pebrel_generation: candidate.pebrel_generation,
+      pebrel_process_id: candidate.pebrel_process_id, state: store.getMember(member.id)?.current_job_id ? "running" : "idle",
+    }, { verifiedPane: true, afterSave: commit }),
+    handoff: async (member, candidate, current) => {
+      const job = member.current_job_id ? store.getJob(member.current_job_id) : null;
+      const latest = store.db.prepare("SELECT thread_id FROM turns WHERE member_id = ? ORDER BY turn_epoch DESC LIMIT 1").get(member.id);
+      const pending = ledger.pending(member.id).pending_obligations;
+      const threadId = latest?.thread_id ?? pending[0]?.thread_id ?? (job ? `run:${job.run_id}` : "general");
+      const { snapshot } = protocol.context(threadId);
+      const text = ["[Pebrel 会话恢复] 以下为当前任务上下文。请保留上下文，等待下一次编排投递后再继续执行。",
+        `成员 ${member.id} / ${member.role} · Thread ${threadId}`, job && formatDispatch(job),
+        snapshot && `Working snapshot:\n${snapshot}`].filter(Boolean).join("\n\n");
+      if (!current()) throw memberOperationError("stale_member_action");
+      const result = candidate.rpc_candidate ? await rpcSessions.candidateCommand(member.id, candidate, "send_turn", {
+        text, context: candidate.agent.session_id,
+      }) : await sendTurn(candidate, text);
+      if (!result?.ok) throw memberOperationError("member_context_delivery_failed", 502);
+      if (!current()) throw memberOperationError("stale_member_action");
+      const active = ledger.active(member.id);
+      if (active) ledger.end(member.id, active.turn_epoch, "member_suspended");
+      return threadId;
+    },
+    verifyCandidate: (candidate) => verifyMemberCandidate(candidate, listPanes, rpcSessions),
+    close: discardMemberAgent,
+    released: () => setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {})),
+  } });
+  const memberQuotaTimer = setInterval(() => memberQuota.tick(), 2000);
+  memberQuotaTimer.unref?.();
+
+  async function discardMemberAgent(candidate) {
+    if (candidate.rpc_session) await rpcSessions?.candidateCommand(candidate.member_id, candidate, "close");
+    if (candidate.pane_id == null) return;
+    const response = await listPanes();
+    if (!response?.ok) throw memberOperationError("member_runtime_unavailable", 503);
+    if (!candidate.pebrel_generation || response.result?.instance_generation !== candidate.pebrel_generation) return;
+    const pane = uniquePaneIds(response.result.panes || []).get(candidate.pane_id);
+    if (bindingMatches(candidate, response.result, pane) &&
+        (!candidate.agent || paneIdentity(pane) === paneIdentity(candidate) || (candidate.rpc_session && !pane.agent))) {
+      const closed = await closeRecoveryPane(pane.pane_id, pane.window_id, { force: true });
+      if (!closed?.ok) throw memberOperationError("member_candidate_cleanup_failed", 502);
+    }
+  }
+  function rememberPaneSnapshot(paneMap, instance) {
     if (!paneMap) return;
+    latestRuntimeInstance = { process_id: instance?.process_id, instance_generation: instance?.instance_generation };
     const panes = Array.isArray(paneMap)
       ? paneMap
       : paneMap instanceof Map
@@ -1800,14 +2980,17 @@ export async function startDaemon({
   let engine = null;
   {
     engine = new RecoveryEngine({
-      policy: startupConfig.recovery,
+      policy: ephemeral ? { ...startupConfig.recovery, enabled: false } : startupConfig.recovery,
       readPane: async (paneId, windowId, lines) => {
         const r = await readPane(paneId, windowId, lines);
         return r?.result?.text || "";
       },
-      sendToPane: (paneId, windowId, text) => sendToPane(paneId, windowId, text),
+      sendToPane: (paneId, windowId, text) => {
+        const member = store.getMemberByPane(paneId);
+        return member && memberQuota.frozen(member.id) ? { ok: false, error: "member_delivery_paused" } : sendToPane(paneId, windowId, text);
+      },
       getJob: (id) => store.getJob(id),
-      getMember: (id) => store.getMember(id),
+      getMember: (id) => memberQuota.frozen(id) ? null : store.getMember(id),
       hasPendingAsk: (memberId, windowMs) => {
         const since = new Date(nowFn() - (Number(windowMs) || 300_000)).toISOString();
         const row = store.db
@@ -1869,7 +3052,7 @@ export async function startDaemon({
   function currentResidentSeed(incident) {
     if (residentRecoveryPaused || shuttingDown || !store.hasResidentLoss(incident.member_id, incident.loss_id)) return null;
     const member = store.getMember(incident.member_id);
-    if (member?.state !== "offline" || member.pane_id != null) return null;
+    if (memberQuota.frozen(incident.member_id) || member?.state !== "offline" || member.pane_id != null) return null;
     return residentSeed(member, readTeamJson());
   }
 
@@ -1886,7 +3069,7 @@ export async function startDaemon({
     const body = circuit
       ? `[常驻自愈熔断] ${memberId} 在 10 分钟内已重试 ${detail.attempts} 次，自动重启暂停至 ${detail.retry_at}。请人工检查 CLI。`
       : `[常驻自愈] ${memberId} 已重启并绑定窗格 ${detail.pane_id}。`;
-    store.sendMessage({ thread_id: "general", from_id: "daemon:recovery", to_id: leadId, kind: "alert", body });
+    store.sendMessage({ thread_id: "general", from_id: "daemon:recovery", to_id: leadId, kind: "alert", body, actionable: circuit });
   }
 
   function isBareShell(pane) {
@@ -1921,12 +3104,12 @@ export async function startDaemon({
       const receipt = await spawnResidentSeat(seed.id, readTeamJson());
       const current = currentResidentSeed(incident);
       if (!current) {
-        if (!store.getMemberByPane(receipt.pane_id)) {
+        if (receipt.pane_id != null && !store.getMemberByPane(receipt.pane_id)) {
           await closeRecoveryPane(receipt.pane_id, receipt.window_id, { force: true });
         }
         return;
       }
-      const saved = bindSpawnedSeat(current, receipt);
+      const saved = await bindSpawnedSeat(current, receipt);
       announceResident("resident_auto_restarted", incident, { pane_id: saved.pane_id, attempts: plan.attempts.length, cleanup });
       setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
     } catch (err) {
@@ -1964,13 +3147,14 @@ export async function startDaemon({
     const args = [
       "--disable-warning=ExperimentalWarning", teamSpawnScript, "spawn", "--root", teamRoot, "--bus", absBus,
       "--cwd", workRoot, "--role", memberId, "--group", groupName, "--no-register",
+      ...(rpcSessions?.wantsRpc?.(memberId) ? ["--adapter-host"] : []),
     ];
     // Let the parent own registration so a completed child cannot undo a concurrent stop/remove.
     return new Promise((resolve, reject) => {
       execFile(process.execPath, args, { cwd: workRoot, windowsHide: true, timeout: 90_000 }, (err, stdout, stderr) => {
         const receipt = lastJsonObject(stdout);
-        const paneId = Number(receipt?.pane_id);
-        if (err || receipt?.ok !== true || !Number.isSafeInteger(paneId) || paneId <= 0) {
+        const paneId = receipt?.adapter_host ? null : Number(receipt?.pane_id);
+        if (err || receipt?.ok !== true || (!receipt.adapter_host && (!Number.isSafeInteger(paneId) || paneId <= 0))) {
           const detail = String(stderr || stdout || err?.message || "spawn_failed").trim();
           reject(new Error(detail.slice(-300)));
           return;
@@ -1980,34 +3164,41 @@ export async function startDaemon({
     });
   }
 
-  function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
+  async function startHeadless(member) {
+    const session = await rpcSessions.start(member, member.worktree || absRoot);
+    if (!session || session.pane.exited) throw memberOperationError('adapter_start_failed', 502);
+    return store.upsertMember({ id: member.id, state: member.current_job_id || session.pane.task_state === 'running' ? 'running' : 'idle' });
+  }
+
+  async function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
     const saved = store.upsertMember({
       ...seed,
       pebrel_process_id: receipt.pebrel_process_id,
       pebrel_generation: receipt.pebrel_generation,
-      pane_id: Number(receipt.pane_id),
+      pane_id: receipt.pane_id,
       window_id: receipt.window_id == null ? null : Number(receipt.window_id),
       worktree: receipt.worktree ?? seed.worktree ?? null,
       branch: receipt.branch ?? seed.branch ?? null,
-      state,
+      state: receipt.adapter_host ? 'offline' : state,
     });
     persistMemberRepoRoot(saved.id, receipt.repo_root);
-    return saved;
+    return receipt.adapter_host ? startHeadless(saved) : saved;
   }
 
   // Fallback signal source: 5s tick over the last daemon pane snapshot. When the
   // P16 bridge is down/stale we refresh the snapshot ourselves so recovery stays live.
   async function recoveryTick() {
-    if (!enablePebrel) return;
+    if (!enablePebrel || ephemeral) return;
     const stat = attention.bridge?.status;
     if (!stat || !stat.connected || stat.stale) {
       try {
         await refreshPaneOwnership();
         const pr = await listPanes();
-        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || []);
+        if (pr?.ok) rememberPaneSnapshot(pr.result?.panes || [], pr.result);
       } catch {}
     }
     try {
+      reconcileAcpPermissions(latestPaneById);
       engine?.tick(latestPaneById);
       tickResidentRecovery();
     } catch {}
@@ -2408,11 +3599,8 @@ export async function startDaemon({
     return fresh;
   }
 
-  // Enrich an inbox package with active team memories matched against the first
-  // actionable job's title/summary/brief head. Injection stays <= MAX_INJECTION_CHARS.
-  function enrichInboxWithMemories(memberId, pkg) {
-    const jobs = Array.isArray(pkg?.jobs) ? pkg.jobs : [];
-    const job = jobs.find((j) => j.state === "assigned") || jobs.find((j) => j.state === "running") || jobs[0];
+  // Only an explicit claim records hits. Reading the inbox never performs a match.
+  function claimMemories(memberId, job) {
     if (!job) return { memories: [], memory_hint: "" };
     let role = normalizeRole(job.role || "");
     if (!role) role = normalizeRole(store.getMember(memberId)?.role || "");
@@ -2444,10 +3632,204 @@ export async function startDaemon({
     };
   }
 
+  function matchMemories(body) {
+    const role = body.role || "";
+    let signals;
+    try {
+      signals = extractJobContextSignals(
+        { title: body.title || "", summary: body.query || "", role, brief_path: body.brief_path || null },
+        memoryAllowedRoots,
+      );
+    } catch {
+      signals = { role: normalizeRole(role), filePaths: [], commands: [], text: body.query || body.title || "" };
+    }
+    const matches = store.matchMemories({
+      role: role || signals.role || "",
+      queryText: body.query || signals.text || "",
+      filePaths: Array.isArray(body.file_paths) ? body.file_paths : signals.filePaths || [],
+      commands: Array.isArray(body.commands) ? body.commands : signals.commands || [],
+      limit: body.limit || 3,
+    });
+    const hint = formatMemoryInjection(matches, { maxChars: MAX_INJECTION_CHARS });
+    return { ok: true, memories: matches.map(publicMatchedMemory), memory_hint: hint, char_count: Array.from(hint).length };
+  }
+
   function inferMemoryScope(job) {
     const hay = `${job?.brief_path || ""} ${job?.title || ""}`;
     if (/(?:^|[\\/])v2(?:[\\/]|$)/i.test(hay) || /^v2[\\/]/i.test(hay)) return "module:v2";
     return "project";
+  }
+
+  // Trusted session identity comes from the Runtime pane snapshot, never from
+  // client-supplied arguments. A member without an observed pane session cannot
+  // be de-duplicated safely, so the skeleton is not inlined for it.
+  function memberSessionIdentity(memberId) {
+    const member = store.getMember(memberId);
+    if (!member) return { member, session_id: null, source: null };
+    const pane = latestPaneById.get(member.pane_id ?? member.id);
+    if (!pane || pane.exited === true) return { member, session_id: null, source: null, pane: pane || null };
+    const sessionId = pane.agent?.session_id ? String(pane.agent.session_id) : "";
+    return { member, session_id: sessionId || null, source: sessionId ? (pane.rpc_session ? 'adapter' : 'runtime_pane') : null, pane };
+  }
+
+  function filterSkeletonLines(content) {
+    const kept = [];
+    let redacted = 0;
+    for (const line of String(content ?? "").split(/\r?\n/)) {
+      if (line.trim() && detectSecrets(line, [token])) { redacted += 1; continue; }
+      kept.push(line);
+    }
+    return { lines: kept, redacted };
+  }
+
+  const REPLY_QUOTE_BUDGET_BYTES = 2048;
+  function enrichReplyQuotes(memberId, pkg) {
+    let budget = REPLY_QUOTE_BUDGET_BYTES;
+    for (const message of pkg.messages || []) {
+      if (!message?.reply_to) continue;
+      const original = store.getMessage(message.reply_to, memberId);
+      if (!original || original.thread_id !== message.thread_id || !store.messageVisibleToMember(memberId, original)) continue;
+      const quote = { id: original.id, from_id: original.from_id, body: String(original.body ?? ""), created_at: original.created_at };
+      const cost = Buffer.byteLength(JSON.stringify(quote));
+      if (cost > budget) continue;
+      budget -= cost;
+      message.quoted_message = quote;
+    }
+    return pkg;
+  }
+
+  const pendingDeliveries = new Map();
+  const PENDING_DELIVERY_TTL_MS = 10 * 60_000;
+  const pendingDeliveryTimer = setInterval(() => {
+    const cutoff = Date.now();
+    for (const [token, pending] of pendingDeliveries) {
+      if (pending.expiresAt <= cutoff) pendingDeliveries.delete(token);
+    }
+  }, 60_000);
+  pendingDeliveryTimer.unref?.();
+
+  function registerPendingDelivery(plan) {
+    const token = crypto.randomBytes(18).toString("base64url");
+    pendingDeliveries.set(token, { plan, expiresAt: Date.now() + PENDING_DELIVERY_TTL_MS });
+    return token;
+  }
+
+  function confirmPendingDelivery(token, memberId = null) {
+    const key = String(token || "").trim();
+    const pending = key ? pendingDeliveries.get(key) : null;
+    if (!pending) return false;
+    if (memberId && String(memberId) !== String(pending.plan.member)) return false;
+    if (pending.expiresAt <= Date.now()) {
+      pendingDeliveries.delete(key);
+      return false;
+    }
+    pendingDeliveries.delete(key);
+    store.commitThreadDelivery(pending.plan);
+    return true;
+  }
+
+  // The cursor must advance only after the response carrying the context has
+  // actually been written. If the client aborts or the socket closes first,
+  // leave the cursor untouched so a same-session retry can still read it.
+  function commitOnResponseFinish(res, plan) {
+    let settled = false;
+    const cleanup = () => {
+      res.off?.("finish", onFinish);
+      res.off?.("close", onClose);
+      res.off?.("error", onClose);
+    };
+    const onFinish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!res.writableFinished || res.destroyed) return;
+      try {
+        store.commitThreadDelivery(plan);
+      } catch {}
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    };
+    res.once("finish", onFinish);
+    res.once("close", onClose);
+    res.once("error", onClose);
+  }
+
+  function inboxPayload(memberId, pkg, { advanceCursor = false, onDeliveryPlan = null } = {}) {
+    enrichReplyQuotes(memberId, pkg);
+    const thread = pkg.active_thread || pkg.messages?.[0]?.thread_id;
+    const sessionId = memberSessionIdentity(memberId).session_id;
+    let thread_context = null;
+    if (advanceCursor) {
+      const prepared = store.prepareThreadContext(memberId, sessionId, thread, pkg.messages || []);
+      thread_context = prepared?.context ?? null;
+      if (prepared?.plan?.session) {
+        if (onDeliveryPlan) onDeliveryPlan(prepared.plan);
+        else store.commitThreadDelivery(prepared.plan);
+      }
+    } else {
+      thread_context = store.threadContext(memberId, sessionId, thread, pkg.messages || [], { commit: false });
+    }
+    return { ok: true, ...pkg, thread_context, memories: [], memory_hint: "", project_memory: projectMemoryForInbox(memberId) };
+  }
+
+  function readOnlyInboxPayload(memberId, input = {}) {
+    const messageId = typeof input.message_id === "string" ? input.message_id : "";
+    if (!messageId) return { ok: false, error: "message_id_required" };
+    let offset = Number.isSafeInteger(input.offset) ? input.offset : null;
+    if (offset == null && input.cursor != null) {
+      const parsed = Number(input.cursor);
+      if (Number.isSafeInteger(parsed)) offset = parsed;
+    }
+    if ((offset ?? 0) < 0) return { ok: false, error: "invalid_offset" };
+    return store.readMessageForMember(memberId, messageId, { offset: offset ?? 0 });
+  }
+
+  // Inline only the bounded project skeleton, once per trusted runtime session.
+  function projectMemoryForInbox(memberId) {
+    const identity = memberSessionIdentity(memberId);
+    const base = { path: "memory/MEMORY.md", session_id: identity.session_id, source: identity.source };
+    if (!identity.session_id) return { ...base, injected: false, reason: "no_trusted_session" };
+    if (store.inboxMemoryInjected(memberId, identity.session_id)) return { ...base, injected: false, reason: "already_injected" };
+    const skeleton = readSkeleton(absBus);
+    if (!skeleton.exists) return { ...base, injected: false, reason: "memory_missing" };
+    const filtered = filterSkeletonLines(skeleton.content);
+    const truncated = filtered.lines.length > MAX_SKELETON_LINES;
+    const lines = filtered.lines.slice(0, MAX_SKELETON_LINES);
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    if (!lines.some((line) => line.trim())) {
+      return { ...base, injected: false, reason: "memory_empty", redacted_lines: filtered.redacted };
+    }
+    const content = lines.join("\n");
+    const contentHash = crypto.createHash("sha256").update(content).digest("hex");
+    if (!store.markInboxMemoryInjected(memberId, identity.session_id, { source: "memory/MEMORY.md", lineCount: lines.length, contentHash })) {
+      return { ...base, injected: false, reason: "already_injected" };
+    }
+    return { ...base, injected: true, reason: "first_inbox", line_count: lines.length,
+      truncated, redacted_lines: filtered.redacted, content };
+  }
+
+  // Effective session-cache state for one member: the trusted pane session id
+  // plus the latest turn activity recorded for that session generation.
+  function sessionCacheState(member, pane, now = nowFn()) {
+    const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+    if (!member || !sessionId) {
+      return { session_id: sessionId, enabled: false, hot: false, expiring: false, expired: false,
+        reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
+    }
+    const team = readTeamJson();
+    const teamMember = Array.isArray(team?.members) ? team.members.find((m) => m?.id === member.id) || null : null;
+    const state = resolveSessionCache({
+      member,
+      teamMember,
+      sessionReset: startupConfig.session_reset,
+      catalog: loadCatalog(),
+      activity_ms: store.sessionActivity(member.id, sessionId),
+      now,
+    });
+    return { ...state, session_id: sessionId };
   }
 
   // Rework reasons are captured as candidate memories (never auto-active).
@@ -2503,49 +3885,80 @@ export async function startDaemon({
     }
   }
 
-  // run.finished => one distillation reminder to the curator per run (idempotent in-process).
-  const distillNotified = new Set();
+  // run.finished => one distillation reminder to the curator per run. The
+  // reminder is sent even for clean runs (no candidates, no rework) and is
+  // persisted with a deterministic id so restarts/duplicate events cannot
+  // wake the curator twice.
   function maybeNotifyRunDistill(runId) {
     const id = String(runId || "").trim();
-    if (!id || distillNotified.has(id)) return;
+    if (!id) return;
     let run = null;
     try {
       run = store.getRun(id);
     } catch {}
-    if (!run || run.distilled_at) {
-      distillNotified.add(id);
-      return;
-    }
+    if (!run || run.distilled_at) return;
+    // A replayed run.finished can be stale after the run was reopened by a
+    // rework; only the currently terminal run may consume the dedupe key.
+    if (!["done", "failed", "cancelled"].includes(run.state)) return;
     const candidateCount = Number(
       store.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0,
     );
     const reworkCount = Number(
       store.db.prepare("SELECT COALESCE(SUM(rework_count), 0) AS c FROM jobs WHERE run_id = ?").get(id)?.c || 0,
     );
-    if (candidateCount === 0 && reworkCount === 0) {
-      distillNotified.add(id);
-      return;
-    }
     const curator = route("curation");
     if (!curator) return;
-    distillNotified.add(id);
-    try {
-      store.sendMessage({
-        thread_id: `run:${id}`,
-        from_id: "system",
-        to_id: curator,
-        kind: "system",
-        body: `[记忆蒸馏提醒] Run ${id} 已完结（候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
-      });
-    } catch {}
+    // No local try/catch: a failed durable write must leave the cursor behind
+    // so the notice is replayed instead of being silently lost.
+    store.sendNotice({
+      dedupe_key: `run-distill:${id}`,
+      thread_id: `run:${id}`,
+      from_id: "system",
+      to_id: curator,
+      kind: "system",
+      body: `[记忆蒸馏提醒] Run ${id} 已完结（状态: ${run.state}；候选经验 ${candidateCount} 条，返工 ${reworkCount} 次）。请调用 memory_list(status="candidate") 审核蒸馏并按需更新 MEMORY.md，完成后调用 run_distill(run_id) 解锁 orch gc。`,
+    });
   }
 
-  const unsubDistill = store.onEvent((ev) => {
-    if (ev?.kind !== "run.finished") return;
+  // Failure triage and distillation reminders are replayed from committed
+  // events through a durable cursor. The cursor only advances after the notice
+  // is enqueued, so a failed write or a crash right after COMMIT retries on the
+  // next event, reconcile round, or daemon restart without double-sending.
+  function handleNoticeEvent(ev) {
+    if (ev?.kind === "run.finished") maybeNotifyRunDistill(ev.entity_id);
+    else if (ev?.kind === "job.failed") {
+      notifyJobFailure(ev.payload?.job || store.getJob(ev.entity_id), ev.payload?.actor || null);
+    }
+  }
+
+  let noticeSeq = store.getNoticeCursor("notices") ?? store.latestSeq();
+  let noticePumping = false;
+  function pumpNotices() {
+    if (noticePumping) return;
+    noticePumping = true;
     try {
-      maybeNotifyRunDistill(ev.entity_id);
+      for (;;) {
+        const events = store.listEventsSince(noticeSeq, 200);
+        if (!events.length) break;
+        for (const ev of events) {
+          handleNoticeEvent(ev);
+          noticeSeq = ev.seq;
+          store.setNoticeCursor(noticeSeq, "notices");
+        }
+      }
+    } finally {
+      noticePumping = false;
+    }
+  }
+
+  const unsubNotices = store.onEvent(() => {
+    try {
+      pumpNotices();
     } catch {}
   });
+  try {
+    pumpNotices();
+  } catch {}
 
   function pickMemoryListArgs(src) {
     const out = {};
@@ -2574,25 +3987,6 @@ export async function startDaemon({
       if (src && src[key] !== undefined && src[key] !== null) out[key] = src[key];
     }
     return out;
-  }
-
-  // P22-5 member-remove: release the pane first (Windows handle order), then
-  // reclaim the member worktree in safe mode — dirty/unmerged slots are kept.
-  async function releaseMemberPane(member) {
-    const paneId = Number(member?.pane_id);
-    if (!enablePebrel || !Number.isInteger(paneId) || paneId <= 0) return { skipped: true };
-    try {
-      await sendKeyToPane(paneId, member.window_id, "c");
-    } catch {}
-    await new Promise((r) => setTimeout(r, 700));
-    let closed;
-    try {
-      closed = await closeRecoveryPane(paneId, member.window_id);
-    } catch (err) {
-      closed = { ok: false, error: String(err?.message || err) };
-    }
-    await new Promise((r) => setTimeout(r, 900));
-    return closed;
   }
 
   async function reclaimMemberWorktree(member) {
@@ -2776,12 +4170,60 @@ export async function startDaemon({
   }
 
   // Outbox: wake idle members with queued/stale messages + dispatch unlocked DAG jobs
+  const deferredInjections = new Map();
   let reconciling = false;
+  // In-flight recall claims: a concurrent repeat awaits the winning request's
+  // interrupt outcomes instead of sending a second cancel.
+  const revocationsInFlight = new Map();
+  // Running-turn injections that already sent their RPC but have not returned:
+  // a recall waits for the real result instead of reporting them as withdrawn.
+  const inflightDeliveries = new Map();
+  const beginInflightDelivery = (item) => {
+    const key = `${item.item_id}:${item.member_id}`;
+    let settle;
+    const promise = new Promise((resolve) => { settle = resolve; });
+    const handle = { key, item, promise, settle: (result) => {
+      if (inflightDeliveries.get(key) === handle) inflightDeliveries.delete(key);
+      settle(result);
+    } };
+    inflightDeliveries.set(key, handle);
+    return handle;
+  };
+  // Accepted-but-unobserved session resets: Runtime may report the old session
+  // for a while after accepting /new or new_session. While it does, the work
+  // stays queued and an accepted request is never resent on timeout. Definite
+  // failures retry immediately; ambiguous results retry only after the window
+  // and only against the identity Runtime reports.
   const contextResets = new Map();
+  const RESET_CONFIRM_WINDOW_MS = 5000;
+  function isDefiniteTransportFailure(result) {
+    return Boolean(result?.error) && (result.error.uncertain === false
+      || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
+        "cannot_target_remote_pane", "input_in_progress"].includes(result.error.code));
+  }
   function isWakeIdle(member, pane) {
+    if (ephemeral && (!pane?.agent || pane.rpc_session)) return false;
     return enablePebrel
-      ? pane && !pane.exited && !pane.rpc_paused && ["idle", "finished"].includes(String(pane.task_state || "").toLowerCase())
+      ? settled(pane)
       : member.state === "idle" || (member.state === "running" && store.getJob(member.current_job_id)?.state === "assigned");
+  }
+  // Same-Run hot-session affinity: only idle eligible seats are considered and a
+  // miss falls straight back to roster order, so affinity never waits on a busy
+  // member. The session generation (pane agent session_id) plus the latest turn
+  // activity in that generation are the trusted cold/hot signals.
+  function pickRunAffinityCandidate(job, candidates, paneById, now = nowFn()) {
+    const threadId = `run:${job.run_id}`;
+    let best = null;
+    for (const member of candidates) {
+      const pane = paneById.get(member.pane_id ?? member.id);
+      const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+      if (!sessionId || ledger.lastThread(member.id, sessionId) !== threadId) continue;
+      const cache = sessionCacheState(member, pane, now);
+      if (!cache.hot) continue;
+      const activity = store.sessionActivity(member.id, sessionId) ?? 0;
+      if (!best || activity > best.activity) best = { member, activity };
+    }
+    return best?.member || null;
   }
 
   let stopping = false;
@@ -2812,17 +4254,29 @@ export async function startDaemon({
     }
     reconciling = true;
     try {
+      // 0. Retry any notice left behind by a failed durable write.
+      try {
+        pumpNotices();
+      } catch {}
       // 0. Two-phase leases: expire stale `assigned` jobs first (same round may re-dispatch).
       store.expireLeases();
 
       let paneById = new Map(!scanPanes ? latestPaneById : undefined);
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
+        const bindings = memberManagement.revision;
         const pr = await listPanes();
+        if (bindings !== memberManagement.revision) {
+          reconcilePending = true;
+          pendingPaneScan = true;
+          return;
+        }
         if (pr?.ok && Array.isArray(pr.result?.panes)) {
-          paneScanOk = true;
+          paneScanOk = !pr.result.partial;
           paneById = uniquePaneIds(pr.result.panes);
-          rememberPaneSnapshot(paneById);
+          rememberPaneSnapshot(paneById, pr.result);
+          reconcileAcpPermissions(paneById);
+          await observeQuotaPanes(paneById, pr.result);
           try {
             engine?.tick(paneById);
           } catch {}
@@ -2831,52 +4285,30 @@ export async function startDaemon({
 
       collaboration.backfillAsks();
       collaboration.syncJobs();
-      ledger.observe(paneById, { completeSnapshot: paneScanOk });
+      if (store.headless.size) rpcSessions?.watchTurns?.(() => void reconcile({ scanPanes: true }).catch(() => {}));
+      ledger.observe(paneById, { completeSnapshot: paneScanOk, skipMember: (id) => memberQuota.frozen(id) });
+      memberQuota.syncProtocolClocks();
+      for (const [id, batch] of deferredInjections) {
+        if (ledger.active(id)?.turn_epoch !== batch.epoch) deferredInjections.delete(id);
+      }
       protocol.tick();
       const members = store.listMembers();
       const memberById = new Map(members.map((m) => [m.id, m]));
 
-      // 0a. Sync the approver binding when the config changes or its pane returns
-      //     after the binding was cleared by reclamation.
-      if (!mount && enablePebrel && scanPanes && paneScanOk) {
-        const cfgPane = readApproverPaneId();
-        const aid = approverId();
-        const curApprover = memberById.get(aid) || memberById.get("approver") || null;
-        const cfgPaneObj = cfgPane != null ? paneById.get(Number(cfgPane)) : null;
-        const approverNeedsRebind =
-          cfgPaneObj &&
-          !cfgPaneObj.exited &&
-          cfgPaneObj.agent != null &&
-          curApprover?.pane_id !== cfgPane;
-        if (cfgPane !== approverPaneId || approverNeedsRebind) {
-          approverPaneId = cfgPane;
-          try {
-            if (cfgPane != null) {
-              const saved = store.upsertMember(
-                approverMemberFields(cfgPane, cfgPaneObj?.window_id ?? null, curApprover?.id || aid),
-              );
-              if (curApprover) {
-                curApprover.state = saved.state;
-                curApprover.pane_id = saved.pane_id;
-                curApprover.window_id = saved.window_id;
-              }
-            } else if (curApprover) {
-              const saved = store.upsertMember({ id: curApprover.id, state: "offline", pane_id: null, window_id: null });
-              curApprover.state = saved.state;
-              curApprover.pane_id = saved.pane_id;
-              curApprover.window_id = saved.window_id;
-            }
-          } catch {}
-        }
-      }
 
-      // 0b. Reconcile member state with the live pane scan. The coordinator can
-      //     use a plain shell. Other members need an agent to recover from offline.
       if (enablePebrel && scanPanes && paneScanOk) {
         const team = readTeamJson();
         for (const m of members) {
-          if (m.pane_id == null) continue;
-          const pane = paneById.get(Number(m.pane_id));
+          if (isApproverSeat(m.id) || memberQuota.frozen(m.id)) continue;
+          if (m.pane_id == null) {
+            if (!guard.restarting.has(m.id) && !store.headless.has(m.id) && !rpcSessions?.wantsRpc?.(m.id)) continue;
+            const session = paneById.get(m.id);
+            const state = !session || session.exited ? 'offline' : session.task_state === 'running' || m.current_job_id ? 'running' : 'idle';
+            if (state !== m.state) m.state = store.upsertMember({ id: m.id, state }).state;
+            await guard.tick(m.id, session, team?.members?.find(entry => entry.id === m.id) ?? m);
+            continue;
+          }
+          const pane = paneById.get(m.pane_id ?? m.id);
           if (pane?.ambiguous) continue;
           const paneLost = !pane || pane.exited;
           const isCoordinator = m.is_coordinator === true || m.id === "lead";
@@ -2894,7 +4326,7 @@ export async function startDaemon({
             } catch {}
             continue;
           }
-          const agentLost = isBareShell(pane);
+          const agentLost = isBareShell(pane) && !memberManagement.isExplicit(m);
           if (!paneLost && (!agentLost || isCoordinator)) continue;
           const oldPaneId = m.pane_id;
           const reason = paneLost ? "member_pane_lost" : "member_agent_lost";
@@ -2918,120 +4350,82 @@ export async function startDaemon({
         tickResidentRecovery();
       }
 
-      // 1. Screen-fallback approval scan for non-hook panes in `attention`.
-      //    Native-hook CLIs (qodercli/claude) are exempt: they never get screen-scraped.
-      //    When the NDJSON bridge is connected, AttentionDispatcher owns this path
-      //    (rising/falling edges + debounce); the legacy scan must stay silent to
-      //    avoid double `enter` keystrokes.
-      const bridgeStat = attention.dispatcher && attention.bridge ? attention.bridge.status : null;
-      const bridgeConnected = Boolean(bridgeStat?.connected) && bridgeStat?.stale !== true;
-      if (enablePebrel && paneById.size > 0 && !bridgeConnected) {
-        const activeAttentionPanes = new Set();
-        for (const m of members) {
-          if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) continue;
-          if (hasNativeHooks(m.cli)) continue;
-          if (m.pane_id == null) continue;
-          const p = paneById.get(Number(m.pane_id));
-          if (!p || p.exited) continue;
-          const st = String(p.task_state || "").toLowerCase();
-          if (st !== "attention" && st !== "waiting-input") continue;
-          activeAttentionPanes.add(Number(m.pane_id));
-          const screenRes = await readPane(m.pane_id, m.window_id ?? p.window_id, 90);
-          if (!screenRes?.ok) continue;
-          const parsed = parseAttentionScreen(screenRes.result?.text || "");
-          if (!parsed || parsed.kind === "none") continue;
-
-          const req = {
-            pane_id: m.pane_id,
-            window_id: m.window_id ?? p.window_id,
-            member_id: m.id,
-            member_role: m.role,
-            source: "screen",
-            kind: parsed.kind || "command",
-            tool_name: parsed.kind === "file-write" ? "Write" : "Bash",
-            command: parsed.command || "",
-            target_path: parsed.targetPath || "",
-            worktree: m.worktree || null,
-            policy: m.worktree ? "worktree" : "mailbox",
-            is_pm: m.id === reviewRoute(),
-          };
-          const fp = computeFingerprint(req);
-          const evalRes = await evaluateRequest(req);
-          if (evalRes.decision === "allow") {
-            resetDenyStreak(m.id);
-            const seqBefore = paneStateChangeSeq(p);
-            const sent = await sendKeyToPane(req.pane_id, req.window_id, "enter");
-            let verified = false;
-            if (sent?.ok) {
-              const check = await verifyPaneLeftAttention(req.pane_id, req.window_id, seqBefore, 1500);
-              verified = check.verified;
-            }
-            auditApprovalDecision({
-              actor: `approver:${evalRes.layer}`,
-              action: "auto_allow",
-              target: m.id,
-              member_id: m.id,
-              pane_id: req.pane_id,
-              kind: req.kind,
-              command: req.command,
-              target_path: req.target_path,
-              decision: "allowed",
-              rule: evalRes.rule,
-              layer: evalRes.layer,
-              risk: evalRes.risk,
-              verified,
-              source: "screen",
-              detail: `${req.command || req.target_path || parsed.kind} verified=${verified}`,
-            });
-          } else {
-            escalateVerdict({ req, evalRes, fingerprint: fp, source: "screen" });
-          }
-        }
-        // Auto-clear stale screen-sourced pending approvals whose pane is no longer in attention
-        for (const apr of store.listApprovals("pending")) {
-          if (apr.source === "screen" && apr.pane_id != null && !activeAttentionPanes.has(Number(apr.pane_id))) {
-            store.decideApproval(apr.id, { status: "dismissed", decided_by: "daemon:auto-clear", reason: "pane_left_attention" });
-          }
-        }
-      }
-
       // 2. Reserve one dispatchable job per eligible member in priority order.
+      //    Same-role idle seats prefer a hot session already in this Run; ties go
+      //    to the most recently active session, otherwise existing roster order.
       const readyJobs = store.selectDispatchableJobs().filter((job) => protocol.canDispatch(job.run_id));
       const jobByMember = new Map();
       for (const job of readyJobs) {
-        const candidate = members.find((m) => {
-          if (jobByMember.has(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
+        const eligible = members.filter((m) => {
+          if (jobByMember.has(m.id) || memberQuota.frozen(m.id) || isMemberCooling(m.id) || ledger.active(m.id)) return false;
           if (m.is_coordinator || m.id === "lead" || /^(?:ceo|主控)$/i.test(String(m.role || ""))) return false;
-          if (m.pane_id == null || m.current_job_id) return false;
+          if ((m.pane_id == null && !store.headless.has(m.id)) || m.current_job_id) return false;
           const roleMatch =
             String(m.id).toLowerCase() === String(job.role).toLowerCase() ||
             String(m.role).toLowerCase() === String(job.role).toLowerCase() ||
             (job.role === "dev" && /dev|研发/i.test(`${m.id} ${m.role}`)) ||
             (job.role === "qa" && /qa|测试/i.test(`${m.id} ${m.role}`));
-          return roleMatch && isWakeIdle(m, paneById.get(Number(m.pane_id)));
+          return roleMatch && isWakeIdle(m, paneById.get(m.pane_id ?? m.id));
         });
+        const candidate = pickRunAffinityCandidate(job, eligible, paneById) || eligible[0];
         if (candidate) jobByMember.set(candidate.id, job);
       }
 
       // 3. Send one doorbell per member for all its currently due work.
+      store.skipOldBroadcasts(nowFn(), new Map([...paneById.values()].flatMap(p => {
+        if (p.rpc_session && p.pane_id == null) return []; // Session rotation preserves queued group receipts.
+        const started = p.agent?.started_at ?? p.session_started_at;
+        const member = p.member_id ?? store.getMemberByPane(p.pane_id)?.id;
+        return started && member ? [[member, typeof started === 'number' ? started : Date.parse(started)]] : [];
+      })));
       const targetIds = new Set([...dueWakes().map((item) => item.member_id), ...jobByMember.keys()]);
       for (const toId of targetIds) {
         if (stopping) break;
         const target = store.getMember(toId);
-        if (!target || target.pane_id == null || ledger.active(toId)) continue;
-        const paneId = Number(target.pane_id);
+        if (!target) continue;
+        // Coordinator seats only wake for direct user messages and server-side
+        // actionable work (jobs, obligations, actionable notices); member chatter
+        // stays unread in the manual inbox regardless of @text or channel name.
+        const coordinator = (toId === 'lead' || target.is_coordinator) && !isPmSeat(target);
+        const chatKinds = ['chat', 'reply', 'steer'];
+        const pendingForSeat = () => dueWakes(toId).filter(item => {
+          const chat = item.kind === 'message' && chatKinds.includes(item.message_kind);
+          const humanChat = chat && ['human', 'user'].includes(item.from_id);
+          const dedicatedMemberChat = chat && item.kind === 'message'
+            && (toId === 'lead' || Boolean(protocol.get(item.thread_id)))
+            && item.thread_id !== 'general' && store.getMessage(item.item_id)?.to_id === toId
+            && Boolean(store.getMember(item.from_id));
+          const actionableWork = item.kind === 'obligation' || item.kind === 'assigned';
+          const actionableNotice = item.kind === 'message' && !chat;
+          if (coordinator && !humanChat && !dedicatedMemberChat && !actionableWork && !actionableNotice) return false;
+          return !chat || (!isApproverSeat(toId) && (store.headless.has(toId) || (target.state !== 'running' && !target.current_job_id)));
+        });
+        if ((target.pane_id == null && !store.headless.has(toId)) || memberQuota.frozen(toId)) continue;
+        const paneId = target.pane_id ?? toId;
         const pane = paneById.get(paneId);
+        const active = ledger.active(toId);
+        if (active) {
+          if (target.pane_id == null && normalizeCliName(target.cli) === 'pi') {
+            const batch = deferredInjections.get(toId) ?? { epoch: active.turn_epoch, failed: new Set() };
+            await deliverRunning(store, rpcSessions, pane, active, dueWakes(toId), nowFn(), batch.failed,
+              item => ledger.trackWake(active.turn_epoch, [item]), { begin: beginInflightDelivery });
+            if (batch.failed.size) deferredInjections.set(toId, batch);
+          }
+          continue;
+        }
         if (!isWakeIdle(target, pane) || (target.window_id != null && pane?.window_id != null
           && Number(target.window_id) !== Number(pane.window_id))) continue;
         const winId = target.window_id ?? pane?.window_id;
-        const stillBound = () => Number(store.getMember(toId)?.pane_id) === paneId;
+        const stillBound = () => !memberQuota.frozen(toId) && sameMemberBinding(target);
         const refreshPane = async () => {
           const result = await listPanes();
           return result?.ok ? uniquePaneIds(result.result?.panes || []).get(paneId) : null;
         };
         let expectedPane = pane;
         let job = target.current_job_id ? null : jobByMember.get(toId);
-        const next = dueWakes(toId)[0];
+        const pendingWakes = pendingForSeat();
+        if (!job && !pendingWakes.length) continue;
+        const next = pendingWakes[0];
         if (next?.kind === "obligation" || (next && job && next.thread_id !== `run:${job.run_id}`)) job = null;
         let jobSync = null;
         if (job && target.worktree) {
@@ -3042,47 +4436,92 @@ export async function startDaemon({
           expectedPane = await refreshPane();
           if (!isWakeIdle(target, expectedPane) || !stillBound() || (winId != null && expectedPane.window_id !== winId)) continue;
         }
+        // TTL/cache reset happens before a new round is dispatched or woken, so
+        // no dispatch message or wake is produced against a session that must be
+        // reset first. A failed transport reset keeps the work queued for retry.
+        const prospectiveThread = job ? `run:${job.run_id}` : pendingForSeat()[0]?.thread_id;
+        if (!prospectiveThread) continue;
+        const context = protocol.context(prospectiveThread);
+        const session = expectedPane?.agent?.session_id;
+        const previous = session ? ledger.lastThread(toId, session) : null;
+        const explicit = Boolean(protocol.get(prospectiveThread));
+        const permanentProtected = String(target.id) === "lead" || Boolean(target.is_coordinator);
+        const pmSeat = isPmSeat(target);
+        const cache = sessionCacheState(target, expectedPane);
+        // PM seats keep cross-Thread/cross-Run protection while the cache is hot;
+        // an expiring/expired cache (ttlReset) overrides it. lead/coordinator are
+        // exempt from every automatic reset regardless of cache state.
+        const ttlReset = enablePebrel && cache.reset_due;
+        const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
+        const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
+        const contextReset = needsThreadIsolation({ pmSeat, session, ttlReset, mode: context.mode,
+          thread: prospectiveThread, previous, explicit, finished: expectedPane?.task_state === 'finished' });
+        const resetRequired = !ephemeral && !protectedSeat && !restoredContext && (contextReset || ttlReset);
+        const inFlightReset = contextResets.get(toId);
+        const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
+        const resetPending = resetOnSamePane && inFlightReset.session === session;
+        const resetObserved = resetOnSamePane && Boolean(session) && inFlightReset.session !== session;
+        const resetWindowElapsed = resetPending && nowFn() - inFlightReset.sentAt >= RESET_CONFIRM_WINDOW_MS;
+        const resetAccepted = resetPending && inFlightReset.accepted === true;
+        if (resetObserved || (resetPending && !resetRequired)) contextResets.delete(toId);
+        // The previous reset was accepted but Runtime still reports the same
+        // session: keep the dispatch and wake queued and never resend because of
+        // a timeout. Only unconfirmed requests may retry after the window.
+        if (enablePebrel && resetPending && resetRequired && (resetAccepted || !resetWindowElapsed)) continue;
+        if (enablePebrel && resetRequired && !resetObserved) {
+          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
+          const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
+          if (!canReset) {
+            if (contextReset) {
+              auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
+              continue;
+            }
+            // TTL-only reset without a usable transport must not strand the work.
+            auditSkippedSessionReset("scheduler:cache-ttl", toId, target.cli, "cache_ttl_reset_unavailable");
+          } else {
+            const marker = resetPending ? inFlightReset : { paneId, session, sentAt: 0, attempts: 0, accepted: false };
+            marker.sentAt = nowFn();
+            marker.attempts += 1;
+            marker.accepted = false;
+            contextResets.set(toId, marker);
+            const reset = expectedPane.rpc_session
+              ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
+              : await sendToPane(paneId, winId, command);
+            // Definite transport failures stay retryable on the next reconcile.
+            // An ambiguous result stays unconfirmed and may be retried only after
+            // the confirmation window, based on the identity Runtime reports.
+            if (!reset?.ok) {
+              if (isDefiniteTransportFailure(reset)) contextResets.delete(toId);
+              continue;
+            }
+            marker.accepted = true;
+            if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
+            expectedPane = await refreshPane();
+            if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
+                || expectedPane.agent.session_id === session) continue;
+            contextResets.delete(toId);
+          }
+        }
+        if (!stillBound() || stopping || guard.maintenance.has(toId)) continue;
         if (job && !store.getMember(toId)?.current_job_id) {
           try { store.assignJob(job.id, toId, { dispatchBody: formatDispatch(job, jobSync) }); } catch {}
         }
-        const items = dueWakes(toId);
+        const items = pendingForSeat();
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
-        const context = protocol.context(threadId);
-        const session = expectedPane?.agent?.session_id;
-        const previous = session ? ledger.lastThread(toId, session) : null;
-        const switchThread = Boolean(previous && previous !== threadId);
-        const inFlightReset = contextResets.get(toId);
-        const resetFinished = inFlightReset?.paneId === paneId && session && inFlightReset.session !== session;
-        const explicit = Boolean(protocol.get(threadId));
-        const resetRequired = switchThread || context.mode === "clean" || (context.mode === "snapshot" && previous)
-          || (explicit && !previous && expectedPane?.task_state === "finished");
-        if (enablePebrel && !resetFinished && resetRequired) {
-          if (inFlightReset?.paneId === paneId && inFlightReset.session === session) continue;
-          const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
-          if ((!command && !expectedPane?.rpc_session) || !session) {
-            contextResets.set(toId, { paneId, session });
-            auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
-            continue;
-          }
-          contextResets.set(toId, { paneId, session });
-          const reset = expectedPane.rpc_session
-            ? await rpcSessions.command(toId, "new_session", { id: expectedPane.rpc_session })
-            : await sendToPane(paneId, winId, command);
-          if (!reset?.ok) continue;
-          if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
-          expectedPane = await refreshPane();
-          if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
-              || expectedPane.agent.session_id === session) continue;
-        }
-        contextResets.delete(toId);
-        if (!stillBound() || stopping) continue;
-        const work = dueWakes(toId).filter((item) => item.thread_id === threadId);
+        // A recall that landed after the wake snapshot must not be delivered.
+        const work = items.filter((item) => item.thread_id === threadId && !isRecalledMessage(store, item));
         if (!work.length) continue;
+        if (!ephemeral && enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
+          const screen = await liveScreen(expectedPane).catch(() => null);
+          if (!stillBound() || stopping) continue;
+          memberQuota.rememberTurn(target, expectedPane, screen);
+        }
         const protectedWork = work.some((item) => item.kind === "obligation");
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
         store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
         const epoch = enablePebrel ? ledger.start(toId, threadId, expectedPane, pending) : null;
+        if (epoch) ledger.recordTurnMessages(epoch, work);
         if (protectedWork && !epoch) {
           if (enablePebrel) {
             store.recordAudit({ actor: "scheduler", action: "turn_lifecycle_unavailable", target: toId,
@@ -3092,8 +4531,11 @@ export async function startDaemon({
           }
           continue;
         }
-        const prompt = formatWake(work, { epoch, context: context.mode,
-          snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "" });
+        if (epoch && expectedPane?.rpc_session && target.pane_id == null) ledger.trackWake(epoch, work);
+        const directReply = !ephemeral && work.length === 1 ? directReplyPlan(store, toId, target, work[0], expectedPane) : null;
+        const prompt = ephemeral ? ephemeralWake(absBus, toId, threadId, work) : formatWake(work, { epoch, context: context.mode,
+          snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "",
+          directReply });
         const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
         const rejected = !sent?.ok && (sent?.error?.uncertain === false || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
           "cannot_target_remote_pane", "input_in_progress"].includes(sent?.error?.code));
@@ -3103,7 +4545,10 @@ export async function startDaemon({
           store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
             decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
         }
-        if (sent?.ok) keepalive.counts.delete(toId);
+        if (sent?.ok) {
+          memberQuota.clearHandoff(toId);
+          keepalive.counts.delete(toId);
+        }
       }
     } finally {
       reconciling = false;
@@ -3145,7 +4590,53 @@ export async function startDaemon({
       return sendJson(res, 401, { ok: false, error: "unauthorized" });
     }
 
+    if (ephemeral && req.method !== 'GET' && !(req.method === 'POST' && /^\/(?:messages(?:\/.*)?|threads\/[^/]+\/(?:messages|read))$/.test(pathname))) {
+      return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
+    }
+    const scopedMember = req.headers["x-orch-member"];
+    const sessionKey = req.headers["x-orch-member-session"];
+    const requireCurrentMember = (id) => {
+      if ((sessionKey && scopedMember !== id) || (id && !memberQuota.authorize(id, sessionKey))) {
+        throw memberOperationError("stale_or_paused_member_session", 403);
+      }
+    };
+    // The Hub stamps the authenticated local user on proxied requests; direct
+    // calls fall back to the trusted loopback human. MCP routes use their own
+    // member identity instead of this helper.
+    const requestPrincipal = (fallback = "human") => {
+      const raw = req.headers["x-orch-principal"] ?? req.headers["x-orch-member"];
+      const value = Array.isArray(raw) ? raw[0] : raw;
+      const text = String(value ?? "").trim();
+      return text || fallback;
+    };
     try {
+      if (req.method === "POST" && pathname === "/member-session/ready") {
+        if (!scopedMember || !sessionKey || !memberQuota.acknowledgeMcp(scopedMember, sessionKey)) {
+          throw memberOperationError("stale_member_session", 403);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && pathname === "/mcp/delivery-confirm") {
+        const body = await readJsonBody(req);
+        const memberId = String(body?.member_id || scopedMember || url.searchParams.get("member") || "").trim();
+        if (memberId) requireCurrentMember(memberId);
+        if (!confirmPendingDelivery(body?.token, memberId || null)) {
+          return sendJson(res, 404, { ok: false, error: "delivery_token_not_found" });
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (scopedMember) requireCurrentMember(scopedMember);
+      const memberAction = pathname.match(/^\/members\/([a-z0-9][a-z0-9_-]{0,63})\/(retry-quota|switch-agent)$/i);
+      if (req.method === "POST" && memberAction) {
+        if (scopedMember || url.searchParams.has("member") || authHeader !== `Bearer ${token}`) {
+          throw memberOperationError("member_action_forbidden", 403);
+        }
+        const [, id, action] = memberAction;
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw memberOperationError("invalid_request", 400);
+        const result = action === "retry-quota" ? await memberQuota.retry(id) : await memberQuota.switch(id, body);
+        return sendJson(res, 200, result);
+      }
       // P26: native recovery + companion scripts
       if (pathname === "/recovery" || pathname.startsWith("/recovery/")) {
         return await handleRecoveryRoute(req, res, url);
@@ -3159,16 +4650,31 @@ export async function startDaemon({
         return sendJson(res, 200, queryConfig(pathname.split("/").pop(), url.searchParams.get("cli")));
       }
       if (req.method === "GET" && pathname === "/snapshot") {
-        const snap = store.snapshot(url.searchParams.get("run_id"));
-        try {
-          const teamDoc = JSON.parse(fs.readFileSync(path.join(absBus, "team.json"), "utf8").replace(/^\uFEFF/, ""));
-          const roster = Array.isArray(teamDoc?.members) ? teamDoc.members : [];
-          const onLeave = new Set(roster.filter((m) => m?.on_leave === true).map((m) => m.id));
-          if (Array.isArray(snap.members)) {
-            snap.members = snap.members.map((m) => ({ ...m, on_leave: onLeave.has(m.id), rpc: Boolean(rpcSessions?.wantsRpc(m.id)) }));
-          }
-        } catch {}
-        return sendJson(res, 200, { ok: true, ...snap });
+        const snap = store.snapshot(url.searchParams.get("run_id"), requestPrincipal());
+        const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
+        snap.members = snap.members.map(member => memberView(member, seeds.get(member.id)));
+        if (Array.isArray(snap.pending_approvals)) {
+          snap.pending_approvals = snap.pending_approvals.map((row) => {
+            const delivery = acpDeliveryView(row);
+            return {
+              ...row,
+              delivery,
+              delivered: Boolean(delivery?.delivered),
+              delivery_error: delivery?.error ?? null,
+              recovery_actions: delivery?.recovery_actions ?? [],
+            };
+          });
+        }
+        snap.protocols = protocol.list();
+        snap.joint_reviews = store.listJointReviews();
+        const permission_issues = acpPermissionIssues(latestPaneById);
+        return sendJson(res, 200, {
+          ok: true,
+          ...snap,
+          approval_config: approvalConfigPayload(),
+          permission_issues,
+          waiting_permissions: permission_issues.filter((item) => item.waiting_permission),
+        });
       }
       if (req.method === "GET" && pathname === "/events") {
         const since = Number(url.searchParams.get("since") || 0);
@@ -3186,28 +4692,228 @@ export async function startDaemon({
         return;
       }
 
+      const resetRoute = pathname.match(/^\/members\/([^/]+)\/reset-session$/);
+      if (req.method === 'POST' && resetRoute) {
+        const id = decodeURIComponent(resetRoute[1]);
+        const member = store.getMember(id);
+        if (!member) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        if (member.state === 'running' || ledger.active(id)) return sendJson(res, 409, { ok: false, error: 'member_busy' });
+        const current = member.pane_id == null && await rpcSessions?.command(id, 'snapshot', { since: Number.MAX_SAFE_INTEGER });
+        if (!current?.ok) return sendJson(res, 409, { ok: false, error: 'agent_session_unavailable' });
+        const pane = { ...current.session.pane, rpc_session: current.session.id, rpc_paused: current.session.paused };
+        const result = await guard.reset(id, pane);
+        if (result.ok) {
+          latestPaneById.set(id, pane);
+          dismissMemberAcpApprovals(id, "session_reset", { sessionId: pane.rpc_session, trigger: "reset_session" });
+        }
+        return sendJson(res, result.ok ? 200 : 409, result);
+      }
+      const recoverMemberPermissionsRoute = pathname.match(/^\/members\/([^/]+)\/permissions\/recover$/);
+      if (req.method === 'POST' && recoverMemberPermissionsRoute) {
+        const id = decodeURIComponent(recoverMemberPermissionsRoute[1]);
+        const body = await readJsonBody(req);
+        const outcome = await recoverMemberPermissions(id, body);
+        return sendJson(res, outcome.status, outcome.body);
+      }
+      const streamRoute = pathname.match(/^\/members\/([^/]+)\/stream$/);
+      if (req.method === 'GET' && streamRoute) {
+        const member_id = decodeURIComponent(streamRoute[1]);
+        if (!store.getMember(member_id)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        const options = streamSnapshotOptions(url.searchParams);
+        if (!options) return sendJson(res, 400, { ok: false, error: 'invalid_stream_page' });
+        const result = await rpcSessions?.command(member_id, 'snapshot', options);
+        if (!result?.ok) return sendJson(res, 409, { ok: false, error: result?.error ?? 'agent_session_unavailable' });
+        const { last_seq: seq, events } = result.session;
+        const pane = result.session.pane;
+        const permissions = acpMemberPermissionView(member_id, { ...pane, rpc_session: result.session.id,
+          member_id, rpc_pending_permissions: result.session.pending_permissions });
+        const permissionFields = permissions.waiting_permission || permissions.permission_issues.length || permissions.recovery_actions.length
+          ? {
+              waiting_permission: permissions.waiting_permission,
+              pending_permissions: result.session.pending_permissions ?? [],
+              permission_issues: permissions.permission_issues,
+              recovery_actions: permissions.recovery_actions,
+              acp_permissions: permissions.acp_permissions,
+            }
+          : {};
+        return sendJson(res, 200, { ok: true, member_id, seq, events,
+          ...guard.view(pane, memberSeed(member_id) ?? store.getMember(member_id) ?? undefined),
+          ...permissionFields });
+      }
       const agentRoute = pathname.match(/^\/agent-sessions\/([^/]+)$/);
       if (rpcSessions && agentRoute && ["GET", "POST"].includes(req.method)) {
         const memberId = decodeURIComponent(agentRoute[1]);
         const input = req.method === "POST" ? await readJsonBody(req) : { since: Number(url.searchParams.get("since") ?? 0) };
         const action = req.method === "GET" ? "snapshot" : input.action;
-        if (!["snapshot", "pause", "resume", "inject", "permission"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
-        const result = await rpcSessions.command(memberId, action, { since: input.since, id: input.id,
-          text: input.text, method: input.method, confirmed: input.confirmed });
+        if (!["snapshot", "pause", "resume", "inject", "permission", "cancel"].includes(action)) return sendJson(res, 400, { ok: false, error: "unknown_pi_action" });
+        const sessionId = input.session_id ?? (action === "permission" && input.permission_id == null ? undefined : input.id);
+        const permissionId = input.permission_id ?? (action === "permission" && input.session_id ? input.id : undefined);
+        if (action === "permission") {
+          const rawStatus = input.status ?? input.decision ?? (input.confirmed === true ? "allow" : input.confirmed === false ? "deny" : null);
+          const normalizedStatus = ["allowed", "allow", "approved", "confirmed"].includes(String(rawStatus)) ? "allowed"
+            : ["denied", "deny", "denied_once", "rejected"].includes(String(rawStatus)) ? "denied"
+              : ["dismissed", "cancelled", "canceled", "cancel"].includes(String(rawStatus)) ? "dismissed"
+                : null;
+          const decision = normalizedStatus === "allowed" ? "allow" : normalizedStatus === "dismissed" ? "cancel" : "deny";
+          const current = await rpcSessions.command(memberId, "snapshot", { since: Number.MAX_SAFE_INTEGER });
+          if (!current.ok) return sendJson(res, 409, current);
+          const liveSession = current.session;
+          const effectiveSession = sessionId ?? liveSession.id;
+          const effectivePermission = permissionId ?? (liveSession.pending_permissions?.length === 1 ? liveSession.pending_permissions[0].id : undefined);
+          if (effectiveSession !== liveSession.id) {
+            return sendJson(res, 409, { ok: false, error: "stale_agent_session" });
+          }
+          const key = effectivePermission != null ? acpPermissionKey(effectiveSession, effectivePermission) : null;
+          const state = key ? acpPermissions.get(key) : null;
+          const livePerm = (liveSession.pending_permissions ?? []).find((perm) => String(perm.id) === String(effectivePermission));
+          if (state?.decision && normalizedStatus && state.decision !== decision) {
+            return sendJson(res, 409, { ok: false, error: "permission_already_decided", approval_id: state.approvalId ?? null,
+              existing_decision: state.decision, existing_status: state.status ?? null });
+          }
+          if (!livePerm) {
+            if (state?.delivery?.state === "delivered") {
+              return sendJson(res, 200, { ok: true, idempotent: true, delivered: true, status: state.status, decision: state.decision });
+            }
+            if (state?.decision && normalizedStatus && state.decision === decision) {
+              return sendJson(res, 200, { ok: true, idempotent: true, delivered: false, status: state.status, decision: state.decision });
+            }
+            return sendJson(res, 409, { ok: false, error: "unknown_permission_request" });
+          }
+          const result = await rpcSessions.command(memberId, "permission", {
+            id: effectiveSession,
+            permission_id: effectivePermission,
+            status: normalizedStatus === "dismissed" ? "cancelled" : normalizedStatus ?? undefined,
+            decision: input.decision ?? decision,
+            confirmed: input.confirmed,
+            optionId: input.optionId,
+          });
+          if (result.ok && livePerm) {
+            if (result.session) projectSessionPane(memberId, result.session);
+            const row = state?.approvalId ? store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) : null;
+            const decidedStatus = normalizedStatus;
+            if (state && normalizedStatus && row?.status === "pending") {
+              const changed = store.decideApprovalIfPending(row.id, {
+                status: decidedStatus,
+                decided_by: input.decided_by || "human:agent-session",
+                reason: input.reason || "agent_session_permission",
+              });
+              if (changed?.ok && changed.row) {
+                auditApprovalDecision({
+                  actor: input.decided_by || "human:agent-session",
+                  action: "approval_decide",
+                  target: memberId,
+                  member_id: memberId,
+                  pane_id: changed.row.pane_id,
+                  kind: changed.row.kind,
+                  command: changed.row.command,
+                  target_path: changed.row.target_path,
+                  decision: changed.row.status,
+                  rule: changed.row.redline_id || "",
+                  layer: "L0-human",
+                  risk: changed.row.risk || "medium",
+                  source: changed.row.source || "acp",
+                  detail: `approval=${changed.row.id} via=agent_session status=${changed.row.status}`,
+                });
+              }
+            } else if (normalizedStatus) {
+              auditApprovalDecision({
+                actor: input.decided_by || "human:agent-session",
+                action: "agent_session_permission",
+                target: memberId,
+                member_id: memberId,
+                pane_id: liveSession.pane?.pane_id ?? null,
+                kind: state?.evalReq?.kind || "command",
+                command: state?.evalReq?.command || livePerm.tool_call?.rawInput?.command || livePerm.message || "",
+                target_path: state?.evalReq?.target_path || "",
+                decision: normalizedStatus,
+                rule: "agent_session_permission",
+                layer: "L0-human",
+                risk: "medium",
+                source: "acp",
+                detail: `permission=${effectivePermission} session=${effectiveSession} approval=${row?.id ?? "-"}`,
+              });
+            }
+            if (state && normalizedStatus) {
+              state.status = normalizedStatus;
+              state.decision = decision;
+              state.phase = "delivered";
+              state.delivery = { state: "delivered", attempts: (state.delivery?.attempts ?? 0) + 1, error: null, delivered_at: new Date(nowFn()).toISOString(), via: "agent_session" };
+              acpTouch(state);
+            }
+          }
+          const delivery = state ? acpDeliveryView(store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(state.approvalId) || null, state) : null;
+          return sendJson(res, result.ok ? 200 : 409, {
+            ...result,
+            ...(normalizedStatus ? { status: normalizedStatus } : {}),
+            ...(delivery ? { delivery, delivered: delivery.delivered, delivery_error: delivery.error, recovery_actions: delivery.recovery_actions } : {}),
+          });
+        }
+        const result = await rpcSessions.command(memberId, action, { since: input.since, id: sessionId,
+          permission_id: permissionId, text: input.text, method: input.method, confirmed: input.confirmed,
+          decision: input.decision, optionId: input.optionId });
+        if (result.ok && action === "cancel") {
+          if (result.session) projectSessionPane(memberId, result.session);
+          const current = await liveMemberSnapshot(memberId);
+          const session = current.ok ? current.session.id : sessionId;
+          dismissMemberAcpApprovals(memberId, "permission_cancelled", { sessionId: session, trigger: "agent_session_cancel" });
+        }
         return sendJson(res, result.ok ? 200 : 409, result);
       }
 
       // Members
       if (req.method === "GET" && pathname === "/members") {
-        return sendJson(res, 200, { ok: true, members: store.listMembers() });
+        const seeds = new Map((readTeamJson()?.members ?? []).map(seed => [seed.id, seed]));
+        return sendJson(res, 200, { ok: true, members: store.listMembers().map(member => memberView(member, seeds.get(member.id))) });
+      }
+      const channelMatch = pathname.match(/^\/members\/([^/]+)\/channel$/);
+      if (req.method === 'POST' && channelMatch) {
+        const id = decodeURIComponent(channelMatch[1]);
+        const { channel } = await readJsonBody(req);
+        const team = readTeamJson();
+        const seed = team?.members?.find(m => m.id === id);
+        if (!seed || !ensureRosterMember(id, seed)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        if (!channelInfo(seed.cli).supported_channels.includes(channel)) return sendJson(res, 400, { ok: false, error: 'unsupported_channel' });
+        seed.channel = channel;
+        seed.rpc = channel === 'rpc';
+        delete seed.transport;
+        writeFileAtomicMode(path.join(absBus, 'team.json'), JSON.stringify(team, null, 2) + '\n', 0o644);
+        store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channel, id);
+        return sendJson(res, 200, { ok: true, member: memberView(store.getMember(id), seed), restarted: false });
+      }
+      const bindMemberMatch = pathname.match(/^\/members\/([^/]+)\/bind$/);
+      if (req.method === "POST" && bindMemberMatch) {
+        const id = decodeURIComponent(bindMemberMatch[1]);
+        const body = await readJsonBody(req);
+        if (memberQuota.frozen(id)) throw memberOperationError("member_delivery_paused");
+        const before = store.getMember(id);
+        const result = await memberManagement.bind(id, body);
+        if (before && !samePaneBinding(before, result.member)) memberQuota.cancel(id);
+        return sendJson(res, 200, { ok: true, ...result });
       }
       if (req.method === "POST" && pathname === "/members") {
-        const body = await readJsonBody(req);
-        if (body.pane_id != null) await refreshPaneOwnership();
-        const existed = body.id ? Boolean(store.getMember(body.id)) : false;
-        const member = store.upsertMember(body);
+        let body = await readJsonBody(req);
+        const before = store.getMember(body.id);
+        const pinned = memberQuota.get(body.id);
+        if (body.roster_sync && (pinned?.active_key || memberQuota.frozen(body.id))) {
+          body = { id: body.id, role: body.role, persona: body.persona, is_coordinator: body.is_coordinator };
+        } else if (memberQuota.frozen(body.id)) {
+          throw memberOperationError("member_delivery_paused");
+        }
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
+        const verifiedPane = !paneOwnership && body.pane_id != null && body.window_id != null && Boolean(body.pebrel_generation);
+        if (verifiedPane) await memberManagement.verify(body);
+        else if (body.pane_id != null) await refreshPaneOwnership();
+        if (memberManagement.isDismissing(body.id)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
+        const existed = Boolean(before);
+        if (body.pane_id != null && store.headless.has(body.id)) throw memberOperationError('agent_session_active');
+        const headless = body.adapter_host === true;
+        if (headless && before?.pane_id != null && before.state !== 'offline') throw memberOperationError('pane_already_bound');
+        if (headless && (body.pane_id != null || !rpcSessions?.wantsRpc(body.id))) throw memberOperationError('invalid_adapter_binding', 400);
+        let member = store.upsertMember(headless ? { ...body, pane_id: null, window_id: null, state: 'offline' } : body, { verifiedPane });
+        if (before && body.pane_id != null && !samePaneBinding(before, member)) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
-        if (body.pane_id != null) await rpcSessions?.start(member, member.worktree || absRoot);
+        if (body.pane_id != null || headless) memberManagement.changed(member.id);
+        if (headless) member = await startHeadless(member);
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
@@ -3216,44 +4922,13 @@ export async function startDaemon({
               from_id: "system",
               to_id: reviewer,
               kind: "system",
+              actionable: false,
               body: `[团队变动] 新增成员 ${member.id} (${member.role}, ${member.cli}/${member.model})${member.persona ? ` — 职责: ${member.persona}` : ""}`,
             });
           }
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         }
         return sendJson(res, 200, { ok: true, member });
-      }
-      // Approver-only restart: the daemon owns the approver ConPTY tab.
-      const restartMemberMatch = pathname.match(/^\/members\/([^/]+)\/restart$/);
-      if (req.method === "POST" && restartMemberMatch) {
-        const mid = decodeURIComponent(restartMemberMatch[1]);
-        const wanted = approverId();
-        if (mid !== "approver" && mid !== wanted) {
-          return sendJson(res, 400, { ok: false, error: "unsupported_member_restart" });
-        }
-        try {
-          const paneId = ensureApproverTab({
-            root: absRoot,
-            bus: absBus,
-            group: approverRestartGroup(),
-            spec: approverRestartSpec(),
-            label: "v2/审批员",
-            runCli: approverRunner || runPebrelJson,
-          });
-          if (paneId == null) {
-            return sendJson(res, 502, { ok: false, error: "approver_restart_failed" });
-          }
-          await refreshPaneOwnership();
-          approverPaneId = paneId;
-          const member = store.upsertMember(approverMemberFields(paneId, null, wanted === mid ? mid : "approver"));
-          return sendJson(res, 200, { ok: true, member });
-        } catch (err) {
-          return sendJson(res, 502, {
-            ok: false,
-            error: "approver_restart_failed",
-            detail: String(err?.message || err).slice(0, 300),
-          });
-        }
       }
       if (req.method === "POST" && pathname === "/members/stop-team") {
         const body = await readJsonBody(req);
@@ -3264,12 +4939,15 @@ export async function startDaemon({
         const remaining = [];
         const requeuedJobs = [];
         for (const member of store.listMembers()) {
-          if (member.is_coordinator || member.id === "lead" || /^(?:ceo|主控)$/i.test(String(member.role || ""))) continue;
+          if (!store.headless.has(member.id) && (member.is_coordinator || member.id === "lead" || /^(?:ceo|主控)$/i.test(String(member.role || "")))) continue;
           store.cancelResidentRecovery(member.id);
           if (member.pane_id != null && !closed.has(member.pane_id)) {
             remaining.push({ member_id: member.id, pane_id: member.pane_id });
             continue;
           }
+          if (store.headless.has(member.id)) await rpcSessions.close(member.id);
+          dismissMemberAcpApprovals(member.id, "member_stopped", { trigger: "stop_team" });
+          memberQuota.cancel(member.id);
           requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
         }
         return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs });
@@ -3280,55 +4958,32 @@ export async function startDaemon({
       const stopMemberMatch = pathname.match(/^\/members\/([^/]+)\/stop$/);
       if (req.method === "POST" && stopMemberMatch) {
         const mid = decodeURIComponent(stopMemberMatch[1]);
+        if (memberManagement.isDismissing(mid)) return sendJson(res, 409, { ok: false, error: "member_control_in_progress" });
         const existing = store.getMember(mid);
         if (!existing) return sendJson(res, 404, { ok: false, error: "member_not_found" });
-        if (existing.is_coordinator || mid === "lead") {
+        if ((existing.is_coordinator || mid === 'lead') && !store.headless.has(mid) && !(await readJsonBody(req))?.switch_channel) {
           return sendJson(res, 409, { ok: false, error: "coordinator_protected" });
         }
         if (mid === "approver" || mid === approverId()) {
           return sendJson(res, 409, { ok: false, error: "approver_protected" });
         }
+        memberQuota.cancel(mid);
         await rpcSessions?.close(mid);
+        dismissMemberAcpApprovals(mid, "member_stopped", { trigger: "member_stop" });
         const result = store.stopMember(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, {
           ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },
         });
       }
-      const delMemberMatch = pathname.match(/^\/members\/([^/]+)$/);
-      if (req.method === "DELETE" && delMemberMatch) {
-        const mid = decodeURIComponent(delMemberMatch[1]);
-        const existing = store.getMember(mid);
-        const resObj = store.removeMember(mid, { requeueRunningJobs: true });
-        let worktree = null;
-        if (resObj.removed && existing?.worktree && !existing.is_coordinator) {
-          await releaseMemberPane(existing);
-          try {
-            worktree = await reclaimMemberWorktree(existing);
-          } catch (err) {
-            worktree = { removed: false, preserved: true, reason: "reclaim_error", error: String(err?.message || err).slice(0, 300) };
-          }
-        }
-        {
-          const reviewer = reviewRoute();
-          if (reviewer && resObj.removed && mid !== reviewer) {
-            const rqNote = resObj.requeued_jobs.length ? `；已自动释放并重新入队任务: ${resObj.requeued_jobs.join(",")}` : "";
-            const wtNote = worktree
-              ? worktree.removed
-                ? "；worktree 已安全回收"
-                : `；worktree 已保留（${worktree.reason || "preserved"}${worktree.patch_backup ? `，补丁: ${worktree.patch_backup}` : ""}）`
-              : "";
-            store.sendMessage({
-              thread_id: "general",
-              from_id: "system",
-              to_id: reviewer,
-              kind: "system",
-              body: `[团队变动] 移除成员 ${mid} (${resObj.member?.role || mid})${rqNote}${wtNote}`,
-            });
-          }
-          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        }
-        return sendJson(res, 200, { ok: true, ...resObj, worktree });
+      const dismissMatch = req.method === "POST" ? pathname.match(/^\/members\/([^/]+)\/dismiss$/) : null;
+      const delMemberMatch = req.method === "DELETE" ? pathname.match(/^\/members\/([^/]+)$/) : null;
+      if (dismissMatch || delMemberMatch) {
+        const mid = decodeURIComponent((dismissMatch || delMemberMatch)[1]);
+        if (memberQuota.inFlight.has(mid)) throw memberOperationError("member_action_in_progress");
+        const result = await memberManagement.remove(mid, { dismiss: Boolean(dismissMatch) });
+        if (result.removed) memberQuota.cancel(mid);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       // ---------------- Wave2: WSL federation endpoints (spec §3.3) ----------------
@@ -3346,7 +5001,9 @@ export async function startDaemon({
         const teamDoc = body && typeof body === "object" && body.team && typeof body.team === "object" ? body.team : body;
         const errors = validateTeam(teamDoc);
         if (errors.length > 0) return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
-        const next = { ...teamDoc, updated_at: new Date().toISOString() };
+        const next = { ...teamDoc, dismissed_member_ids: dismissedRosterIds({
+          ...teamDoc, dismissed_member_ids: dismissedRosterIds(readTeamJson()),
+        }), updated_at: new Date().toISOString() };
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
         engine.configure(loadOrchConfig(absBus).recovery);
         for (const member of next.members || []) {
@@ -3396,9 +5053,9 @@ export async function startDaemon({
         try {
           const receipt = await spawnResidentSeat(mid, team, body.group);
           await refreshPaneOwnership();
-          const saved = bindSpawnedSeat(seed, receipt, "idle");
+          const saved = await bindSpawnedSeat(seed, receipt, "idle");
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-          return sendJson(res, 200, { ok: true, member: saved, pane_id: Number(receipt.pane_id), window_id: receipt.window_id ?? null });
+          return sendJson(res, 200, { ok: true, member: saved, pane_id: receipt.pane_id, window_id: receipt.window_id ?? null });
         } catch (err) {
           return sendJson(res, err.status ?? 502, { ok: false, error: err.code || "spawn_failed", detail: String(err?.message || err).slice(-300) });
         }
@@ -3410,6 +5067,18 @@ export async function startDaemon({
       }
       if (req.method === "POST" && pathname === "/threads") {
         const body = await readJsonBody(req);
+        if (body.members !== undefined && body.protocol === undefined) {
+          if (!Array.isArray(body.members) || !body.members.length || body.members.some(id => typeof id !== 'string' || !ensureRosterMember(id))) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+          }
+          if (body.id && (store.getThread(body.id) || body.id === 'general' || String(body.id).startsWith('run:'))) {
+            return sendJson(res, 409, { ok: false, error: 'thread_exists' });
+          }
+          const thread = store.ensureThread({ id: body.id, title: body.title, kind: 'chat', created_by: 'human' });
+          const participants = Object.fromEntries(body.members.map(id => [id, 'member']));
+          const group = protocol.override(thread.id, { revision: 0, participants });
+          return sendJson(res, 200, { ok: true, thread: { ...thread, members: Object.keys(participants) }, protocol: group, started_members: [] });
+        }
         if (body.protocol !== undefined) {
           const actor = body.created_by || route("escalation");
           if (!isCurator(actor)) throw collaborationError("protocol_forbidden", 403);
@@ -3419,11 +5088,87 @@ export async function startDaemon({
         }
         return sendJson(res, 200, { ok: true, thread: store.ensureThread(body) });
       }
+      const thrReadMatch = pathname.match(/^\/threads\/([^/]+)\/read$/);
+      if (req.method === "POST" && thrReadMatch) {
+        const id = decodeURIComponent(thrReadMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        if (body.member_id !== undefined && (typeof body.member_id !== 'string' || !body.member_id.trim())) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_member_id' });
+        }
+        if (body.upto_rowid === undefined || body.upto_rowid === null
+          || !Number.isSafeInteger(Number(body.upto_rowid)) || Number(body.upto_rowid) < 1) {
+          return sendJson(res, 400, { ok: false, error: body.upto_rowid === undefined || body.upto_rowid === null ? 'read_tail_required' : 'invalid_read_tail' });
+        }
+        if (id !== 'general' && !store.getThread(id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+        try {
+          const cursor = store.markThreadRead({ thread_id: id, member_id: body.member_id ?? 'human', upto_rowid: body.upto_rowid });
+          return sendJson(res, 200, { ok: true, cursor });
+        } catch (error) {
+          const message = String(error?.message || error);
+          return sendJson(res, 400, { ok: false, error: message === 'invalid_read_tail' || message === 'read_tail_required' ? message : 'invalid_cursor' });
+        }
+      }
+      const groupMatch = pathname.match(/^\/threads\/([^/]+)(?:\/(members)(?:\/([^/]+))?)?$/);
+      if (groupMatch && !groupMatch[2] && req.method === 'PATCH') {
+        const id = decodeURIComponent(groupMatch[1]);
+        const body = await readJsonBody(req);
+        const thread = store.getThread(id);
+        if (!thread && id !== 'general') return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+        if (body?.title === undefined && body?.pinned_target_id === undefined) {
+          return sendJson(res, 400, { ok: false, error: 'empty_thread_patch' });
+        }
+        if (body.title !== undefined && (id === 'general' || typeof body.title !== 'string' || !body.title.trim())) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_title' });
+        }
+        let pin = thread?.pinned_target_id ?? null;
+        if (body.pinned_target_id !== undefined) {
+          pin = body.pinned_target_id === '' ? null : body.pinned_target_id;
+          if (pin !== null && (typeof pin !== 'string' || !ensureRosterMember(pin) || !store.groupRoute(id).roster.includes(pin))) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+          }
+        }
+        const current = thread ?? store.ensureThread({ id, title: '团队协作频道', created_by: 'human' });
+        return sendJson(res, 200, { ok: true, thread: store.updateThread(id, body.title?.trim() ?? current.title, pin) });
+      }
+      if (groupMatch && (req.method === 'DELETE' || (req.method === 'POST' && groupMatch[2]))) {
+        const id = decodeURIComponent(groupMatch[1]);
+        const row = protocol.get(id);
+        // The native panel projects pre-protocol chats as revision zero on first invite.
+        const legacy = !row && req.method === 'POST' && id !== 'general' && !id.startsWith('run:') && store.getThread(id);
+        if (row ? JSON.parse(row.definition_json).id !== 'chat' || row.state !== 'active'
+          : !legacy || legacy.run_id || !['team', 'chat', 'discussion'].includes(legacy.kind)) {
+          return sendJson(res, 404, { ok: false, error: 'chat_not_found' });
+        }
+        const body = await readJsonBody(req);
+        const participants = JSON.parse(row?.participants_json ?? '{}');
+        const members = !groupMatch[2] ? Object.keys(participants) : groupMatch[3] ? [decodeURIComponent(groupMatch[3])] : body?.members;
+        if (!Array.isArray(members) || members.some(mid => typeof mid !== 'string' || !ensureRosterMember(mid))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_participant' });
+        }
+        const removed = [];
+        if (req.method === 'DELETE') {
+          for (const mid of members) if (Object.hasOwn(participants, mid)) { removed.push(mid); delete participants[mid]; }
+        } else {
+          for (const mid of members) if (!Object.hasOwn(participants, mid)) participants[mid] = 'member';
+        }
+        const group = protocol.override(id, { revision: body?.revision ?? row?.revision ?? 0, participants,
+          moderator: row?.moderator && Object.hasOwn(participants, row.moderator) ? row.moderator : null, ...(!groupMatch[2] ? { state: 'aborted' } : {}) });
+        return sendJson(res, 200, { ok: true, thread: { ...store.getThread(id), members: Object.keys(participants) },
+          protocol: group, removed_members: removed, started_members: [], stopped_members: [] });
+      }
       const overrideMatch = pathname.match(/^\/threads\/([^/]+)\/human_override$/);
       if (req.method === "POST" && overrideMatch) {
         const body = await readJsonBody(req);
         if (!isCurator(body.actor_id || route("escalation"))) throw collaborationError("protocol_forbidden", 403);
-        const overridden = protocol.override(decodeURIComponent(overrideMatch[1]), body);
+        const threadId = decodeURIComponent(overrideMatch[1]);
+        if (threadId === 'general') throw collaborationError('protocol_forbidden', 403);
+        const overridden = protocol.override(threadId, body);
+        try {
+          store.recordAudit({ actor: body.actor_id || "human", action: "protocol.human_override",
+            target: overridden.thread_id, decision: "allowed", rule: "human_override",
+            detail: `${overridden.state} rev=${overridden.revision}` });
+        } catch {}
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, protocol: overridden });
       }
@@ -3435,17 +5180,26 @@ export async function startDaemon({
       }
       const thrMsgMatch = pathname.match(/^\/threads\/([^/]+)\/messages$/);
       if (req.method === "GET" && thrMsgMatch) {
-        return sendJson(res, 200, { ok: true, messages: store.listThreadMessages(decodeURIComponent(thrMsgMatch[1])) });
+        const id = decodeURIComponent(thrMsgMatch[1]);
+        const around = url.searchParams.get("around_rowid");
+        if (around !== null && (!/^\d+$/.test(around) || Number(around) < 1)) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_cursor' });
+        }
+        const viewer = requestPrincipal();
+        const messages = around === null
+          ? store.listThreadMessages(id, 100, viewer)
+          : store.listThreadMessagesAround(id, Number(around), 50, viewer);
+        return sendJson(res, 200, { ok: true, messages, pinned_target_id: store.getThread(id)?.pinned_target_id ?? null, default_target_id: store.groupRoute(id).target });
       }
       const inboxMatch = pathname.match(/^\/inbox\/([^/]+)$/);
       if (req.method === "GET" && inboxMatch) {
         const includeAcked = url.searchParams.get("all") === "1";
         const member = decodeURIComponent(inboxMatch[1]);
+        requireCurrentMember(member);
         const pkg = url.searchParams.get("seen") === "1"
           ? collaboration.inbox(member, { include_acked: includeAcked })
           : store.packageInbox(member, { include_acked: includeAcked });
-        const enriched = enrichInboxWithMemories(member, pkg);
-        return sendJson(res, 200, { ok: true, ...pkg, ...enriched });
+        return sendJson(res, 200, inboxPayload(member, pkg));
       }
       if (req.method === "GET" && pathname === "/inbox-page") {
         try {
@@ -3470,16 +5224,225 @@ export async function startDaemon({
           return sendJson(res, 400, { ok: false, error: "invalid_pagination" });
         }
         const limit = rawLimit === null ? 50 : Math.min(Number(rawLimit), 200);
-        const page = store.listMessagePage({ limit, beforeId });
+        const page = store.listMessagePage({ limit, beforeId, viewer: requestPrincipal() });
         if (!page) return sendJson(res, 404, { ok: false, error: "message_cursor_not_found" });
         return sendJson(res, 200, { ok: true, ...page });
       }
-      if (req.method === "POST" && pathname === "/messages") {
+      if (req.method === 'POST' && (pathname === '/messages' || thrMsgMatch)) {
         const body = await readJsonBody(req);
-        const message = body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
-          thread_id: body.thread_id }).message : store.sendMessage(body);
+        if (thrMsgMatch) {
+          body.thread_id = decodeURIComponent(thrMsgMatch[1]);
+          if (!store.getThread(body.thread_id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+          body.to_id ??= body.to ?? 'all';
+          if (!['human', 'all'].includes(body.to_id)) collaboration.checkThread(body.thread_id, body.to_id);
+        }
+        if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.some(file => typeof file !== 'string' || !file.trim()))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_attachments' });
+        }
+        body.to_id ??= body.to;
+        body.from_id ??= body.from ?? 'human';
+        if (body.from_id === 'human') body.to_id ??= 'all';
+        if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
+        const message = ephemeral ? sendEphemeral(body) : body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
+          thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
+        let joint_review = null;
+        if (body.joint && ['human', 'user'].includes(message.from_id) && !ephemeral) {
+          const broadcast = /@(?:all|全员|所有人)(?![\p{L}\p{N}_-])/iu.test(String(message.body));
+          const recipients = messageRecipients(message).map((entry) => entry.member).filter((id) => store.getMember(id));
+          if (!broadcast && recipients.length >= 2) {
+            const mentions = Array.from(String(message.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), (match) => match[1]);
+            const ordered = [...new Set([...mentions.filter((id) => recipients.includes(id)), ...recipients])];
+            const owner = typeof body.joint_owner === 'string' && recipients.includes(body.joint_owner)
+              ? body.joint_owner : ordered[0];
+            joint_review = store.openJointReview({
+              message_id: message.id, thread_id: message.thread_id, owner_id: owner,
+              reviewers: ordered.filter((id) => id !== owner),
+            });
+          }
+        }
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, message });
+        return sendJson(res, 200, { ok: true, message, ...(joint_review ? { joint_review } : {}) });
+      }
+      const jointListMatch = pathname.match(/^\/threads\/([^/]+)\/joint-reviews$/);
+      if (req.method === 'GET' && jointListMatch) {
+        const id = decodeURIComponent(jointListMatch[1]);
+        return sendJson(res, 200, { ok: true, reviews: store.listJointReviews(id) });
+      }
+      const jointRespondMatch = pathname.match(/^\/messages\/([^/]+)\/joint\/respond$/);
+      if (req.method === 'POST' && jointRespondMatch) {
+        const id = decodeURIComponent(jointRespondMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        try {
+          const outcome = store.respondJointReview(id, body);
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.code || error.message });
+        }
+      }
+      const jointEnqueueMatch = pathname.match(/^\/messages\/([^/]+)\/joint\/enqueue$/);
+      if (req.method === 'POST' && jointEnqueueMatch) {
+        const id = decodeURIComponent(jointEnqueueMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        try {
+          const outcome = store.enqueueJointReview(id, body);
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          return sendJson(res, error.status || 400, {
+            ok: false, error: error.code || error.message,
+            ...(error.waiting_on ? { waiting_on: error.waiting_on } : {}),
+            ...(error.dissent ? { dissent: error.dissent } : {}),
+          });
+        }
+      }
+      const revokeMatch = pathname.match(/^\/messages\/([^/]+)\/revoke$/);
+      if (req.method === 'POST' && revokeMatch) {
+        const id = decodeURIComponent(revokeMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        const actor = body?.actor_id || body?.actor || 'human';
+        if (!['human', 'user'].includes(String(actor))) return sendJson(res, 403, { ok: false, error: 'revoke_forbidden' });
+        const message = store.getMessage(id);
+        if (!message) return sendJson(res, 404, { ok: false, error: 'message_not_found' });
+        if (!['human', 'user'].includes(message.from_id)) return sendJson(res, 403, { ok: false, error: 'revoke_forbidden' });
+        const recordedResult = (current) => {
+          try { return JSON.parse(current?.revoke_json || 'null'); } catch { return null; }
+        };
+        if (message.revoked_at) {
+          const inFlight = revocationsInFlight.get(id);
+          if (inFlight) {
+            const done = await inFlight;
+            return sendJson(res, 200, { ok: true, idempotent: true, message: done.message, result: done.result });
+          }
+          const recorded = recordedResult(message);
+          const pending = (recorded?.outcomes || []).filter((entry) => entry.outcome === 'stop_pending')
+            .map((entry) => entry.member_id);
+          if (pending.length) {
+            // A claim survived a daemon restart without its interrupt loop; report
+            // truthfully instead of repeating cancels against a turn we cannot bind.
+            for (const member of pending) {
+              store.recordRevocationOutcome(id, { member_id: member, outcome: 'stop_failed', detail: 'interrupted' });
+            }
+            const saved = store.getMessage(id);
+            return sendJson(res, 200, { ok: true, idempotent: true, message: saved, result: recordedResult(saved) });
+          }
+          return sendJson(res, 200, { ok: true, idempotent: true, message, result: recorded });
+        }
+        const inflightMembers = [...inflightDeliveries.values()]
+          .filter((handle) => handle.item.item_id === id)
+          .map((handle) => handle.item.member_id);
+        const claim = store.beginRevocation(id, { actor: String(actor), ts: new Date(nowFn()).toISOString(), inFlight: inflightMembers });
+        if (!claim.claimed) {
+          const inFlight = revocationsInFlight.get(id);
+          if (inFlight) {
+            const done = await inFlight;
+            return sendJson(res, 200, { ok: true, idempotent: true, message: done.message, result: done.result });
+          }
+          return sendJson(res, 200, { ok: true, idempotent: true, message: claim.message, result: recordedResult(claim.message) });
+        }
+        const run = (async () => {
+          if (claim.pending.length) {
+            // Snapshot the in-flight handles before any await: a handle removes
+            // itself when it settles, and a later member in this loop may still
+            // need to observe its real result.
+            const pendingInflight = new Map();
+            for (const memberId of claim.pending) {
+              const handle = inflightDeliveries.get(`${id}:${memberId}`);
+              if (handle) pendingInflight.set(memberId, handle);
+            }
+            const failedInflight = new Set();
+            for (const [memberId, handle] of pendingInflight) {
+              const delivered = await handle.promise;
+              const ok = Boolean(delivered?.ok);
+              store.settleInflightDelivery(id, memberId, { delivered: ok, ts: new Date(nowFn()).toISOString() });
+              if (!ok) {
+                failedInflight.add(memberId);
+                store.recordRevocationOutcome(id, { member_id: memberId, outcome: 'revoked', detail: 'delivery_failed' });
+              }
+            }
+            const listed = await listPanes();
+            const panes = listed?.ok && Array.isArray(listed.result?.panes)
+              ? uniquePaneIds(listed.result.panes) : null;
+            for (const memberId of claim.pending) {
+              if (failedInflight.has(memberId)) continue;
+              const active = ledger.active(memberId);
+              let entry;
+              if (!active) {
+                entry = { member_id: memberId, outcome: 'completed', detail: 'turn_ended' };
+              } else {
+                const result = await interruptMemberTurn(memberId, active, claim.message, panes);
+                entry = result.ok
+                  ? { member_id: memberId, outcome: 'stop_requested', via: result.via }
+                  : { member_id: memberId, outcome: result.outcome, detail: result.detail };
+              }
+              store.recordRevocationOutcome(id, entry);
+            }
+          }
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          const saved = store.getMessage(id);
+          return { message: saved, result: recordedResult(saved) };
+        })();
+        revocationsInFlight.set(id, run);
+        try {
+          const done = await run;
+          return sendJson(res, 200, { ok: true, message: done.message, result: done.result });
+        } finally {
+          if (revocationsInFlight.get(id) === run) revocationsInFlight.delete(id);
+        }
+      }
+      const cardSubmitMatch = pathname.match(/^\/messages\/([^/]+)\/card\/submit$/);
+      if (req.method === 'POST' && cardSubmitMatch) {
+        const messageId = decodeURIComponent(cardSubmitMatch[1]);
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+        }
+        const responder = requestPrincipal();
+        try {
+          const outcome = ephemeral
+            ? (() => { throw collaborationError('ephemeral_chat_only', 409); })()
+            : store.submitCard({ messageId, responder, response: body?.response ?? body });
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          if (!error?.code) throw error;
+          const failure = { ok: false, error: error.code };
+          for (const key of ['field', 'detail', 'card_state']) {
+            if (error[key] !== undefined) failure[key] = error[key];
+          }
+          return sendJson(res, Number(error.status) || 400, failure);
+        }
+      }
+      const cardCloseMatch = pathname.match(/^\/messages\/([^/]+)\/card\/close$/);
+      if (req.method === 'POST' && cardCloseMatch) {
+        const messageId = decodeURIComponent(cardCloseMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        const actor = requestPrincipal();
+        try {
+          const message = store.getMessage(messageId);
+          if (!message?.card) return sendJson(res, 404, { ok: false, error: 'card_not_found' });
+          if (message.from_id !== actor && !isCurator(actor)) {
+            return sendJson(res, 403, { ok: false, error: 'card_not_closable' });
+          }
+          const outcome = store.closeCard({ messageId, actor, reason: body?.reason ?? '' });
+          return sendJson(res, 200, { ok: true, ...outcome });
+        } catch (error) {
+          if (!error?.code) throw error;
+          const failure = { ok: false, error: error.code };
+          if (error.card_state !== undefined) failure.card_state = error.card_state;
+          return sendJson(res, Number(error.status) || 400, failure);
+        }
+      }
+      if (req.method === 'POST' && pathname === '/messages/ack-thread') {
+        const body = await readJsonBody(req);
+        if (!body?.actor_id || !body.thread_id) return sendJson(res, 400, { ok: false, error: 'actor_and_thread_required' });
+        return sendJson(res, 200, { ok: true, ...store.ackThread(body.thread_id, body.actor_id) });
       }
       if (req.method === "POST" && pathname === "/messages/ack-all") {
         let body = {};
@@ -3490,12 +5453,14 @@ export async function startDaemon({
       const ackMatch = pathname.match(/^\/messages\/([^/]+)\/ack$/);
       if (req.method === "POST" && ackMatch) {
         const body = await readJsonBody(req);
-        const message = store.ackMessage(decodeURIComponent(ackMatch[1]), body.actor_id || null);
+        const messageId = decodeURIComponent(ackMatch[1]);
+        requireCurrentMember(store.getMessage(messageId)?.to_id ?? body.actor_id);
+        const message = store.ackMessage(messageId, body.actor_id || body.by || null);
         return sendJson(res, 200, { ok: true, message });
       }
       const repMatch = pathname.match(/^\/messages\/([^/]+)\/replies$/);
       if (req.method === "GET" && repMatch) {
-        return sendJson(res, 200, { ok: true, replies: store.listRepliesTo(decodeURIComponent(repMatch[1])) });
+        return sendJson(res, 200, { ok: true, replies: store.listRepliesTo(decodeURIComponent(repMatch[1]), requestPrincipal()) });
       }
 
       // ---------------- Memory (spec §1 / §3 / §5 / §6) ----------------
@@ -3633,31 +5598,7 @@ export async function startDaemon({
         });
       }
       if (req.method === "POST" && pathname === "/memories/match") {
-        const body = await readJsonBody(req);
-        const role = body.role || "";
-        let signals;
-        try {
-          signals = extractJobContextSignals(
-            { title: body.title || "", summary: body.query || "", role, brief_path: body.brief_path || null },
-            memoryAllowedRoots,
-          );
-        } catch {
-          signals = { role: normalizeRole(role), filePaths: [], commands: [], text: body.query || body.title || "" };
-        }
-        const matches = store.matchMemories({
-          role: role || signals.role || "",
-          queryText: body.query || signals.text || "",
-          filePaths: Array.isArray(body.file_paths) ? body.file_paths : signals.filePaths || [],
-          commands: Array.isArray(body.commands) ? body.commands : signals.commands || [],
-          limit: body.limit || 3,
-        });
-        const hint = formatMemoryInjection(matches, { maxChars: MAX_INJECTION_CHARS });
-        return sendJson(res, 200, {
-          ok: true,
-          memories: matches.map(publicMatchedMemory),
-          memory_hint: hint,
-          char_count: Array.from(hint).length,
-        });
+        return sendJson(res, 200, matchMemories(await readJsonBody(req)));
       }
       const memoryCurateMatch = pathname.match(/^\/memories\/([^/]+)\/curate$/);
       if (req.method === "POST" && memoryCurateMatch) {
@@ -3745,20 +5686,25 @@ export async function startDaemon({
       const claimMatch = pathname.match(/^\/jobs\/([^/]+)\/claim$/);
       if (req.method === "POST" && claimMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.claimJob(decodeURIComponent(claimMatch[1]), body.member_id);
-        const enriched = enrichInboxWithMemories(body.member_id, { jobs: [job] });
+        const enriched = claimMemories(body.member_id, job);
         return sendJson(res, 200, { ok: true, job, ...enriched });
       }
       const jobAckMatch = pathname.match(/^\/jobs\/([^/]+)\/ack$/);
       if (req.method === "POST" && jobAckMatch) {
         const body = await readJsonBody(req);
+        requireCurrentMember(body.member_id);
         const job = store.ackJob(decodeURIComponent(jobAckMatch[1]), body.member_id, body.assigned_at);
         return sendJson(res, 200, { ok: true, job });
       }
       const compMatch = pathname.match(/^\/jobs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch) {
         const body = await readJsonBody(req);
-        const resObj = await completeJobWithPreflight(decodeURIComponent(compMatch[1]), body);
+        const jobId = decodeURIComponent(compMatch[1]);
+        const touchedJob = store.getJob(jobId);
+        if (touchedJob?.assigned_to && memberQuota.get(touchedJob.assigned_to)) requireCurrentMember(touchedJob.assigned_to);
+        const resObj = await completeJobWithPreflight(touchedJob?.id ?? jobId, body, body.member_id || body.actor || null);
         notifyJobCompletion(resObj.job);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, ...resObj });
@@ -3832,76 +5778,38 @@ export async function startDaemon({
           policyPatch = validateApprovalPolicyInput(body.policy ?? body.approval_policy);
         }
         const prev = approver.getConfig();
-        if (nextMode) hotMode = true;
         const targetMode = nextMode || prev.mode;
-        if (policyPatch) hotApprovalPolicy = { ...hotApprovalPolicy, ...policyPatch };
         if (nextMode || policyPatch) {
+          try {
+            persistApprovalConfig(absBus, nextMode, policyPatch, (file, team, mode) =>
+              writeFileAtomicMode(file, JSON.stringify(team, null, 2) + "\n", mode));
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: String(err?.message || err) });
+          }
+          if (nextMode) hotMode = true;
+          if (policyPatch) hotApprovalPolicy = { ...hotApprovalPolicy, ...policyPatch };
           approver.setConfig({
             ...(nextMode ? { mode: targetMode } : {}),
             ...(policyPatch ? { policy: { ...prev.policy, ...policyPatch } } : {}),
           });
         }
-        // Persist (atomic-ish) into team.json; never touches pending approvals.
-        if (nextMode || policyPatch) {
-          try {
-            const teamPath = path.join(absBus, "team.json");
-            let team = {};
-            try {
-              team = JSON.parse(fs.readFileSync(teamPath, "utf8").replace(/^\uFEFF/, ""));
-            } catch {}
-            if (nextMode) team.approval_mode = targetMode;
-            if (policyPatch) {
-              const merged = { ...(team.approval_policy || {}), ...policyPatch };
-              if (merged.unattended !== undefined) {
-                merged.unattended_mode = merged.unattended === true;
-                delete merged.unattended;
-              }
-              team.approval_policy = merged;
-            }
-            const tmp = `${teamPath}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, JSON.stringify(team, null, 2));
-            fs.renameSync(tmp, teamPath);
-          } catch (err) {
-            throw approvalError("team_write_failed", String(err?.message || err));
-          }
-        }
-        let approverPaneResult = { action: "kept" };
-        if (nextMode && nextMode !== prev.mode) {
-          approverPaneResult = await disposeApproverPane(targetMode);
+        const modeChanged = targetMode !== prev.mode;
+        if (modeChanged || policyPatch) {
           auditApprovalDecision({
             actor: "human:approval-config",
-            action: "approval_mode_change",
+            action: modeChanged ? "approval_mode_change" : "approval_policy_change",
             target: "team.json",
-            decision: targetMode,
-            rule: `prev=${prev.mode}`,
-            layer: "L0-config",
-            detail: `source=hot pane=${approverPaneResult.action}`,
-          });
-          emitDaemonEvent("approval.mode_changed", "config", "approval", {
-            prev_mode: prev.mode,
-            mode: targetMode,
-            approver_pane_result: approverPaneResult,
-          });
-        } else if (policyPatch) {
-          auditApprovalDecision({
-            actor: "human:approval-config",
-            action: "approval_policy_change",
-            target: "team.json",
-            decision: "updated",
-            rule: Object.keys(policyPatch).join(","),
+            decision: modeChanged ? targetMode : "updated",
+            rule: modeChanged ? `prev=${prev.mode}` : Object.keys(policyPatch).join(","),
             layer: "L0-config",
           });
           emitDaemonEvent("approval.mode_changed", "config", "approval", {
             prev_mode: prev.mode,
             mode: targetMode,
-            policy_updated: true,
+            policy_updated: Boolean(policyPatch),
           });
         }
-        return sendJson(res, 200, {
-          ...approvalConfigPayload(),
-          prev_mode: prev.mode,
-          approver_pane_result: approverPaneResult,
-        });
+        return sendJson(res, 200, { ...approvalConfigPayload(), prev_mode: prev.mode });
       }
       if (req.method === "GET" && pathname === "/approval/allowlist") {
         return sendJson(res, 200, { ok: true, session_id: sessId, rules: getSessionRules() });
@@ -3939,9 +5847,19 @@ export async function startDaemon({
               reason_if_disabled: derived?.reason_if_disabled || "",
             };
           } catch {}
-          return { ...base, cleanup_targets, hard_deny: Number(row.hard_deny) === 1, suggested_rule };
+          const delivery = acpDeliveryView(row);
+          return {
+            ...base,
+            cleanup_targets,
+            hard_deny: Number(row.hard_deny) === 1,
+            suggested_rule,
+            delivery,
+            delivered: Boolean(delivery?.delivered),
+            delivery_error: delivery?.error ?? null,
+            recovery_actions: delivery?.recovery_actions ?? [],
+          };
         });
-        return sendJson(res, 200, { ok: true, approvals: rows });
+        return sendJson(res, 200, { ok: true, approvals: rows, permission_issues: acpPermissionIssues(latestPaneById) });
       }
       if (req.method === "POST" && pathname === "/hook/pre-tool-use") {
         const body = await readJsonBody(req);
@@ -4007,12 +5925,55 @@ export async function startDaemon({
           suggestion_zh: escalation.suggestion_zh,
         });
       }
+      const aprRecoverMatch = pathname.match(/^\/approvals\/([^/]+)\/(recover|retry|retry-delivery)$/);
+      if (req.method === "POST" && aprRecoverMatch) {
+        const body = await readJsonBody(req);
+        const outcome = await recoverAcpApproval(decodeURIComponent(aprRecoverMatch[1]), body);
+        return sendJson(res, outcome.status, outcome.body);
+      }
       const aprDecideMatch = pathname.match(/^\/approvals\/([^/]+)\/decide$/);
       if (req.method === "POST" && aprDecideMatch) {
         const body = await readJsonBody(req);
         const aid = decodeURIComponent(aprDecideMatch[1]);
         const rowBefore = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(aid);
         if (!rowBefore) return sendJson(res, 404, { ok: false, error: "approval_not_found" });
+        const requestedStatus = body.status || "allowed";
+        const status = requestedStatus === "cancelled" ? "dismissed" : String(requestedStatus);
+        if (!["allowed", "denied", "dismissed"].includes(status)) {
+          return sendJson(res, 400, { ok: false, error: "invalid_approval_status" });
+        }
+        if (rowBefore.status !== "pending") {
+          if (rowBefore.status !== status) {
+            return sendJson(res, 409, { ok: false, error: "approval_already_decided", approval: rowBefore });
+          }
+          const delivery = rowBefore.source === "acp" ? await resolveAcpApproval(rowBefore.id, rowBefore.status) : acpDeliveryView(rowBefore);
+          auditApprovalDecision({
+            actor: `human:${body.decided_by || "human"}`,
+            action: "approval_decide_retry",
+            target: rowBefore.member_id || "",
+            member_id: rowBefore.member_id,
+            pane_id: rowBefore.pane_id,
+            kind: rowBefore.kind,
+            command: rowBefore.command,
+            target_path: rowBefore.target_path,
+            decision: rowBefore.status,
+            rule: rowBefore.redline_id || "",
+            layer: "L0-human",
+            risk: rowBefore.risk || "",
+            source: rowBefore.source || "",
+            detail: body.reason || "idempotent_retry",
+            meta: cleanupAuditMeta(parseCleanupTargets(rowBefore.cleanup_json)),
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            approval: rowBefore,
+            retried: true,
+            delivered: Boolean(delivery?.delivered),
+            delivery,
+            delivery_error: delivery?.error ?? null,
+            recovery_actions: delivery?.recovery_actions ?? [],
+          });
+        }
         let insertedRule = null;
         let cascadedIds = [];
         if (body.allow_similar) {
@@ -4031,7 +5992,7 @@ export async function startDaemon({
           insertedRule = derived;
         }
         const row = store.decideApproval(aid, {
-          status: body.status || "allowed",
+          status,
           decided_by: body.decided_by || "human",
           reason: body.reason || "",
         });
@@ -4052,21 +6013,13 @@ export async function startDaemon({
           detail: body.reason || "",
           meta: cleanupAuditMeta(parseCleanupTargets(row?.cleanup_json)),
         });
-        let verified = null;
-        if (row && row.source === "screen" && row.pane_id != null && enablePebrel) {
-          if (row.status === "allowed" || row.status === "denied") {
-            const seqBefore = await readPaneSeqFromList(row.pane_id);
-            const key = row.status === "allowed" ? "enter" : "escape";
-            const sent = await sendKeyToPane(row.pane_id, row.window_id, key);
-            if (sent?.ok) {
-              const check = await verifyPaneLeftAttention(row.pane_id, row.window_id, seqBefore, 1500);
-              verified = check.verified;
-            } else {
-              verified = false;
-            }
-          }
-        }
         if (row?.status === "allowed") resetDenyStreak(row.member_id);
+        let delivery = null;
+        if (row && row.source === "acp") {
+          delivery = await resolveAcpApproval(row.id, row.status);
+        } else if (row) {
+          delivery = acpDeliveryView(row);
+        }
         if (insertedRule) {
           try {
             const savedRule = store.insertAllowlistRule({
@@ -4085,7 +6038,12 @@ export async function startDaemon({
         return sendJson(res, 200, {
           ok: true,
           approval: row,
-          verified,
+          ...(delivery ? {
+            delivered: Boolean(delivery.delivered),
+            delivery,
+            delivery_error: delivery.error ?? null,
+            recovery_actions: delivery.recovery_actions ?? [],
+          } : {}),
           ...(insertedRule ? { rule: insertedRule, cascaded_ids: cascadedIds } : {}),
         });
       }
@@ -4109,7 +6067,7 @@ export async function startDaemon({
           ...CONFIG_TOOLS,
           ...COLLABORATION_TOOLS,
           { name: "team_members", description: "List all team members, roles, live states, worktrees, and current jobs.", inputSchema: { type: "object", properties: {} } },
-          { name: "team_send", description: "Send a message to another team member.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, attachments: { type: "array", items: { type: "string" } } } } },
+          { name: "team_send", description: "Send a message to another team member. Optionally pass ack_delivery_id with reply_to for an atomic idempotent direct reply.", inputSchema: { type: "object", required: ["to", "body"], properties: { to: { type: "string" }, body: { type: "string" }, thread_id: { type: "string" }, kind: { type: "string" }, reply_to: { type: "string" }, ack_delivery_id: { type: "string" }, attachments: { type: "array", items: { type: "string" } } } } },
           { name: "job_enqueue", description: "Enqueue a new DAG job into the Task Pool.", inputSchema: { type: "object", required: ["run_id", "title"], properties: { id: { type: "string" }, run_id: { type: "string" }, title: { type: "string" }, role: { type: "string" }, priority: { type: "number" }, depends_on: { type: "array", items: { type: "string" } }, brief_path: { type: "string" }, report_path: { type: "string" }, max_rework: { type: "number" } } } },
           { name: "job_list", description: "List jobs in the Task Pool.", inputSchema: { type: "object", properties: { run_id: { type: "string" } } } },
           { name: "job_claim", description: "Claim a queued job (queued -> running).", inputSchema: { type: "object", required: ["job_id"], properties: { job_id: { type: "string" }, member_id: { type: "string" } } } },
@@ -4124,11 +6082,14 @@ export async function startDaemon({
           { name: "memory_skeleton_read", description: "Read MEMORY.md skeleton (path/exists/content/line_count/byte_length/updated_at).", inputSchema: { type: "object", properties: {} } },
           { name: "memory_skeleton_update", description: "Curator-only: overwrite MEMORY.md (UTF-8 no BOM, <=80 lines / 6KB, no secrets).", inputSchema: { type: "object", required: ["content"], properties: { content: { type: "string" }, actor_id: { type: "string" } } } },
           { name: "memory_propose", description: "Propose a candidate memory (never auto-active).", inputSchema: { type: "object", required: ["title", "rule"], properties: { title: { type: "string" }, rule: { type: "string" }, scope: { type: "string" }, role: { type: "string" }, triggers: { type: "array", items: { type: "string" } }, rationale: { type: "string" }, source_run: { type: "string" }, source_job: { type: "string" }, proposed_by: { type: "string" } } } },
+          MEMORY_MATCH_TOOL,
           { name: "memory_list", description: "List memories by status/role/scope/query; includes queue stats.", inputSchema: { type: "object", properties: { status: { type: "string" }, role: { type: "string" }, scope: { type: "string" }, q: { type: "string" }, stale_days: { type: "number" }, limit: { type: "number" } } } },
           { name: "memory_curate", description: "Curator-only: approve/update/supersede/reject a candidate memory.", inputSchema: { type: "object", required: ["memory_id", "action"], properties: { memory_id: { type: "string" }, action: { type: "string" }, patch: { type: "object" }, replacement_id: { type: "string" }, replacement: { type: "object" }, reason: { type: "string" }, actor_id: { type: "string" } } } },
           { name: "run_distill", description: "Curator-only: mark a run distilled (unblock gc); optional auto_gc.", inputSchema: { type: "object", required: ["run_id"], properties: { run_id: { type: "string" }, auto_gc: { type: "boolean" }, actor_id: { type: "string" } } } },
           { name: "bus_gc", description: "Curator-only: run bus GC (dry_run defaults to true).", inputSchema: { type: "object", properties: { dry_run: { type: "boolean" }, policy: { type: "object" }, actor_id: { type: "string" } } } },
         ];
+        let deliveryToken = null;
+        let deliveryPlan = null;
         if (method === "initialize") {
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "pebrel-orch-mcp", version: "2.1.0" } } });
         }
@@ -4139,6 +6100,7 @@ export async function startDaemon({
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
         }
         if (method === "tools/call") {
+          requireCurrentMember(memberId);
           const tn = params?.name;
           const ta = params?.arguments || {};
           let resultObj;
@@ -4154,17 +6116,70 @@ export async function startDaemon({
           };
           if (tn === "config_show") resultObj = queryConfig("show", ta.cli);
           else if (tn === "config_validate") resultObj = queryConfig("validate");
-          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers() };
+          else if (tn === "team_members") resultObj = { ok: true, members: store.listMembers().map((member) => ({ ...memberQuota.view(member), rpc: store.headless.has(member.id) })) };
           else if (tn === "team_send") {
             try {
-              resultObj = { ok: true, message: collaboration.send(memberId, ta) };
+              const sent = collaboration.send(memberId, ta, await liveSenderContext(memberId));
+              resultObj = sent?.deliveryReply
+                ? { ok: true, message: sent.message, replayed: Boolean(sent.replayed) }
+                : { ok: true, message: sent };
               setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
             } catch (error) {
               resultObj = { ok: false, error: error?.code || error.message };
             }
           } else if (tn === "team_inbox") {
-            const pkg = collaboration.inbox(memberId, ta);
-            resultObj = { ok: true, ...pkg, ...enrichInboxWithMemories(memberId, pkg) };
+            if (ta.message_id !== undefined && ta.message_id !== null && ta.message_id !== "") {
+              resultObj = readOnlyInboxPayload(memberId, ta);
+            } else {
+              const pkg = collaboration.inbox(memberId, ta);
+              const confirmDelivery = String(req.headers["x-orch-confirm-delivery"] || "") === "1";
+              resultObj = inboxPayload(memberId, pkg, {
+                advanceCursor: true,
+                onDeliveryPlan: (plan) => {
+                  if (confirmDelivery) deliveryToken = registerPendingDelivery(plan);
+                  else deliveryPlan = plan;
+                },
+              });
+            }
+          } else if (tn === "team_card_send" || tn === "team_card_submit" || tn === "team_card_close") {
+            try {
+              const outcome = tn === "team_card_send"
+                ? { ok: true, message: collaboration.sendCard(memberId, ta, await liveSenderContext(memberId)) }
+                : tn === "team_card_submit"
+                  ? collaboration.submitCard(memberId, ta)
+                  : collaboration.closeCard(memberId, ta);
+              resultObj = outcome;
+              if (tn !== "team_card_send") setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              const failure = { ok: false, error: error.code };
+              for (const key of ['field', 'detail', 'card_state']) {
+                if (error[key] !== undefined) failure[key] = error[key];
+              }
+              resultObj = failure;
+            }
+          } else if (tn === "joint_review_respond") {
+            try {
+              resultObj = { ok: true, ...store.respondJointReview(ta.message_id, {
+                member_id: memberId, decision: ta.decision, note: ta.body ?? null,
+              }) };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code };
+            }
+          } else if (tn === "joint_review_enqueue") {
+            try {
+              resultObj = { ok: true, ...store.enqueueJointReview(ta.message_id, {
+                member_id: memberId, title: ta.title ?? null, role: ta.role || 'dev',
+                priority: ta.priority, brief_path: ta.brief_path ?? null, report_path: ta.report_path ?? null,
+              }) };
+              setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+            } catch (error) {
+              if (!error?.code) throw error;
+              resultObj = { ok: false, error: error.code, ...(error.waiting_on ? { waiting_on: error.waiting_on } : {}),
+                ...(error.dissent ? { dissent: error.dissent } : {}) };
+            }
           } else if (tn === "team_ask" || COMPOUND_ACTIONS.includes(tn)) {
             try {
               const outcome = tn === "team_ask"
@@ -4184,10 +6199,11 @@ export async function startDaemon({
           } else if (tn === "job_claim") {
             const claimer = ta.member_id || memberId;
             const claimedJob = store.claimJob(ta.job_id, claimer);
-            const enriched = enrichInboxWithMemories(claimer, { jobs: [claimedJob] });
+            const enriched = claimMemories(claimer, claimedJob);
             resultObj = { ok: true, job: claimedJob, ...enriched };
           } else if (tn === "job_ack") {
             try {
+              requireCurrentMember(ta.member_id || memberId);
               resultObj = { ok: true, job: store.ackJob(ta.job_id, ta.member_id || memberId, ta.assigned_at) };
             } catch (err) {
               if (!err?.code) throw err;
@@ -4199,7 +6215,7 @@ export async function startDaemon({
             let comp;
             try {
               collaboration.legacyJobAction(memberId, ta.job_id);
-              comp = await completeJobWithPreflight(ta.job_id, ta);
+              comp = await completeJobWithPreflight(ta.job_id, ta, memberId);
             } catch (err) {
               if (!err?.code) throw err;
               const errBody = { ok: false, error: err.code };
@@ -4274,6 +6290,8 @@ export async function startDaemon({
               { secrets: [token], actor: memberId },
             );
             resultObj = { ok: true, ...created };
+          } else if (tn === "memory_match") {
+            resultObj = matchMemories(ta);
           } else if (tn === "memory_list") {
             resultObj = { ok: true, memories: store.listMemories(pickMemoryListArgs(ta)), stats: store.memoryStats() };
           } else if (tn === "memory_skeleton_update") {
@@ -4327,7 +6345,12 @@ export async function startDaemon({
           } else {
             return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ ok: false, error: `unknown tool: ${tn}` }) }], isError: true } });
           }
-          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(resultObj, null, 2) }], isError: resultObj?.ok === false } });
+          // CTX snapshots are for the native client only, never part of model input.
+          const text = JSON.stringify(resultObj, (key, value) =>
+            key === 'sender_ctx_tokens' || key === 'sender_ctx_limit' ? undefined : value, 2);
+          if (deliveryToken) res.setHeader("X-Orch-Delivery-Token", deliveryToken);
+          else if (deliveryPlan) commitOnResponseFinish(res, deliveryPlan);
+          return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: resultObj?.ok === false } });
         }
         return sendJson(res, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
@@ -4336,7 +6359,7 @@ export async function startDaemon({
     } catch (err) {
       const status = Number(err?.status) || 400;
       const body = { ok: false, error: err?.code || String(err?.message || err) };
-      for (const key of ["state", "field", "pattern", "line_count", "byte_length", "max_lines", "max_bytes", "limit", "action", "files", "file_count", "merge_skipped"]) {
+      for (const key of ["state", "field", "pattern", "line_count", "byte_length", "max_lines", "max_bytes", "limit", "action", "files", "file_count", "merge_skipped", "detail", "card_state"]) {
         if (err?.[key] !== undefined) body[key] = err[key];
       }
       return sendJson(res, status, body);
@@ -4472,7 +6495,7 @@ export async function startDaemon({
   // Disconnected -> bridge keeps a 2s `pane list` fallback; reconcile itself still runs at 30s.
   const bridgeCli = getPebrelCli();
   const bridgeCliReady =
-    Boolean(ipc || pebrelSubscribeFn) || wslRuntime || (path.isAbsolute(bridgeCli) && fs.existsSync(bridgeCli));
+    Boolean(ipc || pebrelSubscribeFn) || (!injectedRuntime && (wslRuntime || (path.isAbsolute(bridgeCli) && fs.existsSync(bridgeCli))));
   if (enablePebrel && attention.bridge && bridgeCliReady) {
     try {
       attention.bridge.start();
@@ -4496,7 +6519,7 @@ export async function startDaemon({
   }, 5000);
   fallbackTimer.unref();
   const rpcTimer = rpcSessions && setInterval(() => {
-    if (!reconciling && store.listMembers().some((member) => member.pane_id != null && rpcSessions.wantsRpc(member.id))) {
+    if (!reconciling && (store.headless.size || guard.restarting.size)) {
       void reconcile({ scanPanes: true }).catch(() => {});
     }
   }, 250);
@@ -4512,59 +6535,17 @@ export async function startDaemon({
   sweepTimer = setInterval(sweepTick, sweepIntervalMs);
   sweepTimer.unref();
 
-  // One keepalive sweep. Guard rails: active run required, only idle PM-type members, hard cap.
-  async function keepaliveTick() {
-    if (!keepalive.enabled) return { ok: true, sent: 0, skipped: true, running_jobs: 0 };
-    const running = store.listJobs().filter((j) => j.state === "running");
-    if (running.length === 0) {
-      keepalive.counts.clear();
-      return { ok: true, sent: 0, skipped: false, running_jobs: 0 };
-    }
-    const jobIds = running.map((j) => j.id);
-    const members = store.listMembers();
-    const targets = new Set();
-    let sent = 0;
-    for (const m of members) {
-      if (!isKeepaliveTarget(m)) {
-        keepalive.counts.delete(m.id);
-        continue;
-      }
-      targets.add(m.id);
-      const prev = keepalive.counts.get(m.id) || 0;
-      if (prev >= keepalive.maxCount) continue;
-      const n = prev + 1;
-      const text =
-        `[状态同步/缓存保活 ${n}/${keepalive.maxCount}] 当前仍有 ${running.length} 个任务执行中 ` +
-        `(${jobIds.slice(0, 3).join(", ")}${running.length > 3 ? "…" : ""})，无需操作，回复 OK 即可。`;
-      let res;
-      try {
-        res = await sendToPane(m.pane_id, m.window_id ?? null, text);
-      } catch {
-        res = { ok: false };
-      }
-      if (!res || res.ok === false) continue; // pane send failure: don't count, don't crash
-      keepalive.counts.set(m.id, n);
-      sent += 1;
-      const ts = new Date(nowFn()).toISOString();
-      try {
-        store.db.prepare("UPDATE members SET last_active_at=?, updated_at=? WHERE id=?").run(ts, ts, m.id);
-      } catch {}
-      try {
-        store.recordAudit({
-          actor: "scheduler:keepalive",
-          action: "cache_keepalive",
-          target: m.id,
-          decision: "sent",
-          rule: `count=${n}/${keepalive.maxCount}`,
-          detail: `jobs=${jobIds.join(",")}`,
-        });
-      } catch {}
-    }
-    for (const id of [...keepalive.counts.keys()]) {
-      if (!targets.has(id)) keepalive.counts.delete(id);
-    }
-    return { ok: true, sent, skipped: false, running_jobs: running.length };
-  }
+  const keepaliveTick = createKeepaliveTick({
+    keepalive,
+    store,
+    memberQuota,
+    isKeepaliveTarget,
+    listPanes,
+    sessionCacheState,
+    sendTurn,
+    nowFn,
+  });
+
 
   let keepaliveTimer = null;
   if (keepalive.enabled) {
@@ -4576,10 +6557,15 @@ export async function startDaemon({
 
   async function stop() {
     stopping = true;
+    rpcSessions?.watcher?.abort();
     shuttingDown = true;
     clearInterval(fallbackTimer);
     if (rpcTimer) clearInterval(rpcTimer);
     clearInterval(recoveryTimer);
+    clearInterval(pendingDeliveryTimer);
+    pendingDeliveries.clear();
+    clearInterval(memberQuotaTimer);
+    await memberQuota.stop();
     if (sweepTimer) clearInterval(sweepTimer);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     if (hubTimer) clearInterval(hubTimer);
@@ -4599,13 +6585,9 @@ export async function startDaemon({
       } catch {}
     }
     unsubEvents();
-    unsubDistill();
+    unsubNotices();
     contextResets.clear();
     memoryHitCache.clear();
-    distillNotified.clear();
-    try {
-      attention.dispatcher?.stopAll();
-    } catch {}
     try {
       attention.bridge?.stop();
     } catch {}
@@ -4617,6 +6599,7 @@ export async function startDaemon({
     sseClients.clear();
     if (server) await new Promise((r) => server.close(r));
     if (reconciling || reconcileQueued) await new Promise((resolve) => reconcileIdleWaiters.push(resolve));
+    if (ephemeral) for (const member of store.listMembers()) store.removeMember(member.id);
     unmountPanes?.();
     store.close();
     if (mount && readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
@@ -4642,11 +6625,18 @@ export async function startDaemon({
   return {
     server,
     handleRequest,
+    updateEphemeralPanes: ephemeral && (body => updateEphemeralPanes(store, readTeamJson(), body, listPanes, team => {
+      writeFileAtomicMode(path.join(absBus, 'team.json'), JSON.stringify(team, null, 2) + '\n');
+      contextRoster = team.members;
+      memberManagement.changed();
+    })),
     store,
     approver,
     meta,
     reconcile,
     stop,
+    memberQuota,
+    rpcSessions,
     recovery: engine,
     scripts: scriptSupervisor,
     recoveryTick,
@@ -4665,34 +6655,6 @@ export async function startDaemon({
       completeJob: completeJobWithPreflight,
     },
   };
-}
-
-function parseCliArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (!a.startsWith("--")) continue;
-    const eq = a.indexOf("=");
-    if (eq > 0) {
-      out[a.slice(2, eq)] = a.slice(eq + 1);
-    } else {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        out[a.slice(2)] = next;
-        i += 1;
-      } else {
-        out[a.slice(2)] = true;
-      }
-    }
-  }
-  return out;
-}
-
-function parseGuardSpec(raw) {
-  const [defaultCli, defaultModel, defaultEffort] = DEFAULT_RESIDENT_GUARD.split(":");
-  const [rawCli, model, effort] = String(raw || DEFAULT_RESIDENT_GUARD).trim().split(":");
-  const cli = normalizeCliName(rawCli || defaultCli);
-  return { cli, model: model || (cli === defaultCli ? defaultModel : defaultApproverModel(cli)), effort: effort || defaultEffort };
 }
 
 function approvalError(code, detail = null) {
@@ -4718,88 +6680,6 @@ function validateApprovalPolicyInput(input) {
   const errors = approvalPolicyErrors(policy);
   if (errors.length) throw approvalError("invalid_approval_policy", errors[0].path.replace(/^approval_policy\./, ""));
   return normalizeApprovalPolicy(policy);
-}
-
-function paneIsLive(runCli, paneId) {
-  try {
-    const r = runCli(["pane", "list"]);
-    if (!r?.ok) return false;
-    return (r.result?.panes || []).some((p) => Number(p.id) === Number(paneId));
-  } catch {
-    return false;
-  }
-}
-
-function createApproverTab({ root, group, spec, label = null, windowId = null, runCli = runPebrelJson }) {
-  const parsed = parseGuardSpec(spec);
-  prepareWorkerAgent(parsed.cli, "approver");
-  const cmd = buildResidentGuardArgs(parsed);
-  let wslWrap = null;
-  if (isWsl()) {
-    try {
-      wslWrap = wrapWslTabCommand(cmd, { distro: wslDistro(), cwd: root });
-    } catch (e) {
-      console.warn(`[orch-daemon] approver wsl wrap failed: ${e?.code || e?.message}`);
-      return null;
-    }
-  }
-  const makeArgs = (withGroup) => {
-    const a = ["tab", "new"];
-    const tabCwd = wslWrap ? wslWrap.tabCwd : root;
-    if (tabCwd) a.push("--cwd", tabCwd);
-    if (windowId != null) a.push("--window", String(windowId));
-    if (withGroup && group) a.push("--group", String(group));
-    a.push("--command", ...(wslWrap ? wslWrap.argv : cmd));
-    return a;
-  };
-  let r = runCli(makeArgs(true), 12000);
-  if ((!r?.ok || !r.result?.action?.pane_id) && group && /--group|unknown field/i.test(String(r?.error || ""))) {
-    r = runCli(makeArgs(false), 12000);
-  }
-  const paneId = r?.result?.action?.pane_id;
-  if (!r?.ok || paneId == null) {
-    console.warn(`[orch-daemon] approver tab failed: ${r?.error || "tab_new_failed"}`);
-    return null;
-  }
-  const wId = r.result.action.window_id;
-  const win = (r.result.snapshot?.windows || []).find((w) => Number(w.id) === Number(wId));
-  const tab = (win?.tabs || []).find((t) => (t.panes || []).some((p) => Number(p.id) === Number(paneId)));
-  if (tab && label) {
-    const renameArgs = ["tab", "rename", String(tab.index), label];
-    if (wId != null) renameArgs.push("--window", String(wId));
-    runCli(renameArgs, 5000);
-  }
-  return Number(paneId);
-}
-
-// Ensure the resident approver tab exists (reuse a live pane, else create one).
-export function ensureApproverTab({ root, bus, group, spec, label = "v2/审批员", runCli = runPebrelJson } = {}) {
-  const rawSpec = String(spec || "").trim();
-  if (rawSpec === "off") return null;
-  const effective = rawSpec || DEFAULT_RESIDENT_GUARD;
-  const v2Dir = path.join(bus, "v2");
-  fs.mkdirSync(v2Dir, { recursive: true });
-  const aprCfgPath = path.join(v2Dir, "approver.json");
-  let cfg = {};
-  try {
-    cfg = JSON.parse(fs.readFileSync(aprCfgPath, "utf8")) || {};
-  } catch {}
-  if (cfg.conpty_pane_id != null && paneIsLive(runCli, cfg.conpty_pane_id)) {
-    return Number(cfg.conpty_pane_id);
-  }
-  const paneId = createApproverTab({ root, group, spec: effective, label, runCli });
-  if (paneId == null) return null;
-  const parsed = parseGuardSpec(effective);
-  fs.writeFileSync(
-    aprCfgPath,
-    JSON.stringify(
-      { ...cfg, conpty_pane_id: paneId, guard_spec: `${parsed.cli}:${parsed.model}:${parsed.effort}` },
-      null,
-      2,
-    ),
-    "utf8",
-  );
-  return paneId;
 }
 
 function launchDaemonTab(args) {
@@ -4854,22 +6734,10 @@ function launchDaemonTab(args) {
     return r;
   };
 
-  // 1. Optional resident ConPTY Approver Tab (default: agy:gemini-4-hydrogen-low:low)
-  let approverPaneId = null;
-  if (args["approver-spec"] !== "off") {
-    approverPaneId = ensureApproverTab({
-      root,
-      bus,
-      group: targetGroup,
-      spec: args["approver-spec"] || DEFAULT_RESIDENT_GUARD,
-      label: `${slug}/审批员`,
-      runCli: runPebrelJson,
-    });
-  }
-
-  // 2. Launch orch-daemon in its own Pebrel tab
   const daemonCmd = [process.execPath, "--disable-warning=ExperimentalWarning", SCRIPT_PATH, "--root", root, "--bus", bus];
   if (args.port != null) daemonCmd.push("--port", String(args.port));
+  if (targetGroup) daemonCmd.push("--group", targetGroup);
+  if (args["approval-mode"] != null) daemonCmd.push("--approval-mode", String(args["approval-mode"]));
   const created = createTabSafe(daemonCmd);
   if (!created?.ok || !created.result?.action?.pane_id) {
     console.log(JSON.stringify({ ok: false, error: created?.error || "tab_new_failed" }));
@@ -4891,7 +6759,6 @@ function launchDaemonTab(args) {
         ok: true,
         window_id: wId,
         daemon_pane_id: daemonPaneId,
-        approver_pane_id: approverPaneId,
         bus_dir: bus,
         focused_back: Boolean(!args["no-focus-back"] && callerPane),
       },
@@ -4922,7 +6789,6 @@ if (isMain(import.meta.url)) {
   const keepaliveEnabled = parseBoolFlag(args.keepalive);
   const keepaliveIntervalMs = args["keepalive-interval"];
   const keepaliveMaxCount = args["keepalive-max"];
-  const approverSpec = args["approver-tab"] || args["approver-spec"] || null;
   const group = args.group != null ? String(args.group) : null;
 
   // --approval-mode auto-safe|smart|manual, --escalation-timeout-sec <n>, --unattended
@@ -4942,14 +6808,6 @@ if (isMain(import.meta.url)) {
   const unattended =
     args.unattended === true ||
     (args.unattended != null && /^(1|true|yes|on)$/i.test(String(args.unattended)));
-  const requestedMode = effectiveOrchConfig(loadOrchConfig(bus), { approvalMode: approvalModeRaw }).mode;
-  if (enablePebrel && approverSpec && requestedMode === "smart") {
-    try {
-      ensureApproverTab({ root, bus, group, spec: approverSpec });
-    } catch (err) {
-      console.warn(`[orch-daemon] ensureApproverTab: ${err?.message || err}`);
-    }
-  }
 
   startDaemon({
     busDir: bus,
@@ -4960,8 +6818,6 @@ if (isMain(import.meta.url)) {
     hubToken,
     hubProjectId,
     group,
-    approverSpec,
-    approverGroup: group,
     approvalMode: approvalModeRaw,
     escalationTimeoutSec,
     unattended: args.unattended != null ? unattended : null,

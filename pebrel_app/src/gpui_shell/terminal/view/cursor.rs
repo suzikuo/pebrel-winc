@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 // its last visible trajectory across that brief gap, but not a long hide.
 const REPAINT_HIDE_GRACE: Duration = Duration::from_millis(250);
 
+// Interpolation is time-based, so repaints faster than this only redraw the
+// whole window for sub-pixel movement on high-refresh displays. Key, IME and
+// PTY paths still notify immediately on their own.
+const INTERPOLATION_NOTIFY_INTERVAL: Duration = Duration::from_millis(16);
+
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
 
@@ -81,7 +86,7 @@ impl TerminalView {
         visual_col: usize,
         geometry: CursorGeometry,
         at_bottom: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Position> {
         let enabled = cx.try_global::<Settings>().is_some_and(|settings| {
@@ -133,16 +138,21 @@ impl TerminalView {
         if self.cursor_animation.motion.active() && enabled && !self.cursor_animation.frame_pending
         {
             self.cursor_animation.frame_pending = true;
-            // The callback belongs to this Entity, not the PTY or a global timer.
-            cx.on_next_frame(window, |view, _, cx| {
-                view.cursor_animation.frame_pending = false;
-                if view.output_visible
-                    && view.cursor_animation.hidden_since.is_none()
-                    && view.cursor_animation.motion.active()
-                {
-                    cx.notify();
-                }
-            });
+            // The timer belongs to this Entity, not the PTY or a global timer.
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |view, cx| {
+                executor.timer(INTERPOLATION_NOTIFY_INTERVAL).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.cursor_animation.frame_pending = false;
+                    if view.output_visible
+                        && view.cursor_animation.hidden_since.is_none()
+                        && view.cursor_animation.motion.active()
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         Some(position)
     }

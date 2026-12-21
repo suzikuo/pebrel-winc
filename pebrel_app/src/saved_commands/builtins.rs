@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn recipes_are_unique_reviewable_and_platform_specific() {
         for platform in [CommandPlatform::Windows, CommandPlatform::Mac, CommandPlatform::Posix] {
-            let rows = commands(UiLanguage::EnUs, platform);
+            let rows = commands(UiLanguage::ZhCn, platform);
             assert!(rows.len() <= 13, "keep the builtin catalog small");
             let ids: std::collections::HashSet<_> = rows.iter().map(|row| &row.id).collect();
             assert_eq!(ids.len(), rows.len());

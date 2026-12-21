@@ -223,8 +223,7 @@ fn identity_blob(identity: &AgentIdentity) -> Result<Vec<u8>, SessionError> {
 }
 
 fn language() -> crate::i18n::UiLanguage {
-    crate::i18n::LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language)
-        .resolved()
+    crate::i18n::UiLanguage::ZhCn
 }
 
 fn fatal(error: SessionError) -> SessionError {

@@ -91,14 +91,10 @@ impl NebulaWorkspace {
         let Some(WorkspaceTab::Terminal { panes, focused, .. }) = self.tabs.get(tab_index) else {
             return;
         };
-        let reader_open = panes
-            .iter()
-            .find(|pane| pane.id == pane_id)
-            .is_some_and(|pane| pane.view.read(cx).is_reading_answer());
         let visible = source_is_visible(
             window.is_window_active() && !self.window_hidden,
             tab_index == self.active && *focused == pane_id,
-            self.settings_open || reader_open,
+            self.settings_open,
         );
         let delivery = delivery_channels(
             &notification,

@@ -1,0 +1,426 @@
+//! Main-chat member/task details and the shared browser-style back stack.
+
+use super::*;
+use crate::gpui_shell::workspace::teams_panel::chat_details::ChatDetailView;
+use gpui::Focusable as _;
+
+fn chat_with_details() -> TeamsSnapshot {
+    let mut data = snapshot();
+    data.approvals.clear();
+    data.threads = vec![crate::teams::ThreadInfo {
+        id: "general".into(),
+        title: "general".into(),
+        kind: "team".into(),
+        ..Default::default()
+    }];
+    let mut review = job("job1", "Ship it", "review");
+    review.report_path = Some("F:/tmp/report.md".into());
+    data.jobs = vec![review, job("job2", "Follow-up", "running")];
+    data.recent_messages = vec![TeamMessage {
+        id: "msg-general-1".into(),
+        thread_id: "general".into(),
+        from_id: "pm".into(),
+        to_id: "human".into(),
+        kind: "chat".into(),
+        body: "hello".into(),
+        ..Default::default()
+    }];
+    data
+}
+
+fn open_conversation(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut VisualTestContext) {
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(chat_with_details());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    (panel, window)
+}
+
+#[gpui::test]
+fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open_conversation(cx);
+    // The task entry advertises the job waiting for review.
+    assert!(window.debug_bounds("teams-chat-tasks").is_some());
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-detail").is_some());
+    click_control(window, "teams-detail-task-job1");
+    draw(window);
+    assert!(window.debug_bounds("teams-detail-task").is_some());
+    // A task detail links its report path through the existing open action.
+    assert!(window.debug_bounds("teams-open-report-job1").is_some());
+    // The conversation composer stays mounted beside/under the detail.
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+
+    click_control(window, "teams-detail-back");
+    draw(window);
+    let stack = panel.read_with(window, |p, _| p.chat_detail.stack.clone());
+    assert!(
+        window.debug_bounds("teams-chat-detail").is_some(),
+        "pane missing after back, stack={stack:?} view={:?} composer={:?} tasks={:?}",
+        window.debug_bounds("teams-view-messages"),
+        window.debug_bounds("teams-chat-composer"),
+        window.debug_bounds("teams-chat-tasks"),
+    );
+    assert!(window.debug_bounds("teams-detail-task").is_none());
+    assert!(
+        window.debug_bounds("teams-detail-task-job1").is_some(),
+        "stack={stack:?} detail={:?} job2={:?}",
+        window.debug_bounds("teams-detail-task"),
+        window.debug_bounds("teams-detail-task-job2"),
+    );
+    click_control(window, "teams-detail-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-detail").is_none());
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.chat_detail.is_open());
+        assert_eq!(panel.chat_detail.stack.len(), 0);
+    });
+}
+
+#[gpui::test]
+fn browser_back_action_pops_the_stack_and_never_leaves_the_group(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    // No detail open: back is unhandled.
+    panel.update_in(window, |panel, window, cx| {
+        assert!(!panel.navigate_chat_detail_back(window, cx));
+    });
+    click_control(window, "teams-chat-members");
+    draw(window);
+    click_control(window, "teams-detail-member-m1");
+    draw(window);
+    panel.update_in(window, |panel, window, cx| {
+        assert_eq!(panel.chat_detail.stack.len(), 2);
+        assert!(panel.navigate_chat_detail_back(window, cx));
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        assert!(panel.navigate_chat_detail_back(window, cx));
+        assert!(!panel.chat_detail.is_open());
+        // Staying in the group: a further back press is not consumed.
+        assert!(!panel.navigate_chat_detail_back(window, cx));
+        assert_eq!(panel.selected_thread_id, "general");
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+}
+
+#[gpui::test]
+fn opening_the_same_root_keeps_depth_and_closing_restores_input_focus(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open_conversation(cx);
+    click_control(window, "teams-chat-members");
+    draw(window);
+    click_control(window, "teams-detail-member-m1");
+    draw(window);
+    // Re-opening "members" from the title bar must not stack a second root.
+    click_control(window, "teams-chat-members");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack.len(), 2);
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
+    });
+    click_control(window, "teams-detail-close");
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-detail").is_none());
+    // The draft typed before opening survives opening and closing the detail.
+    window.simulate_input("draft text");
+    draw(window);
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    click_control(window, "teams-detail-close");
+    draw(window);
+    panel.update(window, |panel, cx| {
+        assert_eq!(panel.current_draft_text(cx), "draft text");
+    });
+}
+
+#[gpui::test]
+fn wide_chat_places_the_detail_beside_the_conversation(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    let conversation = window.debug_bounds("teams-view-messages").unwrap();
+    let detail = window.debug_bounds("teams-chat-detail").unwrap();
+    // Side by side: the two columns never overlap.
+    assert!(
+        detail.left() >= conversation.right(),
+        "conversation={conversation:?} detail={detail:?}"
+    );
+    // Narrow keeps the overlay inside the conversation bounds as well.
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = false;
+        cx.notify();
+    });
+    draw(window);
+    let conversation = window.debug_bounds("teams-view-messages").unwrap();
+    let detail = window.debug_bounds("teams-chat-detail").unwrap();
+    assert!(
+        detail.left() >= conversation.left() && detail.right() <= conversation.right(),
+        "conversation={conversation:?} detail={detail:?}"
+    );
+}
+
+#[gpui::test]
+fn report_detail_is_a_level_between_the_task_and_back_to_chat(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel.update(window, |panel, _| {
+        panel.report_content_fn = Arc::new(move |project, run, name| {
+            recorded.lock().unwrap().push((project.to_owned(), run.to_owned(), name.to_owned()));
+            Ok("# Report\nbody line".to_owned())
+        });
+    });
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    click_control(window, "teams-detail-task-job1");
+    draw(window);
+    assert!(window.debug_bounds("teams-detail-open-report-job1").is_some());
+    click_control(window, "teams-detail-open-report-job1");
+    wait_draws(window, |window| {
+        panel.read_with(window, |panel, _| panel.chat_detail.report_body.is_some())
+    });
+    assert!(window.debug_bounds("teams-detail-report").is_some());
+    assert!(window.debug_bounds("teams-detail-report-body").is_some());
+    // Reading a report keeps the conversation and composer mounted alongside.
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack.len(), 3);
+        assert!(matches!(panel.chat_detail.top(), Some(ChatDetailView::Report(_))));
+        assert_eq!(panel.chat_detail.report_body.as_deref(), Some("# Report\nbody line"));
+    });
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls, vec![("proj".to_owned(), "run1".to_owned(), "report.md".to_owned())]);
+
+    // Report → task detail → task list → chat, one level per back.
+    click_control(window, "teams-detail-back");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack.len(), 2);
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Task("job1".into())));
+    });
+    assert!(window.debug_bounds("teams-detail-report").is_none());
+    click_control(window, "teams-detail-back");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Tasks]);
+    });
+    assert!(window.debug_bounds("teams-detail-task").is_none());
+    click_control(window, "teams-detail-back");
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+}
+
+#[gpui::test]
+fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open_conversation(cx);
+    let long_body = (0..120).map(|i| format!("report line {i}")).collect::<Vec<_>>().join("\n");
+    let body = long_body.clone();
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.report_content_fn = Arc::new(move |_, _, _| Ok(body.clone()));
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    click_control(window, "teams-detail-task-job1");
+    draw(window);
+    click_control(window, "teams-detail-open-report-job1");
+    wait_draws(window, |window| {
+        panel.read_with(window, |panel, _| panel.chat_detail.report_body.is_some())
+    });
+    let conversation = window.debug_bounds("teams-view-messages").unwrap();
+    let detail = window.debug_bounds("teams-chat-detail").unwrap();
+    assert!(detail.left() >= conversation.right(), "wide report sits beside chat");
+
+    panel.update(window, |panel, _| {
+        panel.chat_detail.scroll.set_offset(gpui::point(px(0.), px(-120.)));
+    });
+    draw(window);
+    let scrolled = panel.read_with(window, |panel, _| panel.chat_detail.scroll.offset().y);
+    assert!(scrolled < px(-60.), "report body must actually scroll, got {scrolled:?}");
+
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = false;
+        cx.notify();
+    });
+    draw(window);
+    let conversation = window.debug_bounds("teams-view-messages").unwrap();
+    let detail = window.debug_bounds("teams-chat-detail").unwrap();
+    assert!(
+        detail.left() >= conversation.left() && detail.right() <= conversation.right(),
+        "narrow report overlays inside the conversation"
+    );
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack.len(), 3, "layout switch keeps the open report");
+        assert_eq!(panel.chat_detail.scroll.offset().y, scrolled, "scroll position survives narrow");
+    });
+
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        cx.notify();
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack.len(), 3);
+        assert_eq!(panel.chat_detail.scroll.offset().y, scrolled, "scroll position survives wide again");
+        assert_eq!(panel.chat_detail.report_body.as_deref(), Some(long_body.as_str()));
+    });
+}
+
+#[gpui::test]
+fn arrow_keys_enter_and_back_restore_list_row_focus_while_composer_keeps_input_priority(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open_conversation(cx);
+    window.update(|_, cx| crate::gpui_shell::workspace::keyboard_bindings::init(cx));
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.data.members.push(Member {
+            id: "m2".into(),
+            role: "qa".into(),
+            state: "idle".into(),
+            pane_id: Some(8),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-chat-members");
+    draw(window);
+    window.simulate_keystrokes("down");
+    draw(window);
+    panel.read_with(window, |panel, _| assert_eq!(panel.chat_detail.selection, 1));
+    window.simulate_keystrokes("enter");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m2".into())));
+    });
+    // Back returns to the list at the row that opened the detail.
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        assert_eq!(panel.chat_detail.selection, 1);
+    });
+    panel.update_in(window, |panel, window, _| {
+        let row = panel.chat_detail.row_focus.get("members/m2").expect("row focus handle");
+        assert!(row.is_focused(window), "member row m2 regains focus");
+    });
+
+    // Composer focus keeps input priority: the detail back action is not handled.
+    click_control(window, "teams-chat-input");
+    draw(window);
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        assert_eq!(panel.chat_detail.stack.len(), 1, "composer focus must not pop the detail");
+    });
+
+    // Focusing the detail again makes the same action pop one level.
+    panel.update_in(window, |panel, window, cx| panel.detail_focus.focus(window, cx));
+    draw(window);
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
+}
+
+#[gpui::test]
+fn navigate_back_mouse_event_and_local_back_action_pop_one_level(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    click_control(window, "teams-chat-tasks");
+    draw(window);
+    click_control(window, "teams-detail-task-job1");
+    draw(window);
+    let detail = window.debug_bounds("teams-chat-detail").unwrap();
+    window.simulate_mouse_down(
+        detail.center(),
+        MouseButton::Navigate(gpui::NavigationDirection::Back),
+        Modifiers::default(),
+    );
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Tasks]);
+    });
+    // The native Windows hook routes the same action through the shell.
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
+    // At the chat root the action stays unhandled and never leaves the group.
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.chat_detail.is_open());
+        assert_eq!(panel.selected_thread_id, "general");
+    });
+}
+
+#[gpui::test]
+fn right_sidebar_member_detail_back_restores_the_previous_view_and_row_focus(
+    cx: &mut TestAppContext,
+) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(snapshot());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-member-m1").is_some());
+    click_control(window, "teams-member-detail-m1");
+    draw(window);
+    assert!(window.debug_bounds("teams-sidebar-member-detail").is_some());
+    assert!(window.debug_bounds("teams-sidebar-member-detail-body").is_some());
+    assert!(window.debug_bounds("teams-member-m1").is_none());
+    panel.read_with(window, |panel, _| {
+        assert!(panel.sidebar_member_detail.is_some());
+        assert_eq!(panel.segment, Segment::Overview);
+    });
+    // Native back / Alt+← / Esc action restores the Overview and member focus.
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    assert!(window.debug_bounds("teams-sidebar-member-detail").is_none());
+    panel.read_with(window, |panel, _| {
+        assert!(panel.sidebar_member_detail.is_none());
+        assert_eq!(panel.segment, Segment::Overview);
+    });
+    panel.update_in(window, |panel, window, cx| {
+        let row = panel.member_row_focus("m1", cx);
+        assert!(row.is_focused(window), "member row m1 regains focus after back");
+    });
+
+    // Re-open and take the back button path; focus elsewhere leaves it alone.
+    click_control(window, "teams-member-detail-m1");
+    draw(window);
+    panel.update_in(window, |panel, window, cx| {
+        let other = cx.focus_handle();
+        window.focus(&other, cx);
+        assert!(panel.sidebar_member_detail.is_some());
+    });
+    window.dispatch_action(BackChatDetail);
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.sidebar_member_detail.is_some(), "unfocused detail ignores back");
+    });
+    click_control(window, "teams-sidebar-member-back");
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(panel.sidebar_member_detail.is_none()));
+}

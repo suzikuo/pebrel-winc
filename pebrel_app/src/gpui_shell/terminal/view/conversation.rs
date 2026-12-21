@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use super::{InputOrigin, TerminalView};
 use crate::{
-    assistant_answer::conversation::{Location, Source},
+    runtime_api::transcript::{Location, Source},
     runtime_api::{
         ApiError, RuntimeTaskState,
         conversation::{Identity, Request},

@@ -52,13 +52,11 @@ impl SettingsPane {
         let about_last_checked = self.about_last_checked.take();
         let about_update_seq = self.about_update_seq;
         let proxy_test_seq = self.proxy_test_seq.wrapping_add(1);
-        let provider_test_seq = self.provider_test_seq.wrapping_add(1);
         let ssh_editor_seq = self.ssh_editor_seq.wrapping_add(1);
         let ssh_test_seq = self.ssh_test_seq.wrapping_add(1);
         let ssh_undo_seq = self.ssh_undo_seq.wrapping_add(1);
         let backup_seq = self.backup_seq.wrapping_add(1);
         let (_, settings) = crate::gpui_shell::config::Settings::load_current_snapshot(cx);
-        gpui_component::set_locale(settings.ui_language.gpui_component_locale());
         cx.set_global(settings);
         *self = Self::new(window, cx);
         self.active_section = active_section;
@@ -66,7 +64,6 @@ impl SettingsPane {
         self.about_last_checked = about_last_checked;
         self.about_update_seq = about_update_seq;
         self.proxy_test_seq = proxy_test_seq;
-        self.provider_test_seq = provider_test_seq;
         self.ssh_editor_seq = ssh_editor_seq;
         self.ssh_test_seq = ssh_test_seq;
         self.ssh_undo_seq = ssh_undo_seq;

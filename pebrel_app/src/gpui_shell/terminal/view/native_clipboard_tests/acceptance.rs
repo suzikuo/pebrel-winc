@@ -233,7 +233,6 @@ fn native_clipboard_shell_end_to_end() {
         move |cx| {
             crate::gpui_shell::register_bundled_fonts(cx);
             gpui_component::init(cx);
-            crate::gpui_shell::scientific_render::init(cx);
             let mut settings = Settings::load(pebrel_settings::ThemeName::Nord);
             settings.ghost = false;
             cx.set_global(settings);

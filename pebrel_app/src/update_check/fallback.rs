@@ -7,7 +7,7 @@ use std::time::Duration;
 use ureq::ResponseExt as _;
 
 use super::{LatestRelease, RELEASES_PAGE, release_download_url};
-use crate::i18n::{LanguagePreference, Message};
+use crate::i18n::Message;
 
 #[cfg(test)]
 const TAG_PREFIX: &str = "https://github.com/suzikuo/pebrel-winc/releases/tag/";
@@ -17,7 +17,7 @@ pub(super) fn fetch_latest(status: u16) -> Result<LatestRelease, String> {
     log::info!("update-check: API returned HTTP {status}; checking fork latest-release page");
     // Resolve proxy settings for github.com independently of api.github.com.
     let language =
-        LanguagePreference::from(pebrel_settings::RuntimeSettings::load().language).resolved();
+        crate::i18n::UiLanguage::ZhCn;
     let agent =
         crate::update_proxy::agent(&latest_page, Duration::from_secs(10)).map_err(|error| {
             language.format(

@@ -1,13 +1,12 @@
-//! Teams side panel: the team bound to the active pane cwd, its pending
+//! Teams side panel: the chosen team or the active pane's match, its pending
 //! approvals and members.
 //!
-//! The panel owns its polling loop and only runs while the drawer is open on the
-//! Teams tab. Network calls always execute on the background executor; GPUI
+//! The panel owns its polling loop and runs while either Teams surface is visible. Network calls always execute on the background executor; GPUI
 //! updates are guarded by a generation so a late answer cannot overwrite a newer
 //! snapshot. Pane navigation is emitted as [`FocusPaneRequested`] and handled by
 //! the workspace, which owns the private pane focus path.
 //!
-//! Layout skeleton: fixed chrome (status bar, repo capsules, hero card, pinned
+//! Layout skeleton: fixed chrome (status bar, team picker, hero card, pinned
 //! approvals, segment row) followed by a scrollable body. The chrome lives in
 //! [`header`]; the four body views live in `teams_views`.
 
@@ -15,45 +14,97 @@ use super::*;
 use crate::gpui_shell::theme::{card_divider_color, settings_panel_bg};
 use crate::i18n::Message;
 use crate::teams::{
-    Approval, ApprovalDecision, DisbandOptions, DisbandResult, HubClient, HubEndpoint, Job,
-    Member, Message as TeamMessage, ProjectMatch, ProjectSummary, ReportFile, ReportRun,
-    RecoverySummary, Run, ScriptItem, ScriptsSummary, StartOptions,
+    Approval, ApprovalConfig, ApprovalDecision, ApprovalRecoveryOutcome, ApprovalRecoveryResolution,
+    DisbandOptions, DisbandResult, HubClient, HubEndpoint, Job, Member,
+    Message as TeamMessage, ProjectMatch, ProjectSummary, RecoverySummary, ReportFile, ReportRun,
+    Run, ScriptItem, ScriptsSummary, StartOptions, ThreadChange,
 };
 use gpui::{Anchor, DismissEvent, Point, Task, anchored, deferred};
+use pebrel_settings::MultiMentionDefault;
 use gpui_component::dialog::CancelDialog;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Listener for elements built outside this entity's render pass (the cached
+/// chat feed). Behaviour matches `Context::listener`, which needs a
+/// `Context<Self>` that a sibling view cannot borrow.
+pub(super) fn chat_listener<E: ?Sized>(
+    panel: &gpui::WeakEntity<TeamsPanel>,
+    f: impl Fn(&mut TeamsPanel, &E, &mut Window, &mut Context<'_, TeamsPanel>) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let panel = panel.clone();
+    move |event, window, cx| {
+        panel.update(cx, |panel, cx| f(panel, event, window, cx)).ok();
+    }
+}
+
+mod actions;
+mod approvals;
+mod agent_stream;
+mod cards;
+mod chat;
+pub(in crate::gpui_shell::workspace) mod chat_details;
+mod chat_dialogs;
+mod chat_feed;
+mod chat_follow;
+mod chat_files;
+mod chat_manage;
+mod chat_mentions;
+mod chat_joint;
+mod chat_undo;
+mod command_center;
+mod create;
+mod dialog;
 #[cfg(all(test, feature = "gpui-test-support"))]
 #[path = "../teams_panel_tests/mod.rs"]
 mod tests;
 #[path = "../teams_views.rs"]
 mod views;
-mod agent_stream;
-mod command_center;
-mod create;
+use dialog::teams_dialog;
+mod ephemeral;
 mod feedback;
 mod fetch;
 mod format;
 mod header;
+mod member_identity;
+mod member_ops;
+mod selectors;
+mod settings_dialog;
 
 use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
 pub(super) use fetch::{
-    ScriptAction, TeamsBindMember, TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult,
-    TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember, TeamsSnapshot,
-    TeamsStart, TeamsStop, TeamsStopMember, TeamsToggleRecovery, TeamsToggleScript,
+    ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
+    TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
+    TeamsRecover, TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
+    TeamsRevokeMessage, TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop,
+    TeamsStopMember, TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates,
+    TeamsToggleRecovery, TeamsToggleScript, TeamsUpdateApproval,
 };
 use fetch::{
-    default_bind_member, default_decide, default_fetch, default_report_content, default_reports,
-    default_reset_recovery, default_restart_member, default_start, default_stop,
-    default_stop_member, default_toggle_recovery, default_toggle_script, is_wsl_unc,
+    TeamsMarkThreadRead, default_add_member, default_bind_member, default_bind_member_current,
+    default_create_thread, default_decide, default_fetch, default_mark_thread_read,
+    default_override_thread, default_recover, default_report_content, default_reports,
+    default_reset_recovery, default_restart_member, default_revoke_message,
+    default_send_thread_message, default_start, default_stop, default_stop_member,
+    default_switch_member_model, default_templates, default_toggle_recovery,
+    default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
-    disband_partial_detail, disband_success_detail, is_active_state, is_terminal_state, risk_state, script_state_key, script_toggle_action,
-    select_active_run, short_time, state_color, watchers_expanded,
+    StationState, approval_mode_label, disband_partial_detail, disband_success_detail,
+    is_active_state, is_terminal_state, member_channel_label, message_kind_label,
+    participant_label, progress_summary, risk_state, sanitize_message_body, script_state_key,
+    script_toggle_action, select_active_run, short_time, state_color, station_state,
+    station_state_label, watchers_expanded,
 };
+
+/// Load the saved per-user "多人 @ 时默认" preference.
+pub(super) type TeamsLoadChatPreference =
+    Arc<dyn Fn() -> MultiMentionDefault + Send + Sync>;
+/// Persist one user preference change; the returned error is shown inline.
+pub(super) type TeamsSaveChatPreference =
+    Arc<dyn Fn(MultiMentionDefault) -> Result<(), String> + Send + Sync>;
 
 /// Disband one project; `Err` is a transport/HTTP failure, while a `502 partial`
 /// is an `Ok` result with `partial = true` so the panel can show closeErrors.
@@ -61,9 +112,7 @@ pub(in crate::gpui_shell::workspace) type TeamsDisband =
     Arc<dyn Fn(&HubEndpoint, &str, DisbandOptions) -> Result<DisbandResult, String> + Send + Sync>;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
-const START_COMMAND: &str = "orch hub start";
 const HUB_START_GRACE: Duration = Duration::from_millis(700);
-const RECENT_MESSAGE_LIMIT: usize = 20;
 
 /// Emitted when a member row is clicked; the workspace resolves the pane.
 pub(super) struct FocusPaneRequested {
@@ -74,6 +123,7 @@ pub(super) struct FocusPaneRequested {
 /// Emitted by "start Hub": the workspace opens the background hub terminal tab.
 /// The panel does not spawn a process itself, so the hub is owned by Pebrel.
 pub(super) struct OpenHubTabRequested;
+pub(super) struct OpenChatTabRequested;
 
 /// Emitted by "open task board": the workspace opens a foreground terminal tab
 /// running the project's TUI board. The panel resolves the launch identity; the
@@ -107,6 +157,17 @@ pub(super) struct MemberContextMenu {
     _subscription: Subscription,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReminderJump {
+    pub(super) project_id: String,
+    pub(super) thread_id: String,
+}
+
+pub(super) struct SidebarMemberDetail {
+    pub(super) member_id: String,
+    pub(super) previous_segment: Segment,
+}
+
 pub(super) struct TeamsPanel {
     pub(super) data: TeamsSnapshot,
     pub(super) endpoint: Option<HubEndpoint>,
@@ -115,12 +176,19 @@ pub(super) struct TeamsPanel {
     agent_stream: Option<agent_stream::AgentStream>,
     command_center: Option<command_center::CommandCenter>,
     pub(super) loading: bool,
+    /// Whether the last rendered frame showed `loading`; completion must notify
+    /// when it changes the refresh button/loading hint back to idle.
+    loading_painted: bool,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(super) test_render_count: u64,
     pub(super) active: bool,
     pub(super) generation: u64,
     pub(super) cwd: Option<PathBuf>,
     pub(super) poll_task: Option<Task<()>>,
     pub(super) fetch_task: Option<Task<()>>,
     pub(super) deciding: std::collections::HashSet<(String, String)>,
+    /// Approvals whose decision delivery recovery is in flight (re-entry guard).
+    pub(super) recovering: std::collections::HashSet<(String, String)>,
     /// Member ids whose restart request is in flight (re-entry guard).
     pub(super) restarting: std::collections::HashSet<String>,
     /// Member ids whose bind request is in flight (re-entry guard).
@@ -130,17 +198,20 @@ pub(super) struct TeamsPanel {
     pub(super) member_menu: Option<MemberContextMenu>,
     pub(super) feedback: Option<Feedback>,
     feedback_seq: u64,
-    pub(super) copied: bool,
-    copy_reset: Option<Task<()>>,
+    project_picker_open: bool,
+    project_pinned: bool,
+    group_changed: bool,
+    ephemeral: ephemeral::Ephemeral,
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
     pub(super) active_pane_id: Option<i64>,
+    pub(super) pane_choices: Option<Box<dyn Fn(&App) -> Vec<(String, String)>>>,
     pub(super) active_group: Option<String>,
     /// Set while the cwd changed; the next fetch resolves it once.
     pub(super) resolve_pending: bool,
-    /// Repos the active cwd resolves to; more than one renders the capsule row.
+    /// Repos resolved from the active cwd.
     pub(super) matches: Vec<ProjectMatch>,
-    /// Project the panel currently shows or is fetching (capsule selection).
+    /// Project the panel currently shows or is fetching.
     pub(super) selected_project: Option<String>,
     /// Project id whose start/stop request is in flight (re-entry guard).
     pub(super) controlling: Option<String>,
@@ -156,8 +227,6 @@ pub(super) struct TeamsPanel {
     pub(super) approvals_expanded: bool,
     /// Job id whose detail block is expanded in the Jobs segment.
     pub(super) expanded_job: Option<String>,
-    /// Message ids whose full body is expanded in the Messages segment.
-    pub(super) expanded_messages: std::collections::HashSet<String>,
     /// Report runs the user flipped away from the default (first run open).
     pub(super) report_run_toggled: std::collections::HashSet<String>,
     /// Overview watcher strip flipped away from its default expansion.
@@ -176,11 +245,109 @@ pub(super) struct TeamsPanel {
     report_task: Option<Task<()>>,
     pub(super) fetch: TeamsFetch,
     pub(super) decide_fn: TeamsDecide,
+    pub(super) recover_fn: TeamsRecover,
     pub(super) start_fn: TeamsStart,
     pub(super) stop_fn: TeamsStop,
     pub(super) restart_member_fn: TeamsRestartMember,
     pub(super) bind_member_fn: TeamsBindMember,
+    pub(super) bind_current_member_fn: TeamsBindCurrentMember,
     pub(super) stop_member_fn: TeamsStopMember,
+    /// Direct chat composer input, created when the Messages segment opens.
+    chat_placeholder: String,
+    chat_draft: chat::DraftState,
+    pub(super) chat_height: f32,
+    pub(super) chat_input: Option<gpui::Entity<InputState>>,
+    pub(super) reply: Option<(String, String)>,
+    pub(super) mention_index: usize,
+    /// `@term` the user explicitly closed with Esc; the picker stays closed
+    /// until that token changes or the caret enters a different one.
+    pub(super) mention_dismissed: Option<(usize, String)>,
+    /// Direct chat send request in flight (re-entry guard).
+    chat_files: Vec<String>,
+    local_preview: Option<PathBuf>,
+    preview_media: Option<Entity<crate::gpui_shell::file_preview::FilePreview>>,
+    pub(super) chat_sending: bool,
+    /// Approval config update in flight (re-entry guard).
+    pub(super) approval_saving: bool,
+    pending_mode: Option<String>,
+    /// Add/adopt member request in flight (re-entry guard).
+    pub(super) adding_member: bool,
+    /// Selected discussion thread in the Group Chat segment (`"general"` by default).
+    pub(super) selected_thread_id: String,
+    pub(super) wide_chat: bool,
+    pub(super) in_conversation: bool,
+    pub(super) chat_scroll: gpui::ScrollHandle,
+    pub(super) pending_chat_bottom: bool,
+    /// Tail render state + read cursor: only an active, visible, tail-parked
+    /// conversation advances personal unread.
+    pub(super) chat_at_tail: bool,
+    pub(super) window_active: bool,
+    pub(super) chat_read_inflight: Option<String>,
+    pub(super) chat_read_tail: Option<String>,
+    /// Set when a tail read failed; the next poll triggers one retry render.
+    pub(super) chat_read_retry_pending: bool,
+    /// Active anchored page (first unread) and the snapshot that triggered it.
+    pub(super) chat_anchor_rowid: Option<u64>,
+    pub(super) pending_reminder_jump: Option<ReminderJump>,
+    pub(super) chat_anchor_scroll_pending: bool,
+    pub(super) pending_anchor_refetch: bool,
+    /// Right-sidebar Overview member detail and its focus restoration.
+    pub(super) sidebar_member_detail: Option<SidebarMemberDetail>,
+    pub(super) sidebar_detail_focus: gpui::FocusHandle,
+    member_row_focus: std::cell::RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
+    /// Unsent draft per (team, channel), last channel per team and the text
+    /// waiting to be loaded into the composer.
+    drafts: std::collections::HashMap<(String, String), String>,
+    last_channels: std::collections::HashMap<String, String>,
+    pending_draft_restore: Option<String>,
+    pub(super) follow_deferred: bool,
+    /// Main-chat member/task detail stack and its focus owner.
+    chat_detail: chat_details::ChatDetailState,
+    pub(super) detail_focus: gpui::FocusHandle,
+    rendered_chat_tail: Option<String>,
+    /// Message stream cached independently of the composer so composer
+    /// repaints do not rebuild the transcript.
+    chat_feed: Option<gpui::Entity<chat_feed::ChatFeed>>,
+    /// A feed model change is pending the next transcript prepaint; the scroll
+    /// handle can only consume a scroll-to-bottom request on that frame.
+    chat_feed_dirty: bool,
+    /// New discussion group creation in flight.
+    pub(super) creating_thread: bool,
+    /// Protocol human_override request in flight.
+    pub(super) overriding_thread: bool,
+    /// Inline error shown inside the decision confirmation dialog on failure.
+    pub(super) decide_dialog_error: Option<String>,
+    /// Offline/on-leave group expansion toggle in the Overview station roster.
+    pub(super) offline_members_expanded: bool,
+    /// Feedback shown inside the Team Settings dialog (`(ok, text)`).
+    pub(super) settings_feedback: Option<(bool, String)>,
+    /// Cached CLI/model catalog from `/api/templates` for the settings dialog.
+    pub(super) cli_catalog: Option<Vec<crate::teams::TeamCli>>,
+    pub(super) cli_catalog_loading: bool,
+    /// Member ids whose model switch/save is in flight.
+    pub(super) switching_models: std::collections::HashSet<String>,
+    pub(super) create_thread_fn: TeamsCreateThread,
+    pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) card_ui: cards::CardUiStore,
+    pub(super) mark_thread_read_fn: TeamsMarkThreadRead,
+    pub(super) revoke_message_fn: TeamsRevokeMessage,
+    /// Own message ids whose recall request is in flight (re-entry guard).
+    pub(super) revoking_messages: std::collections::HashSet<String>,
+    /// Revoked content waiting for the user to merge or discard because the
+    /// composer already holds an unsent draft.
+    pub(super) undo_merge: Option<chat_undo::PendingRestore>,
+    /// Saved per-user default for messages with two or more explicit recipients.
+    pub(super) multi_mention_default: MultiMentionDefault,
+    /// Temporary choice for the current draft only; never saved.
+    pub(super) draft_joint_override: Option<MultiMentionDefault>,
+    pub(super) load_multi_mention_default_fn: TeamsLoadChatPreference,
+    pub(super) save_multi_mention_default_fn: TeamsSaveChatPreference,
+    pub(super) patch_thread_fn: fetch::TeamsPatchThread,
+    pub(super) override_thread_fn: TeamsOverrideThread,
+    pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
+    pub(super) templates_fn: TeamsTemplates,
+    pub(super) update_approval_fn: TeamsUpdateApproval,
+    pub(super) add_member_fn: TeamsAddMember,
     pub(super) reports_fn: TeamsReports,
     pub(super) report_content_fn: TeamsReportContent,
     pub(super) toggle_script_fn: TeamsToggleScript,
@@ -190,12 +357,18 @@ pub(super) struct TeamsPanel {
 }
 
 impl gpui::EventEmitter<FocusPaneRequested> for TeamsPanel {}
+impl gpui::EventEmitter<OpenChatTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenHubTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenBoardTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
 
 impl TeamsPanel {
-    pub(super) fn new(_cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let load_multi_mention_default_fn: TeamsLoadChatPreference =
+            Arc::new(MultiMentionDefault::load);
+        let save_multi_mention_default_fn: TeamsSaveChatPreference =
+            Arc::new(|mode| mode.persist().map_err(|error| error.to_string()));
+        let multi_mention_default = (load_multi_mention_default_fn)();
         Self {
             data: TeamsSnapshot::default(),
             endpoint: None,
@@ -204,21 +377,28 @@ impl TeamsPanel {
             agent_stream: None,
             command_center: None,
             loading: false,
+            loading_painted: false,
+            #[cfg(all(test, feature = "gpui-test-support"))]
+            test_render_count: 0,
             active: false,
             generation: 0,
             cwd: None,
             poll_task: None,
             fetch_task: None,
             deciding: std::collections::HashSet::new(),
+            recovering: std::collections::HashSet::new(),
             restarting: std::collections::HashSet::new(),
             binding: std::collections::HashSet::new(),
             stopping: std::collections::HashSet::new(),
             member_menu: None,
             feedback: None,
             feedback_seq: 0,
-            copied: false,
-            copy_reset: None,
+            project_picker_open: false,
+            project_pinned: false,
+            group_changed: false,
+            ephemeral: Default::default(),
             active_pane_id: None,
+            pane_choices: None,
             active_group: None,
             resolve_pending: false,
             matches: Vec::new(),
@@ -229,10 +409,9 @@ impl TeamsPanel {
             disband_cancel_focus: None,
             hub_starting: false,
             history_expanded: false,
-            segment: Segment::Overview,
+            segment: Segment::Messages,
             approvals_expanded: false,
             expanded_job: None,
-            expanded_messages: std::collections::HashSet::new(),
             report_run_toggled: std::collections::HashSet::new(),
             watchers_toggled: false,
             toggling_scripts: std::collections::HashSet::new(),
@@ -246,11 +425,78 @@ impl TeamsPanel {
             report_task: None,
             fetch: Arc::new(default_fetch),
             decide_fn: Arc::new(default_decide),
+            recover_fn: Arc::new(default_recover),
             start_fn: Arc::new(default_start),
             stop_fn: Arc::new(default_stop),
             restart_member_fn: Arc::new(default_restart_member),
             bind_member_fn: Arc::new(default_bind_member),
+            bind_current_member_fn: Arc::new(default_bind_member_current),
             stop_member_fn: Arc::new(default_stop_member),
+            chat_placeholder: String::new(),
+            chat_draft: Default::default(),
+            chat_height: 72.,
+            chat_input: None,
+            reply: None,
+            mention_index: 0,
+            mention_dismissed: None,
+            chat_files: Vec::new(),
+            local_preview: None,
+            preview_media: None,
+            chat_sending: false,
+            approval_saving: false,
+            pending_mode: None,
+            adding_member: false,
+            selected_thread_id: "general".to_owned(),
+            wide_chat: false,
+            in_conversation: false,
+            chat_scroll: gpui::ScrollHandle::new(),
+            pending_chat_bottom: true,
+            chat_at_tail: false,
+            window_active: false,
+            chat_read_inflight: None,
+            chat_read_tail: None,
+            chat_read_retry_pending: false,
+            chat_anchor_rowid: None,
+            pending_reminder_jump: None,
+            chat_anchor_scroll_pending: false,
+            pending_anchor_refetch: false,
+            sidebar_member_detail: None,
+            sidebar_detail_focus: cx.focus_handle(),
+            member_row_focus: std::cell::RefCell::new(std::collections::HashMap::new()),
+            drafts: std::collections::HashMap::new(),
+            last_channels: std::collections::HashMap::new(),
+            pending_draft_restore: None,
+            follow_deferred: false,
+            chat_detail: Default::default(),
+            detail_focus: cx.focus_handle(),
+            rendered_chat_tail: None,
+            chat_feed: None,
+            chat_feed_dirty: false,
+            creating_thread: false,
+            overriding_thread: false,
+            decide_dialog_error: None,
+            offline_members_expanded: false,
+            settings_feedback: None,
+            cli_catalog: None,
+            cli_catalog_loading: false,
+            switching_models: std::collections::HashSet::new(),
+            create_thread_fn: Arc::new(default_create_thread),
+            send_thread_message_fn: Arc::new(default_send_thread_message),
+            card_ui: Default::default(),
+            mark_thread_read_fn: Arc::new(default_mark_thread_read),
+            revoke_message_fn: Arc::new(default_revoke_message),
+            revoking_messages: Default::default(),
+            undo_merge: None,
+            multi_mention_default,
+            draft_joint_override: None,
+            load_multi_mention_default_fn,
+            save_multi_mention_default_fn,
+            patch_thread_fn: Arc::new(fetch::default_patch_thread),
+            override_thread_fn: Arc::new(default_override_thread),
+            switch_member_model_fn: Arc::new(default_switch_member_model),
+            templates_fn: Arc::new(default_templates),
+            update_approval_fn: Arc::new(default_update_approval),
+            add_member_fn: Arc::new(default_add_member),
             reports_fn: Arc::new(default_reports),
             report_content_fn: Arc::new(default_report_content),
             toggle_script_fn: Arc::new(default_toggle_script),
@@ -262,12 +508,15 @@ impl TeamsPanel {
 
     /// Workspace context for start requests (focused pane and tab group).
     pub(super) fn set_context(&mut self, pane_id: Option<i64>, group: Option<String>) {
+        if self.active_pane_id != pane_id || self.active_group != group {
+            self.resolve_pending = true;
+        }
+        self.group_changed |= self.active_group != group;
         self.active_pane_id = pane_id;
         self.active_group = group;
     }
 
-    /// Called every frame by the details panel. Polling only runs while the
-    /// Teams tab is the visible drawer content.
+    /// The workspace keeps polling while the drawer or the chat tab is visible.
     pub(super) fn set_active(
         &mut self,
         active: bool,
@@ -275,51 +524,79 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         if active {
-            let cwd_changed = cwd != self.cwd;
-            if cwd_changed {
+            let moved = std::mem::take(&mut self.group_changed) || cwd != self.cwd;
+            let context_changed = moved || (self.resolve_pending && self.command_center.is_none());
+            if context_changed {
+                if moved
+                    && self.project_pinned
+                    && let Some(path) = cwd.as_deref()
+                {
+                    self.project_pinned =
+                        self.data.project.as_ref().is_some_and(|project| {
+                            fetch::match_project_roots(path, project).is_some()
+                        });
+                }
                 self.cwd = cwd;
                 self.resolve_pending = true;
-                // Capsules and an explicit pick belong to the previous cwd.
                 self.matches.clear();
-                self.selected_project = None;
+                if !self.project_pinned {
+                    if self.chat_input_has_text(cx) && self.data.project.is_some() {
+                        // Keep the draft's team; the chat lists switchable projects.
+                        self.follow_deferred = true;
+                        self.selected_project =
+                            self.data.project.as_ref().map(|project| project.id.clone());
+                    } else {
+                        self.follow_deferred = false;
+                        self.selected_project = None;
+                    }
+                }
             }
             if !self.active {
                 self.active = true;
+                self.pending_chat_bottom = true;
                 self.start_polling(cx);
                 self.start_fetch(cx);
-            } else if cwd_changed {
+            } else if context_changed {
                 self.start_fetch(cx);
             }
         } else if self.active {
             self.active = false;
+            self.ephemeral.pending = None;
+            self.ephemeral.bounds.set(None);
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
             self.reports_task = None;
             self.reports_loading = false;
             self.loading = false;
+            self.loading_painted = false;
             self.member_menu = None;
             self.create_team = None;
-            if let Some(center) = &mut self.command_center { center.fetching = false; }
+            self.project_picker_open = false;
+            if let Some(center) = &mut self.command_center {
+                center.fetching = false;
+            }
         }
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.poll_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_INTERVAL).await;
-            let keep = this
-                .update(cx, |panel, cx| {
-                    if !panel.active || panel.generation != generation {
-                        return false;
-                    }
-                    panel.start_fetch(cx);
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let keep = this
+                    .update(cx, |panel, cx| {
+                        if !panel.active || panel.generation != generation {
+                            return false;
+                        }
+                        panel.start_fetch(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
             }
         }));
     }
@@ -332,52 +609,162 @@ impl TeamsPanel {
     }
 
     fn start_fetch(&mut self, cx: &mut Context<Self>) {
-        if self.command_center.is_some() { self.fetch_command_center(cx); return; }
+        if self.command_center.is_some() && !self.wide_chat {
+            self.fetch_command_center(cx);
+            return;
+        }
         let fetch = self.fetch.clone();
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
+            pane_id: self.active_pane_id,
+            group: self.active_group.clone(),
+            previous_owner: self.data.project.as_ref().and_then(|project| {
+                let pane = self.active_pane_id?;
+                self.data
+                    .members
+                    .iter()
+                    .any(|member| member.pane_id == Some(pane))
+                    .then(|| project.id.clone())
+            }),
             resolve: std::mem::take(&mut self.resolve_pending),
             project_id: self.selected_project.clone(),
+            thread_id: Some(
+                self.pending_reminder_jump
+                    .as_ref()
+                    .map(|jump| jump.thread_id.clone())
+                    .unwrap_or_else(|| self.active_thread_id()),
+            ),
+            thread_anchor_rowid: self.chat_anchor_rowid,
         };
         let generation = self.generation;
         self.loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (fetch)(query) });
+        let task = cx.background_executor().spawn(async move { (fetch)(query) });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |panel, cx| {
+                let loading_painted = panel.loading_painted;
                 panel.loading = false;
+                panel.loading_painted = false;
                 if panel.generation != generation {
                     return;
                 }
-                panel.apply(outcome);
-                cx.notify();
+                let changed = panel.apply(outcome, cx);
+                panel.sync_chat_feed(cx);
+                panel.resume_ephemeral(cx);
+                let refetch = std::mem::take(&mut panel.pending_anchor_refetch);
+                if changed || loading_painted {
+                    cx.notify();
+                }
+                if refetch {
+                    panel.start_fetch(cx);
+                }
             });
         }));
     }
 
-    pub(super) fn apply(&mut self, outcome: TeamsFetchResult) {
-        if outcome.endpoint.is_some() {
-            self.endpoint = outcome.endpoint;
+    /// Applies one poll result and reports whether any visible state changed.
+    /// Equivalent polls leave the panel untouched so the cached chat subtree can
+    /// skip repaint; task/request lifecycle fields stay here for all callers.
+    pub(super) fn apply(&mut self, outcome: TeamsFetchResult, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if let Some(endpoint) = outcome.endpoint {
+            if self.endpoint.as_ref() != Some(&endpoint) {
+                self.endpoint = Some(endpoint);
+                changed = true;
+            }
         }
-        self.online = outcome.online;
+        if self.online != outcome.online {
+            self.online = outcome.online;
+            changed = true;
+        }
         match outcome.snapshot {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
-                self.data = snapshot;
+                snapshot.sort_projects();
+                fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
+                // Stash the leaving team's draft before the snapshot swaps it out.
+                if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
+                    self.begin_team_switch(cx);
+                }
+                let previous_anchor = self.data.thread_anchor_rowid;
+                if self.data != snapshot {
+                    self.data = snapshot;
+                    changed = true;
+                }
+                let next = self.data.project.as_ref().map(|project| project.id.clone());
+                // Reports and expanded details belong to one project; drop them
+                // when the bound team changes so no stale report is shown.
+                if next != previous {
+                    self.reports.clear();
+                    self.reports_error = None;
+                    self.reports_loading = false;
+                    self.reports_task = None;
+                    self.expanded_job = None;
+                    self.in_conversation = false;
+                    self.chat_files.clear();
+                    self.local_preview = None;
+                    self.preview_media = None;
+                    self.report_preview = None;
+                    self.report_task = None;
+                    self.reply = None;
+                    self.card_ui = Default::default();
+                    self.agent_stream = None;
+                    self.finish_team_switch(next.is_some());
+                    self.pending_chat_bottom = true;
+                    self.chat_at_tail = false;
+                    self.chat_read_inflight = None;
+                    self.chat_read_tail = None;
+                    self.chat_read_retry_pending = false;
+                    self.chat_anchor_rowid = None;
+                    self.chat_anchor_scroll_pending = false;
+                    if self
+                        .pending_reminder_jump
+                        .as_ref()
+                        .is_some_and(|jump| Some(&jump.project_id) != next.as_ref())
+                    {
+                        self.pending_reminder_jump = None;
+                    }
+                    self.chat_detail = Default::default();
+                    self.sidebar_member_detail = None;
+                    self.decide_dialog_error = None;
+                    self.offline_members_expanded = false;
+                    self.settings_feedback = None;
+                    self.report_run_toggled.clear();
+                    self.approvals_expanded = false;
+                    self.watchers_toggled = false;
+                    changed = true;
+                }
+                if self.resolve_pending_reminder_jump() {
+                    changed = true;
+                }
+                if self.arm_anchored_page(previous_anchor) {
+                    changed = true;
+                }
+                if self.selected_thread_id != self.active_thread_id()
+                    && !self.data.threads.is_empty()
+                {
+                    self.selected_thread_id = self.active_thread_id();
+                    self.pending_chat_bottom = true;
+                    self.chat_files.clear();
+                    self.reply = None;
+                    changed = true;
+                }
                 if self
                     .feedback
                     .as_ref()
                     .is_some_and(|feedback| feedback.source == FeedbackSource::Snapshot)
                 {
                     self.feedback = None;
+                    changed = true;
                 }
                 // A resolve result is authoritative; polls between resolves keep
                 // the cached list (the hub may match by group, which a local
                 // prefix scan cannot reproduce).
                 if !outcome.matches.is_empty() {
-                    self.matches = outcome.matches;
+                    if self.matches != outcome.matches {
+                        self.matches = outcome.matches;
+                        changed = true;
+                    }
                 } else if self.matches.is_empty() {
                     if let Some(project) = &self.data.project {
                         self.matches.push(ProjectMatch {
@@ -386,22 +773,26 @@ impl TeamsPanel {
                             root: project.root.clone(),
                             matched_root: None,
                         });
+                        changed = true;
                     }
                 }
-                self.selected_project =
-                    self.data.project.as_ref().map(|project| project.id.clone());
-                // Reports and expanded details belong to one project; drop them
-                // when the bound team changes so no stale report is shown.
-                if self.data.project.as_ref().map(|project| project.id.clone()) != previous {
-                    self.reports.clear();
-                    self.reports_error = None;
-                    self.reports_loading = false;
-                    self.reports_task = None;
-                    self.expanded_job = None;
-                    self.expanded_messages.clear();
-                    self.report_run_toggled.clear();
-                    self.approvals_expanded = false;
-                    self.watchers_toggled = false;
+                // An offline response has no registry and cannot revoke a manual selection.
+                if self.online || !self.project_pinned {
+                    let selected = self.data.project.as_ref().map(|p| p.id.clone());
+                    if self.selected_project != selected {
+                        self.selected_project = selected;
+                        changed = true;
+                    }
+                    if self.selected_project.is_none() {
+                        if self.project_pinned {
+                            self.project_pinned = false;
+                            changed = true;
+                        }
+                        if self.project_picker_open {
+                            self.project_picker_open = false;
+                            changed = true;
+                        }
+                    }
                 }
             },
             Err(message) => {
@@ -414,17 +805,33 @@ impl TeamsPanel {
                         .is_some_and(|feedback| feedback.source == FeedbackSource::Snapshot)
                     {
                         self.feedback = None;
+                        changed = true;
                     }
                 } else {
-                    self.feedback = Some(self.new_feedback(
-                        FeedbackKind::Error,
-                        FeedbackSource::Snapshot,
-                        message,
-                        None,
-                    ));
+                    let same = self.feedback.as_ref().is_some_and(|feedback| {
+                        feedback.kind == FeedbackKind::Error
+                            && feedback.source == FeedbackSource::Snapshot
+                            && feedback.notice.is_none()
+                            && feedback.detail == message
+                    });
+                    if !same {
+                        self.feedback = Some(self.new_feedback(
+                            FeedbackKind::Error,
+                            FeedbackSource::Snapshot,
+                            message,
+                            None,
+                        ));
+                        changed = true;
+                    }
                 }
             },
         }
+        if self.chat_read_retry_pending {
+            // One render per poll retries a failed tail read without spinning.
+            self.chat_read_retry_pending = false;
+            changed = true;
+        }
+        changed
     }
 
     fn request_focus(&mut self, pane_id: i64, window_id: Option<i64>, cx: &mut Context<Self>) {
@@ -446,21 +853,29 @@ impl TeamsPanel {
         let binding = self.binding.contains(&member.id);
         let stopping = self.stopping.contains(&member.id);
         let offline = member.state == "offline";
+        let daemon_offline = self.data.daemon_offline;
         let coordinator = member.is_coordinator;
         let pane_id = member.pane_id;
-        let window_id = member.window_id;
-        // The approver runs a daemon-owned ConPTY tab; it is never stoppable.
-        let stoppable = !coordinator && member.id != "approver";
-        let role = member.role.trim();
-        let member_name = if role.is_empty() { member.id.clone() } else { role.to_owned() };
+        // The approver is a daemon-owned built-in engine, not a shift seat: it
+        // is never stoppable, restartable or dismissible, and its row is managed
+        // from the approval engine strip instead.
+        let approver = member.is_approver || member.id == "approver";
+        let stoppable = !coordinator && !approver;
+        let member_name = format::member_name(&member);
         let language = crate::gpui_shell::config::ui_language(cx);
-        let focus_label = language.text(Message::WorkspaceTeamsFocusPane);
         let stop_label = language.text(if stopping {
             Message::WorkspaceTeamsStopMemberStopping
         } else {
             Message::WorkspaceTeamsStopMember
         });
-        let restart_label = language.text(if restarting {
+        let quota_paused = member.quota_paused();
+        let restart_label = language.text(if quota_paused {
+            if restarting {
+                Message::WorkspaceTeamsQuotaRetrying
+            } else {
+                Message::WorkspaceTeamsQuotaRetry
+            }
+        } else if restarting {
             Message::WorkspaceTeamsRestarting
         } else {
             Message::WorkspaceTeamsRestartMember
@@ -470,39 +885,30 @@ impl TeamsPanel {
         } else {
             Message::WorkspaceTeamsBindCurrentPane
         });
+        let bind_specified_label = language.text(Message::WorkspaceTeamsBindSpecifiedPane);
         let on_leave = member.on_leave;
-        let is_zh = language.code().starts_with("zh");
-        let leave_label: &'static str =
-            if is_zh { "放假（启动团队不拉起）" } else { "Put on leave" };
-        let dismiss_label: &'static str =
-            if is_zh { "开除（移出团队）" } else { "Dismiss from team" };
+        let engine_note = language.text(Message::WorkspaceTeamsApprovalEngineNote);
+        let leave_label = language.text(Message::WorkspaceTeamsFreezeMember);
+        let dismiss_label = language.text(Message::WorkspaceTeamsRemoveMember);
         let weak = cx.entity().downgrade();
         let menu = PopupMenu::build(window, cx, {
             let weak = weak.clone();
             let member_id = member.id.clone();
             move |menu, _, _| {
-                let focus_entity = weak.clone();
-                let focus_id = member_id.clone();
-                let mut menu = menu.external_link_icon(false).item(
-                    PopupMenuItem::element(move |_, _| {
-                        let id = focus_id.clone();
-                        div()
-                            .debug_selector(move || format!("teams-member-menu-focus-{id}"))
-                            .child(focus_label)
-                    })
-                    .disabled(pane_id.is_none())
-                    .on_click(move |_, _, cx| {
-                        if let Some(panel) = focus_entity.upgrade() {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.member_menu = None;
-                                if let Some(pane_id) = pane_id {
-                                    panel.request_focus(pane_id, window_id, cx);
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }),
-                );
+                let mut menu = menu.external_link_icon(false);
+                if approver {
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            div()
+                                .max_w(px(240.0))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .debug_selector(|| "teams-member-menu-engine".to_owned())
+                                .child(engine_note)
+                        })
+                        .disabled(true),
+                    );
+                }
                 // Already-offline seats without a pane have nothing left to
                 // stop, so the item is hidden rather than shown disabled.
                 if stoppable && (pane_id.is_some() || !offline) {
@@ -536,7 +942,9 @@ impl TeamsPanel {
                         );
                     }
                 }
-                if stoppable && !on_leave {
+                // Leave closes the pane and persists on_leave through the online
+                // daemon, so the read-only offline overview must not offer it.
+                if stoppable && !on_leave && !daemon_offline {
                     if let Some(project_id) = project_id.clone() {
                         let leave_entity = weak.clone();
                         let leave_id = member_id.clone();
@@ -576,7 +984,9 @@ impl TeamsPanel {
                                 let id = dismiss_id.clone();
                                 div()
                                     .text_color(cx.theme().danger)
-                                    .debug_selector(move || format!("teams-member-menu-dismiss-{id}"))
+                                    .debug_selector(move || {
+                                        format!("teams-member-menu-dismiss-{id}")
+                                    })
                                     .child(dismiss_label)
                             })
                             .disabled(stopping)
@@ -597,7 +1007,7 @@ impl TeamsPanel {
                         );
                     }
                 }
-                if offline && !coordinator {
+                if (quota_paused || (offline && !coordinator && !approver)) && !daemon_offline {
                     if let Some(project_id) = project_id.clone() {
                         let restart_entity = weak.clone();
                         let restart_id = member_id.clone();
@@ -614,18 +1024,27 @@ impl TeamsPanel {
                                 if let Some(panel) = restart_entity.upgrade() {
                                     let _ = panel.update(cx, |panel, cx| {
                                         panel.member_menu = None;
-                                        panel.restart_member(
-                                            project_id.clone(),
-                                            action_member.clone(),
-                                            cx,
-                                        );
+                                        if quota_paused {
+                                            panel.resume_member(
+                                                project_id.clone(),
+                                                action_member.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        } else {
+                                            panel.restart_member(
+                                                project_id.clone(),
+                                                action_member.clone(),
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
                         );
                     }
                 }
-                if offline && coordinator {
+                if !approver && !daemon_offline {
                     if let Some(project_id) = project_id.clone() {
                         let bind_entity = weak.clone();
                         let bind_id = member_id.clone();
@@ -663,17 +1082,59 @@ impl TeamsPanel {
                         );
                     }
                 }
+                if !approver && !daemon_offline {
+                    if let Some(project_id) = project_id.clone() {
+                        let bind_entity = weak.clone();
+                        let bind_id = member_id.clone();
+                        let action_member = member_id.clone();
+                        let dialog_name = member_name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                let id = bind_id.clone();
+                                div()
+                                    .debug_selector(move || {
+                                        format!("teams-member-menu-bind-specified-{id}")
+                                    })
+                                    .child(bind_specified_label)
+                            })
+                            .disabled(binding)
+                            .on_click(move |_, window, cx| {
+                                if let Some(panel) = bind_entity.upgrade() {
+                                    let _ = panel.update(cx, |panel, cx| {
+                                        panel.member_menu = None;
+                                        panel.open_bind_pane_dialog(
+                                            project_id.clone(),
+                                            action_member.clone(),
+                                            dialog_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                }
                 menu
             }
         });
+        self.show_context_menu(menu, position, window, cx);
+    }
+
+    fn show_context_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         menu.focus_handle(cx).focus(window, cx);
         let subscription =
             cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _window, cx| {
                 this.member_menu = None;
                 cx.notify();
             });
-        self.member_menu =
-            Some(MemberContextMenu { menu, position, _subscription: subscription });
+        self.member_menu = Some(MemberContextMenu { menu, position, _subscription: subscription });
         cx.notify();
     }
 
@@ -689,29 +1150,23 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let title = language.format(
-            Message::WorkspaceTeamsStopConfirmTitle,
-            &[("name", &member_name)],
-        );
+        let title =
+            language.format(Message::WorkspaceTeamsStopConfirmTitle, &[("name", &member_name)]);
         let body = language.text(Message::WorkspaceTeamsStopConfirmBody).to_owned();
         let cancel_label = language.text(Message::CommonCancel).to_owned();
         let confirm_label = language.text(Message::WorkspaceTeamsStopConfirmAction).to_owned();
         let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
         window.open_dialog(cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
-            center_modal_dialog(dialog, window, 200.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title.clone())
-                .child(
-                    div()
+            teams_dialog(dialog, window, 200.0, &scroll, div()
                         .debug_selector(|| "teams-member-stop-dialog".to_owned())
                         .text_sm()
-                        .child(body.clone()),
-                )
+                        .child(body.clone()))
+                .overlay_closable(true)
+                .title(title.clone())
                 .footer(
                     DialogFooter::new()
                         .child(div().flex_1())
@@ -770,76 +1225,38 @@ impl TeamsPanel {
         )
     }
 
-    fn decide(
-        &mut self,
-        project_id: String,
-        approval_id: String,
-        decision: ApprovalDecision,
-        cx: &mut Context<Self>,
-    ) {
-        let lookup = (project_id.clone(), approval_id.clone());
-        if !self.deciding.insert(lookup.clone()) {
-            return;
-        }
-        let Some(endpoint) = self.endpoint.clone() else {
-            self.deciding.remove(&lookup);
-            return;
-        };
-        if self
-            .feedback
-            .as_ref()
-            .is_some_and(|feedback| feedback.source == FeedbackSource::Decision)
-        {
-            self.feedback = None;
-        }
-        let decide_fn = self.decide_fn.clone();
-        let generation = self.generation;
-        let task = cx.background_executor().spawn(async move {
-            (decide_fn)(&endpoint, &project_id, &approval_id, decision)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.deciding.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => panel.start_fetch(cx),
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Decision, message)
-                    },
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn start_team(&mut self, cx: &mut Context<Self>) {
         if self.controlling.is_some() || self.hub_starting {
             return;
         }
-        let project_id = match self.data.project.as_ref() {
-            Some(project) => project.id.clone(),
-            None => return,
-        };
+        let Some(project) = self.data.project.as_ref() else { return };
+        let project_id = project.id.clone();
         let Some(endpoint) = self.endpoint.clone() else {
-            self.feedback_error(FeedbackSource::Control, "hub endpoint unknown".to_owned());
+            self.feedback_error(FeedbackSource::Control, "团队服务未连接".to_owned());
             cx.notify();
             return;
         };
-        // The coordinator is bound to the terminal the user is looking at. Without
-        // one the hub would guess (or spawn a fresh Tab): stop here and say so
-        // instead of reporting a start that did not bind the lead.
-        let Some(coordinator_pane_id) = self.active_pane_id else {
+        // A global pick can belong to a different folder or runtime. Never
+        // bind that team's coordinator to the unrelated foreground terminal.
+        let separate = self.project_pinned
+            && (self.active_pane_id.is_none()
+                || self
+                    .cwd
+                    .as_deref()
+                    .and_then(|cwd| fetch::match_project_roots(cwd, project))
+                    .is_none());
+        if !separate && self.active_pane_id.is_none() {
             let detail = crate::gpui_shell::config::ui_language(cx)
                 .text(Message::WorkspaceTeamsBindNoPane)
                 .to_owned();
             self.feedback_error(FeedbackSource::Control, detail);
             cx.notify();
             return;
+        }
+        let options = StartOptions {
+            coordinator_pane_id: self.active_pane_id.filter(|_| !separate),
+            group: if separate { project.group.clone() } else { self.active_group.clone() },
+            spawn_coordinator: separate,
         };
         self.controlling = Some(project_id.clone());
         self.control_starting = true;
@@ -849,33 +1266,28 @@ impl TeamsPanel {
             self.feedback = None;
         }
         let start = self.start_fn.clone();
-        let options = StartOptions {
-            coordinator_pane_id: Some(coordinator_pane_id),
-            group: self.active_group.clone(),
-            spawn_coordinator: false,
-        };
         let generation = self.generation;
         let lookup = project_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (start)(&endpoint, &project_id, options) });
+        let task =
+            cx.background_executor().spawn(async move { (start)(&endpoint, &project_id, options) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
                 if panel.controlling.as_deref() == Some(lookup.as_str()) {
                     panel.controlling = None;
                 }
-                if panel.generation != generation {
+                if panel.generation != generation
+                    || panel.selected_project.as_ref() != Some(&lookup)
+                {
                     return;
                 }
                 match result {
                     Ok(()) => {
+                        panel.enter_team_chat();
                         panel.feedback_success(Message::WorkspaceTeamsStarted, cx);
                         panel.start_fetch(cx);
                     },
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Control, message)
-                    },
+                    Err(message) => panel.feedback_error(FeedbackSource::Control, message),
                 }
                 cx.notify();
             });
@@ -907,9 +1319,7 @@ impl TeamsPanel {
         let stop = self.stop_fn.clone();
         let generation = self.generation;
         let lookup = project_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (stop)(&endpoint, &project_id) });
+        let task = cx.background_executor().spawn(async move { (stop)(&endpoint, &project_id) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -924,9 +1334,7 @@ impl TeamsPanel {
                         panel.feedback_success(Message::WorkspaceTeamsStopped, cx);
                         panel.start_fetch(cx);
                     },
-                    Err(message) => {
-                        panel.feedback_error(FeedbackSource::Control, message)
-                    },
+                    Err(message) => panel.feedback_error(FeedbackSource::Control, message),
                 }
                 cx.notify();
             });
@@ -955,8 +1363,7 @@ impl TeamsPanel {
         self.disbanding = Some(project_id.clone());
         self.feedback = None;
         let disband = self.disband_fn.clone();
-        let options =
-            DisbandOptions { delete_bus, origin_pane_id: self.active_pane_id };
+        let options = DisbandOptions { delete_bus, origin_pane_id: self.active_pane_id };
         let generation = self.generation;
         let lookup = project_id.clone();
         let task = cx
@@ -972,9 +1379,7 @@ impl TeamsPanel {
                     return;
                 }
                 let language = crate::gpui_shell::config::ui_language(cx);
-                let name = panel
-                    .disbanded_project_name(&lookup)
-                    .unwrap_or_else(|| lookup.clone());
+                let name = panel.disbanded_project_name(&lookup).unwrap_or_else(|| lookup.clone());
                 match result {
                     Ok(report) if report.disbanded => {
                         let detail = disband_success_detail(language, &name, &report);
@@ -996,8 +1401,8 @@ impl TeamsPanel {
                         panel.start_fetch(cx);
                     },
                     Err(message) => {
-                        let detail =
-                            language.format(Message::WorkspaceTeamsDisbandFailed, &[("error", &message)]);
+                        let detail = language
+                            .format(Message::WorkspaceTeamsDisbandFailed, &[("error", &message)]);
                         panel.feedback_error(FeedbackSource::Notice, detail);
                     },
                 }
@@ -1018,6 +1423,8 @@ impl TeamsPanel {
     fn after_disband(&mut self, project_id: &str) {
         self.matches.retain(|matched| matched.project_id != project_id);
         self.selected_project = None;
+        self.project_pinned = false;
+        self.project_picker_open = false;
         self.data = TeamsSnapshot::default();
         self.reports.clear();
         self.reports_error = None;
@@ -1030,7 +1437,7 @@ impl TeamsPanel {
 
     /// Success banner with an already-formatted step summary (disband). It
     /// fades out exactly like the static success notices.
-    fn feedback_success_detail(&mut self, detail: String, cx: &mut Context<Self>) {
+    pub(super) fn feedback_success_detail(&mut self, detail: String, cx: &mut Context<Self>) {
         let key = detail.clone();
         let feedback =
             self.new_feedback(FeedbackKind::Success, FeedbackSource::Notice, detail, None);
@@ -1053,239 +1460,6 @@ impl TeamsPanel {
             });
         })
         .detach();
-    }
-
-    /// Restart one offline member. The id stays in `restarting` until the hub
-    /// answers, so a second click while a restart is in flight is a no-op.
-    fn restart_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
-        if !self.restarting.insert(member_id.clone()) {
-            return;
-        }
-        if self.feedback.is_some() {
-            self.feedback = None;
-        }
-        let restart = self.restart_member_fn.clone();
-        let generation = self.generation;
-        let lookup = member_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (restart)(&project_id, &member_id) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.restarting.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.feedback_success(Message::WorkspaceTeamsRestartDone, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(detail) => {
-                        panel.feedback_error(FeedbackSource::Restart, detail)
-                    },
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Bind the offline coordinator onto the pane the user is looking at. Unlike
-    /// restart this never spawns a Tab; the hub only rewrites the member→pane
-    /// binding. The id stays in `binding` until the hub answers.
-    fn bind_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
-        if !self.binding.insert(member_id.clone()) {
-            return;
-        }
-        let Some(pane_id) = self.active_pane_id else {
-            self.binding.remove(&member_id);
-            let detail = crate::gpui_shell::config::ui_language(cx)
-                .text(Message::WorkspaceTeamsBindNoPane)
-                .to_owned();
-            self.feedback_error(FeedbackSource::Bind, detail);
-            cx.notify();
-            return;
-        };
-        if self.feedback.is_some() {
-            self.feedback = None;
-        }
-        let bind = self.bind_member_fn.clone();
-        let generation = self.generation;
-        let lookup = member_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (bind)(&project_id, &member_id, pane_id, None) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.binding.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.feedback_success(Message::WorkspaceTeamsBindDone, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(detail) => panel.feedback_error(FeedbackSource::Bind, detail),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Stop one member: the hub closes its pane, requeues its running jobs and
-    /// marks it offline while team.json keeps the roster. The id stays in
-    /// `stopping` until the hub answers, so a repeat confirm is a no-op.
-    fn open_dismiss_dialog(
-        &mut self,
-        project_id: String,
-        member_id: String,
-        member_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let is_zh = language.code().starts_with("zh");
-        let title = if is_zh {
-            format!("开除成员「{member_name}」？")
-        } else {
-            format!("Dismiss {member_name}?")
-        };
-        let body = if is_zh {
-            "将关闭其窗格、退回进行中的任务，并永久从 team.json 移出团队。".to_owned()
-        } else {
-            "Closes the pane, requeues active jobs, and removes this seat from team.json.".to_owned()
-        };
-        let cancel_label = language.text(Message::CommonCancel).to_owned();
-        let confirm_label = if is_zh { "确认开除" } else { "Dismiss" }.to_owned();
-        let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
-            let confirm_owner = owner.clone();
-            let confirm_project = project_id.clone();
-            let confirm_member = member_id.clone();
-            center_modal_dialog(dialog, window, 200.0)
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .title(title.clone())
-                .child(div().text_sm().child(body.clone()))
-                .footer(
-                    DialogFooter::new()
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("teams-dismiss-cancel")
-                                .label(cancel_label.clone())
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(CancelDialog), cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("teams-dismiss-confirm")
-                                .danger()
-                                .label(confirm_label.clone())
-                                .on_click(move |_, window, cx| {
-                                    if let Some(panel) = confirm_owner.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.leave_or_dismiss_member(
-                                                confirm_project.clone(),
-                                                confirm_member.clone(),
-                                                true,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                )
-                .on_ok(|_, _, _| false)
-        });
-    }
-
-    fn leave_or_dismiss_member(
-        &mut self,
-        project_id: String,
-        member_id: String,
-        dismiss: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.stopping.insert(member_id.clone()) {
-            return;
-        }
-        self.feedback = None;
-        let generation = self.generation;
-        let lookup = member_id.clone();
-        let endpoint_opt = self.endpoint.clone();
-        let task = cx.background_executor().spawn(async move {
-            let endpoint = endpoint_opt
-                .or_else(|| crate::teams::discover_hub(crate::teams::default_home().as_deref()))
-                .unwrap_or_else(|| HubEndpoint { url: "http://127.0.0.1:4318".to_owned() });
-            let client = HubClient::new(endpoint);
-            if dismiss {
-                client.dismiss_member(&project_id, &member_id).map_err(|e| e.to_string())
-            } else {
-                client.leave_member(&project_id, &member_id).map_err(|e| e.to_string())
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.stopping.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.feedback_success(Message::WorkspaceTeamsStopDone, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(detail) => panel.feedback_error(FeedbackSource::Stop, detail),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn stop_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
-        if !self.stopping.insert(member_id.clone()) {
-            return;
-        }
-        if self.feedback.is_some() {
-            self.feedback = None;
-        }
-        let stop = self.stop_member_fn.clone();
-        let generation = self.generation;
-        let lookup = member_id.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { (stop)(&project_id, &member_id) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.stopping.remove(&lookup);
-                if panel.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.feedback_success(Message::WorkspaceTeamsStopDone, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(detail) => panel.feedback_error(FeedbackSource::Stop, detail),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     /// Ask the workspace to open the background hub terminal tab. The tab — not
@@ -1318,6 +1492,7 @@ impl TeamsPanel {
     /// The workspace could not open the hub tab (e.g. orch.mjs is missing).
     pub(super) fn hub_tab_failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.hub_starting = false;
+        self.ephemeral.pending = None;
         self.feedback_warn(message, cx);
     }
 
@@ -1327,11 +1502,8 @@ impl TeamsPanel {
     pub(super) fn open_task_board(&mut self, project: &ProjectSummary, cx: &mut Context<Self>) {
         match crate::teams::board_tab_launch(project, crate::teams::default_home().as_deref()) {
             Ok(launch) => {
-                let label = if project.name.is_empty() {
-                    project.id.clone()
-                } else {
-                    project.name.clone()
-                };
+                let label =
+                    if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
                 cx.emit(OpenBoardTabRequested { launch, name: format!("board/{label}") });
             },
             Err(message) => {
@@ -1350,30 +1522,37 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    pub(super) fn set_segment(&mut self, segment: Segment, cx: &mut Context<Self>) {
+    pub(super) fn set_segment(
+        &mut self,
+        segment: Segment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.segment == segment {
+            if segment == Segment::Messages {
+                self.ensure_chat_input(window, cx);
+                cx.notify();
+            }
             return;
         }
+        self.in_conversation = false;
         self.segment = segment;
-        if segment == Segment::Reports {
-            self.load_reports(cx);
+        match segment {
+            Segment::Reports => self.load_reports(cx),
+            Segment::Messages => self.ensure_chat_input(window, cx),
+            _ => {},
         }
         cx.notify();
     }
 
     fn toggle_job(&mut self, job_id: String, cx: &mut Context<Self>) {
-        self.expanded_job = if self.expanded_job.as_deref() == Some(job_id.as_str()) {
-            None
-        } else {
-            Some(job_id)
-        };
+        self.expanded_job =
+            if self.expanded_job.as_deref() == Some(job_id.as_str()) { None } else { Some(job_id) };
         cx.notify();
     }
 
-    fn toggle_message(&mut self, message_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_messages.remove(&message_id) {
-            self.expanded_messages.insert(message_id);
-        }
+    pub(super) fn toggle_offline_members(&mut self, cx: &mut Context<Self>) {
+        self.offline_members_expanded = !self.offline_members_expanded;
         cx.notify();
     }
 
@@ -1445,9 +1624,7 @@ impl TeamsPanel {
         }
         let toggle = self.toggle_recovery_fn.clone();
         let generation = self.generation;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (toggle)(&project_id, enabled) });
+        let task = cx.background_executor().spawn(async move { (toggle)(&project_id, enabled) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
@@ -1506,35 +1683,6 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    /// Switch to another repo matched by the current cwd. Only that project's
-    /// snapshot is fetched (no second resolve); the previous project's data is
-    /// dropped first so it never leaks into the new view while loading.
-    fn switch_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if self.selected_project.as_deref() == Some(project_id.as_str()) {
-            return;
-        }
-        if !self.matches.iter().any(|matched| matched.project_id == project_id) {
-            return;
-        }
-        self.show_project(project_id, cx);
-    }
-
-    fn show_project(&mut self, project_id: String, cx: &mut Context<Self>) {
-        self.selected_project = Some(project_id);
-        self.data = TeamsSnapshot::default();
-        self.reports.clear();
-        self.reports_error = None;
-        self.reports_loading = false;
-        self.reports_task = None;
-        self.expanded_job = None;
-        self.expanded_messages.clear();
-        self.report_run_toggled.clear();
-        self.approvals_expanded = false;
-        self.watchers_toggled = false;
-        self.feedback = None;
-        self.start_fetch(cx);
-    }
-
     /// Reports live outside the snapshot poll: fetch them on demand when the
     /// Reports segment is opened or explicitly refreshed.
     pub(super) fn load_reports(&mut self, cx: &mut Context<Self>) {
@@ -1576,12 +1724,7 @@ impl TeamsPanel {
     /// Open one report row. A plain Windows path keeps the existing native tab;
     /// a `\\wsl.localhost\` path is probed off the UI thread and falls back to a
     /// hub-proxied read-only preview when 9P is unreachable (spec §3.6.4).
-    pub(super) fn open_report(
-        &mut self,
-        run_id: &str,
-        file: &ReportFile,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_report(&mut self, run_id: &str, file: &ReportFile, cx: &mut Context<Self>) {
         self.report_preview = None;
         self.report_loading = None;
         let Some(path) = report_host_path(file) else {
@@ -1624,7 +1767,12 @@ impl TeamsPanel {
         let probe_label = label.clone();
         let task = cx.background_executor().spawn(async move {
             if host_path.is_file() {
-                return ReportRead { label: probe_label, path: Some(host_path), body: None, error: None };
+                return ReportRead {
+                    label: probe_label,
+                    path: Some(host_path),
+                    body: None,
+                    error: None,
+                };
             }
             match (content)(&project_id, &run_id, &name) {
                 Ok(body) => {
@@ -1658,6 +1806,8 @@ impl TeamsPanel {
     }
 
     pub(super) fn close_report_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_media = None;
+        self.local_preview = None;
         self.report_preview = None;
         self.report_loading = None;
         cx.notify();
@@ -1680,11 +1830,11 @@ impl TeamsPanel {
         let danger = theme.danger;
         let mono = theme.mono_font_family.clone();
 
-        let mut lines = v_flex()
-            .w_full()
-            .gap_1()
-            .debug_selector(|| "teams-report-preview-body".to_owned());
-        if body.is_empty() && error.is_none() {
+        let mut lines =
+            v_flex().w_full().gap_1().debug_selector(|| "teams-report-preview-body".to_owned());
+        if let Some(media) = &self.preview_media {
+            lines = lines.child(media.clone());
+        } else if body.is_empty() && error.is_none() {
             lines = lines.child(
                 div()
                     .text_xs()
@@ -1693,9 +1843,7 @@ impl TeamsPanel {
             );
         }
         for line in body.lines() {
-            lines = lines.child(
-                div().text_xs().font_family(mono.clone()).child(line.to_owned()),
-            );
+            lines = lines.child(div().text_xs().font_family(mono.clone()).child(line.to_owned()));
         }
 
         v_flex()
@@ -1733,7 +1881,11 @@ impl TeamsPanel {
                             .text_xs()
                             .text_color(muted)
                             .debug_selector(|| "teams-report-preview-proxy".to_owned())
-                            .child(language.pick("Hub 代理只读加载", "Read-only via Hub")),
+                            .child(if self.local_preview.is_some() {
+                                "本地只读预览"
+                            } else {
+                                "Hub 代理只读加载"
+                            }),
                     )
                     .child(
                         Button::new("teams-report-preview-close")
@@ -1775,31 +1927,21 @@ impl TeamsPanel {
         Some(Path::new(&project.bus).join("team.json"))
     }
 
-    fn copy_start_command(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(START_COMMAND.to_owned()));
-        self.copied = true;
-        self.copy_reset = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(1500)).await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.copied = false;
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
     fn job_title(&self, member: &Member) -> Option<&str> {
         let id = member.current_job_id.as_deref()?;
         self.data.jobs.iter().find(|job| job.id == id).map(|job| job.title.as_str())
     }
 
-    /// Pending approvals for the bound team. The fetcher already filters; the
-    /// second pass keeps an injected fetcher from leaking another queue.
+    /// Pending approvals plus recoverable delivered-failed/blocked permission
+    /// cards for the bound team. The fetcher already filters; the second pass
+    /// keeps an injected fetcher from leaking another queue.
     fn pending_approvals(&self, project: &ProjectSummary) -> Vec<Approval> {
         self.data
             .approvals
             .iter()
-            .filter(|approval| approval.project_id == project.id)
+            .filter(|approval| {
+                approval.project_id == project.id && approval.is_actionable()
+            })
             .cloned()
             .collect()
     }
@@ -1830,6 +1972,12 @@ fn report_label(run_id: &str, name: &str) -> String {
         "" => run_id.to_owned(),
         name => name.to_owned(),
     }
+}
+
+/// Pane ids are non-negative integers; whether the pane exists is the hub's
+/// call (the Runtime verifies the target before rewriting the binding).
+pub(super) fn parse_pane_id(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok().filter(|pane| *pane >= 0)
 }
 
 fn default_disband(

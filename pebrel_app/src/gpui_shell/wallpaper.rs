@@ -8,7 +8,7 @@
 //! - 壁纸 = 底色之上、单元格之下的一层图（旧壳 `renderer::image` 的
 //!   fit/alignment/透明度语义；图自身透明度独立于窗口 opacity）。
 //!
-//! 设置来源是共享层 `pebrel_settings`（新增壁纸五键），解码结果按
+//! 设置来源是共享层 `pebrel_settings`，解码结果按
 //! (路径, 文件状态) 缓存；后台串行准备原图和设置页复用的模糊图。
 
 use std::collections::HashSet;
@@ -26,6 +26,7 @@ use gpui::{
 use image::{Frame, RgbaImage};
 
 mod animated;
+#[cfg(feature = "video-background")]
 mod budgets;
 mod image_loader;
 mod optics;
@@ -50,8 +51,6 @@ pub struct VisualEffects {
     loading: bool,
     kind: pebrel_settings::BackgroundMediaKind,
     layout: WallpaperLayout,
-    terminal_config: pebrel_settings::TerminalEffects,
-    terminal_reload: u64,
     animated: animated::Animated,
     #[cfg(feature = "video-background")]
     scene_media: animated::Sources,
@@ -78,6 +77,7 @@ struct WallpaperLayout {
     fit: BackgroundImageFit,
     alignment: BackgroundImageAlignment,
     cover_chrome: bool,
+    blur_image: bool,
     opacity: f32,
 }
 
@@ -87,6 +87,7 @@ impl Default for WallpaperLayout {
             fit: BackgroundImageFit::default(),
             alignment: BackgroundImageAlignment::default(),
             cover_chrome: false,
+            blur_image: false,
             opacity: 1.0,
         }
     }
@@ -96,6 +97,12 @@ struct WallpaperImages {
     sharp: Arc<RenderImage>,
     blurred: Arc<RenderImage>,
     mica: Arc<RenderImage>,
+}
+
+impl WallpaperImages {
+    fn surface(&self, layout: WallpaperLayout) -> &Arc<RenderImage> {
+        if layout.blur_image { &self.blurred } else { &self.sharp }
+    }
 }
 
 /// Refresh prepared visual state without reading or decoding image files on the UI thread.
@@ -126,8 +133,6 @@ fn update_wallpaper(
             kind: pebrel_settings::BackgroundMediaKind::Image,
             layout: WallpaperLayout::default(),
 
-            terminal_config: pebrel_settings::TerminalEffects::default(),
-            terminal_reload: 0,
             animated: animated::Animated::default(),
             #[cfg(feature = "video-background")]
             scene_media: animated::Sources::default(),
@@ -165,11 +170,11 @@ fn update_wallpaper(
             .and_then(BackgroundImageAlignment::parse)
             .unwrap_or_default(),
         cover_chrome: rt.background_image_cover_chrome,
+        blur_image: rt.background_image_blur,
         opacity: rt.background_image_opacity.clamp(0.0, 1.0),
     };
     effects.generation.fetch_add(1, Ordering::Release);
     retire_wallpaper(retired, cx);
-    cx.global_mut::<VisualEffects>().terminal_config = rt.terminal_effects.clone();
     animated::configure(rt, source_changed, cx);
     if !rt.background_media_kind.is_animated() {
         start_load(cx);
@@ -222,6 +227,7 @@ fn start_load(cx: &mut App) {
                 Err(error) => {
                     log::warn!("background image load failed: {error:?}");
                     show_load_error(error, cx);
+                    cx.refresh_windows();
                 },
             }
         });
@@ -762,8 +768,8 @@ fn paint_wallpaper(
             },
             px(0.0),
         ),
-        WallpaperLayer::Window | WallpaperLayer::Preview => (&images.sharp, px(0.0)),
-        WallpaperLayer::Card => (&images.sharp, crate::gpui_shell::theme::card_radius(cx)),
+        WallpaperLayer::Window | WallpaperLayer::Preview => (images.surface(layout), px(0.0)),
+        WallpaperLayer::Card => (images.surface(layout), crate::gpui_shell::theme::card_radius(cx)),
     };
     let anchor = if layout.cover_chrome || matches!(layer, WallpaperLayer::Settings) {
         Bounds::new(point(px(0.0), px(0.0)), window.viewport_size())
@@ -840,8 +846,6 @@ pub(crate) fn test_install_visual_effects(cx: &mut App, opacity: f32, blur: Blur
         kind: pebrel_settings::BackgroundMediaKind::Image,
         layout: WallpaperLayout::default(),
 
-        terminal_config: pebrel_settings::TerminalEffects::default(),
-        terminal_reload: 0,
         animated: animated::Animated::default(),
         #[cfg(feature = "video-background")]
         scene_media: animated::Sources::default(),
@@ -861,34 +865,8 @@ pub(super) fn media_available(kind: pebrel_settings::BackgroundMediaKind) -> boo
     animated::media_available(kind)
 }
 
-pub(super) fn shader_available() -> bool {
-    animated::shader_available()
-}
-
-pub(super) fn show_shader_error(cx: &mut App) {
-    let message = if shader_available() {
-        crate::i18n::Message::WallpaperShaderFailed
-    } else {
-        crate::i18n::Message::WallpaperShaderUnavailable
-    };
-    cx.defer(move |cx| {
-        let text = crate::gpui_shell::config::ui_language(cx).text(message);
-        if let Some(handle) = cx.windows().first() {
-            let _ = handle.update(cx, |_, window, cx| {
-                crate::gpui_shell::toast::toast(
-                    window,
-                    cx,
-                    crate::gpui_shell::toast::ToastKind::Warning,
-                    text,
-                );
-            });
-        }
-    });
-}
 fn background_ready(effects: &VisualEffects, cx: &App) -> bool {
-    animated::shader_ready(cx)
-        || effects.wallpaper.as_ref().is_some_and(|wp| wp.images.is_some())
-        || animated::media_ready(cx)
+    effects.wallpaper.as_ref().is_some_and(|wp| wp.images.is_some()) || animated::media_ready(cx)
 }
 pub(super) fn show_video_error(cx: &mut App) {
     show_media_error(pebrel_settings::BackgroundMediaKind::Video, cx);
@@ -928,46 +906,6 @@ fn show_wallpaper_warning(message: crate::i18n::Message, cx: &mut App) {
     });
 }
 
-pub(super) fn terminal_effect_configuration(cx: &App) -> (pebrel_settings::TerminalEffects, u64) {
-    cx.try_global::<VisualEffects>()
-        .map(|effects| (effects.terminal_config.clone(), effects.terminal_reload))
-        .unwrap_or_default()
-}
-
-pub(super) fn reload_terminal_effects(cx: &mut App) {
-    if cx.has_global::<VisualEffects>() {
-        let effects = cx.global_mut::<VisualEffects>();
-        effects.terminal_reload = effects.terminal_reload.wrapping_add(1);
-    }
-    cx.refresh_windows();
-}
-
-pub(super) fn show_terminal_effect_error(handle: gpui::AnyWindowHandle, cx: &mut App) {
-    cx.defer(move |cx| {
-        let text = crate::gpui_shell::config::ui_language(cx)
-            .text(crate::i18n::Message::TerminalEffectFailed);
-        if let Err(error) = handle.update(cx, |_, window, cx| {
-            crate::gpui_shell::toast::toast(
-                window,
-                cx,
-                crate::gpui_shell::toast::ToastKind::Warning,
-                text,
-            );
-        }) {
-            log::debug!("effect window was released: {error}");
-        }
-    });
-}
-
 pub(super) fn reload_media(cx: &mut App) {
     animated::reload_media(cx);
-}
-pub(super) fn reload_shader(cx: &mut App) {
-    animated::reload_shader(cx);
-}
-pub(super) fn effect_gpu_budget(cx: &mut App) -> Arc<gpui::StreamImageBudget> {
-    budgets::gpu_budget(cx)
-}
-pub(super) fn effect_compiler_budget(cx: &mut App) -> gpui::StreamImageBudgets {
-    budgets::compiler_budget(cx)
 }

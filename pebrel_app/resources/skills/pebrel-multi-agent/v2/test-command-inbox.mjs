@@ -74,6 +74,8 @@ test("Hub merges project inboxes, pages stable timestamp ties, and filters unrea
   assert.deepEqual(next.data.messages[1].group, "group-offline");
   assert.equal(next.data.messages[1].project_name, "offline");
   assert.equal(next.data.messages[1].project_id, offline.project.id);
+  assert.ok(next.data.messages.every((msg) => msg.thread_id === "release"),
+    "reminders keep their original channel for navigation");
   const unread = await request("/api/inbox?unread=1");
   assert.deepEqual(unread.data.messages.map((msg) => msg.id), [tie.id, third.id, fourth.id]);
   assert.ok(unread.data.messages.every((msg) => msg.unread));

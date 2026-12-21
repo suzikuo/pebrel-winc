@@ -47,8 +47,7 @@ pub struct Options {
     /// Optional on 1.1.0+ `gpui-shell` builds: the GUI already defaults to
     /// GPUI. Kept so existing launchers and scripts keep working.
     #[cfg(feature = "gpui-shell")]
-    #[cfg_attr(feature = "legacy-shell", clap(long, conflicts_with = "legacy_shell"))]
-    #[cfg_attr(not(feature = "legacy-shell"), clap(long))]
+    #[clap(long)]
     pub gpui: bool,
 
     /// Identify a launch from the per-user login item.
@@ -60,13 +59,7 @@ pub struct Options {
     /// Shares settings; leaves the resident instance and saved session untouched.
     #[cfg(feature = "gpui-shell")]
     #[clap(long, conflicts_with_all = ["daemon", "ref_test", "launched_at_login"])]
-    #[cfg_attr(feature = "legacy-shell", clap(conflicts_with = "legacy_shell"))]
     pub new_instance: bool,
-
-    /// Launch the legacy winit shell instead of GPUI.
-    #[cfg(all(feature = "gpui-shell", feature = "legacy-shell"))]
-    #[clap(long = "legacy-shell")]
-    pub legacy_shell: bool,
 
     #[clap(long, value_hint = ValueHint::FilePath, help = "Specify an alternative configuration file.")]
     pub config_file: Option<PathBuf>,
@@ -189,7 +182,7 @@ pub struct TerminalOptions {
     /// Uses the same id as the `shell` setting: `powershell` (Windows PowerShell),
     /// `pwsh` (PowerShell 7, when detected), `cmd`, `wsl:Ubuntu`, or an imported
     /// profile's `profile:<shell-id>|<profile-id>` from terminal_profiles.json.
-    /// Luau config.profiles names and shell_id fields do not register ids here.
+    /// Legacy config profile names and shell_id fields do not register ids here.
     /// To supply a program and custom arguments directly, use -e instead.
     ///
     /// An id that no longer resolves still starts `wsl.exe` for `wsl:<distro>`
@@ -328,17 +321,11 @@ pub enum Subcommands {
     Pane(PaneOptions),
     /// Inspect and drive the AI agents running in panes: list, send, read, wait.
     Agent(AgentOptions),
-    /// 旧壳的 Unix socket IPC；GPUI 壳的控制面是 `ctl` 与资源动词命令。
-    #[cfg(all(unix, feature = "legacy-shell"))]
-    Msg(MessageOptions),
     Migrate(MigrateOptions),
     /// Validate or create the Pebrel configuration.
     Config(ConfigOptions),
     /// Check or invoke a local plugin package without starting a GUI or plugin daemon.
     Plugin(crate::plugins::cli::Options),
-    /// Export, verify, or import a portable ZIP theme package.
-    #[cfg(feature = "gpui-shell")]
-    Theme(crate::theme_library::package::cli::Options),
     /// Test system notification (toast) delivery.
     #[cfg(windows)]
     NotifyTest,
@@ -827,10 +814,8 @@ pub struct ConfigOptions {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// Validate a Luau, TOML, or YAML configuration without opening the GUI.
+    /// Validate a TOML or YAML configuration without opening the GUI.
     Check(ConfigCheckOptions),
-    /// Create an annotated Luau configuration template.
-    Init(ConfigInitOptions),
 }
 
 #[derive(Args, Debug)]
@@ -838,41 +823,6 @@ pub struct ConfigCheckOptions {
     /// Configuration file to validate; otherwise use normal discovery.
     #[clap(long, value_hint = ValueHint::FilePath)]
     pub config_file: Option<PathBuf>,
-}
-
-#[derive(Args, Debug)]
-pub struct ConfigInitOptions {
-    /// Luau configuration path; otherwise use the platform user config directory.
-    #[clap(long, value_hint = ValueHint::FilePath)]
-    pub config_file: Option<PathBuf>,
-
-    /// Comment language for the generated template.
-    #[clap(long, value_enum, default_value = "system")]
-    pub language: ConfigLanguage,
-
-    /// Back up and replace an existing configuration.
-    #[clap(long)]
-    pub force: bool,
-}
-
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigLanguage {
-    #[value(name = "system")]
-    System,
-    #[value(name = "zh-CN")]
-    ZhCn,
-    #[value(name = "en-US")]
-    EnUs,
-}
-
-impl ConfigLanguage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::ZhCn => "zh-CN",
-            Self::EnUs => "en-US",
-        }
-    }
 }
 
 /// Options for the `setup-ai` subcommand.
@@ -1256,33 +1206,6 @@ pub enum ControlWaitState {
     Settled,
 }
 
-/// Send a message to the Pebrel socket.
-#[cfg(unix)]
-#[derive(Args, Debug)]
-pub struct MessageOptions {
-    /// IPC socket connection path override.
-    #[clap(short, long, value_hint = ValueHint::FilePath)]
-    pub socket: Option<PathBuf>,
-
-    /// Message which should be sent.
-    #[clap(subcommand)]
-    pub message: SocketMessage,
-}
-
-/// Available socket messages.
-#[cfg(unix)]
-#[derive(Subcommand, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub enum SocketMessage {
-    /// Create a new window in the same Pebrel process.
-    CreateWindow(WindowOptions),
-
-    /// Update the Pebrel configuration.
-    Config(IpcConfig),
-
-    /// Read runtime Pebrel configuration.
-    GetConfig(IpcGetConfig),
-}
-
 /// Migrate the configuration file.
 #[derive(Args, Clone, Debug)]
 pub struct MigrateOptions {
@@ -1338,36 +1261,6 @@ impl WindowOptions {
     pub fn config_overrides(&self) -> ParsedOptions {
         ParsedOptions::from_options(&self.option)
     }
-}
-
-/// Parameters to the `config` IPC subcommand.
-#[cfg(unix)]
-#[derive(Args, Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
-pub struct IpcConfig {
-    /// Configuration file options [example: 'cursor.style="Beam"'].
-    #[clap(required = true, value_name = "CONFIG_OPTIONS")]
-    pub options: Vec<String>,
-
-    /// Window ID for the new config.
-    ///
-    /// Use `-1` to apply this change to all windows.
-    #[clap(short, long, allow_hyphen_values = true, env = "PEBREL_WINDOW_ID")]
-    pub window_id: Option<i128>,
-
-    /// Clear all runtime configuration changes.
-    #[clap(short, long, conflicts_with = "options")]
-    pub reset: bool,
-}
-
-/// Parameters to the `get-config` IPC subcommand.
-#[cfg(unix)]
-#[derive(Args, Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
-pub struct IpcGetConfig {
-    /// Window ID for the config request.
-    ///
-    /// Use `-1` to get the global config.
-    #[clap(short, long, allow_hyphen_values = true, env = "PEBREL_WINDOW_ID")]
-    pub window_id: Option<i128>,
 }
 
 /// Parsed CLI config overrides.
@@ -1527,25 +1420,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_config_check_and_init_subcommands() {
+    fn parses_config_check_subcommand() {
         let check =
-            Options::try_parse_from(["pebrel", "config", "check", "--config-file", "sample.lua"])
+            Options::try_parse_from(["pebrel", "config", "check", "--config-file", "sample.toml"])
                 .unwrap();
         assert!(matches!(
             check.subcommands,
             Some(Subcommands::Config(ConfigOptions { command: ConfigCommand::Check(_) }))
-        ));
-
-        let init =
-            Options::try_parse_from(["pebrel", "config", "init", "--language", "zh-CN"]).unwrap();
-        assert!(matches!(
-            init.subcommands,
-            Some(Subcommands::Config(ConfigOptions {
-                command: ConfigCommand::Init(ConfigInitOptions {
-                    language: ConfigLanguage::ZhCn,
-                    ..
-                })
-            }))
         ));
     }
 

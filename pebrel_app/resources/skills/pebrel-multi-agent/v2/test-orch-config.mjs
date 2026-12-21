@@ -7,10 +7,10 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildMemberArgs, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, prepareWorkerAgent, validateCatalog } from "../scripts/cli-catalog.mjs";
-import { resolveTeamRole } from "../scripts/team.mjs";
-import { effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
+import { resolveTeamRole } from "./team.mjs";
+import { APPROVAL_MODES, effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
 import { startDaemon } from "./orch-daemon.mjs";
-import { isEnhancedSafeReadonlyChain } from "./approver.mjs";
+import { isEnhancedSafeReadonlyChain, ResidentApprover } from "./approver.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 
 const orch = fileURLToPath(new URL("./orch.mjs", import.meta.url));
@@ -82,7 +82,7 @@ test("custom agent profile omits question tools, is reusable and skips lead", (t
   if (process.platform === "linux" && process.env.WSL_DISTRO_NAME) {
     assert.deepEqual(tools, loadCatalog().clis.agy.worker_guardrails.wsl_allowed_tools);
   } else {
-    assert.ok(tools.includes("run_command") && tools.includes("call_mcp_tool"));
+    assert.deepEqual(tools, loadCatalog().clis.agy.worker_guardrails.allowed_tools);
   }
   assert.ok(!tools.includes("ask_question"));
   assert.match(text, /team_ask.*workflow owner/);
@@ -169,6 +169,10 @@ test("CLI and MCP see live effective configuration including hot approval update
     assert.equal(response.ok, true);
     return response.json();
   }
+  daemon.store.upsertMember({ id: 'lead', role: 'CEO', is_coordinator: true, pane_id: 19 });
+  const leadAsk = await request('/hook/pre-tool-use', { pane_id: 19, command: 'echo review' });
+  assert.equal(leadAsk.decision, 'ask');
+  assert.ok(leadAsk.approval_id);
   await request("/approval/config", { mode: "auto-safe", policy: { audit_file_mirror: false } }, "PUT");
   const call = (name, args) => request("/mcp?member=dev", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
   const direct = await request("/config/show?cli=qoder");
@@ -180,4 +184,64 @@ test("CLI and MCP see live effective configuration including hot approval update
   const cli = await promisify(execFile)(process.execPath, [orch, "config", "show", "--bus", dir, "--cli", "qoder"]);
   assert.deepEqual(JSON.parse(cli.stdout), direct);
   assert.equal(JSON.parse((await call("config_validate", {})).result.content[0].text).ok, true);
+
+  // Explicit auto-all hot update & stats check (never default).
+  const hotAll = await request("/approval/config", { mode: "auto-all" }, "PUT");
+  assert.equal(hotAll.mode, "auto-all");
+  const allowed = await request('/hook/pre-tool-use', { pane_id: 19, command: 'rm -rf ../out' });
+  assert.equal(allowed.decision, 'allow');
+  assert.ok(daemon.store.listAudit(50).some(row => row.actor === 'hook:L2-auto-all' && row.target === 'lead'));
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, "team.json"), "utf8"));
+  assert.equal(saved.members.length, 2);
+  assert.equal(saved.approval_mode, "auto-all");
+  assert.equal(saved.approval_policy.audit_file_mirror, false);
+  await daemon.stop();
+  daemon = await startDaemon({ busDir: dir, projectRoot: dir, enablePebrel: false, hubMetaDir: path.join(dir, "no-hub") });
+  const restarted = await (await fetch(`${daemon.meta.url}/approval/config`, {
+    headers: { authorization: `Bearer ${daemon.meta.token}` },
+  })).json();
+  assert.equal(restarted.mode_source, "team.json");
+  assert.equal(restarted.mode, "auto-all");
+  assert.equal(restarted.policy.audit_file_mirror, false);
+  fs.writeFileSync(path.join(dir, "team.json"), "{broken");
+  const refused = await fetch(`${daemon.meta.url}/approval/config`, {
+    method: "PUT", headers: { authorization: `Bearer ${daemon.meta.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ mode: "smart" }),
+  });
+  assert.equal((await refused.json()).error, "team_write_failed");
+  assert.equal(fs.readFileSync(path.join(dir, "team.json"), "utf8"), "{broken");
+});
+
+test("auto-all is opt-in and keeps system redlines and memory ownership", async (t) => {
+  const dir = fixture(t);
+  const defCfg = loadOrchConfig(dir);
+  assert.equal(defCfg.approvalMode, "auto-safe");
+  assert.deepEqual([...APPROVAL_MODES].sort(), ["auto-all", "auto-safe", "manual", "smart"]);
+
+  writeJson(dir, "policy.json", { schema_version: 1, approval_mode: "auto-all" });
+  const loaded = loadOrchConfig(dir);
+  assert.deepEqual(loaded.errors, []);
+  assert.equal(loaded.approvalMode, "auto-all");
+
+  const approver = new ResidentApprover({ busDir: dir, mode: "auto-all", allowedRoots: [dir] });
+  assert.equal((await approver.evaluate({ member_id: 'lead', kind: 'read', target_path: '/home/user/.ssh/id_rsa' })).redline_id, 'R3');
+  const redlinePass = await approver.evaluate({
+    member_id: "dev",
+    kind: "command",
+    command: "git push --force origin main",
+    worktree: dir,
+  });
+  assert.equal(redlinePass.decision, "escalate");
+  assert.equal(redlinePass.layer, "L2-redline");
+  assert.equal(redlinePass.hard_deny, true);
+
+  const memPass = await approver.evaluate({
+    member_id: "dev",
+    kind: "file_write",
+    target_path: path.join(dir, "memory", "MEMORY.md"),
+    member_approve: "off",
+  });
+  assert.equal(memPass.decision, "escalate");
+  assert.equal(memPass.rule, "memory-skeleton-protected");
+  assert.equal(approver.getConfig().stats.allowed_auto_all, 0);
 });

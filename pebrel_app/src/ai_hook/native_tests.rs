@@ -284,7 +284,13 @@ fn compaction_does_not_mark_an_active_turn_idle_and_native_stop_supplies_the_ans
         None,
         json!({"hook_event_name":"Stop","session_id":"main","turn_id":"turn","last_assistant_message":"complete answer"}),
     );
-    assert_eq!(done.answer.unwrap().source().unwrap().as_ref(), "complete answer");
+    assert!(done.answer_fingerprint.is_some());
+    let other = native(
+        "full",
+        None,
+        json!({"hook_event_name":"Stop","session_id":"main","turn_id":"turn","last_assistant_message":"different answer"}),
+    );
+    assert_ne!(done.answer_fingerprint, other.answer_fingerprint);
 }
 
 #[test]

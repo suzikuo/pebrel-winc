@@ -6,8 +6,7 @@
 //   3. Single-project reverse proxy to its `orch-daemon` (token auto-injected)
 //   4. Auth: loopback pass-through, hub-token Bearer, pairing-code -> HttpOnly cookie
 //   5. Aggregated SSE stream (per-daemon upstream `/events` subscriptions)
-//   6. Static serving of `v2/web/*` (traversal-safe, zero build)
-//   7. Daemon self-registration endpoints (register / heartbeat / unregister)
+//   6. Daemon self-registration endpoints (register / heartbeat / unregister)
 //
 // Zero dependencies. Run: `node --disable-warning=ExperimentalWarning v2/orch-hub.mjs --port 4318`
 
@@ -20,7 +19,6 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { cleanTerminalText } from "./web/terminal-text.mjs";
 import { qrSvg, qrAscii } from "./qr.mjs";
 import { linuxToWslUnc, LOGIN_WRAP_SCRIPT, localWslNodeError, probeWslNode } from "./wsl-env.mjs";
 import {
@@ -31,14 +29,19 @@ import {
   deliver as deliverNotification,
 } from "./notifier.mjs";
 import { normalizePathForMatch, parseWslUncPath, pathSignature, wslPathKey } from "./project-paths.mjs";
+import { dismissFromRoster, dismissedRosterIds, localOverview, memberProtection, readRoster } from "./local-overview.mjs";
+import { samePaneBinding, snapshotPaneInfo } from "./runtime-pane-binding.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, mountedJson, routeMountedProject } from "./project-mounts.mjs";
+import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
+import { durableRegistry, ephemeralTeams } from './ephemeral-teams.mjs';
 import { WslHosts } from "./wsl-host-client.mjs";
 import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { getDefaultCliValue, getTuiCommand, isMemberEffort, isMemberMode } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
+import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
 
 export { APPROVAL_MODES, normalizeApprovalPolicy };
 export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
@@ -46,31 +49,29 @@ export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = path.dirname(SCRIPT_PATH);
 const HUB_VERSION = "2.3.0";
+
+export function resolveTeamSpawnScriptPath({ wsl = false, env = process.env } = {}) {
+  return wsl
+    ? env.ORCH_WSL_TEAM_SCRIPT || ".agents/skills/pebrel-multi-agent/v2/team.mjs"
+    : env.ORCH_TEAM_SPAWN_SCRIPT || path.join(SCRIPT_DIR, "team.mjs");
+}
+
+export function hasWslDaemonSpawnEndpoint(daemonUrl) {
+  return Boolean(daemonUrl);
+}
+
 const COOKIE_NAME = "pebrel_hub_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const PAIR_TTL_MS = 120_000;
 const PAIR_MAX_CODES = 5;
 const PROXY_TIMEOUT_MS = 3000;
+const APPROVAL_WRITE_TIMEOUT_MS = 40_000;
 // Graceful script stop/restart eats the 3s grace on Windows; script writes get a wider budget.
 const PROXY_SCRIPT_WRITE_TIMEOUT_MS = Math.min(60000, Math.max(3000, Number(process.env.ORCH_PROXY_SCRIPT_WRITE_TIMEOUT_MS) || 15000));
 const SUMMARY_TTL_MS = 3000;
 const HEARTBEAT_STALE_MS = 30_000;
 
 const LOCAL_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".txt": "text/plain; charset=utf-8",
-};
-
 export function defaultRegistryPath() {
   return path.join(os.homedir(), ".pebrel-orch", "registry.json");
 }
@@ -82,27 +83,6 @@ export function nowIso() {
 function clampPollMs(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function parseCliArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (!a.startsWith("--")) continue;
-    const eq = a.indexOf("=");
-    if (eq > 0) {
-      out[a.slice(2, eq)] = a.slice(eq + 1);
-    } else {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        out[a.slice(2)] = next;
-        i += 1;
-      } else {
-        out[a.slice(2)] = true;
-      }
-    }
-  }
-  return out;
 }
 
 function sendJson(res, status, obj, headers = {}) {
@@ -275,16 +255,11 @@ function approvalModeOf(team) {
 export function approvalLaunchArgs(team, busDir) {
   if (busDir) {
     const { mode, approval: policy } = effectiveOrchConfig(loadOrchConfig(busDir));
-    return { mode, policy, args: ["--approver-tab", mode === "smart" ? resolveApproverSpec(team) : "off"] };
+    return { mode, policy, args: [] };
   }
   const mode = approvalModeOf(team);
   const policy = normalizeApprovalPolicy(team?.approval_policy);
-  const args = [];
-  if (mode === "smart") {
-    args.push("--approval-mode", "smart", "--approver-tab", resolveApproverSpec(team));
-  } else {
-    args.push("--approval-mode", mode, "--approver-tab", "off");
-  }
+  const args = ["--approval-mode", mode];
   if (policy.escalation_timeout_sec !== undefined) {
     args.push("--escalation-timeout-sec", String(policy.escalation_timeout_sec));
   }
@@ -388,7 +363,7 @@ export function validateTeam(team) {
   if (team.approval_mode !== undefined) {
     const mode = typeof team.approval_mode === "string" ? team.approval_mode.trim().toLowerCase() : "";
     if (!APPROVAL_MODES.has(mode)) {
-      errors.push({ path: "approval_mode", message: "must be one of auto-safe,smart,manual" });
+      errors.push({ path: "approval_mode", message: "must be one of auto-safe,auto-all,smart,manual" });
     }
   }
   if (team.approval_policy !== undefined) {
@@ -438,6 +413,9 @@ export function validateTeam(team) {
         errors.push({ path: `${at}.${key}`, message: "must be null or an integer >= 0" });
       }
     }
+    if (m.channel !== undefined && !channelInfo(m.cli).supported_channels.includes(m.channel)) {
+      errors.push({ path: `${at}.channel`, message: 'unsupported_channel' });
+    }
     for (const key of ["is_coordinator", "is_approver"]) {
       if (m[key] !== undefined && typeof m[key] !== "boolean") {
         errors.push({ path: `${at}.${key}`, message: "must be a boolean when present" });
@@ -451,6 +429,9 @@ export function validateTeam(team) {
     }
     if (m.repo_root !== undefined && (typeof m.repo_root !== "string" || !m.repo_root.trim())) {
       errors.push({ path: `${at}.repo_root`, message: "must be a non-empty string when present" });
+    }
+    if (m.cache_ttl_ms !== undefined && (!Number.isSafeInteger(m.cache_ttl_ms) || m.cache_ttl_ms < 1 || m.cache_ttl_ms > 2147483647)) {
+      errors.push({ path: `${at}.cache_ttl_ms`, message: "must be a positive integer when present" });
     }
   });
   return errors;
@@ -536,30 +517,6 @@ function snapshotGroupName(snap) {
   return null;
 }
 
-function snapshotPaneInfo(snap, paneId = null) {
-  const windows = snap?.result?.windows;
-  if (!Array.isArray(windows)) return null;
-  for (const w of windows) {
-    const tabs = Array.isArray(w?.tabs) ? w.tabs : [];
-    const candidates = paneId == null ? [snapshotActiveTab(w)].filter(Boolean) : tabs;
-    for (const tab of candidates) {
-      const panes = Array.isArray(tab?.panes) ? tab.panes : [];
-      const pane =
-        paneId == null
-          ? panes.find((p) => p?.active === true) || panes.find((p) => p && p.exited !== true) || null
-          : panes.find((p) => p && p.exited !== true && Number(p.id) === Number(paneId)) || null;
-      if (pane && pane.id != null) {
-        return {
-          pane_id: Number(pane.id), window_id: w?.id != null ? Number(w.id) : null,
-          pebrel_process_id: snap.result.process_id,
-          pebrel_generation: snap.result.instance_generation,
-        };
-      }
-    }
-  }
-  return null;
-}
-
 function resolveProjectGroup({ providedGroup, root, name, runCli = runPebrelJson }) {
   const explicit = String(providedGroup ?? "").trim();
   if (explicit) return explicit;
@@ -571,68 +528,30 @@ function resolveProjectGroup({ providedGroup, root, name, runCli = runPebrelJson
   return String(name ?? "").trim() || path.basename(String(root || "")) || "project";
 }
 
-function detectActiveAgentPane({ runCli = runPebrelJson, paneId = null } = {}) {
-  if (paneId == null) {
-    const envPane = Number(process.env.ORCH_COORDINATOR_PANE);
-    if (Number.isInteger(envPane) && envPane > 0) return { pane_id: envPane, window_id: null };
-  }
-  try {
-    const snap = runCli(["ctl", "snapshot"], 4000);
-    const info = snapshotPaneInfo(snap, paneId);
-    if (info) return info;
-  } catch {}
-  if (paneId != null) return { pane_id: Number(paneId), window_id: null };
-  try {
-    const list = runCli(["pane", "list"], 4000);
-    if (list?.ok) {
-      const panes = list.result?.panes || [];
-      const p = panes.find(
-        (x) =>
-          x &&
-          x.exited !== true &&
-          ["running", "idle", "finished"].includes(String(x.task_state || "").toLowerCase()) &&
-          !/orch-daemon|daemon\.mjs/i.test(String(`${x.title || ""} ${x.command || ""}`)),
-      );
-      if (p?.pane_id != null) return { pane_id: Number(p.pane_id), window_id: p.window_id != null ? Number(p.window_id) : null };
-    }
-  } catch {}
-  return null;
+function detectActiveAgentPane({ runCli, paneId = null, windowId = null }) {
+  let snapshot;
+  try { snapshot = runCli(["ctl", "snapshot"], 4000); } catch {}
+  return snapshotPaneInfo(snapshot, { paneId, windowId });
 }
 
-// Validate that `paneId` still exists before binding a member to it. Returns
-// `{ pane_id, window_id }` when found, `null` when the pane is gone, and the
-// caller-supplied pane when the CLI cannot enumerate panes at all (best-effort
-// trust for explicit binds). Start requires a live pane before reusing a seat.
-function locatePaneForBind({ runCli = runPebrelJson, paneId, windowId = null, requireLive = false } = {}) {
-  const wanted = Number(paneId);
-  let enumerated = false;
-  try {
-    const snap = runCli(["ctl", "snapshot"], 4000);
-    if (snap?.ok && Array.isArray(snap?.result?.windows)) {
-      enumerated = true;
-      const info = snapshotPaneInfo(snap, wanted);
-      if (info) return info;
-    }
-  } catch {}
-  try {
-    const list = runCli(["pane", "list"], 4000);
-    if (list?.ok && Array.isArray(list?.result?.panes)) {
-      enumerated = true;
-      const p = list.result.panes.find((x) => x && Number(x.pane_id) === wanted);
-      if (p && p.exited !== true) {
-        return {
-          pane_id: wanted,
-          window_id: p.window_id != null ? Number(p.window_id) : windowId ?? null,
-        };
-      }
-    }
-  } catch {}
-  if (!enumerated && !requireLive) return { pane_id: wanted, window_id: windowId ?? null };
-  return null;
+export function coordinatorCwdMatches(pane, project, team, existingMembers = []) {
+  if (pane.ssh_destination || typeof pane.cwd !== "string" || !/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(pane.cwd)) return false;
+  let cwd = pane.cwd;
+  if (pane.wsl_distro && cwd.startsWith("/") && !parseWslUncPath(cwd)) {
+    try { cwd = linuxToWslUnc(cwd, pane.wsl_distro); } catch { return false; }
+  }
+  const roots = [...projectRoots(project), ...[...(team.members || []), ...existingMembers].map((member) => member?.worktree)];
+  return Boolean(matchRoots(cwd, roots));
 }
 
 function parseTerminalConversation(rawText) {
-  const allLines = cleanTerminalText(rawText).split("\n");
+  const allLines = String(rawText ?? "")
+    // Strip OSC, other control strings, CSI and simple ESC sequences.
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[@-Z\\-_]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").split("\n");
 
   let end = allLines.length;
   while (end > 0) {
@@ -852,25 +771,12 @@ function maxIso(values) {
   return best;
 }
 
-// Decide the long-lived approver tab spec (`cli:model:effort`).
-export function resolveApproverSpec(team) {
-  const guard = team && typeof team.llm_guard === "string" ? team.llm_guard.trim() : "";
-  if (guard) return guard;
-  const members = Array.isArray(team?.members) ? team.members : [];
-  const approver = members.find((m) => m && (m.is_approver === true || m.id === "approver"));
-  if (approver) {
-    return `${approver.cli}:${approver.model || "default"}:${approver.effort || "low"}`;
-  }
-  return getDefaultCliValue("resident_guard_spec");
-}
-
 // ---------------- Hub ----------------
 
 export async function startHub({
   host = "127.0.0.1",
   port = 4318,
   registryPath,
-  webDir,
   quiet = false,
   notifyFetch = globalThis.fetch,
   pebrelRunner = null,
@@ -894,7 +800,6 @@ export async function startHub({
   const hubToken = fs.readFileSync(tokenPath, "utf8").trim();
 
   const hubJsonPath = path.join(registryDir, "hub.json");
-  const staticDir = path.resolve(webDir || path.join(SCRIPT_DIR, "web"));
   const daemonScript = path.join(SCRIPT_DIR, "orch-daemon.mjs");
 
   let registry = readJsonSafe(registryFile, null);
@@ -910,7 +815,7 @@ export async function startHub({
   saveRegistry();
 
   function saveRegistry() {
-    writeJsonAtomic(registryFile, registry, 0o600);
+    writeJsonAtomic(registryFile, durableRegistry(registry), 0o600);
   }
 
   function pairingAddresses() {
@@ -1009,11 +914,6 @@ export async function startHub({
   const APPROVAL_NOTIFY_TTL_MS = 10 * 60_000;
   const WATCHER_NOTIFY_TTL_MS = 5 * 60_000;
 
-  function panelUrlFor(projectId) {
-    const { public_url, lan_url } = pairingAddresses();
-    return `${public_url || lan_url}/#/p/${encodeURIComponent(String(projectId || ""))}`;
-  }
-
   async function dispatchNotification(event, project, content) {
     const data = loadNotifications(registryDir);
     const channels = (data.channels || []).filter(
@@ -1024,7 +924,6 @@ export async function startHub({
       event,
       title: content.title,
       detail: content.detail,
-      panel_url: panelUrlFor(project?.id || ""),
       project: { id: project?.id || "", name: project?.name || "" },
     };
     await Promise.all(
@@ -1069,13 +968,12 @@ export async function startHub({
     for (const [k, ts] of notifiedWatchers) if (now - ts > WATCHER_NOTIFY_TTL_MS) notifiedWatchers.delete(k);
     if (notifiedWatchers.has(key)) return;
     notifiedWatchers.set(key, now);
-    const watchersUrl = `${panelUrlFor(project.id)}?tab=watchers`;
     const residentCircuit = kind === "recovery.circuit_open" && payload.rule_id === "resident_auto_restart";
     const detail = residentCircuit
-      ? `常驻成员 ${payload.member_id} 在 10 分钟内已重试 ${payload.attempts} 次，暂停至 ${payload.retry_at} · ${watchersUrl}`
+      ? `常驻成员 ${payload.member_id} 在 10 分钟内已重试 ${payload.attempts} 次，暂停至 ${payload.retry_at}`
       : kind === "script.circuit_open"
-        ? `脚本 ${payload.script_id || "?"} 熔断：${payload.reason || "circuit_open"}（${payload.triggers_last_hour ?? "?"} 次/时） · ${watchersUrl}`
-        : `Job ${payload.job_id || "?"} / 成员 ${payload.member_id || "?"} 熔断：${payload.tripped_reason || payload.rule_id || "unknown"} · ${watchersUrl}`;
+        ? `脚本 ${payload.script_id || "?"} 熔断：${payload.reason || "circuit_open"}（${payload.triggers_last_hour ?? "?"} 次/时）`
+        : `Job ${payload.job_id || "?"} / 成员 ${payload.member_id || "?"} 熔断：${payload.tripped_reason || payload.rule_id || "unknown"}`;
     fireNotification(kind, project, {
       title: kind === "script.circuit_open" ? `【脚本熔断】${project.name}` : `【自愈熔断】${project.name}`,
       detail,
@@ -1120,7 +1018,6 @@ export async function startHub({
             entity_id: runId,
             payload: {
               ...content,
-              panel_url: panelUrlFor(project.id),
               run_id: runId,
               done,
               failed,
@@ -1220,6 +1117,10 @@ export async function startHub({
 
   function handleProjectEvent(project, ev, eventName = "message") {
     const kind = String(ev.kind || eventName || "message");
+    if (kind === "approval.mode_changed") {
+      summaryCache.delete(project.id);
+      scheduleProjectsPush();
+    }
     const approvalNotice = kind === "approval.pending" ? maybeNotifyApproval(project, ev.payload) : null;
     publishDaemonEvent(project, {
       seq: ev.seq,
@@ -1227,7 +1128,7 @@ export async function startHub({
       entity_type: ev.entity_type,
       entity_id: ev.entity_id,
       payload: approvalNotice
-        ? { ...ev.payload, ...approvalNotice, panel_url: panelUrlFor(project.id) }
+        ? { ...ev.payload, ...approvalNotice }
         : ev.payload ?? {},
       created_at: ev.created_at,
     }, Boolean(approvalNotice));
@@ -1567,9 +1468,9 @@ export async function startHub({
       const project = fresh
         ? ensureWslProjectFromBeacon(b)
         : registry.projects.find((p) => isWslProject(p) && beaconMatchesProject(b, p));
-      if (!project || !fresh) continue;
+      if (!project || !fresh || project.control_plane === "mounted") continue;
       const url = await probeBeaconHealth(b);
-      if (!url) continue;
+      if (!url || project.control_plane === "mounted") continue;
       liveProjectIds.add(project.id);
       const prev = findDaemonEntry(project.id);
       const wasOffline = !prev || prev.status !== "online";
@@ -1594,6 +1495,19 @@ export async function startHub({
       if (d.runtime !== "wsl") continue;
       const project = findProject(d.project_id);
       if (!project || liveProjectIds.has(project.id)) continue;
+      // Mounted projects share a WSL host and never publish daemon beacons.
+      if (project.control_plane === "mounted") {
+        const live = await probeBeaconHealth({ url: d.url, token: d.token });
+        if (findDaemonEntry(project.id) !== d) continue; // remounted during probe
+        if (live) {
+          liveProjectIds.add(project.id);
+          if (d.status !== "online") summaryCache.delete(project.id);
+          upsertDaemonEntry({ project_id: project.id, status: "online", last_seen_at: nowIso(), offline_reason: undefined });
+        } else if (d.status === "online") {
+          markDaemonOffline(project, "health_check_failed");
+        }
+        continue;
+      }
       if (d.status === "online") markDaemonOffline(project, "beacon_stale_or_unreachable");
     }
   }
@@ -1697,10 +1611,11 @@ export async function startHub({
     const [project] = registry.projects.splice(idx, 1);
     // Tombstone so auto-discovery never silently re-adds a manually removed project.
     const key = normPath(project.root);
-    if (!registry.ignored_roots.some((p) => normPath(p) === key)) {
+    if (!project.ephemeral && !registry.ignored_roots.some((p) => normPath(p) === key)) {
       registry.ignored_roots.push(key);
     }
     registry.daemons = registry.daemons.filter((d) => d.project_id !== id);
+    summaryCache.delete(id);
     dropUpstream(id);
     saveRegistry();
     scheduleProjectsPush();
@@ -1988,34 +1903,71 @@ export async function startHub({
     };
   }
 
+  // A failed RPC with a live or unknown process is ambiguous. Roster writes
+  // require definitive offline evidence, while reads can degrade immediately.
+  function offlineDaemonConfirmed(project) {
+    if (mounts.get(project.id) || daemonTransitions.has(project.id)) return false;
+    const entry = findDaemonEntry(project.id);
+    if (isWslProject(project) && (entry?.url || findBeaconForProject(project))) return false;
+    if (!project.bus) return false;
+    let meta;
+    try {
+      meta = JSON.parse(fs.readFileSync(path.join(project.bus, "v2", "daemon.json"), "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") return false;
+      return entry?.status !== "online" && !entry?.url;
+    }
+    if (isWslProject(project) || !Number.isSafeInteger(meta?.pid) || meta.pid <= 0) return false;
+    try { process.kill(meta.pid, 0); } catch (error) { return error.code === "ESRCH"; }
+    return false;
+  }
+
+  async function readProjectOverview(project, view = "snapshot", search = "") {
+    const meta = daemonMetaFor(project);
+    let daemonResponded = false;
+    if (meta?.url && meta.token) {
+      try {
+        const data = await daemonFetch(project, `/${view}${search}`, { timeout: 2500 });
+        return { ...data, source: "daemon", daemon_offline: false, daemon_status: "online", degraded: false, degradation: [] };
+      } catch (error) { daemonResponded = Boolean(error.status); }
+    }
+    return localOverview(project, {
+      view, runId: new URLSearchParams(search).get("run_id"),
+      daemonStatus: !daemonResponded && offlineDaemonConfirmed(project) ? "offline" : "unreachable",
+    });
+  }
+
   // ---- summaries ----
   const summaryCache = new Map(); // projectId -> { at, value }
 
+  const ephemeral = ephemeralTeams({ registry, mounts, mount: mountLocalProject, writeJson: writeJsonAtomic,
+    summary: buildSummary, forget: removeProject, invalidate(id) {
+      summaryCache.delete(id);
+      scheduleProjectsPush();
+    } });
   async function buildSummary(project, { force = false } = {}) {
     if (!force) {
       const c = summaryCache.get(project.id);
       if (c && Date.now() - c.at < SUMMARY_TTL_MS) return c.value;
     }
     const entry = findDaemonEntry(project.id);
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const online = entry?.status === "online";
-    let snap = null;
-    let snapshotFailed = false;
-    if (online) {
-      try {
-        snap = await daemonFetch(project, "/snapshot", { timeout: 2500 });
-      } catch {
-        snapshotFailed = true;
-      }
+    const snap = await readProjectOverview(project);
+    const { team } = readRoster(project.bus);
+    const online = snap.daemon_status === "online";
+    const snapshotFailed = snap.daemon_status === "unreachable";
+    const members = snap.members || [];
+    const jobs = snap.jobs || [];
+    const pending = snap.pending_approvals || [];
+
+    let liveApproval = snap?.approval_config;
+    if (snap && !liveApproval) {
+      try { liveApproval = await daemonFetch(project, "/approval/config", { timeout: 1500 }); } catch {}
     }
-    const members = snap?.members || teamMembers;
-    const jobs = snap?.jobs || [];
-    const pending = snap?.pending_approvals || [];
+    const approval = liveApproval ? onlineApprovalConfig(liveApproval) : offlineApprovalConfig(project.bus, Boolean(entry));
 
     const counts = jobsCounts(jobs);
     // The daemon is the team lifecycle. Member and job activity are separate.
-    const state = entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : !online ? "offline" : "running";
+    const state = online ? "running" : entry?.status === "degraded" || snapshotFailed ? "degraded" : !entry ? "idle" : "offline";
 
     const lastActivity = maxIso([
       ...members.map((m) => m.updated_at),
@@ -2027,6 +1979,7 @@ export async function startHub({
 
     const watcherAlerts = Number(snap?.recovery_summary?.circuit_open_count || 0) + Number(snap?.scripts_summary?.circuit_open || 0);
     const summary = {
+      ...(project.ephemeral && { ephemeral: true }),
       id: project.id,
       project_id: project.id,
       project_name: project.name,
@@ -2038,7 +1991,12 @@ export async function startHub({
       runtime: projectRuntime(project),
       wsl_distro: isWslProject(project) ? project.wsl?.distro ?? null : null,
       state,
-      memory: snap?.memory_stats || null,
+      source: snap.source,
+      daemon_offline: snap.daemon_offline,
+      daemon_status: snap.daemon_status,
+      degraded: snap.degraded,
+      degradation: snap.degradation,
+      memory: snap.memory_stats || null,
       daemon: entry
         ? {
             pid: entry.pid ?? null,
@@ -2050,26 +2008,25 @@ export async function startHub({
             last_seen_at: entry.last_seen_at || null,
           }
         : null,
+      member_bindings: members.map(({ pane_id, worktree }) => ({ pane_id, worktree })),
       members_total: members.length,
       members_active: members.filter((m) => String(m.state || "").toLowerCase() === "running").length,
       members_online: members.filter(
-        (m) => m?.pane_id != null && String(m.state || "").toLowerCase() !== "offline",
+        (m) => (m?.pane_id != null || m?.rpc) && String(m.state || "").toLowerCase() !== "offline",
       ).length,
       jobs: counts,
       pending_approvals: pending.length,
-      approval_mode: approvalModeOf(team),
-      approval_escalation: (() => {
-        const p = normalizeApprovalPolicy(team?.approval_policy);
-        return {
-          unattended_mode: p.unattended_mode === true,
-          timeout_sec: Number.isInteger(p.escalation_timeout_sec) ? p.escalation_timeout_sec : 0,
-          timeout_action: "deny",
-        };
-      })(),
+      approval_mode: approval.mode,
+      approval_escalation: approval.escalation,
+      approval_engine: approval.approval_engine,
       last_activity_at: lastActivity,
       watcher_alerts: watcherAlerts,
       alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
-      running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title }) => ({ id, title })),
+      running_jobs: jobs.filter((job) => job.state === "running").map(({ id, title, updated_at, historical }) => ({
+        id, title, ...(historical ? { state: "running", historical, updated_at } : {}),
+      })),
+      permission_issues: Array.isArray(snap.permission_issues) ? snap.permission_issues : [],
+      waiting_permissions: Array.isArray(snap.waiting_permissions) ? snap.waiting_permissions.length : 0,
     };
     summaryCache.set(project.id, { at: Date.now(), value: summary });
     return summary;
@@ -2077,6 +2034,7 @@ export async function startHub({
 
   async function listSummaries() {
     return Promise.all(registry.projects.map((p) => buildSummary(p).catch(() => ({
+      ...(p.ephemeral && { ephemeral: true }),
       id: p.id,
       name: p.name,
       project_id: p.id,
@@ -2097,7 +2055,10 @@ export async function startHub({
       alert_count: 1,
       running_jobs: [],
       pending_approvals: 0,
+      permission_issues: [],
+      waiting_permissions: 0,
       approval_mode: "auto-safe",
+      approval_engine: { state: "unavailable", mode: "auto-safe" },
       approval_escalation: { unattended_mode: false, timeout_sec: 0, timeout_action: "deny" },
       last_activity_at: null,
     }))));
@@ -2145,7 +2106,7 @@ export async function startHub({
 
   // ---- daemon lifecycle ----
   function mergeWslenv(current) {
-    const want = ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT", "PEBREL_ORCH_HUB_DIR/p"];
+    const want = ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT", "PEBREL_RUNTIME_PORT_FILE/p", "PEBREL_ORCH_HUB_DIR/p"];
     const set = new Set(String(current || "").split(":").filter(Boolean));
     for (const w of want) if (!set.has(w)) set.add(w);
     return [...set].join(":");
@@ -2259,7 +2220,7 @@ export async function startHub({
       const context = await mounts.mount(project.id, {
         bus: project.bus,
         root: projectWorkRoot(project) || project.root,
-        runtimeHostDir: path.join(registryDir, "pi-runtime"),
+        runtimeHostDir: project.ephemeral ? null : path.join(registryDir, "pi-runtime"),
         origin: `http://${loopbackHost}:${hubMeta.port}`,
         options: { group: project.group, ...projectOptions },
       });
@@ -2382,27 +2343,15 @@ export async function startHub({
   }
 
   function teamScriptPath() {
-    return process.env.ORCH_TEAM_SPAWN_SCRIPT || path.join(SCRIPT_DIR, "..", "scripts", "team.mjs");
-  }
-
-  function lastJsonObject(text) {
-    const s = String(text || "");
-    const end = s.lastIndexOf("}");
-    if (end < 0) return null;
-    for (let start = s.indexOf("{"); start >= 0 && start < end; start = s.indexOf("{", start + 1)) {
-      try {
-        return JSON.parse(s.slice(start, end + 1));
-      } catch {}
-    }
-    return null;
+    return resolveTeamSpawnScriptPath();
   }
 
   function wslTeamScript() {
-    return process.env.ORCH_WSL_TEAM_SCRIPT || ".agents/skills/pebrel-multi-agent/scripts/team.mjs";
+    return resolveTeamSpawnScriptPath({ wsl: true });
   }
 
   // WSL spawn path (§3.4): online -> daemon-owned `/members/:id/spawn` (the daemon
-  // owns ConPTY + roster), offline -> team.mjs inside the distro so a socket-dead
+  // owns ConPTY + roster), offline -> v2/team.mjs inside the distro so a socket-dead
   // daemon never blocks the operator from bringing a seat back.
   async function spawnWslMemberTab(project, m, group) {
     const item = { id: m.id, pane_id: null, window_id: null };
@@ -2461,17 +2410,11 @@ export async function startHub({
   }
 
   async function spawnMemberTab(project, m, group) {
-    if (m.cli === "pi" && m.transport === "rpc" && project.control_plane === "mounted") {
-      const cwd = projectWorkRoot(project) || project.root;
-      const launched = await runPaneCli(["tab", "new", "--cwd", cwd, "--group", group], 12_000);
-      const action = launched?.result?.action;
-      const snapshot = launched?.result?.snapshot;
-      if (!launched?.ok || action?.pane_id == null) return { id: m.id, pane_id: null, error: "rpc_pane_create_failed" };
-      return { id: m.id, pane_id: action.pane_id, window_id: action.window_id,
-        pebrel_process_id: snapshot?.process_id, pebrel_generation: snapshot?.instance_generation };
+    if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m)) {
+      return { id: m.id, pane_id: null, window_id: null, adapter_host: true };
     }
     if (isWslProject(project)) {
-      if (daemonMetaFor(project)?.url) {
+      if (hasWslDaemonSpawnEndpoint(daemonMetaFor(project)?.url)) {
         try {
           const data = await daemonFetch(project, `/members/${encodeURIComponent(String(m.id))}/spawn`, {
             method: "POST",
@@ -2480,7 +2423,8 @@ export async function startHub({
           });
           return {
             id: m.id,
-            pane_id: Number(data.pane_id),
+            pane_id: data.pane_id == null ? null : Number(data.pane_id),
+            adapter_host: data.pane_id == null && Boolean(data.member),
             window_id: data.window_id != null ? Number(data.window_id) : null,
             member: data.member ?? null,
             worktree: data.member?.worktree ?? null,
@@ -2544,6 +2488,7 @@ export async function startHub({
         model: m.model || "default",
         mode: m.mode ?? null,
         effort: m.effort ?? null,
+        adapter_host: item.adapter_host === true,
         pane_id: item.pane_id,
         window_id: item.window_id,
         pebrel_process_id: item.pebrel_process_id,
@@ -2558,7 +2503,7 @@ export async function startHub({
         state: item.pane_id != null ? (item.current_job_id ? "running" : "idle") : undefined,
         is_coordinator: isCoordinator == null ? Boolean(m.is_coordinator) : Boolean(isCoordinator),
       };
-      const data = await daemonFetch(project, "/members", { method: "POST", body, timeout: 3000 });
+      const data = await daemonFetch(project, "/members", { method: "POST", body, timeout: item.adapter_host ? 90000 : 3000 });
       return data?.member || null;
     } catch (err) {
       item.status = err.status;
@@ -2568,6 +2513,25 @@ export async function startHub({
   }
 
   const teamControls = new Map();
+  const daemonTransitions = new Set();
+  const memberMutations = new Map();
+  const paneBinds = new Set();
+
+  async function mutateMember(project, memberId, run) {
+    const control = teamControls.get(project.id);
+    if (control || daemonTransitions.has(project.id)) {
+      return { status: 409, body: { ok: false, error: control ? `team_${control.action}_in_progress` : "team_transition_in_progress" } };
+    }
+    let members = memberMutations.get(project.id);
+    if (!members) memberMutations.set(project.id, (members = new Map()));
+    const previous = members.get(memberId);
+    const task = Promise.resolve(previous).catch(() => {}).then(run);
+    members.set(memberId, task);
+    try { return await task; } finally {
+      if (members.get(memberId) === task) members.delete(memberId);
+      if (members.size === 0) memberMutations.delete(project.id);
+    }
+  }
   // Retain panes whose binding or closure failed so an operator can retry safely.
   const pendingTeamPanes = new Map();
 
@@ -2591,14 +2555,15 @@ export async function startHub({
 
     function locateSeatPane(record) {
       if (record?.pane_id == null) return null;
-      return locatePaneForBind({ runCli, paneId: record.pane_id, windowId: record.window_id, requireLive: true });
+      const live = detectActiveAgentPane({ runCli, paneId: record.pane_id, windowId: record.window_id });
+      return samePaneBinding(record, live) ? live : null;
     }
 
     async function launchSeat(member, isCoordinator = false) {
       const registered = existingById.get(member.id);
+      if (registered?.rpc && memberRecordIsOnline(registered)) return { item: registered, bound: true, spawned: false };
       const registeredPane = locateSeatPane(registered);
-      if (registeredPane && memberRecordIsOnline(registered)
-          && (project.control_plane !== "mounted" || !registeredPane.pebrel_generation || registeredPane.pebrel_generation === registered.pebrel_generation)) {
+      if (registeredPane && memberRecordIsOnline(registered)) {
         pending.delete(registered.pane_id);
         return { item: { id: member.id, ...registeredPane }, bound: true, spawned: false };
       }
@@ -2606,29 +2571,41 @@ export async function startHub({
       const retained = pendingById.get(member.id);
       const retainedPane = retained?.pane_id === registered?.pane_id ? registeredPane : locateSeatPane(retained);
       if (retained && !retainedPane) pending.delete(retained.pane_id);
-      const pane = retainedPane || registeredPane;
+      const headless = project.control_plane === 'mounted' && usesAdapterHost(member.cli, member);
+      const pane = headless ? null : retainedPane || registeredPane;
       const candidate = retainedPane ? retained : registered;
+      if (pane && isCoordinator && !spawnCoordinator && !coordinatorCwdMatches(pane, project, team, existingMembers)) {
+        return { item: { id: member.id, pane_id: null, skipped: "coordinator_pane_cwd_mismatch" }, bound: false, spawned: false };
+      }
       let item;
       let spawned = false;
       if (pane) {
         item = { ...candidate, ...pane, id: member.id, error: undefined, current_job_id: registered?.current_job_id };
       } else {
-        if (isCoordinator && !spawnCoordinator) {
+        if (isCoordinator && !spawnCoordinator && !headless) {
           if (!allowImplicitCoordinator && coordinatorPaneId == null) {
             const item = { id: member.id, pane_id: null, window_id: null, skipped: "coordinator_not_requested" };
             return { item, bound: false, spawned: false };
           }
-          const found = detectActiveAgentPane({ runCli, paneId: coordinatorPaneId });
-          if (!found) {
-            return { item: { id: member.id, pane_id: null, error: "coordinator_pane_not_found" }, bound: false, spawned: false };
+          const envPane = Number(process.env.ORCH_COORDINATOR_PANE);
+          const hint = coordinatorPaneId ?? (Number.isSafeInteger(envPane) && envPane > 0 ? envPane : null);
+          const found = detectActiveAgentPane({ runCli, paneId: hint });
+          if (found.error || !coordinatorCwdMatches(found, project, team, existingMembers)) {
+            const skipped = found.error ? `coordinator_${found.error}` : "coordinator_pane_cwd_mismatch";
+            return { item: { id: member.id, pane_id: null, skipped }, bound: false, spawned: false };
           }
-          item = { id: member.id, ...found };
+          const result = await bindVerifiedPane(project, member.id, found, { checkCwd: true });
+          return {
+            item: { id: member.id, pane_id: result.body.ok ? found.pane_id : null, ...(result.body.ok
+              ? { window_id: found.window_id } : { skipped: result.body.error }) },
+            bound: result.body.ok, spawned: false,
+          };
         } else {
           item = await spawnMemberTab(project, member, group);
-          spawned = item.pane_id != null;
+          spawned = item.pane_id != null || item.adapter_host === true;
         }
       }
-      const saved = item.pane_id != null && await bindMember(project, member, item, { isCoordinator });
+      const saved = item.member || ((item.pane_id != null || item.adapter_host) && await bindMember(project, member, item, { isCoordinator }));
       if (saved) pending.delete(item.pane_id);
       else if (item.pane_id != null && item.status !== 409) pending.set(item.pane_id, { ...item, is_coordinator: isCoordinator });
       rememberTeamPanes(project.id, pending);
@@ -2657,53 +2634,35 @@ export async function startHub({
     return { members: results, coordinator };
   }
 
-  // ---- bind one member to an existing pane (no spawn) ----
-  // An explicit bind changes only the requested seat; team startup may fill
-  // missing seats and preserves an existing coordinator binding.
-  async function bindMemberToPane(project, memberId, { paneId, windowId = null } = {}) {
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
-    let daemonMember = null;
+  async function bindVerifiedPane(project, memberId, pane, { checkCwd = false } = {}) {
+    const { pane_id, window_id, pebrel_process_id, pebrel_generation } = pane;
+    const key = `${pebrel_process_id}:${pebrel_generation}:${pane_id}`;
+    const conflict = { status: 409, body: { ok: false, error: "pane_already_bound" } };
+    if (paneBinds.has(key)) return conflict;
+    paneBinds.add(key);
     try {
-      const data = await daemonFetch(project, "/members", { timeout: 2500 });
-      daemonMember = (data.members || []).find((m) => m && m.id === memberId) || null;
-    } catch {}
-    if (!teamMember && !daemonMember) {
-      return { status: 404, body: { ok: false, error: "member_not_found" } };
-    }
-    const located = locatePaneForBind({ runCli, paneId, windowId });
-    if (!located) {
-      return { status: 404, body: { ok: false, error: "pane_not_found" } };
-    }
-    // Preserve the member's original coordinator flag; never infer a role flip.
-    const isCoordinator = Boolean(
-      teamMember?.is_coordinator ?? daemonMember?.is_coordinator ?? memberId === "lead",
-    );
-    const target =
-      teamMember || {
-        id: memberId,
-        role: daemonMember?.role || memberId,
-        cli: daemonMember?.cli || getDefaultCliValue("member_cli"),
-        model: daemonMember?.model || "default",
-        mode: daemonMember?.mode ?? null,
-        effort: daemonMember?.effort ?? null,
-        persona: daemonMember?.persona || "",
-        worktree: daemonMember?.worktree ?? null,
-        branch: daemonMember?.branch ?? null,
-      };
-    const item = { id: memberId, ...located };
-    const saved = await bindMember(project, target, item, { isCoordinator });
-    if (!saved) {
-      return {
-        status: item.status === 409 ? 409 : 502,
-        body: { ok: false, error: "bind_failed", detail: item.error || "members_sync_failed" },
-      };
-    }
-    return {
-      status: 200,
-      body: { ok: true, member: saved, pane_id: item.pane_id, window_id: item.window_id },
-    };
+      const foreign = registry.projects.filter((other) => other.id !== project.id && daemonMetaFor(other) &&
+        (project.control_plane !== "mounted" || other.control_plane !== "mounted"));
+      const membersByProject = await Promise.all(foreign.map((other) => daemonFetch(other, "/members", { timeout: 1000 }).catch(() => null)));
+      if (membersByProject.some((data) => data?.members?.some((member) => member.pane_id === pane_id &&
+          (!member.pebrel_generation || (member.pebrel_generation === pebrel_generation && member.pebrel_process_id === pebrel_process_id))))) {
+        return conflict;
+      }
+      const data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/bind`, {
+        method: "POST", body: { pane_id, window_id, pebrel_process_id, pebrel_generation,
+          ...(checkCwd ? { cwd: pane.cwd } : {}) }, timeout: 5000,
+      });
+      return { status: 200, body: { ...data, pane_id, window_id } };
+    } catch (error) {
+      if (error.upstream && [404, 409, 503].includes(error.status)) return { status: error.status, body: error.upstream };
+      return { status: 503, body: { ok: false, error: "daemon_unavailable", retryable: true } };
+    } finally { paneBinds.delete(key); }
+  }
+
+  async function bindMemberToPane(project, memberId, { paneId, windowId }) {
+    const pane = detectActiveAgentPane({ runCli, paneId, windowId });
+    if (pane.error) return { status: pane.status, body: { ok: false, error: pane.error } };
+    return bindVerifiedPane(project, memberId, pane);
   }
 
   // ---- single-member restart (P59) ----
@@ -2711,7 +2670,7 @@ export async function startHub({
   const memberRestartsInFlight = new Map(); // projectId -> Set(memberId)
 
   function memberRecordIsOnline(rec) {
-    if (!rec || rec.pane_id == null) return false;
+    if (!rec || (rec.pane_id == null && !rec.rpc)) return false;
     return String(rec.state || "").toLowerCase() !== "offline";
   }
 
@@ -2753,28 +2712,7 @@ export async function startHub({
     inflight.add(memberId);
     try {
       if (isApproverId(teamMember, memberId)) {
-        // The daemon owns the approver ConPTY tab; proxy the restart there.
-        let data;
-        try {
-          data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/restart`, {
-            method: "POST",
-            timeout: 30_000,
-          });
-        } catch (err) {
-          return {
-            status: 502,
-            body: {
-              ok: false,
-              error: "restart_failed",
-              detail: String(err?.message || err).slice(0, 300),
-            },
-          };
-        }
-        const saved = data?.member || null;
-        return {
-          status: 200,
-          body: { ok: true, restarted: true, skipped: false, member: saved, pane_id: saved?.pane_id ?? null },
-        };
+        return { status: 409, body: { ok: false, error: "approval_engine_has_no_pane" } };
       }
 
       if (daemonMember) await setResidentLifecycle(project, { member_id: memberId });
@@ -2810,13 +2748,14 @@ export async function startHub({
       }
       const group = String(project.group || team?.group || project.name || path.basename(project.root) || "").trim();
       const item = await spawnMemberTab(project, target, group);
-      if (item.pane_id == null) {
+      if (item.pane_id == null && !item.adapter_host) {
         return {
           status: 502,
           body: { ok: false, error: "restart_failed", detail: String(item.error || "spawn_failed").slice(0, 300) },
         };
       }
-      const saved = await bindMember(project, target, item);
+      const saved = item.member || await bindMember(project, target, item);
+      if (!saved && item.adapter_host) return { status: 502, body: { ok: false, error: item.error || 'adapter_start_failed' } };
       const member = saved || { ...target, pane_id: item.pane_id, window_id: item.window_id, state: "idle" };
       return {
         status: 200,
@@ -2888,7 +2827,7 @@ export async function startHub({
     return { closed: false, error: String(r?.error || "pane_close_failed").slice(0, 200) };
   }
 
-  async function stopMember(project, memberId) {
+  async function stopMember(project, memberId, switching = false) {
     const team = readJsonSafe(path.join(project.bus, "team.json"), null);
     const teamMembers = Array.isArray(team?.members) ? team.members : [];
     const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
@@ -2901,7 +2840,7 @@ export async function startHub({
       return { status: 404, body: { ok: false, error: "member_not_found" } };
     }
     const live = daemonMember || teamMember;
-    if (live?.is_coordinator === true || memberId === "lead") {
+    if (!switching && !live?.rpc && (live?.is_coordinator === true || memberId === 'lead')) {
       return { status: 409, body: { ok: false, error: "coordinator_protected" } };
     }
     if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
@@ -2924,7 +2863,7 @@ export async function startHub({
       let data;
       try {
         data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/stop`, {
-          method: "POST",
+          method: 'POST', body: { switch_channel: switching },
           timeout: 10_000,
         });
       } catch (err) {
@@ -3000,70 +2939,60 @@ export async function startHub({
     };
   }
 
-  // ---- single-member dismiss ("开除": stop + close pane + delete from daemon & team.json) ----
+  // ---- single-member dismiss ----
   async function dismissMember(project, memberId) {
-    const team = readJsonSafe(path.join(project.bus, "team.json"), null);
-    const teamMembers = Array.isArray(team?.members) ? team.members : [];
-    const teamMember = teamMembers.find((m) => m && m.id === memberId) || null;
-    let daemonMember = null;
-    try {
-      const data = await daemonFetch(project, "/members", { timeout: 2500 });
-      daemonMember = (data.members || []).find((m) => m && m.id === memberId) || null;
-    } catch {}
-    if (!teamMember && !daemonMember) {
-      return { status: 404, body: { ok: false, error: "member_not_found" } };
-    }
-    const live = daemonMember || teamMember;
-    if (live?.is_coordinator === true || memberId === "lead") {
-      return { status: 409, body: { ok: false, error: "coordinator_protected" } };
-    }
-    if (isApproverId(teamMember, memberId) || isApproverId(daemonMember, memberId)) {
-      return { status: 409, body: { ok: false, error: "approver_protected" } };
-    }
-    let formerMember = daemonMember;
-    let requeued = [];
-    try {
-      const del = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}`, {
-        method: "DELETE",
-        timeout: 10_000,
-      });
-      if (del?.member) formerMember = del.member;
-      if (Array.isArray(del?.requeued_jobs)) requeued = del.requeued_jobs;
-    } catch (err) {
-      if (err?.status !== 404 && err?.code !== "daemon_unreachable") {
-        return {
-          status: err?.status || 502,
-          body: { ok: false, error: "dismiss_failed", detail: String(err?.message || err).slice(0, 300) },
-        };
-      }
-    }
-    const paneId = Number(formerMember?.pane_id);
-    const windowId = Number(formerMember?.window_id);
-    let paneClosed = null;
-    let warning = null;
-    if (Number.isInteger(paneId) && paneId > 0) {
-      const closed = await closeStoppedMemberPane(
-        paneId,
-        Number.isInteger(windowId) && windowId > 0 ? windowId : null,
-        live?.cli,
-      );
-      paneClosed = closed.closed;
-      if (!closed.closed) warning = `pane_close_failed: ${closed.error || "unknown"}`;
-    }
-    mutateProjectTeam(project, (doc) => {
-      doc.members = (doc.members || []).filter((m) => m && m.id !== memberId);
-    });
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        dismissed: true,
-        member_id: memberId,
-        requeued_jobs: requeued,
-        pane_closed: paneClosed,
-        ...(warning ? { warning } : {}),
+    const unavailable = { status: 503, body: { ok: false, error: "daemon_unavailable", retryable: true } };
+    const notFound = { status: 404, body: { ok: false, error: "member_not_found" } };
+    const busy = memberRestartsInFlight.get(project.id)?.has(memberId) || memberStopsInFlight.get(project.id)?.has(memberId);
+    if (busy) return { status: 409, body: { ok: false, error: "member_control_in_progress" } };
+    const rosterMember = (team) => team?.members.find((member) => member?.id === memberId);
+    const protectedError = (team, live) => memberProtection(memberId, rosterMember(team), live);
+    const conflict = (error) => ({ status: 409, body: { ok: false, error } });
+    const success = (daemon_offline, data = {}) => ({
+      status: 200, body: {
+        ok: true, dismissed: true, member_id: memberId, daemon_offline,
+        requeued_jobs: data.requeued_jobs || [], pane_closed: data.pane_closed ?? null,
+        ...(data.warning ? { warning: data.warning } : {}),
       },
-    };
+    });
+
+    const { team } = readRoster(project.bus);
+    const protectedSeat = protectedError(team);
+    if (protectedSeat) return conflict(protectedSeat);
+    let members;
+    try {
+      ({ members } = await daemonFetch(project, "/members", { timeout: 2500 }));
+      if (!Array.isArray(members)) return unavailable;
+    } catch (error) {
+      if (error.status || !offlineDaemonConfirmed(project)) return unavailable;
+      const current = readRoster(project.bus).team;
+      if (!current) return { status: 503, body: { ok: false, error: "roster_unavailable", retryable: true } };
+      const protection = protectedError(current);
+      if (protection) return conflict(protection);
+      if (!rosterMember(current)) return notFound;
+      writeJsonAtomic(path.join(project.bus, "team.json"), dismissFromRoster(current, memberId), 0o644);
+      publishDaemonEvent(project, {
+        seq: null, kind: "member.removed", entity_type: "member", entity_id: memberId,
+        payload: { member_id: memberId, source: "local", daemon_offline: true }, created_at: nowIso(),
+      }, true);
+      return success(true);
+    }
+    const live = members.find((member) => member.id === memberId);
+    const protection = protectedError(team, live);
+    if (protection) return conflict(protection);
+    try {
+      const removed = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/dismiss`, {
+        method: "POST", timeout: 15_000,
+      });
+      return success(false, removed);
+    } catch (error) {
+      if (error.status === 404 && error.upstream?.error === "member_not_found") {
+        const current = readRoster(project.bus).team;
+        return (live || rosterMember(team)) && !rosterMember(current) ? success(false) : notFound;
+      }
+      if (error.status === 409 && error.upstream) return { status: 409, body: error.upstream };
+      return unavailable;
+    }
   }
 
   // Cross-OS PID safety (§3.4): a Linux PID is meaningless to process.kill on
@@ -3300,7 +3229,7 @@ export async function startHub({
       if (current.action === action) return current.promise;
       throw Object.assign(new Error(`team_${current.action}_in_progress`), { status: 409 });
     }
-    if (memberRestartsInFlight.has(project.id) || memberStopsInFlight.has(project.id)) {
+    if (daemonTransitions.has(project.id) || memberRestartsInFlight.has(project.id) || memberStopsInFlight.has(project.id) || memberMutations.has(project.id)) {
       throw Object.assign(new Error("team_member_control_in_progress"), { status: 409 });
     }
     const promise = Promise.resolve().then(() => action === "start" ? startTeam(project, body, request) : stopTeam(project));
@@ -3583,6 +3512,7 @@ export async function startHub({
       return { status: 200, payload: { ok: true, project_id: id, disbanded: false, already: true, steps: {} } };
     }
 
+    if (project.ephemeral) return { status: 200, payload: await ephemeral.request('DELETE', id) };
     const closePanes = body.close_panes !== false;
     const archiveTeam = body.archive_team !== false;
     const force = body.force === true;
@@ -3726,7 +3656,7 @@ export async function startHub({
       kind: "daemon.offline",
       entity_type: "daemon",
       entity_id: project.id,
-      payload: { ...content, panel_url: panelUrlFor(project.id), reason, last_seen_at: entry.last_seen_at || null },
+      payload: { ...content, reason, last_seen_at: entry.last_seen_at || null },
       created_at: nowIso(),
     }, true);
     if (notify) fireNotification("daemon.offline", project, content);
@@ -3813,46 +3743,9 @@ export async function startHub({
   wslScanTimer.unref();
   scanWslDaemons().catch(() => {});
 
-  // ---- static files ----
-  function serveStatic(req, res, pathname) {
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("method_not_allowed");
-    }
-    let decoded;
-    try {
-      decoded = decodeURIComponent(pathname);
-    } catch {
-      decoded = pathname;
-    }
-    if (decoded.includes("\0")) {
-      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("bad_request");
-    }
-    const rel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
-    const resolved = path.resolve(staticDir, rel);
-    if (resolved !== staticDir && !resolved.startsWith(staticDir + path.sep)) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("forbidden");
-    }
-    let stat;
-    try {
-      stat = fs.statSync(resolved);
-    } catch {
-      stat = null;
-    }
-    if (!stat || !stat.isFile()) {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      return res.end("not_found");
-    }
-    const mime = MIME[path.extname(resolved).toLowerCase()] || "application/octet-stream";
-    res.writeHead(200, { "Content-Type": mime, "Content-Length": stat.size, "Cache-Control": "no-cache" });
-    if (req.method === "HEAD") return res.end();
-    fs.createReadStream(resolved).pipe(res);
-  }
-
   // ---- reports ----
   function listReports(project) {
+    if (!project.bus) return [];
     const runsDir = path.join(project.bus, "v2", "runs");
     let runIds = [];
     try {
@@ -3884,6 +3777,7 @@ export async function startHub({
   }
 
   function listArchivedRuns(project) {
+    if (!project.bus) return [];
     const archiveDir = path.join(project.bus, "v2", "archive");
     let entries = [];
     try {
@@ -3907,6 +3801,7 @@ export async function startHub({
   }
 
   function readReport(project, runId, name) {
+    if (!project.bus) return null;
     if (!/^[^/\\]+$/.test(runId) || runId === "." || runId === "..") return null;
     if (!/^[^/\\]+\.md$/i.test(name) || name === "." || name === "..") return null;
     const p = path.join(project.bus, "v2", "runs", runId, name);
@@ -3978,8 +3873,8 @@ export async function startHub({
     try {
       await daemonFetch(project, "/approval/config", {
         method: "PUT",
-        body: { mode, policy, approver_pane_action: "close" },
-        timeout: 5000,
+        body: { mode, policy },
+        timeout: APPROVAL_WRITE_TIMEOUT_MS,
       });
       summaryCache.delete(project.id);
       return "hot";
@@ -3997,6 +3892,7 @@ export async function startHub({
       for (const m of members) {
         const body = {
           id: m.id,
+          roster_sync: true,
           role: m.role,
           cli: m.cli,
           model: m.model || "default",
@@ -4216,6 +4112,15 @@ export async function startHub({
         if (!local && !isAuthed(req)) return sendJson(res, 401, { ok: false, error: "unauthorized" });
       }
 
+      const temporary = pathname.match(/^\/api\/ephemeral-teams(?:\/([^/]+)(\/panes)?)?\/?$/);
+      if (temporary) {
+        try {
+          const body = method === 'POST' ? await readJsonBody(req) : null;
+          return sendJson(res, 200, await ephemeral.request(method, temporary[1], temporary[2], body));
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.message });
+        }
+      }
       // ---- on-demand project discovery (follows the active pane cwd) ----
       if (method === "POST" && pathname === "/api/projects/resolve") {
         let body;
@@ -4301,7 +4206,7 @@ export async function startHub({
         const publicUrl = clear ? null : normalizePairBaseUrl(value);
         if (!clear && !publicUrl) return sendJson(res, 400, { ok: false, error: "invalid_public_url" });
         const next = { ...registry, public_url: publicUrl };
-        writeJsonAtomic(registryFile, next, 0o600);
+        writeJsonAtomic(registryFile, durableRegistry(next), 0o600);
         registry.public_url = publicUrl;
         return sendJson(res, 200, { ok: true, ...pairingAddresses() });
       }
@@ -4358,7 +4263,6 @@ export async function startHub({
           event: "test",
           title: "【测试推送】Pebrel Orch",
           detail: "通道配置正常，这是一条测试消息。",
-          panel_url: panelUrlFor(""),
           project: { id: "", name: "pebrel-orch" },
         };
         const results = await Promise.all(
@@ -4421,9 +4325,41 @@ export async function startHub({
             ok: true,
             approval: data.approval,
             verified: data.verified ?? null,
+            ...(data.delivered !== undefined ? { delivered: data.delivered } : {}),
+            ...(data.delivery ? { delivery: data.delivery } : {}),
+            ...(data.delivery_error !== undefined ? { delivery_error: data.delivery_error } : {}),
+            ...(data.recovery_actions ? { recovery_actions: data.recovery_actions } : {}),
+            ...(data.retried !== undefined ? { retried: data.retried } : {}),
             ...(data.rule ? { rule: data.rule } : {}),
             ...(data.cascaded_ids ? { cascaded_ids: data.cascaded_ids } : {}),
           });
+        } catch (e) {
+          if (e.code === "daemon_unreachable") return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
+          return sendJson(res, e.status || 502, e.upstream || { ok: false, error: String(e.message || e) });
+        }
+      }
+      const recoverAllMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/([^/]+)\/(recover|retry|retry-delivery)$/);
+      if (method === "POST" && recoverAllMatch) {
+        const project = findProject(decodeURIComponent(recoverAllMatch[1]));
+        if (!project) return sendJson(res, 404, { ok: false, error: "not_found" });
+        let body = {};
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: "invalid_request" });
+        }
+        const approvalId = decodeURIComponent(recoverAllMatch[2]);
+        try {
+          const data = await daemonFetch(project, `/approvals/${encodeURIComponent(approvalId)}/recover`, {
+            method: "POST",
+            body: {
+              ...(body.status ? { status: body.status } : {}),
+              ...(body.reason ? { reason: body.reason } : {}),
+              decided_by: body.decided_by || "hub:recovery",
+            },
+          });
+          scheduleApprovalsPush();
+          return sendJson(res, 200, data);
         } catch (e) {
           if (e.code === "daemon_unreachable") return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
           return sendJson(res, e.status || 502, e.upstream || { ok: false, error: String(e.message || e) });
@@ -4500,8 +4436,17 @@ export async function startHub({
 
       const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)(?:\/(.*))?$/);
       if (projectMatch) {
+        // Local project routes act as the signed-in human user; overwrite any
+        // client-supplied identity so card responses are bound server-side.
+        req.headers["x-orch-principal"] = "human";
+        delete req.headers["x-orch-member"];
+        delete req.headers["x-orch-member-session"];
         const rest = projectMatch[2] || "";
         const project = findProject(decodeURIComponent(projectMatch[1]));
+        if (project?.ephemeral && (rest.startsWith('panes/') || (method !== 'GET' &&
+            !/^(?:messages(?:\/.*)?|threads\/[^/]+\/(?:messages|read)|focus\/[^/]+|disband)\/?$/.test(rest)))) {
+          return sendJson(res, 409, { ok: false, error: 'ephemeral_chat_only' });
+        }
         if (!project) {
           // Disband is idempotent: a repeat call reports already:true instead of 404.
           if (method === "POST" && /^disband\/?$/.test(rest)) {
@@ -4542,12 +4487,16 @@ export async function startHub({
 
         if (method === "POST" && /^(mount|unmount)$/.test(rest)) {
           if (!local) return sendJson(res, 403, { ok: false, error: "local_only" });
+          if (memberMutations.has(project.id) || teamControls.has(project.id) || daemonTransitions.has(project.id)) {
+            return sendJson(res, 409, { ok: false, error: "team_transition_in_progress" });
+          }
+          daemonTransitions.add(project.id);
           try {
             const daemon = rest === "mount" ? await startProjectDaemon(project, { explicitMount: true }) : await stopProjectDaemon(project);
             return sendJson(res, 200, { ok: true, daemon });
           } catch (error) {
             return sendJson(res, error.status ?? 502, { ok: false, error: error.code ?? error.message });
-          }
+          } finally { daemonTransitions.delete(project.id); }
         }
         if (!rest) {
           if (method === "GET") {
@@ -4753,7 +4702,8 @@ export async function startHub({
             if (errors.length > 0) {
               return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
             }
-            const next = { ...team, updated_at: nowIso() };
+            const previous = readRoster(project.bus).team;
+            const next = { ...team, dismissed_member_ids: dismissedRosterIds({ ...team, dismissed_member_ids: dismissedRosterIds(previous) }), updated_at: nowIso() };
             const persistProjectTeam = () => {
               if (next.team_name) project.team_name = String(next.team_name);
               if (next.group) project.group = String(next.group);
@@ -4854,6 +4804,52 @@ export async function startHub({
         }
 
         // ---- bind one member to an existing pane (must run before the proxy whitelist) ----
+        const channelRoute = method === 'PATCH' ? rest.match(/^members\/([^/]+)$/) :
+          method === 'POST' && rest.match(/^members\/([^/]+)\/channel$/);
+        if (channelRoute) {
+          const id = decodeURIComponent(channelRoute[1]);
+          const body = await readJsonBody(req).catch(() => null);
+          try {
+            const result = await mutateMember(project, id, async () => {
+              const seed = readTeamFile(project.bus).team?.members?.find(m => m.id === id);
+              if (!seed) return { status: 404, body: { ok: false, error: 'member_not_found' } };
+              if (!channelInfo(seed.cli).supported_channels.includes(body?.channel)) {
+                return { status: 400, body: { ok: false, error: 'unsupported_channel' } };
+              }
+              const live = (await daemonFetch(project, '/members')).members.find(m => m.id === id);
+              const restart = body.restart === true && memberRecordIsOnline(live);
+              if (restart) {
+                const stopped = await stopMember(project, id, true);
+                if (!stopped.body.ok) return stopped;
+              }
+              const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}/channel`, { method: 'POST', body });
+              if (!restart) return { status: 200, body: saved };
+              const started = await restartMember(project, id);
+              if (started.body.ok) started.body.member = { ...started.body.member, ...channelInfo(seed.cli, body) };
+              return started;
+            });
+            return sendJson(res, result.status, result.body);
+          } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+        }
+        const groupMutation = method === 'POST' && (rest === 'threads' || /^threads\/[^/]+\/members$/.test(rest));
+        const groupRemoval = method === 'DELETE' && /^threads\/[^/]+(?:\/members(?:\/[^/]+)?)?$/.test(rest);
+        if (groupMutation || groupRemoval) {
+          const body = await readJsonBody(req).catch(() => null);
+          if (!body) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+          try {
+            const data = await daemonFetch(project, `/${rest}`, { method, body });
+            const ids = groupRemoval ? data.removed_members?.filter(id => Array.isArray(body.stop_members) && body.stop_members.includes(id))
+              : body.auto_start !== false && Array.isArray(body.members) ? body.members : [];
+            const changed = [];
+            for (const id of new Set(ids)) {
+              const result = await mutateMember(project, id, () => groupRemoval ? stopMember(project, id) : restartMember(project, id));
+              if (result.body.ok && (groupRemoval ? result.body.stopped !== false : result.body.restarted)) changed.push(id);
+              if (!result.body.ok) (data.member_errors ??= []).push({ id, error: result.body.error });
+            }
+            data[groupRemoval ? 'stopped_members' : 'started_members'] = changed;
+            return sendJson(res, 200, data);
+          } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+        }
         const memberBindMatch = rest.match(/^members\/([^/]+)\/bind$/);
         if (method === "POST" && memberBindMatch) {
           const memberId = decodeURIComponent(memberBindMatch[1]);
@@ -4864,17 +4860,43 @@ export async function startHub({
           } catch {
             return sendJson(res, 400, { ok: false, error: "invalid_request" });
           }
-          if (!isPlainObject(body)) body = {};
-          const paneId = Number(body.pane_id);
-          if (!Number.isInteger(paneId) || paneId <= 0) {
+          if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          const paneId = body.pane_id == null ? null : Number(body.pane_id);
+          if (paneId != null && (!Number.isSafeInteger(paneId) || paneId <= 0 || !["number", "string"].includes(typeof body.pane_id))) {
             return sendJson(res, 400, { ok: false, error: "invalid_pane_id" });
           }
-          const rawWindow = Number(body.window_id);
-          const windowId = Number.isInteger(rawWindow) && rawWindow > 0 ? rawWindow : null;
-          const result = await bindMemberToPane(project, memberId, { paneId, windowId });
+          const windowId = body.window_id == null ? null : Number(body.window_id);
+          if (windowId != null && (!Number.isSafeInteger(windowId) || windowId <= 0 || !["number", "string"].includes(typeof body.window_id))) {
+            return sendJson(res, 400, { ok: false, error: "invalid_window_id" });
+          }
+          const result = await mutateMember(project, memberId, () => bindMemberToPane(project, memberId, { paneId, windowId }));
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, result.status, result.body);
+        }
+
+        const memberAgentAction = rest.match(/^members\/([^/]+)\/(retry-quota|switch-agent)$/);
+        if (method === "POST" && memberAgentAction) {
+          if (!local || !/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 403, { ok: false, error: "member_action_forbidden" });
+          }
+          const memberId = decodeURIComponent(memberAgentAction[1]);
+          if (!MEMBER_ID_RE.test(memberId)) return sendJson(res, 400, { ok: false, error: "invalid_member_id" });
+          let body;
+          try { body = await readJsonBody(req, 8192); } catch {
+            return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          }
+          try {
+            const result = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/${memberAgentAction[2]}`, {
+              method, body, timeout: 80_000,
+            });
+            return sendJson(res, 200, result);
+          } catch (err) {
+            return sendJson(res, err.status ?? 503, err.upstream ?? { ok: false, error: "member_runtime_unavailable" });
+          } finally {
+            summaryCache.delete(project.id);
+            scheduleProjectsPush();
+          }
         }
 
         // ---- single-member restart (must run before the daemon proxy whitelist) ----
@@ -4944,95 +4966,61 @@ export async function startHub({
               return sendJson(res, 400, { ok: false, error: "invalid_request" });
             }
           }
-          const result = await dismissMember(project, memberId);
+          const result = await mutateMember(project, memberId, () => dismissMember(project, memberId));
           summaryCache.delete(project.id);
           scheduleProjectsPush();
           return sendJson(res, result.status, result.body);
         }
 
-        // ---- approval config/allowlist (offline: team.json or 503, never a blind 502) ----
         if (rest === "approval/config") {
           const meta = daemonMetaFor(project);
+          const configured = Boolean(meta?.url && meta?.token);
+          const offline = () => offlineApprovalConfig(project.bus || path.join(project.root, ".agent-bus"), configured || Boolean(findDaemonEntry(project.id)));
           if (method === "GET") {
-            if (meta?.url && meta?.token) {
+            if (!project.bus && !configured) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
+            if (configured) {
               try {
-                const data = await daemonFetch(project, "/approval/config", { timeout: 3000 });
-                return sendJson(res, 200, { ...data, daemon_offline: false });
+                return sendJson(res, 200, onlineApprovalConfig(await daemonFetch(project, "/approval/config")));
               } catch {}
             }
-            if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-            const t = readJsonSafe(path.join(project.bus, "team.json"), null);
-            const mode = approvalModeOf(t);
-            const policy = normalizeApprovalPolicy(t?.approval_policy);
-            return sendJson(res, 200, {
-              ok: true,
-              mode,
-              approval_mode: mode,
-              policy,
-              approval_policy: policy,
-              daemon_offline: true,
-              source: "team.json",
-            });
+            return sendJson(res, 200, offline());
           }
-          if (method === "PUT") {
-            let body;
+          if (method !== "PUT") return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          }
+
+          const { request, mode, policy, error, errors } = approvalUpdate(body);
+          if (error) return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
+          if (configured) {
             try {
-              body = await readJsonBody(req);
-            } catch {
-              return sendJson(res, 400, { ok: false, error: "invalid_request" });
+              const data = await daemonFetch(project, `/${rest}`, {
+                method: "PUT",
+                body: request,
+                timeout: APPROVAL_WRITE_TIMEOUT_MS,
+              });
+              summaryCache.delete(project.id);
+              scheduleProjectsPush();
+              return sendJson(res, 200, { ...onlineApprovalConfig(data), applied: "hot" });
+            } catch (err) {
+              if (err?.upstream) return sendJson(res, err.status, { ...err.upstream, daemon_offline: false });
+              const live = await fetch(`${meta.url}/health`, { signal: AbortSignal.timeout(800) }).catch(() => null);
+              if (live?.ok) return sendJson(res, 504, { ok: false, error: "approval_update_unconfirmed" });
             }
-            const rawMode = body?.mode ?? body?.approval_mode ?? null;
-            const mode = rawMode == null ? null : String(rawMode).trim().toLowerCase();
-            if (mode !== null && !APPROVAL_MODES.has(mode)) {
-              return sendJson(res, 400, { ok: false, error: "invalid_approval_mode" });
-            }
-            const hasPolicy = body?.policy !== undefined || body?.approval_policy !== undefined;
-            const policy = hasPolicy ? normalizeApprovalPolicy(body.policy ?? body.approval_policy) : null;
-            if (policy) {
-              const errors = approvalPolicyErrors(policy);
-              if (errors.length > 0) {
-                return sendJson(res, 400, { ok: false, error: "invalid_approval_policy", errors });
-              }
-            }
-            if (!mode && !policy) return sendJson(res, 400, { ok: false, error: "nothing_to_update" });
-            if (meta?.url && meta?.token) {
-              try {
-                const data = await daemonFetch(project, "/approval/config", {
-                  method: "PUT",
-                  body: {
-                    ...(mode ? { mode } : {}),
-                    ...(policy ? { policy } : {}),
-                    ...(body.approver_pane_action ? { approver_pane_action: body.approver_pane_action } : {}),
-                  },
-                  timeout: 5000,
-                });
-                summaryCache.delete(project.id);
-                scheduleProjectsPush();
-                return sendJson(res, 200, { ...data, daemon_offline: false, applied: "hot" });
-              } catch (err) {
-                if (err?.status === 400) {
-                  return sendJson(res, 400, err.upstream || { ok: false, error: "invalid_approval_policy" });
-                }
-                // Daemon went away mid-request: persist for next start below.
-              }
-            }
-            if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-            const teamPath = path.join(project.bus, "team.json");
-            const next = readJsonSafe(teamPath, null) || {};
-            if (mode) next.approval_mode = mode;
-            if (policy) next.approval_policy = { ...(next.approval_policy || {}), ...policy };
-            writeJsonAtomic(teamPath, next, 0o644);
-            summaryCache.delete(project.id);
-            scheduleProjectsPush();
-            return sendJson(res, 200, {
-              ok: true,
-              mode: approvalModeOf(next),
-              policy: normalizeApprovalPolicy(next.approval_policy),
-              daemon_offline: true,
-              applied: "next_start",
-            });
           }
-          return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+          if (!mode && !policy) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
+          if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
+          try {
+            persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: err.message });
+          }
+          summaryCache.delete(project.id);
+          scheduleProjectsPush();
+          return sendJson(res, 200, { ...offline(), applied: "next_start" });
         }
         if (/^approval\/allowlist(\/.*)?$/.test(rest)) {
           const meta = daemonMetaFor(project);
@@ -5047,6 +5035,10 @@ export async function startHub({
             return sendJson(res, 503, { ok: false, error: "daemon_offline" });
           }
           // Online: fall through to the generic whitelisted proxy below.
+        }
+
+        if (method === "GET" && ["snapshot", "members", "jobs", "runs"].includes(rest)) {
+          return sendJson(res, 200, await readProjectOverview(project, rest, url.search));
         }
 
         // ---- single-project proxy (whitelisted daemon API surface) ----
@@ -5067,6 +5059,7 @@ export async function startHub({
               method,
               headers: {
                 Authorization: `Bearer ${meta.token}`,
+                "X-Orch-Principal": "human",
                 ...(rawBody && rawBody.length > 0 ? { "Content-Type": req.headers["content-type"] || "application/json" } : {}),
               },
               body: rawBody && rawBody.length > 0 ? rawBody : undefined,
@@ -5103,11 +5096,6 @@ export async function startHub({
         const publicDaemons = registry.daemons.map(({ token, ...rest }) => rest);
         sseWrite(res, "hello", { projects, daemons: publicDaemons });
         return;
-      }
-
-      // ---- static (v2/web) ----
-      if (!pathname.startsWith("/api/")) {
-        return serveStatic(req, res, pathname);
       }
 
       return sendJson(res, 404, { ok: false, error: `not_found:${pathname}` });
@@ -5157,6 +5145,7 @@ export async function startHub({
       try { wslWatcher.close(); } catch {}
     }
     if (approvalsTimer) clearTimeout(approvalsTimer);
+    await ephemeral.stop();
     if (projectsTimer) clearTimeout(projectsTimer);
     for (const id of [...upstreams.keys()]) dropUpstream(id);
     for (const c of sseClients) {

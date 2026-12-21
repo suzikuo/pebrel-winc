@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use super::provider::{PredictionProvider as AiProvider, ProviderKind};
 use super::{INSTRUCTIONS, Message, context, decode};
-use crate::ai_providers::{AiProvider, ProviderKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Failure {
@@ -76,7 +76,7 @@ impl PreparedClient {
             return Err(Failure::Unavailable);
         }
         let key = Zeroizing::new(
-            crate::ai_providers::load_api_key(&provider.id)
+            super::provider::load_api_key(&provider.id)
                 .map_err(|_| Failure::Unavailable)?
                 .unwrap_or_default(),
         );

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadCatalog, modelEntries, normalizeCliName, validateCatalog } from "../scripts/cli-catalog.mjs";
+import { resolveCacheTtl } from "./cache-policy.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -92,6 +93,12 @@ function resolveSection(name, project, team, errors) {
       const rule = definition?.$ref ? schema.$defs[definition.$ref.split("/").pop()] : definition;
       let valid = false;
       if (rule?.type === "array") valid = Array.isArray(item) && item.every((entry) => fallback.includes(entry));
+      else if (rule?.type === "object") {
+        const valueRule = rule.additionalProperties?.$ref
+          ? schema.$defs[rule.additionalProperties.$ref.split("/").pop()] : rule.additionalProperties;
+        valid = object(item) && Object.entries(item).every(([name, value]) =>
+          Boolean(name.trim()) && Number.isSafeInteger(value) && value >= (valueRule?.minimum ?? 1) && value <= (valueRule?.maximum ?? Number.MAX_SAFE_INTEGER));
+      }
       else if (rule?.type === "integer") valid = Number.isSafeInteger(item) && item >= rule.minimum && item <= rule.maximum;
       else if (rule?.type === "boolean") valid = typeof item === "boolean";
       else if (rule?.type === "string") valid = typeof item === "string" && new RegExp(rule.pattern).test(item);
@@ -152,7 +159,7 @@ export function loadOrchConfig(busDir) {
     if (APPROVAL_MODES.has(normalized)) {
       approvalMode = normalized;
       modeSource = source;
-    } else errors.push({ path: `${source}.approval_mode`, message: "must be auto-safe, smart, or manual" });
+    } else errors.push({ path: `${source}.approval_mode`, message: "must be auto-safe, auto-all, smart, or manual" });
   }
   let recovery = validateRecoveryPolicy().policy;
   for (const [field, patch] of [["policy.json.recovery", policy.recovery], ["team.json.recovery_policy", team.recovery_policy]]) {
@@ -167,6 +174,7 @@ export function loadOrchConfig(busDir) {
   return {
     errors,
     team,
+    contextLimitTokens: policy.context_limit_tokens ?? DEFAULT_POLICY.context_limit_tokens,
     sources: { defaults: DEFAULT_POLICY_PATH, policy: policyPath, team: teamPath },
     approval,
     approvalMode,
@@ -195,12 +203,29 @@ export function effectiveOrchConfig(config, overrides = {}, env = process.env) {
   const count = (value, backup, min) => value != null && value !== "" && Number.isFinite(Number(value)) ? Math.max(min, Math.floor(Number(value))) : backup;
   approval.unattended_mode = overrides.unattended ?? envBool(env.ORCH_UNATTENDED) ?? approval.unattended_mode;
   approval.escalation_timeout_sec = timeout(overrides.escalationTimeoutSec) ?? timeout(env.ORCH_ESCALATION_TIMEOUT_SEC) ?? approval.escalation_timeout_sec;
+  const sessionReset = { ...config.sessionReset, cache_ttl_ms: count(overrides.cacheTtlMs ?? env.ORCH_CACHE_TTL_MS, config.sessionReset.cache_ttl_ms, 1) };
+  const catalog = loadCatalog();
+  const teamMembers = Array.isArray(config.team?.members) ? config.team.members : [];
+  const memberCacheTtl = {};
+  for (const member of teamMembers) {
+    if (!member?.id) continue;
+    const resolved = resolveCacheTtl({ member, teamMember: member, sessionReset, catalog });
+    memberCacheTtl[member.id] = { cache_ttl_ms: resolved.cache_ttl_ms, source: resolved.cache_ttl_source };
+  }
   return {
     mode,
     mode_source: modeSource,
     approval,
     approval_layers: config.approvalLayers,
-    session_reset: { ...config.sessionReset, cache_ttl_ms: count(overrides.cacheTtlMs ?? env.ORCH_CACHE_TTL_MS, config.sessionReset.cache_ttl_ms, 1) },
+    session_reset: sessionReset,
+    cache_ttl: {
+      baseline_ms: sessionReset.cache_ttl_ms,
+      expiry_lead_ms: sessionReset.cache_expiry_lead_ms,
+      on_expiry: sessionReset.on_expiry,
+      by_cli: sessionReset.cache_ttl_by_cli || {},
+      by_model: sessionReset.cache_ttl_by_model || {},
+      members: memberCacheTtl,
+    },
     keepalive: {
       enabled: overrides.keepaliveEnabled ?? (env.ORCH_KEEPALIVE == null ? config.keepalive.enabled : !/^(0|off|false|no)$/i.test(String(env.ORCH_KEEPALIVE).trim())),
       interval_ms: count(overrides.keepaliveIntervalMs ?? env.ORCH_KEEPALIVE_INTERVAL_MS, config.keepalive.interval_ms, 1000),

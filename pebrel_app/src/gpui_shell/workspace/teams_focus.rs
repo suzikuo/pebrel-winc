@@ -36,20 +36,13 @@ impl NebulaWorkspace {
     }
 
     /// Files/Git 标签的公共切换逻辑：Teams 打开时先关闭并选中目标面板；
-    /// 文档区打开时清 section 并选中目标面板；否则走普通侧栏切换。
+    /// 否则走普通侧栏切换。
     pub(super) fn toggle_tree(&mut self, view: PanelView, cx: &mut Context<Self>) {
         if self.details_panel.teams_open {
             self.details_panel.teams_open = false;
-            self.details_panel.section = None;
             self.select_side_panel_view(view, cx);
             return;
         }
-        if self.active_document_section(cx).is_some() {
-            self.details_panel.section = None;
-            self.select_side_panel_view(view, cx);
-            return;
-        }
-        self.details_panel.section = None;
         self.toggle_side_panel(view, cx);
     }
 }

@@ -71,7 +71,6 @@ pebrel_terminal = { opt-level = 3 }
 
 pebrel-gpui = { opt-level = 3, codegen-units = 16 }
 [workspace.dependencies]
-mlua = { version = "0.11.4", features = ["luau", "vendored", "serialize", "send"] }
 serde_path_to_error = "0.1.20"
 toml = "0.9.11"
 toml_edit = "0.24.0"
@@ -82,13 +81,8 @@ gpui_platform = { git = "https://github.com/Kuddev/zed", rev = "8088bac944afedf2
 
 # TODO: Drop this pin and return to the crates.io release once the fix ships there.
 [patch.crates-io]
+# TODO: Drop this pin and return to the crates.io release once the fix ships there.
 x11-clipboard = { git = "https://github.com/quininer/x11-clipboard.git", rev = "19ab2163cf0bd0db607e827a5214571990307866" }
-# Keep the 0.30.13 API/rwh_06 surface while backporting winit upstream
-# 488c036a's Windows 11 mixed-DPI positioning fix. The upstream revision has
-# since moved to a different EventLoop API and cannot be used directly here.
-winit = { path = "third_party/winit-0.30.13" }
-# Backport the UTF-8 control symbol fix onto the published 0.7.1 API.
-pulldown-latex = { git = "https://github.com/Carlosted/pulldown-latex.git", rev = "07a0aacc2ad943e650ed235266585e7cd6d8fe9e" }
 
 # ---- GPUI v1.16.1 固定基线 ------------------------------------------------
 #

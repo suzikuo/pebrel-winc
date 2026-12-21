@@ -55,7 +55,7 @@ features = ["global_shortcuts", "settings"]
 [dependencies.gpui-component]
 version = "=0.5.2"
 optional = true
-# 代码查看 tab 的 tree-sitter 语法高亮语言包（不开只有 JSON）。
+# 终端原生结果中代码块高亮的 tree-sitter 语言包。
 features = ["tree-sitter-languages"]
 
 [dependencies.gpui-component-assets]
@@ -84,7 +84,6 @@ version = "2.5.0"
 [dependencies]
 anyhow = { version = "=1.0.104", optional = true }
 ahash = { version = "0.8.6", features = ["no-rng"] }
-ab_glyph_rasterizer = "=0.1.10"
 base64 = "0.22.0"
 # 复用 GPUI 已锁定的 SVG 渲染器；AI 标志嵌入 SVGZ，按实际 DPI 栅格化。
 resvg = { version = "=0.46.0", default-features = false }
@@ -97,31 +96,19 @@ argon2 = "0.6.0-rc.8"
 aes-gcm = "0.11"
 bitflags = "2.2.1"
 chrono = "0.4.45"
-# Shared SMILES parsing and 2D SVG depiction; see ADR-0004.
-chematic-smiles = "=1.0.9"
-chematic-depict = { version = "=1.0.9", default-features = false }
 clap = { version = "4.2.7", features = ["derive", "env"] }
-copypasta = { version = "0.10.1", default-features = false }
-crossfont = { version = "0.9.0", optional = true }
-glutin = { version = "0.32.2", optional = true, default-features = false, features = ["egl", "wgl"] }
 # 远程备份的 S3 SigV4 签名（backup_remote）。0.13 配 sha2 0.11 的 digest
 # 世代；lock 里已有该版本，零新增下载。
 hmac = "0.13"
 glob = "0.3.4"
-html-escape = "0.2.14"
 home = "0.5.5"
 libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
-mlua.workspace = true
 notify = "8.0.0"
 parking_lot = "0.12.0"
-pebrel-mobile-link = { path = "../mobile/link", features = ["preview"] }
 polling = "3.11.0"
-# Markdown viewer: CommonMark + GFM (tables / task lists / strikethrough)
-# event parser; `display::markdown_view` renders the folded block AST.
-pulldown-cmark = { version = "0.13", default-features = false }
+# 终端原生 markdown 结果渲染（表格、标题拆分）。
 markdown = "=1.0.0"
-pulldown-latex = "=0.7.1"
 # rsa 不能省：云厂商控制台下载的 .pem（PKCS#1）与 OpenSSH 容器里的 RSA
 # 私钥都靠它解析；缺失时 load_secret_key 直接 UnsupportedKeyType。
 russh = { version = "0.62.2", default-features = false, features = ["ring", "rsa"] }
@@ -155,19 +142,18 @@ zeroize = "1"
 # Constant-time bearer-token comparison for the loopback services (bearer_token.rs).
 # The lock already pins 2.6.1 through the crypto crates; nothing new is downloaded.
 subtle = "2.6"
-winit = { version = "0.30.9", default-features = false, features = ["rwh_06", "serde"] }
 global-hotkey = "0.8.0"
 getrandom = "0.3.3"
 regex = "1.13.1"
-# `image` 被 GPUI 壳的壁纸、文档 tab、行内图片、数学视图无条件使用，必须是
-# 无条件依赖；此前按 `cfg(not(target_os = "macos"))` 排除会让 macOS 目标在
-# 编译期找不到 crate（2026-09-02 交叉 check 首个暴露的问题）。
+# 终端行内图片、剪贴板图片与应用图标在 macOS/Linux 也需无条件可用，
+# 不能按 `cfg(not(target_os = "macos"))` 排除。
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha1 = "0.11.0"
 
-raw-window-handle = { version = "=0.6.2", optional = true }
-naga = { version = "=29.0.4", optional = true, features = ["wgsl-in", "glsl-in", "wgsl-out", "hlsl-out"] }
+# Native window and display handles are shared across shells, including builds without video.
+raw-window-handle = "=0.6.2"
+smol_str = "0.2.2"
 gif = { version = "=0.14.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies.libloading]
@@ -175,8 +161,6 @@ version = "0.8.9"
 optional = true
 
 [build-dependencies]
-pebrel-settings = { path = "../pebrel_settings", version = "2.5.0" }
-gl_generator = { version = "0.14.0", optional = true }
 serde = "1"
 serde_json = "1"
 
@@ -195,16 +179,6 @@ rfd = "0.17.2"
 notify-rust = "=4.18.0"
 # 原生菜单栏 / StatusNotifierItem，复用维护中的系统适配，避免第二套 GTK 事件循环。
 tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"] }
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-# GPUI 壳只把 winit 当类型库（EventLoopProxy / WindowId / ModifiersState），
-# 不启动它的事件循环；但 winit 在 Linux 上没有任何后端 feature 就拒绝编译
-# （platform_impl/mod.rs "platform not supported"）。dlopen 变体不引入链接期
-# 依赖，运行时缺库也只是旧壳不可用。
-winit = { version = "0.30.9", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-png = { version = "0.17.5", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"
@@ -305,13 +279,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_Packaging_Appx",
     # PrintWindow 的客户端完整内容捕获由 windows-sys 放在 Xps 命名空间。
     "Win32_Storage_Xps",
-    # 剪贴板截图粘贴（clipboard::clipboard_image_png）：OpenClipboard/
-    # GetClipboardData(CF_DIB) 与 GlobalLock/GlobalSize。
+    # 剪贴板报文（elevation handover）的 COPYDATASTRUCT 布局。
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_IO",
-    # 串口 DCB 与读写超时配置（serial_session）。
-    "Win32_Devices_Communication",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
@@ -326,37 +297,12 @@ windows-sys = { version = "0.59", features = [
 embed-resource = "3.0.2"
 
 [features]
-# 正式产品只有 GPUI 壳。旧 winit/glutin/crossfont 壳只在显式请求
-# `legacy-shell` 时进入依赖图，不能再被 workspace 默认构建误打进发布包。
-# 默认产品带媒体与着色器能力；实际播放/执行仍由用户的独立设置显式开启。
-default = ["gpui-shell", "shader-background"]
-legacy-shell = [
-    "dep:crossfont",
-    "dep:glutin",
-    "dep:gl_generator",
-    "wayland",
-    "x11",
-]
-x11 = [
-    "copypasta/x11",
-    "winit/x11",
-    "glutin/x11",
-    "glutin/glx",
-    "png",
-]
-wayland = [
-    "copypasta/wayland",
-    "glutin/wayland",
-    "winit/wayland",
-    "winit/wayland-dlopen",
-    # ab_glyph 口味而非 crossfont 口味：摘掉 sctk-adwaita 对 crossfont ^0.8
-    # 的依赖（0.11+ 才升 ^0.9），避免图谱里出现双版本 crossfont → 双版本
-    # yeslogic-fontconfig-sys（links 冲突随之回归）。仅影响 Linux Wayland 窗饰文字。
-    "winit/wayland-csd-adwaita",
-]
+# 正式产品只有 GPUI 壳。
+# 默认产品带媒体能力；实际播放仍由用户的独立设置显式开启。
+default = ["gpui-shell", "gif-background"]
+
 nightly = []
 # GPUI UI 层（产品代码在 src/gpui_shell/），也是默认与正式发布 UI。
-# `--gpui` 作为兼容参数保留；旧壳只存在于显式 `legacy-shell` 构建。
 gpui-shell = [
     "dep:sysinfo",
     "dep:gpui",
@@ -366,13 +312,11 @@ gpui-shell = [
     "dep:pebrel-split",
     "dep:futures",
 ]
-# 真实 GPUI hitbox / 鼠标路由测试显式启用；不能放进 dev-dependencies，
-# 否则不带 gpui-shell 的默认 `cargo test -p pebrel` 也会编译整棵 GPUI。
+# Windows Media Foundation、Linux GStreamer 和 macOS AVPlayer 使用系统解码器。
 video-background = [
     "dep:libloading",
     "gpui-shell",
     "dep:anyhow",
-    "dep:raw-window-handle",
     "windows/Win32_Media_MediaFoundation",
     "dep:objc2-av-foundation",
     "dep:objc2-quartz-core",
@@ -384,7 +328,7 @@ video-background = [
     "objc2-foundation/NSArray",
 ]
 gif-background = ["video-background", "dep:gif"]
-shader-background = ["gif-background", "dep:naga", "gpui/wgsl-postprocess", "windows/Win32_Graphics_Direct3D_Fxc"]
+# 真实 GPUI hitbox / 鼠标路由测试显式启用。
 gpui-test-support = ["gpui-shell", "gpui/test-support", "gpui-component/test-support"]
 # Explicit local updater acceptance harness; compile-rejected in release builds.
 update-test-source = ["gpui-shell"]

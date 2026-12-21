@@ -479,7 +479,7 @@ mod tests {
         super::cancel(&asset);
         let current = super::begin_download_session(&asset).unwrap();
         super::set_progress(Some(&old), 100, Some(200));
-        super::run(old.clone(), crate::i18n::UiLanguage::EnUs);
+        super::run(old.clone(), crate::i18n::UiLanguage::ZhCn);
         assert!(!old.is_current());
         assert!(current.is_current());
         assert!(matches!(
@@ -529,7 +529,7 @@ mod tests {
         let bytes = super::download_with_agent(
             &asset,
             &path,
-            UiLanguage::EnUs,
+            UiLanguage::ZhCn,
             &server.network_agent("http", None, &[]),
         )
         .unwrap();
@@ -564,7 +564,7 @@ mod tests {
         super::download_with_agent(
             &asset,
             &directory.path().join("installer.part"),
-            UiLanguage::EnUs,
+            UiLanguage::ZhCn,
             &proxy.network_agent("http", None, &["127.0.0.1"]),
         )
         .unwrap();
@@ -591,7 +591,7 @@ mod tests {
             let result = super::download_with_agent(
                 &asset,
                 &directory.path().join("installer.part"),
-                UiLanguage::EnUs,
+                UiLanguage::ZhCn,
                 &server.agent(&[]),
             );
             assert!(result.is_err());
@@ -631,10 +631,9 @@ mod tests {
             let text = super::network_error_text(error, UiLanguage::ZhCn);
             assert_eq!(text, UiLanguage::ZhCn.text(message));
             assert!(!text.contains("secret"));
-            assert_ne!(UiLanguage::ZhCn.text(message), UiLanguage::EnUs.text(message));
         }
         assert!(
-            super::network_error_text(Error::StatusCode(503), UiLanguage::EnUs)
+            super::network_error_text(Error::StatusCode(503), UiLanguage::ZhCn)
                 .contains("HTTP 503")
         );
     }
@@ -651,14 +650,14 @@ mod tests {
 
     #[test]
     fn accepts_exact_fork_asset_contract() {
-        let url = "https://github.com/Kuddev/nebula/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
+        let url = "https://github.com/suzikuo/pebrel-winc/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let hash = "a".repeat(64);
         assert!(validate_windows_asset_contract(&asset(url, Some(hash.as_str()))).is_ok());
     }
 
     #[test]
     fn rejects_untrusted_url_or_missing_digest() {
-        let official = "https://github.com/Kuddev/nebula/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
+        let official = "https://github.com/suzikuo/pebrel-winc/releases/download/winc-v1.4.0/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let untrusted = "https://example.invalid/NebulaTerminal-1.4.0-windows-x64-setup.exe";
         let hash = "a".repeat(64);
 

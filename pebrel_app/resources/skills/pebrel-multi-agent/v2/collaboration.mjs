@@ -1,5 +1,6 @@
 import { collaborationError, TurnLedger } from "./turn-ledger.mjs";
 import { ProtocolEngine } from "./protocol-engine.mjs";
+import { normalizeCardDefinition } from "./cards.mjs";
 
 export const COMPOUND_ACTIONS = ["reply_ask", "approve_review", "request_rework", "submit_turn_artifact"];
 
@@ -11,8 +12,8 @@ const text = { type: "string" };
 const obligationFields = { obligation_id: text, turn_epoch: { type: "integer" }, body: text };
 const obligationRequired = ["obligation_id", "turn_epoch"];
 export const COLLABORATION_TOOLS = [
-  tool("team_inbox", "Read your inbox and mark messages seen. Returns pending obligations and allowed actions.",
-    { include_acked: { type: "boolean" } }, []),
+  tool("team_inbox", "Read your inbox and mark messages seen. Returns pending obligations and allowed actions. Pass message_id for a strictly read-only single-message lookup; offset/cursor continue a truncated body.",
+    { include_acked: { type: "boolean" }, message_id: text, offset: { type: "integer", minimum: 0 }, cursor: text }, []),
   tool("team_ask", "Ask asynchronously. A reply is delivered to your inbox when submitted.",
     { to: text, question: text, thread_id: text }, ["to", "question"]),
   tool("reply_ask", "Reply to a question and fulfill its obligation in this turn.", obligationFields, [...obligationRequired, "body"]),
@@ -22,6 +23,43 @@ export const COLLABORATION_TOOLS = [
     { ...obligationFields, brief_path: text }, [...obligationRequired, "body"]),
   tool("submit_turn_artifact", "Submit a protocol contribution or job artifact in this turn.",
     { ...obligationFields, action: text, report_path: text, status: { type: "string", enum: ["review", "failed", "cancelled"] } }, obligationRequired),
+  tool("joint_review_respond", "Confirm or request changes on a multi-recipient joint review message.",
+    { message_id: text, decision: { type: "string", enum: ["approve", "request_changes"] }, body: text }, ["message_id", "decision"]),
+  tool("joint_review_enqueue", "Owner only: enqueue the single task-pool job after every joint-review participant approved.",
+    { message_id: text, title: text, role: text, priority: { type: "number" }, brief_path: text, report_path: text }, ["message_id"]),
+  tool("team_card_send", "Send an interactive question card into the current group chat. Responders answer once; the structured result is delivered to you in the original thread.",
+    {
+      thread_id: text,
+      title: text,
+      description: text,
+      questions: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: text,
+            type: { type: "string", enum: ["single", "multi", "text"] },
+            prompt: text,
+            required: { type: "boolean" },
+            options: { type: "array", items: { type: "object", properties: { id: text, label: text, description: text } } },
+            min: { type: "integer" },
+            max: { type: "integer" },
+            max_length: { type: "integer" },
+            placeholder: text,
+          },
+        },
+      },
+      quick_submit: { type: "boolean" },
+      submit_label: text,
+      visibility: { type: "string", enum: ["author", "shared"] },
+      responders: { type: "array", items: text },
+      expires_in_sec: { type: "integer" },
+      expires_at: text,
+    }, ["title", "questions"]),
+  tool("team_card_submit", "Submit one answer to an interactive card as this member (only allowed when this member is a responder).",
+    { message_id: text, card_id: text, answers: { type: "array", items: { type: "object" } } }, ["answers"]),
+  tool("team_card_close", "Close an interactive card created by this member so no more answers are accepted.",
+    { message_id: text, card_id: text, reason: text }, []),
 ];
 
 export function resolveCollaborationRoute(store, team, route) {
@@ -72,11 +110,45 @@ export class Collaboration {
     return escalation !== job.assigned_to ? escalation : null;
   }
 
+  // Failure triage lands on the configured PM/review route first, then the
+  // escalation route, then any protocol reviewer or coordinator. The member
+  // that submitted the failure is never the target, and a missing route falls
+  // back to the widest coordinator/reviewer match.
+  triageTarget(job, submitter = job?.assigned_to || null) {
+    const candidates = [];
+    const push = (id) => {
+      if (!id || id === submitter || candidates.includes(id)) return;
+      if (!this.store.getMember(id)) return;
+      candidates.push(id);
+    };
+    push(this.route("review"));
+    push(this.route("escalation"));
+    const row = this.protocol.forRun(job.run_id);
+    if (row) {
+      const participants = Object.entries(JSON.parse(row.participants_json));
+      for (const [member, role] of participants) if (role === "review") push(member);
+    }
+    const members = this.store.listMembers();
+    for (const member of members) if (member.is_coordinator) push(member.id);
+    for (const member of members) {
+      if (/^(?:review|reviewer|product manager|pm|产研主管|产品经理|CEO|主控|lead)$/i.test(member.role)) push(member.id);
+    }
+    return candidates[0] ?? null;
+  }
+
   inbox(member, { include_acked = false } = {}) {
     const thread = this.ledger.active(member)?.thread_id;
     const inbox = this.store.packageInbox(member, { include_acked, mark_seen: true, thread_id: thread });
     this.syncJobs();
-    return { ...inbox, ...this.pending(member, thread) };
+    const joint_reviews = (this.store.listJointReviews?.() ?? []).filter((review) =>
+      review.required.includes(member) && ['awaiting_review', 'changes_requested', 'ready'].includes(review.state));
+    const pending = this.pending(member, thread);
+    const next_allowed_actions = [...new Set([
+      ...(pending.next_allowed_actions || []),
+      ...(joint_reviews.some((review) => review.waiting_on.includes(member)) ? ['joint_review_respond'] : []),
+      ...(joint_reviews.some((review) => review.owner_id === member && review.state === 'ready') ? ['joint_review_enqueue'] : []),
+    ])];
+    return { ...inbox, ...pending, ...(joint_reviews.length ? { joint_reviews } : {}), next_allowed_actions };
   }
 
   pending(member, threadId = null) {
@@ -84,6 +156,7 @@ export class Collaboration {
     for (const row of state.pending_obligations) {
       if (row.kind === "ask") row.question = this.store.getMessage(row.subject_id);
       if (row.kind.startsWith("job_")) row.job = this.store.getJob(row.subject_id);
+      if (row.kind === "joint_enqueue") row.joint_review = this.store.jointReviewView(this.store.getJointReview(row.subject_id));
       if (row.kind === "protocol") {
         const protocol = this.protocol.get(row.thread_id);
         const node = JSON.parse(protocol.definition_json).states[protocol.state];
@@ -138,15 +211,61 @@ export class Collaboration {
     }
   }
 
-  send(actor, input) {
+  send(actor, input, senderContext) {
     if (input.kind === "ask") throw collaborationError("use_team_ask", 400);
-    if (input.reply_to && this.store.getMessage(input.reply_to)?.kind === "ask") throw collaborationError("use_reply_ask", 400);
-    const active = this.ledger.active(actor)?.thread_id;
-    const threadId = input.thread_id || active || "general";
-    if (active && threadId !== active) throw collaborationError("active_thread_mismatch");
-    this.checkThread(threadId, actor, input.to);
-    return this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
-      kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments });
+    const original = input.reply_to ? this.store.getMessage(input.reply_to) : null;
+    if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
+    const turn = this.ledger.active(actor);
+    const active = turn?.thread_id;
+    if (input.ack_delivery_id != null && String(input.ack_delivery_id).trim()) {
+      const outcome = this.store.directReplyAndAck({
+        memberId: actor, replyTo: input.reply_to, ackDeliveryId: input.ack_delivery_id,
+        to: input.to, body: input.body, attachments: input.attachments || [],
+        kind: input.kind || "reply", threadId: input.thread_id || null,
+      }, senderContext);
+      const wake = this.ledger.wakes.get(turn?.turn_epoch);
+      if (wake && original && original.thread_id === active) wake.replied = true;
+      return { ...outcome, deliveryReply: true };
+    }
+    const threadId = input.thread_id || original?.thread_id || active || 'general';
+    if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
+    const mentions = Array.from(String(input.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]);
+    const known = mentions.length ? new Set(this.store.listMembers().map(member => member.id)) : null;
+    this.checkThread(threadId, actor, ...[input.to, ...mentions.filter(id => known.has(id))].filter(id => !['human', 'all', '全员'].includes(id)));
+    const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
+      kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments }, senderContext);
+    const wake = this.ledger.wakes.get(turn?.turn_epoch);
+    if (wake && threadId === active) wake.replied = true;
+    return message;
+  }
+
+  sendCard(actor, input, senderContext) {
+    const active = this.ledger.active(actor);
+    const threadId = String(input?.thread_id || active?.thread_id || "general").trim() || "general";
+    if (active && threadId !== active.thread_id && threadId !== "general") throw collaborationError("cross_thread_forbidden", 403);
+    const roster = this.store.listMembers()
+      .filter((member) => member && member.id && member.id !== "approver" && !member.is_approver)
+      .map((member) => member.id);
+    const definition = normalizeCardDefinition(input ?? {}, { roster, nowMs: this.store._now() });
+    const memberResponders = definition.responders.filter((id) => id !== "human");
+    this.checkThread(threadId, actor, ...memberResponders);
+    return this.store.sendCard({ thread_id: threadId, from_id: actor, card: definition }, senderContext);
+  }
+
+  submitCard(actor, input = {}) {
+    const messageId = String(input.message_id || input.card_id || input.id || "").trim();
+    if (!messageId) throw collaborationError("card_message_id_required", 400);
+    const response = input.answers !== undefined ? { answers: input.answers } : (input.response ?? input);
+    return { ok: true, ...this.store.submitCard({ messageId, responder: actor, response }) };
+  }
+
+  closeCard(actor, input = {}) {
+    const messageId = String(input.message_id || input.card_id || input.id || "").trim();
+    if (!messageId) throw collaborationError("card_message_id_required", 400);
+    const message = this.store.getMessage(messageId);
+    if (!message?.card) throw collaborationError("card_not_found", 404);
+    if (message.from_id !== actor) throw collaborationError("card_not_closable", 403);
+    return { ok: true, ...this.store.closeCard({ messageId, actor, reason: input.reason ?? "" }) };
   }
 
   syncJobs() {
@@ -203,7 +322,7 @@ export class Collaboration {
     if (row.state === "open" && job && verb !== "request_rework") {
       const status = verb === "approve_review" ? "done" : input.status ?? (this.reviewer(job) ? "review" : "done");
       options = { status, summary: this.text(input.body, "artifact_required", input.report_path || job.summary || (status === "done" ? "Approved" : "")),
-        report_path: input.report_path, enqueue_merge: input.enqueue_merge };
+        report_path: input.report_path, enqueue_merge: input.enqueue_merge, actor: member };
       completion = await this.prepareCompletion(job, options);
     }
     const result = this.ledger.perform(member, verb, input, (emit, obligation) => {

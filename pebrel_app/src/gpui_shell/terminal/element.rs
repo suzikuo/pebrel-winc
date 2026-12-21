@@ -315,55 +315,7 @@ impl Element for TerminalElement {
                 )
         });
 
-        // 公式覆盖层：与本帧快照同一份网格状态（term 锁内扫描 + 计划），
-        // 探测/fit/几何合同全部由共享的 display::terminal_math 裁定。
         let scale_factor = window.scale_factor();
-        let math_pixels_per_point = crate::math::pixels_per_point(scale_factor);
-        let pending_math_frame = {
-            let cell_w = layout.cell_width.as_f32();
-            let line_h = layout.line_height.as_f32();
-            let font_px = f32::from(self.view.read(cx).font_size);
-            let fg = self.view.read(cx).palette.foreground;
-            let foreground = crate::display::color::Rgb::new(
-                (fg.r * 255.0).round() as u8,
-                (fg.g * 255.0).round() as u8,
-                (fg.b * 255.0).round() as u8,
-            );
-            self.view.update(cx, |view, cx| {
-                view.math.bind_resources(cx);
-                let vertical = view.native_results.projection.borrow();
-                let size_info = super::math_overlay::grid_size_info(
-                    layout.cols,
-                    vertical.source_rows(layout.rows),
-                    cell_w,
-                    line_h,
-                );
-                if view.reading.panel.is_some() {
-                    return view.math.clear_frame(&size_info, math_pixels_per_point);
-                }
-                // CLI identity must not disable grid math. The answer reader
-                // replaces TerminalElement in TerminalView::render only while
-                // actually open; merely detecting Codex/Claude is not a handoff.
-                let Some(term) = view.session.as_ref().map(|session| session.term.clone()) else {
-                    return view.math.clear_frame(&size_info, math_pixels_per_point);
-                };
-                let term = term.lock();
-                view.math.plan_frame(
-                    &term,
-                    &size_info,
-                    foreground,
-                    font_px,
-                    math_pixels_per_point,
-                    |row| !vertical.covers(row),
-                )
-            })
-        };
-        // 位图预检必须在格子绘制之前、term 锁之外：合成不出位图的公式不能进
-        // 覆盖掩码，否则源格被藏掉而公式又没画出来，屏幕上就是一片空白。旧壳
-        // 的 draw_overlays 靠失败后补画 fallback 达到同一保证。
-        let math_frame = self
-            .view
-            .update(cx, |view, cx| view.math.finalize_frame(pending_math_frame, scale_factor, cx));
 
         let vertical = self.view.read(cx).native_results.projection.borrow().clone();
         let art = self.view.update(cx, |view, _| {
@@ -381,11 +333,7 @@ impl Element for TerminalElement {
                 |row| vertical.row(row + offset as f32),
                 |row, col| {
                     let row = row as i64 + offset;
-                    !vertical.covers_source_row(row)
-                        && (row < 0
-                            || (!math_frame.covers(row as usize, col)
-                                && math_frame.project_cell(row as usize, col, layout.cols)
-                                    == Some(col)))
+                    !vertical.covers_source_row(row) && (row < 0 || col < usize::from(layout.cols))
                 },
             );
             view.character_art.frame.shift_source(offset);
@@ -401,12 +349,7 @@ impl Element for TerminalElement {
                 size(layout.cell_width * count as f32, layout.line_height),
             )
         };
-        let visual_column = |row: u16, source_column: u16| {
-            math_frame.visual_column(row as usize, source_column as usize, layout.cols)
-        };
-
-        let target_col =
-            snap.cursor.as_ref().map_or(0, |cursor| visual_column(cursor.row, cursor.col));
+        let target_col = snap.cursor.as_ref().map_or(0, |cursor| cursor.col as usize);
         let cursor_geometry = CursorGeometry {
             screen: (
                 self.view
@@ -490,17 +433,10 @@ impl Element for TerminalElement {
                     return;
                 }
                 let color = theme.resolve_styled(color, &overrides, false, run.dim);
-                for visual in math_frame.projected_runs(
-                    run.row as usize,
-                    start as usize..end as usize,
-                    layout.cols,
-                    true,
-                ) {
-                    window.paint_quad(fill(
-                        cell_rect(run.row as usize, visual.start, visual.len()),
-                        color,
-                    ));
-                }
+                window.paint_quad(fill(
+                    cell_rect(run.row as usize, start as usize, usize::from(end - start)),
+                    color,
+                ));
             };
             if let Some(cursor) = app_cursor {
                 if run.row == cursor.row {
@@ -525,33 +461,23 @@ impl Element for TerminalElement {
             theme.selection
         };
         for run in &snap.selection_runs {
-            for visual in math_frame.projected_runs(
-                run.row as usize,
+            art.spans(
+                i64::from(run.row),
                 run.start as usize..run.end as usize,
-                layout.cols,
-                false,
-            ) {
-                art.spans(
-                    i64::from(run.row),
-                    visual,
-                    vertical.row(f32::from(run.row)),
-                    |columns, y, h| {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(
-                                    bounds.origin.x + layout.cell_width * columns.start as f32,
-                                    bounds.origin.y + layout.line_height * y,
-                                ),
-                                size(
-                                    layout.cell_width * columns.len() as f32,
-                                    layout.line_height * h,
-                                ),
+                vertical.row(f32::from(run.row)),
+                |columns, y, h| {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + layout.cell_width * columns.start as f32,
+                                bounds.origin.y + layout.line_height * y,
                             ),
-                            selection_fill,
-                        ));
-                    },
-                );
-            }
+                            size(layout.cell_width * columns.len() as f32, layout.line_height * h),
+                        ),
+                        selection_fill,
+                    ));
+                },
+            );
         }
         self.paint_reading_highlight(bounds, layout, viewport_top_abs, window, cx);
         let selection_foreground = theme.selection_foreground;
@@ -588,11 +514,7 @@ impl Element for TerminalElement {
                 if let Some(color) = app_cursor_color {
                     let width = if cursor.wide { 2 } else { 1 };
                     window.paint_quad(fill(
-                        cell_rect(
-                            cursor.row as usize,
-                            visual_column(cursor.row, cursor.col),
-                            width,
-                        ),
+                        cell_rect(cursor.row as usize, cursor.col as usize, width),
                         color,
                     ));
                 }
@@ -638,14 +560,7 @@ impl Element for TerminalElement {
         // —— CJK 字体下的框线错位就此根治。
         let scale = window.scale_factor();
         for glyph in &snap.box_glyphs {
-            if math_frame.covers(glyph.row as usize, glyph.col as usize) {
-                continue;
-            }
-            let Some(visual_col) =
-                math_frame.project_cell(glyph.row as usize, glyph.col as usize, layout.cols)
-            else {
-                continue;
-            };
+            let visual_col = glyph.col;
             let fg = if app_cursor
                 .is_some_and(|cursor| cursor.row == glyph.row && cursor.col == glyph.col)
             {
@@ -694,16 +609,7 @@ impl Element for TerminalElement {
             while let Some(cell) = cells.first() {
                 let remaining = cells;
                 cells = &cells[1..];
-                // 被公式覆盖的源格不画原文（公式直接落在卡底上，与旧壳
-                // CoverageMask 合同一致；计划失败的公式不进掩码、原文保留）。
-                if math_frame.covers(seg.row as usize, cell.col as usize) {
-                    continue;
-                }
-                let Some(visual_col) =
-                    math_frame.project_cell(seg.row as usize, cell.col as usize, layout.cols)
-                else {
-                    continue;
-                };
+                let visual_col = cell.col as usize;
                 let fg: Hsla = if let Some(foreground) = selected_foreground(seg.row, cell.col) {
                     foreground.into()
                 } else {
@@ -737,18 +643,8 @@ impl Element for TerminalElement {
                     bounds.origin.y + layout.line_height * text_row,
                 );
                 let count = if ligatures && !seg.wide && !dashed_link && text_height == 1.0 {
-                    super::ligatures::span_len(remaining, |next, offset| {
-                        !math_frame.covers(seg.row as usize, next.col as usize)
-                            && art.same_region(
-                                seg.row as usize,
-                                cell.col as usize,
-                                next.col as usize,
-                            )
-                            && math_frame.project_cell(
-                                seg.row as usize,
-                                next.col as usize,
-                                layout.cols,
-                            ) == Some(visual_col + offset)
+                    super::ligatures::span_len(remaining, |next, _offset| {
+                        art.same_region(seg.row as usize, cell.col as usize, next.col as usize)
                             && selected_foreground(seg.row, next.col)
                                 == selected_foreground(seg.row, cell.col)
                             && !dashed.contains_key(&(seg.row, next.col))
@@ -840,13 +736,7 @@ impl Element for TerminalElement {
         // cells and spaces omitted by text shaping. Every cell shares one dash
         // phase, so font fallback and ASCII/CJK boundaries cannot restart it.
         for (&(row, col), cell) in &dashed {
-            if math_frame.covers(row as usize, col as usize) {
-                continue;
-            }
-            let Some(visual_col) = math_frame.project_cell(row as usize, col as usize, layout.cols)
-            else {
-                continue;
-            };
+            let visual_col = col as usize;
             let color = if let Some(foreground) = selected_foreground(row, col) {
                 foreground
             } else {
@@ -870,37 +760,10 @@ impl Element for TerminalElement {
             }
         }
 
-        // 公式位图画在格子文本之后、装饰（ghost/光标/滚动条）之前，
-        // 与旧壳 draw_rects → draw_overlays 的次序一致。
-        if !math_frame.is_empty() {
-            super::math_overlay::paint_frame(
-                &math_frame,
-                bounds.origin,
-                (layout.cell_width.as_f32(), layout.line_height.as_f32()),
-                math_pixels_per_point,
-                Rgba { a: 1.0, ..selection_fill },
-                &|y| row_y(y / layout.line_height.as_f32()).as_f32(),
-                window,
-                cx,
-            );
-        }
-
-        super::molecule_overlay::paint(
-            &self.view,
-            &snap,
-            bounds,
-            layout.cell_width,
-            layout.line_height,
-            !theme_is_light,
-            window,
-            cx,
-        );
-
         let inline_images = self.view.update(cx, |view, _| view.inline_images.frame_images());
-        let image_runs = math_frame.project_image_runs(&snap.image_runs, layout.cols);
         super::inline_image::paint(
             &inline_images,
-            &image_runs,
+            &snap.image_runs,
             bounds,
             layout.cell_width,
             layout.line_height,
@@ -908,14 +771,8 @@ impl Element for TerminalElement {
             window,
         );
 
-        if snap.cursor.is_none() {
-            super::effects::paint(
-                &self.view, bounds, &theme, &overrides, None, focused, window, cx,
-            );
-        }
-
         if let Some(cursor) = &snap.cursor {
-            let cursor_visual_col = visual_column(cursor.row, cursor.col);
+            let cursor_visual_col = cursor.col as usize;
             // 内联 ghost 余量与弹窗补全：结果由 view 在本帧 render 时算好
             // （引擎与旧壳共享），元素只负责画。IME 组合中让位给 preedit，
             // 与旧壳同一抑制条件；窗口失焦不灭（对齐旧壳 draw_pane）。
@@ -967,18 +824,6 @@ impl Element for TerminalElement {
             }
 
             // IME 组合文本锚点与预编辑串：跟随光标单元格。
-            // 后处理位于真实终端与光标之后，补齐菜单和预编辑串之前。
-
-            super::effects::paint(
-                &self.view,
-                bounds,
-                &theme,
-                &overrides,
-                cursor_paint.as_ref(),
-                focused,
-                window,
-                cx,
-            );
             let colors = crate::gpui_shell::theme::completion_colors(cx, theme.background);
             if !popup_items.is_empty() {
                 paint_completion_popup(
@@ -1062,11 +907,7 @@ impl Element for TerminalElement {
         }
         if let Some(hover) = link_hover {
             window.set_cursor_style(CursorStyle::PointingHand, &layout.hitbox);
-            let anchor_col = math_frame.visual_column(
-                hover.anchor_row as usize,
-                hover.anchor_col as usize,
-                layout.cols,
-            );
+            let anchor_col = hover.anchor_col as usize;
             paint_link_preview(
                 window,
                 cx,

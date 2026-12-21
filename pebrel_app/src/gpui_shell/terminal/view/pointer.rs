@@ -185,23 +185,14 @@ impl TerminalView {
 
     /// 像素坐标 → 网格坐标（含滚动偏移）与半格判定。
     pub(super) fn grid_point(&self, position: Point<Pixels>) -> (TermPoint, Side) {
-        let (point, side, viewport_origin) = self.visual_grid_point(position);
-        if self.reading.panel.is_some() {
-            (point, side)
-        } else {
-            self.math.source_point(point, side, viewport_origin)
-        }
+        let (point, side, _) = self.visual_grid_point(position);
+        (point, side)
     }
 
-    /// 像素坐标 → 真实承载可见原文的源格。公式位图覆盖区与固定栏前的压缩
-    /// 空白格不对应任何可见源字符格，返回 `None` 以免误命中已左移的链接。
+    /// 像素坐标 → 真实承载可见原文的源格。
     pub(super) fn link_grid_point(&self, position: Point<Pixels>) -> Option<TermPoint> {
-        let (point, _, viewport_origin) = self.visual_grid_point(position);
-        if self.reading.panel.is_some() {
-            Some(point)
-        } else {
-            self.math.source_cell(point, viewport_origin)
-        }
+        let (point, _, _) = self.visual_grid_point(position);
+        Some(point)
     }
 
     pub(super) fn selection_is_empty(&self) -> bool {

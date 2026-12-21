@@ -111,21 +111,6 @@ pub fn try_open_default_tab_existing(shell: Option<&str>) -> bool {
     try_open_tab_existing(None, shell)
 }
 
-/// 后台任务把一行文本作为输入敲进某个 pane（不回车）。
-#[cfg(feature = "legacy-shell")]
-pub fn dispatch_prompt(proxy: &EventLoopProxy<Event>, pane_id: u64, text: String) {
-    let (dispatch, _receiver) = RuntimeDispatch::new(RuntimeCommand::Prompt {
-        window_id: None,
-        pane_id,
-        text,
-        submit: false,
-        expected: None,
-    });
-    if proxy.send_event(Event::new(EventType::RuntimeControl(dispatch), None)).is_err() {
-        warn!("prompt dispatch failed: event loop is gone");
-    }
-}
-
 /// Explorer 右键或带 `--working-directory` 的启动并入驻留实例。
 ///
 /// `shell` 是命令行 `--shell <id>` 的原文（如 `wsl:Ubuntu`）；驻留实例按同一个
@@ -197,12 +182,7 @@ pub struct RuntimeServer {
 }
 
 impl RuntimeServer {
-    #[cfg(feature = "legacy-shell")]
-    pub fn spawn(proxy: EventLoopProxy<Event>, hub: RuntimeHub) -> Option<Self> {
-        Self::spawn_with_sink(EventSink::Winit(proxy), hub)
-    }
-
-    /// GPUI variant of [`Self::spawn`], delivered through a callback.
+    /// Deliver events to a frontend that does not report enqueue failures.
     pub fn spawn_callback(
         on_event: impl Fn(RuntimeCallback) + Send + Sync + 'static,
         hub: RuntimeHub,

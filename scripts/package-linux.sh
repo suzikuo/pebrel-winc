@@ -150,7 +150,6 @@ for required in "$desktop_source" "$metainfo_source" "$icon_source" \
   "$repo/README.md" "$repo/README.zh-CN.md" "$repo/CHANGELOG.md" "$repo/INSTALL.md" \
   "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES" \
   "$repo/licenses/LICENSE-LUA" "$repo/licenses/LICENSE-MLUA" \
-  "$repo/licenses/LICENSE-LATIN-MODERN-MATH" \
   "$repo/extra/completions/pebrel.bash" \
   "$repo/extra/completions/pebrel.fish" \
   "$repo/extra/completions/_pebrel"; do
@@ -251,8 +250,6 @@ install -m 0644 "$repo/licenses/LICENSE-LUA" \
   "$common_root/usr/share/doc/$package_name/licenses/LICENSE-LUA"
 install -m 0644 "$repo/licenses/LICENSE-MLUA" \
   "$common_root/usr/share/doc/$package_name/licenses/LICENSE-MLUA"
-install -m 0644 "$repo/licenses/LICENSE-LATIN-MODERN-MATH" \
-  "$common_root/usr/share/doc/$package_name/licenses/LICENSE-LATIN-MODERN-MATH"
 install -m 0644 "$repo/extra/completions/pebrel.bash" \
   "$common_root/usr/share/bash-completion/completions/pebrel"
 install -m 0644 "$repo/extra/completions/pebrel.fish" \

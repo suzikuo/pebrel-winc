@@ -2760,6 +2760,17 @@
           "type": "integer",
           "minimum": 1
         },
+        "provider_failure": {
+          "description": "Latest failed provider turn accepted from a pane-addressed Agent hook, bound to the provider session.",
+          "type": "object",
+          "required": ["context", "seq", "message"],
+          "properties": {
+            "context": { "type": "string" },
+            "seq": { "type": "integer", "minimum": 0 },
+            "message": { "type": "string", "maxLength": 512 }
+          },
+          "additionalProperties": false
+        },
         "active_run": {
           "$ref": "#/$defs/pane_run"
         },

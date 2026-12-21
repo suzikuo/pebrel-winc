@@ -1,6 +1,6 @@
 use super::{HubClient, HubError, encode_path_segment};
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct JobCounts {
     pub running: u32,
@@ -10,7 +10,7 @@ pub struct JobCounts {
     pub review: u32,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct RunningJob {
     pub id: String,
     pub title: String,
@@ -21,6 +21,9 @@ pub struct InboxMessage {
     pub id: String,
     pub project_id: String,
     pub project_name: String,
+    /// Channel the reminder was sent in; older hubs omit it (empty).
+    #[serde(default)]
+    pub thread_id: String,
     pub from_id: String,
     pub created_at: String,
     pub body: String,

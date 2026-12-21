@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { guestLoginArgv, isWsl } from '../v2/wsl-env.mjs';
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "./is-main.mjs";
@@ -57,6 +58,29 @@ export function getDefaultCliValue(key) {
 
 export function hasNativeHooks(rawCli) {
   return getCli(rawCli)?.hooks?.native === true;
+}
+
+export function getAcpConfig(rawCli) {
+  const acp = getCli(rawCli)?.acp;
+  return acp && typeof acp === "object" && !Array.isArray(acp) ? acp : null;
+}
+
+export function hasAcp(rawCli) {
+  return Boolean(getAcpConfig(rawCli));
+}
+
+// Adapter selection is shared by Hub launch, daemon recovery and CLI switches.
+// Pi RPC remains opt-in. An explicit PTY selection wins over catalog defaults.
+export function channelInfo(cli, seed = {}) {
+  const pi = normalizeCliName(cli) === 'pi';
+  const supported_channels = pi ? ['rpc', 'pty'] : hasAcp(cli) ? ['acp', 'pty'] : ['pty'];
+  const requested = seed.channel ?? seed.transport ?? (seed.rpc === true ? 'rpc' : null);
+  const channel = supported_channels.includes(requested) ? requested : pi ? 'pty' : supported_channels[0];
+  return { channel, supported_channels };
+}
+
+export function usesAdapterHost(cli, seed) {
+  return channelInfo(cli, seed).channel !== 'pty';
 }
 
 export function isTuiReady(rawCli, text) {
@@ -149,15 +173,6 @@ function wrapCliLaunch(cli, argv, platform = process.platform) {
   return ["powershell.exe", "-NoLogo", "-NoExit", "-Command", `& ${quoted.join(" ")}`];
 }
 
-export function buildResidentGuardArgs({ cli, model, effort }) {
-  const entry = getCli(cli);
-  const args = [cli, entry?.flags?.model || "--model", model];
-  const effortFlag = entry?.flags?.effort || entry?.guard?.effort_flag;
-  if (effort && effortFlag) args.push(effortFlag, effort);
-  args.push(...(entry?.launch?.resident_args || []), ...workerGuardArgs(cli, "approver"));
-  return wrapCliLaunch(cli, args);
-}
-
 export function getFlag(rawCli, key, fallback = null) {
   const entry = getCli(rawCli);
   return entry?.flags?.[key] ?? fallback;
@@ -171,19 +186,6 @@ export function defaultModelFor(rawCli, purpose = "guard") {
   const items = modelEntries(rawCli);
   const hit = items.find((m) => (m.tags || []).includes(purpose));
   return hit?.id || items[0]?.id || "default";
-}
-
-export function defaultApproverModel(rawCli) {
-  const cli = normalizeCliName(rawCli);
-  return loadCatalog().defaults?.approver_model?.[cli] || defaultModelFor(cli, "guard");
-}
-
-export function defaultGuardSpec(rawCli = null) {
-  if (rawCli) {
-    const entry = getCli(rawCli);
-    if (entry?.guard?.default_spec) return entry.guard.default_spec;
-  }
-  return getDefaultCliValue("guard_spec");
 }
 
 export function platformKey() {
@@ -328,11 +330,12 @@ export function refreshCliModels(rawCli, { write = true } = {}) {
   const cmd = entry.models_cmd;
   if (!Array.isArray(cmd) || !cmd.length) return { ok: false, cli, error: "models_cmd missing" };
 
-  const r = spawnSync(cmd[0], cmd.slice(1), {
+  const [command, ...args] = isWsl() ? guestLoginArgv(cmd) : cmd;
+  const r = spawnSync(command, args, {
     encoding: "utf8",
     windowsHide: true,
     timeout: 30000,
-    shell: Boolean(entry.windows?.use_shell_for_spawn),
+    shell: process.platform === 'win32' && Boolean(entry.windows?.use_shell_for_spawn),
   });
   const text = `${r.stdout || ""}\n${r.stderr || ""}`;
   if (r.error || r.status !== 0) {
@@ -426,6 +429,14 @@ export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
     if (!entry.models?.items?.length && (entry.models || entry.models_cmd || entry.guard?.supported)) {
       errors.push(`${key}: models.items is empty`);
     }
+    if (entry.cache_ttl_ms !== undefined && (!Number.isSafeInteger(entry.cache_ttl_ms) || entry.cache_ttl_ms < 1)) {
+      errors.push(`${key}: cache_ttl_ms must be a positive integer`);
+    }
+    for (const item of entry.models?.items || []) {
+      if (item.cache_ttl_ms !== undefined && (!Number.isSafeInteger(item.cache_ttl_ms) || item.cache_ttl_ms < 1)) {
+        errors.push(`${key}: model ${item.id || "?"} cache_ttl_ms must be a positive integer`);
+      }
+    }
     for (const action of ["clear", "exit"]) {
       const command = entry.tui?.[action];
       if (action === "exit" && command === undefined) continue;
@@ -450,6 +461,16 @@ export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
     }
     if (entry.mcp?.registration !== undefined && (entry.mcp.registration !== "extension" || !entry.mcp.extension_flag)) {
       errors.push(`${key}: mcp.registration requires an extension flag`);
+    }
+    if (entry.acp !== undefined) {
+      const acp = entry.acp;
+      if (!acp || typeof acp !== "object" || Array.isArray(acp) || !Array.isArray(acp.args)
+          || acp.args.some((arg) => typeof arg !== "string")
+          || (acp.command !== undefined && (typeof acp.command !== "string" || !acp.command.trim()))
+          || (acp.transport !== undefined && acp.transport !== "stdio")
+          || (acp.protocol_version !== undefined && (!Number.isSafeInteger(acp.protocol_version) || acp.protocol_version < 1))) {
+        errors.push(`${key}: acp entry is invalid`);
+      }
     }
     const guard = entry.worker_guardrails;
     if (guard?.tools !== undefined && !toolList(guard.tools)) errors.push(`${key}: worker_guardrails.tools must be a tool list`);

@@ -283,7 +283,7 @@ impl SettingsPane {
             ))
             .child(self.switch_row(
                 "follow_system_theme",
-                language.text(crate::i18n::Message::LanguageSystem),
+                "跟随系统",
                 language.text(crate::i18n::Message::SettingsAppearanceSwitchesBetweenLightAndDark),
                 self.runtime.follow_system_theme,
                 cx,

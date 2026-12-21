@@ -346,7 +346,6 @@ impl SettingsPane {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let idle = self.plugins.idle();
-        let busy = matches!(&self.plugins.busy, Some(Busy::Plugin(id)) if id == &plugin.id);
         let status = language.text(if plugin.enabled {
             Message::SettingsPluginsEnabled
         } else {
@@ -453,30 +452,7 @@ impl SettingsPane {
         {
             card = card.child(feedback_line(Some(index), result, cx));
         }
-        let mut commands = h_flex().min_w_0().flex_wrap().gap_1();
-        for (command_index, command) in plugin.theme_commands.iter().enumerate() {
-            let (id, command_id) = (plugin.id.clone(), command.id.clone());
-            commands = commands.child(
-                plugin_button(("plugin-generate", index * 64 + command_index))
-                    .debug_selector(move || format!("plugin-generate-{index}-{command_index}"))
-                    .outline()
-                    .icon(IconName::Palette)
-                    .tooltip(format!(
-                        "{}\n{}",
-                        command.title,
-                        language.text(Message::SettingsPluginsGenerateTooltip)
-                    ))
-                    .aria_label(command.title.clone())
-                    .max_w_full()
-                    .child(div().min_w_0().truncate().child(command.title.clone()))
-                    .loading(busy)
-                    .disabled(!idle || !plugin.enabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.generate_plugin_theme(id.clone(), command_id.clone(), cx)
-                    })),
-            );
-        }
-        card.when(!plugin.theme_commands.is_empty(), |card| card.child(commands))
+        card
     }
 
     fn broken_plugin_row(
@@ -536,12 +512,6 @@ impl SettingsPane {
 
 fn installed_contributions(plugin: &Installed, language: crate::i18n::UiLanguage) -> Vec<String> {
     let mut contributions = Vec::new();
-    if plugin.bundled_themes > 0 {
-        contributions.push(language.format(
-            Message::SettingsPluginsBundledThemes,
-            &[("count", &plugin.bundled_themes.to_string())],
-        ));
-    }
     if !plugin.directory_launchers.is_empty() {
         let titles: Vec<_> =
             plugin.directory_launchers.iter().map(|action| action.title.as_str()).collect();
