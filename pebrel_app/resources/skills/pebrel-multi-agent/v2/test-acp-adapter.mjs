@@ -207,7 +207,8 @@ test("cli-catalog declares 12 verified agy tools and acp capabilities for suppor
   assert.deepEqual(getAcpConfig("agy")?.args, ["acp", "--stdio"]);
   assert.deepEqual(getAcpConfig("opencode")?.args, ["acp"]);
   assert.deepEqual(getAcpConfig("gemini")?.args, ["--acp"]);
-  assert.equal(hasAcp("qodercli"), false);
+  assert.deepEqual(getAcpConfig("qodercli")?.args, ["--acp"]);
+  assert.equal(hasAcp("qodercli"), true);
 });
 
 test("AcpClient handles split UTF-8, CRLF, mcpServers env normalization, server requests, and protocol errors", async (t) => {
@@ -800,7 +801,7 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
   assert.equal(switchTarget(seed, seed, { fallback_index: 2 }).cli, "gemini");
   assert.equal(switchTarget(seed, seed, { fallback_index: 3 }).cli, "qodercli");
 
-  // Launch ACP candidate via launchMemberAgent + AgentRuntimeHost, then switch to qodercli PTY.
+  // Launch ACP candidate via launchMemberAgent + AgentRuntimeHost, then switch to a PTY launch.
   const acpChildren = [];
   const host = await startAgentRuntimeHost({
     dir: hostDir,
@@ -877,7 +878,7 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
   assert.equal(acpCandidate.rpc_candidate, true);
   assert.equal(acpCandidate.agent.kind, "agy");
 
-  // Switch to qodercli (non-ACP) -> launches normal PTY tab without RPC session.
+  // Explicit PTY launch (adapter host disabled) -> launches normal PTY tab without RPC session.
   const ptyCandidate = await launchMemberAgent({
     member: { id: "dev-opus", cli: "agy", worktree: root },
     target: { cli: "qodercli", model: "dfmodel" },
@@ -891,7 +892,7 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
     readViewport: () => "❯\n",
     close: async () => {},
     rpcSessions: daemon.rpcSessions,
-    useRpc: true,
+    useRpc: false,
     mcpReady: () => true,
     recordCandidate: () => {},
     poll: () => delay(10),

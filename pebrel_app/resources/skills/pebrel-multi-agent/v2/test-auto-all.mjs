@@ -48,7 +48,7 @@ test('stale host metadata retires the authenticated host', async t => {
 test("team launch and runtime session selection agree on ACP defaults and explicit PTY", () => {
   for (const [cli, transport, expected] of [
     ["agy", undefined, true], ["antigravity", undefined, true], ["opencode", undefined, true],
-    ["agy", "pty", false], ["qodercli", undefined, false], ["qodercli", "acp", false],
+    ["agy", "pty", false], ["qodercli", undefined, true], ["qodercli", "acp", true], ["qodercli", "pty", false],
     ["pi", undefined, false], ["pi", "rpc", true],
   ]) {
     const member = { id: "worker", cli, transport };
