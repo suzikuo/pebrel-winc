@@ -1929,9 +1929,8 @@ test('phase1.3 delivery cursor delivers bounded chunks without repeats or skippi
 
 test('phase1.3 confirmed_session_id switch gets an independent cursor without missing context', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-cursor-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new OrchStore(path.join(dir, 'state.db'));
-  t.after(() => store.close());
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   store.upsertMember({ id: 'dev', role: 'dev', cli: 'pi' });
   store.ensureThread({ id: 'group' });
   protocolThread(store, 'group', 'sticky');
@@ -2094,9 +2093,8 @@ test('phase1.3 600-emoji first history message splits within budget and advances
 
 test('phase1.3 ahead tracking registers triggers past 500 rows and prunes caught-up entries', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-ahead-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new OrchStore(path.join(dir, 'state.db'));
-  t.after(() => store.close());
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   store.upsertMember({ id: 'dev', role: 'dev', cli: 'pi' });
   protocolThread(store, 'group', 'sticky');
   store.db.prepare('UPDATE thread_protocols SET participants_json = ?').run(JSON.stringify({ dev: 'dev' }));

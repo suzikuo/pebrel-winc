@@ -565,7 +565,6 @@ async function handleRequest(msg) {
           }
           resolveWrite();
         });
-        });
       }
       return writeResponse(response);
     }
