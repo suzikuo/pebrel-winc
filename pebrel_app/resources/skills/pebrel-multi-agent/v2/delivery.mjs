@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { advanceJointDeliveries } from "./joint-review-store.mjs";
 
 const TRANSPORT_ERROR = /\b(?:cli_transport_error|10054|ECONNRESET|EPIPE)\b/i;
 
@@ -107,6 +108,27 @@ export function deliveryAckId(memberId, message) {
   return null;
 }
 
+const DIRECT_REPLY_MAX_CHARS = 500;
+const DIRECT_REPLY_MAX_BYTES = 1200;
+
+export function directReplyPlan(store, memberId, target, item, pane) {
+  if (!item || item.kind !== "message" || item.joint || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
+  const message = store.getMessage(item.item_id, memberId);
+  if (!message || Number(message.actionable) === 0) return null;
+  if (message.reply_to || (message.attachments && message.attachments.length)) return null;
+  if (!["human", "user"].includes(message.from_id) && !store.getMember(message.from_id)) return null;
+  const body = String(message.body ?? "");
+  if (!body.trim() || Array.from(body).length > DIRECT_REPLY_MAX_CHARS || Buffer.byteLength(body) > DIRECT_REPLY_MAX_BYTES) return null;
+  if (store.db.prepare("SELECT 1 FROM obligations WHERE member_id = ? AND state IN ('open','escalated') LIMIT 1").get(memberId)) return null;
+  if (target?.current_job_id) return null;
+  if (store.db.prepare("SELECT 1 FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running') LIMIT 1").get(memberId)) return null;
+  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2, currentJointOnly: true });
+  if (unprocessed.length !== 1 || unprocessed[0].id !== message.id) return null;
+  if (pane && pane.exited === true) return null;
+  const ackDeliveryId = item.wake_key || deliveryAckId(memberId, message) || directReplyAckId(memberId, message.id);
+  return { message_id: message.id, thread_id: message.thread_id, from_id: message.from_id, body, ack_delivery_id: ackDeliveryId };
+}
+
 export function allowedAckDeliveryIds(memberId, message) {
   const ids = new Set([directReplyAckId(memberId, message.id)]);
   const existing = deliveryAckId(memberId, message);
@@ -117,6 +139,16 @@ export function allowedAckDeliveryIds(memberId, message) {
 // Keep retry keys per recipient without rewriting existing delivery_wakes tables.
 const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
   AND work.member_id = wake.member_id AND work.generation = wake.generation`;
+
+export function advanceJointWakes(store, { now, timeoutMs, readTeam }) {
+  let onLeave;
+  advanceJointDeliveries(store, now, timeoutMs, memberId => {
+    onLeave ??= new Set((readTeam()?.members ?? []).filter(m => m.on_leave === true).map(m => m.id));
+    if (onLeave.has(memberId)) return "on_leave";
+    const member = store.getMember(memberId);
+    return !member || member.state === "offline" ? "offline" : null;
+  });
+}
 
 export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
   return store.db.prepare(`

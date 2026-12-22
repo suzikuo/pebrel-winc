@@ -21,7 +21,8 @@ import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { headlessGuard } from './headless-guard.mjs';
 import { collaborationError } from "./turn-ledger.mjs";
-import { deliverRunning, formatDispatch, formatWake, jointWakeCurrent, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff, directReplyAckId, deliveryAckId } from "./delivery.mjs";
+import { advanceJointWakes, deliverRunning, directReplyPlan, formatDispatch, formatWake, jointWakeCurrent, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
+import { jointDeliveryDue } from "./joint-review-store.mjs";
 import {
   MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
@@ -89,27 +90,6 @@ export function needsThreadIsolation({ pmSeat, session, mode, thread, previous, 
   if (mode === 'sticky' && !thread.startsWith('run:')) return false;
   return Boolean((previous && previous !== thread) || mode === 'clean' || (mode === 'snapshot' && previous)
     || (explicit && !previous && finished));
-}
-
-const DIRECT_REPLY_MAX_CHARS = 500;
-const DIRECT_REPLY_MAX_BYTES = 1200;
-
-function directReplyPlan(store, memberId, target, item, pane) {
-  if (!item || item.kind !== "message" || item.joint || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
-  const message = store.getMessage(item.item_id, memberId);
-  if (!message || Number(message.actionable) === 0) return null;
-  if (message.reply_to || (message.attachments && message.attachments.length)) return null;
-  if (!["human", "user"].includes(message.from_id) && !store.getMember(message.from_id)) return null;
-  const body = String(message.body ?? "");
-  if (!body.trim() || Array.from(body).length > DIRECT_REPLY_MAX_CHARS || Buffer.byteLength(body) > DIRECT_REPLY_MAX_BYTES) return null;
-  if (store.db.prepare("SELECT 1 FROM obligations WHERE member_id = ? AND state IN ('open','escalated') LIMIT 1").get(memberId)) return null;
-  if (target?.current_job_id) return null;
-  if (store.db.prepare("SELECT 1 FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running') LIMIT 1").get(memberId)) return null;
-  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2, currentJointOnly: true });
-  if (unprocessed.length !== 1 || unprocessed[0].id !== message.id) return null;
-  if (pane && pane.exited === true) return null;
-  const ackDeliveryId = item.wake_key || deliveryAckId(memberId, message) || directReplyAckId(memberId, message.id);
-  return { message_id: message.id, thread_id: message.thread_id, from_id: message.from_id, body, ack_delivery_id: ackDeliveryId };
 }
 
 export function runIdFromThread(threadId) {
@@ -4320,14 +4300,7 @@ export async function startDaemon({
         const member = p.member_id ?? store.getMemberByPane(p.pane_id)?.id;
         return started && member ? [[member, typeof started === 'number' ? started : Date.parse(started)]] : [];
       })));
-      let onLeave;
-      store.advanceJointDeliveries(memberId => {
-        onLeave ??= new Set((readTeamJson()?.members ?? []).filter(m => m.on_leave === true).map(m => m.id));
-        if (onLeave.has(memberId)) return "on_leave";
-        const member = store.getMember(memberId);
-        if (!member || member.state === "offline") return "offline";
-        return null;
-      }, maxWakeDelay);
+      advanceJointWakes(store, { now: nowFn(), timeoutMs: maxWakeDelay, readTeam: readTeamJson });
       const targetIds = new Set([...dueWakes().map((item) => item.member_id), ...jobByMember.keys()]);
       for (const toId of targetIds) {
         if (stopping) break;
@@ -6477,8 +6450,9 @@ export async function startDaemon({
       if (fullScan) pruneClosedWakes(store);
       const activeTurns = store.db.prepare("SELECT 1 FROM turns WHERE ended_at IS NULL LIMIT 1").get();
       const activeProtocols = store.db.prepare("SELECT 1 FROM thread_protocols WHERE paused = 0 LIMIT 1").get();
-      const dueJoint = store.db.prepare("SELECT 1 FROM joint_review_turn WHERE deadline_at IS NULL OR deadline_at <= ? LIMIT 1").get(nowFn());
-      if (fullScan || activeTurns || activeProtocols || dueJoint || dueWakes(null, 1).length) reconcile({ scanPanes: enablePebrel }).catch(() => {});
+      if (fullScan || activeTurns || activeProtocols || jointDeliveryDue(store.db, nowFn()) || dueWakes(null, 1).length) {
+        reconcile({ scanPanes: enablePebrel }).catch(() => {});
+      }
     } catch (err) {
       console.warn(`[orch-daemon] delivery sweep failed: ${err?.message || err}`);
     }

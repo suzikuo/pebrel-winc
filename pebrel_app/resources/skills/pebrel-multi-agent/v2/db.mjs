@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
+import { jointReviewCanRespond, jointReviewView, jointSubmittedMembers, listJointReviews, openJointMessageReview } from "./joint-review-store.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
@@ -1208,7 +1209,7 @@ export class OrchStore {
         msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts, recipients,
         actionable: requiresAction ? 1 : 0,
       }, senderContext);
-      const joint_review = joint ? this._openJointMessageReview(emit, message, joint_owner) : null;
+      const joint_review = joint ? openJointMessageReview(this, emit, message, joint_owner, messageRecipients(message)) : null;
       return { message, joint_review };
     }).result;
   }
@@ -2022,15 +2023,8 @@ export class OrchStore {
         const receipts = safeJsonParse(original.receipts_json, {});
         const members = Object.keys(receipts);
         let allWithdrawn = members.length > 0;
-        const submitted = review ? new Set(this.db.prepare(`
-          SELECT member_id FROM joint_review_delivery WHERE message_id = ? AND submitted_at IS NOT NULL
-          UNION
-          SELECT t.member_id FROM turn_wake_messages w JOIN turns t USING (turn_epoch)
-            WHERE w.message_id = ? AND t.ended_at IS NULL
-        `).all(msgId, msgId).map(row => row.member_id)) : null;
+        const submitted = review ? jointSubmittedMembers(this.db, msgId) : null;
         for (const member of members) {
-          // A joint participant may have read the shared thread before its
-          // turn. That receipt alone does not establish a Runtime submission.
           const undispatched = submitted && !submitted.has(member) && receipts[member] !== 'delivered';
           if (undispatched || ['queued', 'skipped'].includes(receipts[member])) {
             // Tombstone the receipt immediately so the queue view drops it; an
@@ -2134,63 +2128,6 @@ export class OrchStore {
 
   // ---------------- Joint review of multi-recipient chat messages ----------------
 
-  _openJointMessageReview(emit, message, requestedOwner) {
-    if (!['human', 'user'].includes(message.from_id)) return null;
-    const mentions = Array.from(message.body.matchAll(/@([\p{L}\p{N}_-]+)/gu), match => match[1]);
-    if (mentions.some(id => /^(?:all|全员|所有人)$/iu.test(id))) return null;
-    const recipients = messageRecipients(message).map(entry => entry.member).filter(id => this.getMember(id));
-    if (recipients.length < 2) return null;
-    const ordered = [...new Set([...mentions.filter(id => recipients.includes(id)), ...recipients])];
-    const owner_id = recipients.includes(requestedOwner) ? requestedOwner : ordered[0];
-    return this._openJointReview(emit, {
-      message_id: message.id, thread_id: message.thread_id, owner_id, reviewers: ordered.filter(id => id !== owner_id),
-    });
-  }
-
-  // The source message and its review are created in the same transaction.
-  _openJointReview(emit, { message_id, thread_id, owner_id, reviewers }) {
-    const ts = this._nowIso();
-    this.db.prepare(`INSERT INTO joint_reviews
-      (message_id, thread_id, owner_id, reviewers_json, state, approvals_json, dissent_json, revision, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'awaiting_review', '{}', '[]', 1, ?, ?)`)
-      .run(message_id, thread_id, owner_id, JSON.stringify(reviewers), ts, ts);
-    const saved = this.jointReviewView(this.getJointReview(message_id));
-    emit('joint_review.opened', 'joint_review', message_id, saved);
-    return saved;
-  }
-
-  advanceJointDeliveries(unavailable, timeoutMs) {
-    const now = this._now();
-    const turns = this.db.prepare('SELECT * FROM joint_review_turn').all();
-    const reasonFor = turn => unavailable(turn.member_id) ??
-      (turn.deadline_at != null && turn.deadline_at <= now ? 'timeout' : null);
-    const changed = turns.filter(turn => turn.deadline_at == null || reasonFor(turn));
-    if (!changed.length) return;
-    this.withTx(emit => {
-      const current = this.db.prepare('SELECT * FROM joint_review_turn WHERE message_id = ?');
-      const save = this.db.prepare(`INSERT INTO joint_review_delivery (message_id, member_id, deadline_at, skipped_reason)
-        VALUES (?, ?, ?, ?) ON CONFLICT(message_id, member_id) DO UPDATE SET skipped_reason = excluded.skipped_reason`);
-      for (const { message_id } of changed) {
-        let turn = current.get(message_id);
-        while (turn) {
-          const reason = reasonFor(turn);
-          if (turn.deadline_at == null || reason) {
-            save.run(message_id, turn.member_id, now + timeoutMs, reason);
-          }
-          if (!reason) break;
-          turn = current.get(message_id);
-        }
-        emit('joint_review.updated', 'joint_review', message_id, this.jointReviewView(this.getJointReview(message_id)));
-      }
-    });
-  }
-
-  jointReviewCanRespond(review, memberId) {
-    if (!review?.waiting_on.includes(memberId)) return false;
-    return review.active_reviewer_id === memberId || (review.active_reviewer_id == null &&
-      (Object.hasOwn(review.delivery_skips, memberId) || review.dissent.includes(memberId)));
-  }
-
   getJointReview(messageId) {
     const row = this.db.prepare('SELECT * FROM joint_reviews WHERE message_id = ?').get(String(messageId));
     if (!row) return null;
@@ -2204,29 +2141,11 @@ export class OrchStore {
   }
 
   jointReviewView(row) {
-    if (!row) return null;
-    const required = [row.owner_id, ...row.reviewers];
-    const waiting_on = required.filter((member) => row.approvals[member] !== 'approved');
-    const state = row.job_id ? 'enqueued'
-      : row.state === 'cancelled' ? 'cancelled'
-        : row.dissent.length ? 'changes_requested'
-          : waiting_on.length === 0 ? 'ready' : 'awaiting_review';
-    const turn = this.db.prepare('SELECT member_id, deadline_at FROM joint_review_turn WHERE message_id = ?').get(row.message_id);
-    const skipped = this.db.prepare(`SELECT member_id, skipped_reason FROM joint_review_delivery
-      WHERE message_id = ? AND skipped_reason IS NOT NULL`).all(row.message_id);
-    return {
-      ...row, state, required, waiting_on,
-      active_reviewer_id: turn?.member_id ?? null,
-      review_deadline_at: turn?.deadline_at ?? null,
-      delivery_skips: Object.fromEntries(skipped.map(entry => [entry.member_id, entry.skipped_reason])),
-    };
+    return jointReviewView(this.db, row);
   }
 
   listJointReviews(threadId = null) {
-    const rows = threadId
-      ? this.db.prepare('SELECT message_id FROM joint_reviews WHERE thread_id = ? ORDER BY created_at ASC').all(String(threadId))
-      : this.db.prepare('SELECT message_id FROM joint_reviews ORDER BY created_at ASC').all();
-    return rows.map((row) => this.jointReviewView(this.getJointReview(row.message_id)));
+    return listJointReviews(this, threadId);
   }
 
   _openJointEnqueueObligation(emit, review, tsMs = this._now()) {
@@ -2296,7 +2215,7 @@ export class OrchStore {
       if (!verdict) throw Object.assign(new Error('invalid_joint_decision'), { status: 400, code: 'invalid_joint_decision' });
       const view = this.jointReviewView(row);
       if (Object.hasOwn(row.approvals, member_id) && row.approvals[member_id] === verdict) return { review: view, idempotent: true };
-      if (!Object.hasOwn(row.approvals, member_id) && !this.jointReviewCanRespond(view, member_id)) {
+      if (!Object.hasOwn(row.approvals, member_id) && !jointReviewCanRespond(view, member_id)) {
         throw Object.assign(new Error('joint_review_not_current'), { status: 409, code: 'joint_review_not_current' });
       }
       const approvals = { ...row.approvals, [member_id]: verdict };

@@ -1,6 +1,7 @@
 import { collaborationError, TurnLedger } from "./turn-ledger.mjs";
 import { ProtocolEngine } from "./protocol-engine.mjs";
 import { normalizeCardDefinition } from "./cards.mjs";
+import { jointReviewCanRespond } from "./joint-review-store.mjs";
 
 export const COMPOUND_ACTIONS = ["reply_ask", "approve_review", "request_rework", "submit_turn_artifact"];
 
@@ -140,7 +141,7 @@ export class Collaboration {
     const thread = this.ledger.active(member)?.thread_id;
     const inbox = this.store.packageInbox(member, { include_acked, mark_seen: true, thread_id: thread });
     this.syncJobs();
-    const canRespond = review => this.store.jointReviewCanRespond(review, member);
+    const canRespond = review => jointReviewCanRespond(review, member);
     const canEnqueue = review => review.owner_id === member && review.state === 'ready';
     const joint_reviews = this.store.listJointReviews(thread || null).filter(review =>
       ['awaiting_review', 'changes_requested', 'ready'].includes(review.state) && (canRespond(review) || canEnqueue(review)));
