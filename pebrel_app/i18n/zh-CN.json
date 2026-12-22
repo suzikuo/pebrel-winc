@@ -1754,6 +1754,12 @@
   },
   "workspace": {
     "teams": {
+      "workspace_tooltip": "打开 Teams",
+      "workspace_approvals": "待审批 {count} · {team}",
+      "terminal_open": "打开此终端所属的 Teams",
+      "terminal_offline": "团队服务未连接，暂时无法定位终端所属团队。",
+      "terminal_unresolved": "此终端没有匹配的团队。",
+      "terminal_unavailable": "暂时无法查询终端所属团队。",
       "agent_stream": "智能体输出",
       "agent_back": "返回团队",
       "agent_pause": "暂停派发",
@@ -2000,7 +2006,6 @@
       "chat_config": "查看群聊配置",
       "chat_dissolve": "解散群聊",
       "chat_dissolve_confirm": "确认解散并归档「{name}」？",
-      "chat_open_tab": "↗ 主区打开",
       "chat_general_thread": "全员群",
       "chat_new_thread": "新建讨论",
       "chat_new_thread_title": "新建讨论群",

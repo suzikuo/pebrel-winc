@@ -131,24 +131,21 @@ fn closed_pane_or_rejected_request_does_not_replace_the_current_team(cx: &mut Te
 }
 
 #[gpui::test]
-fn dropping_terminal_tab_then_split_grip_keeps_the_original_layout(cx: &mut TestAppContext) {
+fn dropping_terminal_tab_into_teams_keeps_the_original_layout(cx: &mut TestAppContext) {
     use crate::gpui_shell::workspace::pane_header::native_tests::open_split_fixture;
     let directory = tempfile::tempdir().unwrap();
     let (workspace, mut window, ids) =
         open_split_fixture(cx, pebrel_settings::TabsPositionName::Top, directory.path());
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let panel = workspace.update(&mut window, |workspace, cx| {
-        let panel = cx.new(|cx| {
-            let mut panel = TeamsPanel::new(cx);
-            install(&mut panel, calls.clone(), ids.iter().map(|id| *id as i64).collect());
-            panel
+    let panel = window.update(|window, cx| workspace.update(cx, |workspace, cx| {
+        workspace.open_chat_tab(window, cx);
+        let panel = workspace.teams_panel().unwrap().clone();
+        panel.update(cx, |panel, cx| {
+            install(panel, calls.clone(), ids.iter().map(|id| *id as i64).collect());
+            panel.refresh(cx);
         });
-        workspace.details_panel.teams = Some(panel.clone());
-        workspace.details_panel.teams_open = true;
-        workspace.side_panel.open = true;
-        cx.notify();
         panel
-    });
+    }));
     draw(&mut window);
     let drag = |window: &mut VisualTestContext, source| {
         let target = window.debug_bounds("teams-ephemeral-drop").unwrap().center();
@@ -163,19 +160,9 @@ fn dropping_terminal_tab_then_split_grip_keeps_the_original_layout(cx: &mut Test
         assert!(panel.in_conversation && panel.segment == Segment::Messages);
         assert_eq!(panel.selected_project.as_deref(), Some("temp"));
     });
-    let header = workspace.read_with(&window, |workspace, _| {
-        let area = *workspace.pane_bounds.borrow().get(&ids[0]).unwrap();
-        gpui::point(area.center().x, area.top() + px(14.))
-    });
-    window.simulate_mouse_move(header, None, Modifiers::default());
-    draw(&mut window);
-    let selector = Box::leak(format!("pane-header-grip-{}", ids[0]).into_boxed_str());
-    let grip = window.debug_bounds(selector).unwrap().center();
-    window.simulate_mouse_move(grip, None, Modifiers::default());
-    drag(&mut window, grip);
-    assert_eq!(*calls.lock().unwrap(), vec![vec![ids[1] as i64], vec![ids[0] as i64]]);
+    assert_eq!(*calls.lock().unwrap(), vec![vec![ids[1] as i64]]);
     workspace.read_with(&window, |workspace, _| {
-        assert_eq!(workspace.tabs.len(), 2);
+        assert_eq!(workspace.tabs.len(), 3);
         let WorkspaceTab::Terminal { tree, .. } = &workspace.tabs[0] else { panic!() };
         assert_eq!(tree.leaves(), ids);
     });

@@ -53,6 +53,7 @@ use keyboard_bindings::{
     STATIC_DEFAULT_COMBOS, custom_workspace_binding, default_workspace_bindings, gpui_binding_combo,
 };
 mod details_panel;
+mod workspace_teams;
 mod export;
 mod file_tree;
 mod hub_tab;
@@ -224,7 +225,7 @@ enum WorkspaceTab {
         /// 「打一个字进四个 shell」模式。收敛到单 pane 时自动关。
         broadcast: bool,
     },
-    Chat,
+    Chat { panel: Entity<teams_panel::TeamsPanel> },
     Settings {
         view: Entity<SettingsPane>,
         _subscription: Subscription,
@@ -237,7 +238,7 @@ impl WorkspaceTab {
     }
 
     fn supports_tab_group(&self) -> bool {
-        matches!(self, Self::Terminal { .. } | Self::Chat)
+        matches!(self, Self::Terminal { .. } | Self::Chat { .. })
     }
 
     fn is_terminal(&self) -> bool {
@@ -724,6 +725,7 @@ pub struct NebulaWorkspace {
     side_panel_polling: bool,
     side_panel_anim_armed: bool,
     details_panel: details_panel::DetailsPanelState,
+    workspace_teams: workspace_teams::WorkspaceTeams,
     /// Files drawer search reuses the same real GPUI input as the Shell
     /// selector, including caret, selection, clipboard and IME behavior.
     file_tree_search_input: Entity<InputState>,
@@ -985,6 +987,7 @@ impl NebulaWorkspace {
             side_panel_polling: false,
             side_panel_anim_armed: false,
             details_panel: details_panel::DetailsPanelState::default(),
+            workspace_teams: workspace_teams::WorkspaceTeams::default(),
             file_tree_search_input,
             _file_tree_search_subscription: file_tree_search_subscription,
             file_tree_scroll: gpui::UniformListScrollHandle::new(),
@@ -1488,6 +1491,10 @@ impl NebulaWorkspace {
             }
         }
 
+        if let WorkspaceTab::Chat { panel } = tab {
+            self.workspace_teams.parked = Some(panel);
+        }
+
         if self.tabs.is_empty() {
             if self.settings_tab_open {
                 self.open_settings(window, cx);
@@ -1548,26 +1555,6 @@ impl NebulaWorkspace {
         view.read(cx).local_cwd()
     }
 
-    /// Teams 侧栏该跟随的位置：与 [`Self::active_local_cwd`] 的区别只在来宾自有
-    /// 路径（`/home/…`）。一是 `/mnt/<盘>/…` 依旧落回宿主盘（命中 Windows 原生
-    /// 团队），二是 UNC 用**纯字符串**拼接、绝不做 `is_dir()` 的 9P 门控：
-    /// 9P 重定向不可达的 Win11 机器上右侧栏依旧能秒级拿到
-    /// `\\wsl.localhost\<发行版>\home\…` 去 `POST /api/projects/resolve`。
-    ///
-    /// 其他调用方（git 视图、目录抽屉、复制路径）仍用 `active_local_cwd`，语义不变：
-    /// 那里“不可达就不要”是对的。
-    fn active_teams_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
-        if let Some(located) = self.active_wsl_cwd(cx) {
-            return Some(teams_panel::terminal_wsl_path(&located.distro, &located.guest));
-        }
-        let view = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view)?;
-        let view = view.read(cx);
-        let cwd = std::path::Path::new(view.cwd.trim());
-        // Root validation belongs to the background route, and SSH cwd has a
-        // different namespace from local projects.
-        (view.ssh_destination.is_none() && cwd.is_absolute()).then(|| cwd.to_path_buf())
-    }
-
     /// Id of the focused terminal pane in the active tab (the pane a team start
     /// request should reuse as CEO).
     fn active_pane_id(&self) -> Option<i64> {
@@ -1614,7 +1601,7 @@ impl NebulaWorkspace {
         reset_browse_root: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.side_panel.open {
+        if !self.side_panel.open || self.chat_in_main() {
             return false;
         }
         // SSH cwd reports drive SFTP browsing; remote paths must stay out of the
@@ -1885,7 +1872,6 @@ impl NebulaWorkspace {
         view: crate::display::side_panel::PanelView,
         cx: &mut Context<Self>,
     ) {
-        self.details_panel.teams_open = false;
         if !self.side_panel.open {
             self.toggle_side_panel(view, cx);
             return;

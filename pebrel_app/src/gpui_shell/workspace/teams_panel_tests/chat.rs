@@ -529,7 +529,6 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     click_control(window, "teams-chat-thread-general");
     draw(window);
     assert!(window.debug_bounds("teams-chat-protocol-status").is_none());
-    assert!(window.debug_bounds("teams-chat-open-tab").is_some());
     assert!(
         window.debug_bounds("teams-message-mine").unwrap().origin.x
             > window.debug_bounds("teams-message-msg-general-1").unwrap().origin.x
@@ -810,14 +809,9 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     open_member_menu(window, "teams-chat-thread-review-arch");
     assert!(window.debug_bounds("teams-group-menu-manage").is_some());
     assert!(window.debug_bounds("teams-group-menu-dissolve").is_some());
-    let opened = Rc::new(std::cell::Cell::new(false));
-    let signal = opened.clone();
-    let _sub = window.update(|_, cx| {
-        cx.subscribe(&panel, move |_, _: &OpenChatTabRequested, _| signal.set(true))
-    });
-    click_control(window, "teams-group-menu-open");
+    window.simulate_keystrokes("escape");
+    click_control(window, "teams-chat-thread-review-arch");
     draw(window);
-    assert!(opened.get());
     assert!(window.debug_bounds("teams-chat-targets").is_none());
     click_control(window, "teams-chat-input");
     window.simulate_input("@");

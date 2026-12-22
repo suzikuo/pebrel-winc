@@ -675,15 +675,7 @@ impl TeamsPanel {
                         }),
                     ))
                     .child(div().flex_1().truncate().text_sm().child(view.member.clone()))
-                    .when(!self.wide_chat, |row| {
-                        row.child(
-                            Button::new("teams-agent-wide")
-                                .small()
-                                .ghost()
-                                .label("↗ 主区打开")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenChatTabRequested))),
-                        )
-                    }),
+
             )
             .when_some(view.error.as_ref().or(view.send_error.as_ref()), |column, error| {
                 column.child(

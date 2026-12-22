@@ -27,6 +27,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub all_projects: Vec<ProjectSummary>,
     pub project: Option<ProjectSummary>,
     pub approvals: Vec<Approval>,
+    pub workspace_approvals: Vec<Approval>,
     pub members: Vec<Member>,
     pub jobs: Vec<Job>,
     pub runs: Vec<Run>,
@@ -216,6 +217,70 @@ pub(in crate::gpui_shell::workspace) type TeamsToggleRecovery =
 pub(in crate::gpui_shell::workspace) type TeamsResetRecovery =
     Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+impl TeamsPanel {
+    pub(super) fn start_fetch(&mut self, cx: &mut Context<Self>) {
+        if self.command_center.is_some() {
+            self.fetch_command_center(cx);
+            return;
+        }
+        let fetch = self.fetch.clone();
+        let mut query = TeamsFetchQuery {
+            resolve: std::mem::take(&mut self.resolve_pending),
+            // Only an explicit user pick (or a draft-deferred team) pins the
+            // snapshot. Auto-follow re-evaluates evidence every poll.
+            project_id: self.explicit_project_id(),
+            cached_matches: self.data.hub_matches.clone(),
+            thread_id: Some(
+                self.pending_reminder_jump
+                    .as_ref()
+                    .map(|jump| jump.thread_id.clone())
+                    .unwrap_or_else(|| self.active_thread_id()),
+            ),
+            thread_anchor_rowid: self.chat_anchor_rowid,
+            ..Default::default()
+        };
+        if self.wide_chat {
+            query.resolve = false;
+        } else {
+            query.cwd = self.cwd.clone();
+            query.pane_id = self.active_pane_id;
+            query.pane_instance = self.active_pane_instance;
+            query.group = self.active_group.clone();
+            query.pane_snapshot = self.pane_owner_for_fetch();
+        }
+        let selected_project = query.project_id.clone();
+        let generation = self.generation;
+        let pane_context = (query.pane_id, query.pane_instance);
+        self.loading = true;
+        let task = cx.background_executor().spawn(async move { (fetch)(query) });
+        self.fetch_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                let loading_painted = panel.loading_painted;
+                panel.loading = false;
+                panel.loading_painted = false;
+                if panel.generation != generation
+                    || (panel.wide_chat && panel.selected_project != selected_project)
+                    || (!panel.wide_chat
+                        && (panel.active_pane_id, panel.active_pane_instance) != pane_context)
+                {
+                    return;
+                }
+                let changed = panel.apply(outcome, cx);
+                panel.sync_chat_feed(cx);
+                panel.resume_ephemeral(cx);
+                let refetch = std::mem::take(&mut panel.pending_anchor_refetch);
+                if changed || loading_painted {
+                    cx.notify();
+                }
+                if refetch {
+                    panel.start_fetch(cx);
+                }
+            });
+        }));
+    }
+}
+
 pub(super) fn route_poll(
     query: &TeamsFetchQuery,
     resolved: Option<Vec<ProjectMatch>>,
@@ -282,11 +347,16 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                 });
             }
         }
-        let mut approvals = client.list_actionable_approvals().unwrap_or_default();
-        approvals.retain(|approval| {
-            let current = project.as_ref().map(|project| project.id.as_str());
-            Some(approval.project_id.as_str()) == current && approval.is_actionable()
+        let mut workspace_approvals = client.list_actionable_approvals().unwrap_or_default();
+        workspace_approvals.retain(|approval| {
+            approval.is_actionable()
+                && projects.iter().any(|project| project.id == approval.project_id)
         });
+        let mut approvals: Vec<_> = workspace_approvals
+            .iter()
+            .filter(|approval| project.as_ref().is_some_and(|p| p.id == approval.project_id))
+            .cloned()
+            .collect();
         let (
             members,
             jobs,
@@ -416,6 +486,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             all_projects: projects,
             project,
             approvals,
+            workspace_approvals,
             members,
             jobs,
             runs,

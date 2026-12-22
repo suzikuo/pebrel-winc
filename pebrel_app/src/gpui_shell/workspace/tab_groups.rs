@@ -386,9 +386,8 @@ impl NebulaWorkspace {
         self.tab_groups.resolve(self.tab_meta.get(ix).and_then(|meta| meta.group_id))
     }
 
-    /// Name of the tab group containing the active tab, if it belongs to one.
-    pub(super) fn active_tab_group_name(&self) -> Option<String> {
-        let group = self.tab_group_at(self.active)?;
+    pub(super) fn tab_group_name(&self, index: usize) -> Option<String> {
+        let group = self.tab_group_at(index)?;
         self.tab_groups
             .profile
             .groups
@@ -981,7 +980,7 @@ mod tests {
                 assert!(view.tabs[view.active].is_terminal());
                 view.open_chat_tab(window, cx);
                 let chat = view.active;
-                assert!(matches!(view.tabs[chat], WorkspaceTab::Chat));
+                assert!(matches!(view.tabs[chat], WorkspaceTab::Chat { .. }));
                 assert_eq!(view.tab_group_at(chat), Some(2));
                 assert!(view.cross_window_drag_payload(chat, cx).is_none());
                 let other = view.tabs.iter().position(|tab| tab.is_terminal()).unwrap();
@@ -1018,7 +1017,7 @@ mod tests {
         cx.update(|window, cx| {
             workspace.update(cx, |view, cx| {
                 let chat =
-                    view.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)).unwrap();
+                    view.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat { .. })).unwrap();
                 assert_eq!(view.tab_group_at(chat), Some(1));
                 assert_eq!(view.sidebar_drag_peers(chat).collect::<Vec<_>>(), [0, chat]);
                 view.set_tab_group(chat, None, cx);

@@ -441,7 +441,8 @@ impl TeamsPanel {
         if current.is_empty() || current == "general" {
             return "general".to_owned();
         }
-        if self.data.threads.iter().any(|thread| thread.id == current) {
+        if (self.wide_chat && self.data.threads.is_empty())
+            || self.data.threads.iter().any(|thread| thread.id == current) {
             current.to_owned()
         } else {
             "general".to_owned()
@@ -473,6 +474,9 @@ impl TeamsPanel {
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
         let was_anchored = self.chat_anchor_rowid.is_some();
+        if self.selected_thread_id != thread_id {
+            self.stash_channel_view();
+        }
         self.in_conversation = true;
         self.pending_chat_bottom = true;
         self.chat_read_tail = None;
@@ -493,6 +497,7 @@ impl TeamsPanel {
         self.stash_current_draft(cx);
         self.chat_files.clear();
         self.selected_thread_id = thread_id.clone();
+        self.restore_channel_view(cx);
         self.remember_channel();
         let draft = self
             .data
@@ -1018,17 +1023,7 @@ impl TeamsPanel {
                     .on_click(cx.listener(move |panel, _, window, cx| {
                         panel.open_group_dialog(manage_id.clone(), false, window, cx);
                     })),
-            )
-            .when(!self.wide_chat, |bar| {
-                bar.child(
-                    Button::new("chat-open")
-                        .small()
-                        .ghost()
-                        .label(language.text(Message::WorkspaceTeamsChatOpenTab))
-                        .debug_selector(|| "teams-chat-open-tab".into())
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenChatTabRequested))),
-                )
-            });
+            );
         let status_bar = active_protocol.as_ref().map(|proto| {
             let status_dot = if proto.state == "aborted" {
                 theme.muted_foreground

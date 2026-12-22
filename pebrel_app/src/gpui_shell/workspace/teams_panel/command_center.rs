@@ -125,7 +125,10 @@ impl TeamsPanel {
                     Ok(data) => {
                         center.projects = data.projects;
                         match data.approvals {
-                            Ok(approvals) => center.approvals = approvals,
+                            Ok(approvals) => {
+                                panel.data.workspace_approvals = approvals.clone();
+                                center.approvals = approvals;
+                            },
                             Err(error) => center.fetch_error = Some(error),
                         }
                         match data.inbox {

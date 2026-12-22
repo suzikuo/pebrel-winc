@@ -1,6 +1,4 @@
-//! Teams 面板到工作区焦点与侧栏切换的接线。面板只认 hub 的 pane id，
-//! 这里反查到视图实体后复用私有焦点路径；文件/Git 标签的 teams 短路也
-//! 收敛到同一 `toggle_tree`。
+//! Routes Teams pane IDs to the existing workspace focus path.
 
 use super::*;
 use crate::display::side_panel::PanelView;
@@ -35,14 +33,7 @@ impl NebulaWorkspace {
         self.focus_pane(tab_ix, pane_id, window, cx);
     }
 
-    /// Files/Git 标签的公共切换逻辑：Teams 打开时先关闭并选中目标面板；
-    /// 否则走普通侧栏切换。
     pub(super) fn toggle_tree(&mut self, view: PanelView, cx: &mut Context<Self>) {
-        if self.details_panel.teams_open {
-            self.details_panel.teams_open = false;
-            self.select_side_panel_view(view, cx);
-            return;
-        }
         self.toggle_side_panel(view, cx);
     }
 }

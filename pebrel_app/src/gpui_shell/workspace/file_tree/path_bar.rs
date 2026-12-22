@@ -112,7 +112,7 @@ impl NebulaWorkspace {
         use super::super::WorkspaceTab;
         let view = self.tabs.get(self.active).and_then(|tab| match tab {
             WorkspaceTab::Terminal { .. } => tab.focused_view().map(Entity::entity_id),
-            WorkspaceTab::Chat => self.details_panel.teams.as_ref().map(Entity::entity_id),
+            WorkspaceTab::Chat { panel } => Some(panel.entity_id()),
             WorkspaceTab::Settings { view, .. } => Some(view.entity_id()),
         });
         PathOrigin {

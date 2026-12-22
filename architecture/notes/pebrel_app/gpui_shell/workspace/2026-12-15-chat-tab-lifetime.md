@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Superseded by [Teams 主区的会话所有权](2026-12-22-teams-workspace-lifetime.md).
 
 ## Context
 

@@ -41,6 +41,7 @@ pub(super) struct ChatDetailState {
     pub report_body: Option<String>,
     pub report_error: Option<String>,
     pub report_loading: bool,
+    pub(super) report_task: Option<Task<()>>,
 }
 
 impl ChatDetailState {
@@ -133,6 +134,7 @@ impl TeamsPanel {
             self.chat_detail.report_body = None;
             self.chat_detail.report_error = None;
             self.chat_detail.report_loading = false;
+            self.chat_detail.report_task = None;
         }
         if self.chat_detail.stack.is_empty() {
             // Detail closed: the composer was never unmounted, so the draft
@@ -614,7 +616,7 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    fn start_chat_report_load(&mut self, target: ChatReportRef, cx: &mut Context<Self>) {
+    pub(super) fn start_chat_report_load(&mut self, target: ChatReportRef, cx: &mut Context<Self>) {
         let project_id = self
             .data
             .project
@@ -632,7 +634,7 @@ impl TeamsPanel {
             }
             (content)(&project_id, &load_target.run_id, &load_target.name)
         });
-        cx.spawn(async move |this, cx| {
+        self.chat_detail.report_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
                 if panel.chat_detail.top() != Some(&ChatDetailView::Report(target)) {
@@ -651,8 +653,7 @@ impl TeamsPanel {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn render_report_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

@@ -306,16 +306,12 @@ fn sidebar_tabs_keep_square_hit_targets_and_files_precedes_git(cx: &mut TestAppC
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    for id in ["side-panel-files", "side-panel-teams"] {
-        let bounds = cx.debug_bounds(id).unwrap();
-        assert_eq!(bounds.size.width, px(32.0), "{id}: {bounds:?}");
-        assert_eq!(bounds.size.height, px(32.0), "{id}: {bounds:?}");
-    }
+    let files = cx.debug_bounds("side-panel-files").unwrap();
+    assert_eq!(files.size, size(px(32.0), px(32.0)));
     let git_selected = cx.debug_bounds("side-panel-git").unwrap();
     assert_eq!(git_selected.size.height, px(32.0), "side-panel-git: {git_selected:?}");
     assert!(git_selected.size.width > px(32.0), "side-panel-git: {git_selected:?}");
     assert!(cx.debug_bounds("workspace-details-close").is_none());
-    let files = cx.debug_bounds("side-panel-files").unwrap();
     assert!(files.right() <= git_selected.left());
     let corner = point(files.left() + px(3.0), files.top() + px(3.0));
     cx.simulate_mouse_down(corner, MouseButton::Left, Modifiers::default());
@@ -427,76 +423,125 @@ fn left_sidebar_close_and_escape_share_the_right_sidebar_detent(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn teams_tab_opens_the_drawer_and_second_click_closes_it(cx: &mut TestAppContext) {
-    use super::super::teams_panel::{TeamsFetchQuery, TeamsFetchResult, TeamsSnapshot};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+fn teams_toolbar_opens_one_tab_and_restores_the_terminal_drawer(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("teams.md");
-    std::fs::write(&path, "# Heading").unwrap();
-    let (workspace, mut cx) = open(path, cx);
-    // Instant reveal keeps a closed drawer out of the next frame's hit map.
-    cx.update(|_, cx| {
-        let mut settings =
-            crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord);
-        settings.tab_reveal = pebrel_settings::TabRevealName::Instant;
-        cx.set_global(settings);
-    });
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
+    let (workspace, mut cx, _) = super::super::pane_header::native_tests::open_split_fixture(
+        cx, pebrel_settings::TabsPositionName::Top, directory.path(),
+    );
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
     cx.update(|window, cx| {
         workspace.update(cx, |view, cx| {
-            let panel = view.ensure_teams_panel(window, cx);
-            panel.update(cx, |panel, _| {
-                // Never touch the real hub from this test.
-                panel.fetch = Arc::new(move |_query: TeamsFetchQuery| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    TeamsFetchResult {
-                        endpoint: Some(crate::teams::HubEndpoint {
-                            url: "http://127.0.0.1:4318".to_owned(),
-                        }),
-                        online: false,
-                        snapshot: Ok(TeamsSnapshot::default()),
-                        matches: Vec::new(),
-                    }
-                });
-            });
+            view.select_side_panel_view(PanelView::Git, cx);
+            view.details_panel.width = 385.;
         });
+        window.draw(cx).clear(cx);
     });
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(cx.debug_bounds("side-panel-teams").is_some(), "the header owns a Teams tab");
-    assert!(workspace.read_with(&cx, |view, _| !view.details_panel.teams_open));
-
-    let tab = cx.debug_bounds("side-panel-teams").unwrap();
-    cx.simulate_click(tab.center(), Modifiers::default());
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    workspace.read_with(&cx, |view, _| assert!(view.details_panel.teams_open));
+    let terminal = workspace.read_with(&cx, |view, _| view.active);
+    assert!(cx.debug_bounds("side-panel-teams").is_none());
+    let teams = cx.debug_bounds("workspace-teams").unwrap();
+    for _ in 0..2 {
+        cx.simulate_click(teams.center(), Modifiers::default());
+        draw_frame(&mut cx);
+        workspace.read_with(&cx, |view, _| {
+            assert!(view.chat_in_main());
+            assert_eq!(view.tabs.iter().filter(|t| matches!(t, WorkspaceTab::Chat { .. })).count(), 1);
+            assert!(view.side_panel.open && view.side_panel.view == PanelView::Git);
+        });
+        assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    }
     assert!(cx.debug_bounds("teams-empty").is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.activate_tab(terminal, window, cx)));
+    draw_frame(&mut cx);
+    assert!(cx.debug_bounds("side-panel-git").is_some());
+    assert_eq!(workspace.read_with(&cx, |view, _| view.details_panel.width), 385.);
+}
 
-    let tab = cx.debug_bounds("side-panel-teams").unwrap();
-    cx.simulate_click(tab.center(), Modifiers::default());
-    cx.run_until_parked();
+#[gpui::test]
+fn teams_toolbar_approval_jumps_to_the_owning_team(cx: &mut TestAppContext) {
+    use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
+    use crate::teams::{Approval, ProjectSummary};
+    let (workspace, mut cx) = open(Default::default(), cx);
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    cx.update(|window, cx| workspace.update(cx, |view, cx| {
+        let panel = view.ensure_teams_panel(window, cx);
+        panel.update(cx, |panel, cx| {
+            panel.fetch = Arc::new(|query| {
+                let projects = ["alpha", "beta"].map(|id| ProjectSummary {
+                    id: id.into(), name: id.into(), ..Default::default()
+                });
+                let project = projects.iter().find(|p| Some(&p.id) == query.project_id.as_ref()).cloned();
+                let approval = Approval {
+                    id: "review".into(), project_id: "beta".into(), status: "pending".into(),
+                    ..Default::default()
+                };
+                let approvals = project.as_ref().filter(|p| p.id == "beta")
+                    .map(|_| vec![approval.clone()]).unwrap_or_default();
+                TeamsFetchResult { online: true, snapshot: Ok(TeamsSnapshot {
+                    all_projects: projects.to_vec(), project, approvals,
+                    workspace_approvals: vec![approval], ..Default::default()
+                }), ..Default::default() }
+            });
+            panel.refresh(cx);
+        });
+    }));
+    draw_frame(&mut cx);
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    let badge = cx.debug_bounds("workspace-teams-approvals").unwrap();
+    cx.simulate_click(badge.center(), Modifiers::default());
+    cx.run_until_parked();
+    draw_frame(&mut cx);
     workspace.read_with(&cx, |view, cx| {
-        assert!(!view.side_panel.open, "a second click on the active tab closes the drawer");
-        assert!(!view.details_panel.teams.as_ref().unwrap().read(cx).active);
+        assert!(view.chat_in_main());
+        let panel = view.teams_panel().unwrap().read(cx);
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("beta"));
+        assert!(panel.approvals_expanded);
     });
-    assert!(cx.debug_bounds("teams-empty").is_none());
+}
 
-    // Reopening the drawer remembers Teams instead of resetting to Files.
-    workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
+#[gpui::test]
+fn terminal_teams_action_resolves_once_and_chat_ignores_later_pane_focus(cx: &mut TestAppContext) {
+    use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
+    use crate::teams::ProjectSummary;
+    use std::sync::Mutex;
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, mut cx, panes) = super::super::pane_header::native_tests::open_split_fixture(
+        cx, pebrel_settings::TabsPositionName::Top, directory.path(),
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    cx.update(|window, cx| workspace.update(cx, |view, cx| {
+        let origin = view.tabs[0].focused_view().unwrap().entity_id();
+        let panel = view.ensure_teams_panel(window, cx);
+        panel.update(cx, |panel, _| panel.fetch = Arc::new(move |query| {
+            let alpha = ProjectSummary { id: "alpha".into(), name: "alpha".into(), ..Default::default() };
+            let target = query.resolve || query.project_id.as_deref() == Some("alpha");
+            captured.lock().unwrap().push(query);
+            TeamsFetchResult { online: true, snapshot: Ok(TeamsSnapshot {
+                all_projects: vec![alpha.clone()], project: target.then_some(alpha), ..Default::default()
+            }), ..Default::default() }
+        }));
+        view.open_terminal_team(origin, window, cx);
+    }));
+    draw_frame(&mut cx);
+    cx.update(|window, cx| workspace.update(cx, |view, cx| {
+        assert!(view.chat_in_main());
+        view.focus_team_member(panes[0] as i64, None, window, cx);
+        assert!(!view.chat_in_main());
+        view.open_chat_tab(window, cx);
+        view.teams_panel().unwrap().update(cx, |panel, cx| panel.refresh(cx));
+    }));
     cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("teams-empty").is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    workspace.read_with(&cx, |view, cx| {
+        let panel = view.teams_panel().unwrap().read(cx);
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("alpha"));
+    });
+    let requests = requests.lock().unwrap();
+    let resolved: Vec<_> = requests.iter().filter(|query| query.resolve).collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].pane_id, Some(panes[1] as i64));
+    assert!(requests.iter().any(|query| {
+        query.project_id.as_deref() == Some("alpha") && query.pane_id.is_none() && !query.resolve
+    }));
 }
 
 #[gpui::test]
@@ -651,7 +696,8 @@ fn open_fixture_team(
                     matches: vec![],
                 });
             });
-            view.select_teams_section(cx);
+            view.open_chat_tab(window, cx);
+            panel.update(cx, |panel, cx| panel.refresh(cx));
             panel
         })
     })
@@ -660,8 +706,12 @@ fn open_fixture_team(
 #[gpui::test]
 fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppContext) {
     use gpui_component::WindowExt;
-    let (workspace, mut cx) = open(Default::default(), cx);
-    workspace.update(&mut cx, |view, _| view.details_panel.last_terminal_pane = Some(1));
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, mut cx, _) = super::super::pane_header::native_tests::open_split_fixture(
+        cx,
+        pebrel_settings::TabsPositionName::Top,
+        directory.path(),
+    );
     let panel = open_fixture_team(&workspace, &mut cx);
     panel.update(&mut cx, |panel, _| {
         // Exercise the real workspace read. A live PTY would wake GPUI's
@@ -684,7 +734,8 @@ fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppCont
     click(&mut cx, "teams-ephemeral");
     click(&mut cx, "teams-ephemeral-pane-1");
     cx.update(|window, cx| window.close_dialog(cx));
-    click(&mut cx, "teams-segment-overview");
+    panel.update(&mut cx, |_, cx| cx.notify());
+    click(&mut cx, "teams-workspace-overview");
     for action in ["teams-add-member", "teams-adopt-pane"] {
         click(&mut cx, action);
         assert!(cx.debug_bounds("teams-member-dialog").is_some(), "{action}");
@@ -695,71 +746,39 @@ fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn chat_uses_last_terminal_while_drawer_is_closed(cx: &mut TestAppContext) {
-    let (workspace, mut cx) = open(Default::default(), cx);
+fn teams_chat_tab_keeps_its_draft_after_switching_tabs(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, mut cx, _) = super::super::pane_header::native_tests::open_split_fixture(
+        cx, pebrel_settings::TabsPositionName::Top, directory.path(),
+    );
+    let terminal = workspace.read_with(&cx, |view, _| view.active);
     let panel = open_fixture_team(&workspace, &mut cx);
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        workspace.update(cx, |view, cx| {
-            view.side_panel.open = false;
-            for (pane, path) in [(1, "F:/work/a"), (2, "F:/work/b")] {
-                view.details_panel.last_terminal_pane = Some(pane);
-                view.details_panel.last_terminal_instance = Some(gpui::EntityId::from(pane as u64));
-                view.details_panel.last_terminal_cwd = Some(path.into());
-                view.details_panel.last_terminal_group = Some(path.to_owned());
-                view.sync_teams_context(false, window, cx);
-                assert!(!panel.read(cx).active);
-            }
-            view.open_chat_tab(window, cx);
-        })
+    draw_frame(&mut cx);
+    draw_frame(&mut cx);
+    let input = cx.debug_bounds("teams-chat-input").unwrap();
+    cx.simulate_click(input.center(), Modifiers::default());
+    cx.simulate_input("draft");
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.activate_tab(terminal, window, cx)));
+    draw_frame(&mut cx);
+    assert!(!workspace.read_with(&cx, |view, _| view.chat_in_main()));
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+    draw_frame(&mut cx);
+    workspace.read_with(&cx, |view, cx| {
+        assert!(view.chat_in_main());
+        assert_eq!(view.teams_panel().unwrap().entity_id(), panel.entity_id());
+        assert_eq!(panel.read(cx).chat_input.as_ref().unwrap().read(cx).value().as_ref(), "draft");
     });
-    cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    panel.read_with(&cx, |panel, _| {
-        assert!(panel.wide_chat && panel.active);
-        assert_eq!(panel.cwd.as_deref(), Some(std::path::Path::new("F:/work/b")));
+    cx.update(|window, cx| workspace.update(cx, |view, cx| {
+        view.close_tab(view.active, window, cx);
+        assert!(!view.chat_in_main());
+        view.open_chat_tab(window, cx);
+    }));
+    draw_frame(&mut cx);
+    workspace.read_with(&cx, |view, cx| {
+        assert!(view.chat_in_main());
+        assert_eq!(view.teams_panel().unwrap().entity_id(), panel.entity_id());
+        assert_eq!(panel.read(cx).chat_input.as_ref().unwrap().read(cx).value().as_ref(), "draft");
     });
-}
-
-#[gpui::test]
-fn teams_panel_chat_tab_reuses_the_drawer_and_draft(cx: &mut TestAppContext) {
-    use super::super::teams_panel::OpenChatTabRequested;
-    let (workspace, mut cx) = open(Default::default(), cx);
-    let panel = open_fixture_team(&workspace, &mut cx);
-    for id in [
-        "teams-segment-messages",
-        "teams-chat-thread-general",
-        "teams-chat-input",
-        "teams-chat-open-tab",
-    ] {
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        let bounds = cx.debug_bounds(id).expect(id);
-        cx.simulate_click(bounds.center(), Modifiers::default());
-        if id == "teams-chat-input" {
-            cx.simulate_input("draft");
-        }
-    }
-    for reopen in [false, true] {
-        if reopen {
-            panel.update(&mut cx, |_, cx| cx.emit(OpenChatTabRequested));
-        }
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("teams-chat-wide").is_some());
-        assert!(cx.debug_bounds("teams-chat-threads").is_some());
-        assert!(cx.debug_bounds("teams-chat-composer").is_some());
-        workspace.read_with(&cx, |view, cx| {
-            assert_eq!(view.tabs.iter().filter(|t| matches!(t, WorkspaceTab::Chat)).count(), 1);
-            assert_eq!(view.details_panel.teams.as_ref().unwrap().entity_id(), panel.entity_id());
-            assert_eq!(
-                panel.read(cx).chat_input.as_ref().unwrap().read(cx).value().as_ref(),
-                "draft"
-            );
-        });
-    }
 }
 
 fn draw_frame(cx: &mut VisualTestContext) {

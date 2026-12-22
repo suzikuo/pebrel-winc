@@ -1036,7 +1036,8 @@ impl NebulaWorkspace {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_settings(window, cx);
                             })),
-                    ),
+                    )
+                    .child(self.render_teams_toolbar(cx)),
             )
             .when(!settings_active, |row| row.child(self.render_active_pane_title(cx)))
             .when(settings_active, |row| row.child(div().flex_1()))

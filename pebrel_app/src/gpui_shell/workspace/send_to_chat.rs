@@ -192,6 +192,14 @@ impl NebulaWorkspace {
                     });
                 }),
         );
+        let workspace = cx.entity().downgrade();
+        items.push(PopupMenuItem::new(language.text(crate::i18n::Message::WorkspaceTeamsTerminalOpen))
+            .icon(IconName::Bot)
+            .on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.open_terminal_team(source_entity_id, window, cx);
+                });
+            }));
         self.open_selection_context_menu(position, selection.into(), items, window, cx);
     }
 

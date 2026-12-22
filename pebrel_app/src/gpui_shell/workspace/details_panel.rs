@@ -1,4 +1,4 @@
-//! One workspace-owned sidebar for files, VCS and Teams.
+//! One workspace-owned sidebar for files and VCS.
 //! Content views own their data; this module owns selection, geometry and gestures.
 
 use super::*;
@@ -19,7 +19,6 @@ const HEADER_CONTROL_SIZE: f32 = 32.0;
 /// Header tab indexes for the drawer surfaces.
 const TAB_FILES: u8 = 0;
 const TAB_GIT: u8 = 1;
-const TAB_TEAMS: u8 = 2;
 
 pub(super) struct DetailsPanelState {
     width: f32,
@@ -28,20 +27,6 @@ pub(super) struct DetailsPanelState {
     tab: Option<u8>,
     previous_tab: Option<u8>,
     transition: u64,
-    pub(super) teams_open: bool,
-    pub(super) teams: Option<Entity<super::teams_panel::TeamsPanel>>,
-    teams_subscription: Option<Subscription>,
-    teams_chat_subscription: Option<Subscription>,
-    teams_tab_subscription: Option<Subscription>,
-    teams_board_subscription: Option<Subscription>,
-    teams_document_subscription: Option<Subscription>,
-    /// Last terminal pane the user had focused. The Teams drawer keeps polling
-    /// while Settings is open, and starting a team must still bind the
-    /// coordinator to that terminal instead of guessing or spawning a Tab.
-    last_terminal_cwd: Option<std::path::PathBuf>,
-    last_terminal_group: Option<String>,
-    pub(super) last_terminal_pane: Option<i64>,
-    last_terminal_instance: Option<gpui::EntityId>,
 }
 
 impl Default for DetailsPanelState {
@@ -53,17 +38,6 @@ impl Default for DetailsPanelState {
             tab: None,
             previous_tab: None,
             transition: 0,
-            teams_open: false,
-            teams: None,
-            teams_subscription: None,
-            teams_chat_subscription: None,
-            teams_tab_subscription: None,
-            teams_board_subscription: None,
-            teams_document_subscription: None,
-            last_terminal_cwd: None,
-            last_terminal_group: None,
-            last_terminal_pane: None,
-            last_terminal_instance: None,
         }
     }
 }
@@ -81,11 +55,13 @@ impl NebulaWorkspace {
         view: crate::display::side_panel::PanelView,
         cx: &mut Context<Self>,
     ) {
+        if self.chat_in_main() {
+            return;
+        }
         self.side_panel_anim_armed = !tab_reveal_instant(cx);
         self.side_panel.toggle(view);
         self.file_tree_menu = None;
         if !self.side_panel.open {
-            self.deactivate_teams_panel(cx);
             cx.notify();
             return;
         }
@@ -128,8 +104,8 @@ impl NebulaWorkspace {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> Button {
-        let visible = self.side_panel.open;
-        toolbar_button("toggle-right-sidebar", IconName::PanelRight, disabled)
+        let visible = self.side_panel.open && !self.chat_in_main();
+        toolbar_button("toggle-right-sidebar", IconName::PanelRight, disabled || self.chat_in_main())
             .debug_selector(|| "toggle-right-sidebar".to_owned())
             .selected(visible)
             .when(visible, |button| button.bg(cx.theme().secondary))
@@ -139,203 +115,7 @@ impl NebulaWorkspace {
             }))
     }
 
-    fn select_teams_section(&mut self, cx: &mut Context<Self>) {
-        if !self.side_panel.open {
-            self.toggle_side_panel(self.side_panel.view, cx);
-        }
-        self.details_panel.teams_open = true;
-        self.file_tree_menu = None;
-        cx.notify();
-    }
-
-    fn deactivate_teams_panel(&mut self, cx: &mut Context<Self>) {
-        if self.chat_in_main() {
-            return;
-        }
-        if let Some(panel) = &self.details_panel.teams {
-            panel.update(cx, |panel, cx| {
-                panel.wide_chat = false;
-                panel.set_active(false, None, cx);
-            });
-        }
-    }
-
-    fn team_pane_choices(&self, cx: &App) -> Vec<(String, String)> {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let mut choices = Vec::new();
-        for (ix, tab) in self.tabs.iter().enumerate() {
-            let WorkspaceTab::Terminal { panes, .. } = tab else { continue };
-            let title = self.tab_title(ix, cx);
-            for pane in panes {
-                if pane.view.read(cx).has_live_session() {
-                    let id = pane.id.to_string();
-                    let label = language.format(
-                        Message::WorkspaceTeamsPaneChoice,
-                        &[("id", &id), ("title", title.as_ref())],
-                    );
-                    choices.push((id, label));
-                }
-            }
-        }
-        choices
-    }
-
-    fn ensure_teams_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<super::teams_panel::TeamsPanel> {
-        if let Some(panel) = &self.details_panel.teams {
-            return panel.clone();
-        }
-        let workspace = cx.entity().downgrade();
-        let panel = cx.new(|cx| {
-            let mut panel = super::teams_panel::TeamsPanel::new(cx);
-            panel.set_ephemeral_window(self.runtime_window_id);
-            panel.pane_choices = Some(Box::new(move |cx| {
-                workspace
-                    .upgrade()
-                    .map(|entity| entity.read(cx).team_pane_choices(cx))
-                    .unwrap_or_default()
-            }));
-            panel
-        });
-        self.details_panel.teams_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |this,
-             _: &Entity<super::teams_panel::TeamsPanel>,
-             event: &super::teams_panel::FocusPaneRequested,
-             window,
-             cx| {
-                this.focus_team_member(event.pane_id, event.window_id, window, cx);
-            },
-        ));
-        self.details_panel.teams_chat_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |workspace, _, _: &super::teams_panel::OpenChatTabRequested, window, cx| {
-                workspace.open_chat_tab(window, cx);
-            },
-        ));
-        // "Start Hub" no longer spawns a process: the workspace opens a
-        // background terminal tab that owns the hub and shows its log.
-        self.details_panel.teams_tab_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |this,
-             panel: &Entity<super::teams_panel::TeamsPanel>,
-             _: &super::teams_panel::OpenHubTabRequested,
-             window,
-             cx| {
-                if let Err(message) = this.open_hub_terminal_tab(window, cx) {
-                    // Deferred: the panel is mid-update while it emits, so a
-                    // direct update here would re-borrow it.
-                    let panel = panel.clone();
-                    cx.defer(move |cx| {
-                        panel.update(cx, |panel, cx| panel.hub_tab_failed(message, cx));
-                    });
-                }
-            },
-        ));
-        // "Open task board" opens a foreground terminal tab running the board.
-        self.details_panel.teams_board_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |this,
-             _: &Entity<super::teams_panel::TeamsPanel>,
-             event: &super::teams_panel::OpenBoardTabRequested,
-             window,
-             cx| {
-                let _ = this.open_board_terminal_tab(
-                    event.launch.clone(),
-                    event.name.clone(),
-                    window,
-                    cx,
-                );
-            },
-        ));
-        // Briefs, reports and team.json open with the system default app;
-        // the workspace owns the routing and the panel only names the path.
-        self.details_panel.teams_document_subscription = Some(cx.subscribe_in(
-            &panel,
-            window,
-            |_this,
-             _: &Entity<super::teams_panel::TeamsPanel>,
-             event: &super::teams_panel::OpenDocumentRequested,
-             _window,
-             _cx| {
-                open_in_file_manager(&event.path);
-            },
-        ));
-        self.details_panel.teams = Some(panel.clone());
-        panel
-    }
-
-    pub(super) fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat)) {
-            self.activate_tab(index, window, cx);
-        } else {
-            self.leave_settings(window, cx);
-            self.insert_new_tab(WorkspaceTab::Chat);
-            self.focus_active(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn chat_in_main(&self) -> bool {
-        !self.settings_open && matches!(self.tabs.get(self.active), Some(WorkspaceTab::Chat))
-    }
-
-    // One panel, one polling lifetime. Keep the last terminal context while chatting.
-    pub(super) fn sync_teams_activity(
-        &mut self,
-        open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remember_teams_terminal(cx);
-        self.sync_teams_context(open, window, cx);
-    }
-
-    pub(super) fn remember_teams_terminal(&mut self, cx: &App) {
-        let Some(pane) = self.active_pane_id() else { return };
-        let Some(view) = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view) else {
-            return;
-        };
-        self.details_panel.last_terminal_instance = Some(view.entity_id());
-        self.details_panel.last_terminal_cwd = self.active_teams_cwd(cx);
-        self.details_panel.last_terminal_group = self.active_tab_group_name();
-        self.details_panel.last_terminal_pane = Some(pane);
-    }
-
-    fn sync_teams_context(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let wide = self.chat_in_main();
-        if !wide && (!open || !self.details_panel.teams_open) {
-            self.deactivate_teams_panel(cx);
-            return;
-        }
-        let panel = self.ensure_teams_panel(window, cx);
-        panel.update(cx, |panel, cx| {
-            if panel.wide_chat != wide {
-                panel.wide_chat = wide;
-                panel.pending_chat_bottom = true;
-                cx.notify();
-            }
-            let details = &self.details_panel;
-            panel.set_context(
-                details.last_terminal_pane,
-                details.last_terminal_instance,
-                details.last_terminal_group.clone(),
-            );
-            panel.set_active(true, details.last_terminal_cwd.clone(), cx);
-        });
-    }
-
     fn details_tab(&self, _cx: &App) -> u8 {
-        if self.details_panel.teams_open {
-            return TAB_TEAMS;
-        }
         if self.side_panel.view == PanelView::Files { TAB_FILES } else { TAB_GIT }
     }
 
@@ -351,20 +131,10 @@ impl NebulaWorkspace {
             | Some(crate::display::side_panel::VcsKind::SvnRepository) => "SVN",
             _ => "Git",
         };
-        let mut tabs = Vec::new();
-        tabs.push((
-            TAB_FILES,
-            "side-panel-files",
-            language.text(Message::CommonFiles),
-            IconName::FolderClosed,
-        ));
-        tabs.push((TAB_GIT, "side-panel-git", vcs_name, IconName::Github));
-        tabs.push((
-            TAB_TEAMS,
-            "side-panel-teams",
-            language.text(Message::WorkspaceTeamsTab),
-            IconName::Bot,
-        ));
+        let tabs = [
+            (TAB_FILES, "side-panel-files", language.text(Message::CommonFiles), IconName::FolderClosed),
+            (TAB_GIT, "side-panel-git", vcs_name, IconName::Github),
+        ];
         let label_limit =
             (width - 16.0 - tabs.len() as f32 * HEADER_CONTROL_SIZE - tabs.len() as f32 * 2.0)
                 .max(0.0);
@@ -435,16 +205,10 @@ impl NebulaWorkspace {
                         view.toggle_side_panel(view.side_panel.view, cx);
                         return;
                     }
-                    match index {
-                        TAB_TEAMS => view.select_teams_section(cx),
-                        _ => {
-                            view.details_panel.teams_open = false;
-                            view.select_side_panel_view(
-                                if index == TAB_FILES { PanelView::Files } else { PanelView::Git },
-                                cx,
-                            );
-                        },
-                    }
+                    view.select_side_panel_view(
+                        if index == TAB_FILES { PanelView::Files } else { PanelView::Git },
+                        cx,
+                    );
                 }))
                 .with_animation(
                     (id, serial),
@@ -471,7 +235,7 @@ impl NebulaWorkspace {
             // 切换偏好时面板可能已经关闭，旧动画标志不得保留布局占位。
             self.side_panel_anim_armed = false;
         }
-        if (self.chat_in_main() && self.details_panel.teams_open)
+        if self.chat_in_main()
             || (!self.side_panel_anim_armed && !self.side_panel.open)
         {
             return div().into_any_element();
@@ -495,19 +259,10 @@ impl NebulaWorkspace {
             panel_width(self.details_panel.width, f32::from(window.viewport_size().width))
         };
         let remote = open && self.route_remote_browser(window, cx);
-        let teams_open = self.details_panel.teams_open;
-        let panel = if teams_open {
-            self.details_panel
-                .teams
-                .as_ref()
-                .map(|panel| panel.clone().into_any_element())
-                .unwrap_or_else(|| div().into_any_element())
-        } else {
-            match self.side_panel.view {
-                PanelView::Files if remote => self.render_remote_files(cx),
-                PanelView::Files => self.render_file_tree(cx),
-                PanelView::Git => self.render_git_tree(window, cx),
-            }
+        let panel = match self.side_panel.view {
+            PanelView::Files if remote => self.render_remote_files(cx),
+            PanelView::Files => self.render_file_tree(cx),
+            PanelView::Git => self.render_git_tree(window, cx),
         };
         let band = v_flex()
             .relative()
@@ -576,7 +331,7 @@ impl NebulaWorkspace {
     ) -> Option<gpui::AnyElement> {
         if !self.side_panel.open
             || self.settings_open
-            || (self.chat_in_main() && self.details_panel.teams_open)
+            || self.chat_in_main()
         {
             return None;
         }

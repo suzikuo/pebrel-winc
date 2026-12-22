@@ -33,7 +33,7 @@ impl TeamsPanel {
     /// draft-deferred team. Auto-follow sends `None` so polls re-evaluate
     /// evidence instead of treating the previous project id as intent.
     pub(super) fn explicit_project_id(&self) -> Option<String> {
-        if self.project_pinned || self.follow_deferred {
+        if self.wide_chat || self.project_pinned || self.follow_deferred {
             self.selected_project.clone()
         } else {
             None
@@ -105,10 +105,9 @@ impl TeamsPanel {
 
     /// Current composer text, whether or not an Input entity already exists.
     pub(super) fn current_draft_text(&self, cx: &Context<Self>) -> String {
-        self.chat_input
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string())
-            .or_else(|| self.pending_draft_restore.clone())
+        self.pending_draft_restore.clone().or_else(|| {
+            self.chat_input.as_ref().map(|input| input.read(cx).value().to_string())
+        })
             .unwrap_or_default()
     }
 
@@ -144,12 +143,13 @@ impl TeamsPanel {
     /// `self.data` with the new team's snapshot.
     pub(super) fn begin_team_switch(&mut self, cx: &Context<Self>) {
         self.stash_current_draft(cx);
+        self.stash_channel_view();
         self.remember_channel();
     }
 
     /// Restore the last channel and its draft for the team now bound to the
     /// panel. Runs after a team snapshot (or explicit switch) is installed.
-    pub(super) fn restore_team_channel_draft(&mut self, reset_input: bool) {
+    pub(super) fn restore_team_channel_draft(&mut self, reset_input: bool, cx: &mut Context<Self>) {
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
             return;
         };
@@ -169,6 +169,7 @@ impl TeamsPanel {
         self.selected_thread_id = thread_id.clone();
         let text = self.drafts.get(&(project_id, thread_id)).cloned().unwrap_or_default();
         self.pending_draft_restore = Some(text);
+        self.restore_channel_view(cx);
         if reset_input {
             self.reset_chat_input();
         }
@@ -176,9 +177,9 @@ impl TeamsPanel {
 
     /// After a team switch: restore the target team's channel and draft, or
     /// reset the composer when no team is bound anymore.
-    pub(super) fn finish_team_switch(&mut self, has_team: bool) {
+    pub(super) fn finish_team_switch(&mut self, has_team: bool, cx: &mut Context<Self>) {
         if has_team {
-            self.restore_team_channel_draft(true);
+            self.restore_team_channel_draft(true, cx);
         } else {
             self.reset_chat_input();
             self.selected_thread_id = "general".to_owned();
@@ -214,7 +215,8 @@ impl TeamsPanel {
         if project.is_none() && !self.matches.iter().any(|m| m.project_id == project_id) {
             return;
         }
-        let running = project.is_some_and(|p| p.ephemeral || p.state == "running");
+        self.terminal_route = None;
+        let running = self.wide_chat || project.is_some_and(|p| p.ephemeral || p.state == "running");
         if self.data.project.as_ref().is_some_and(|p| p.id == project_id) {
             self.project_picker_open = false;
             self.project_pinned = true;
@@ -248,6 +250,7 @@ impl TeamsPanel {
             project: all_projects.iter().find(|p| p.id == project_id).cloned(),
             all_projects,
             hub_matches: std::mem::take(&mut self.data.hub_matches),
+            workspace_approvals: std::mem::take(&mut self.data.workspace_approvals),
             ..TeamsSnapshot::default()
         };
         self.selected_project = Some(project_id);
@@ -270,8 +273,11 @@ impl TeamsPanel {
         self.chat_anchor_scroll_pending = false;
         self.pending_anchor_refetch = false;
         self.chat_read_retry_pending = false;
+        self.chat_read_inflight = None;
+        self.chat_read_tail = None;
         self.pending_reminder_jump = None;
-        self.restore_team_channel_draft(true);
+        self.card_ui = Default::default();
+        self.restore_team_channel_draft(true, cx);
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;
         self.settings_feedback = None;

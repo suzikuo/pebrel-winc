@@ -17,7 +17,7 @@ impl Render for NebulaWorkspace {
         // 「各写一份」，主题在这一帧中途换掉就会出现半旧半新的卡缝。
         let card_style = crate::gpui_shell::theme::PaneCardStyle::current(cx);
         let window_backdrop = self.window_backdrop.clone();
-        self.sync_teams_activity(self.side_panel.open, window, cx);
+        self.sync_teams_activity(window, cx);
         let draw_file_divider = self.side_panel.open && !self.chat_in_main();
         let sidebar_logo_target_px =
             (TAB_LABEL_ICON_SIZE * window.scale_factor()).round().max(1.0) as u32;
@@ -43,8 +43,7 @@ impl Render for NebulaWorkspace {
                     let terminal = self.render_terminal_tab(self.active, !scratch_focused, cx);
                     Some(self.render_with_scratch(terminal, scratch_focused, cx))
                 },
-                Some(WorkspaceTab::Chat) => self.details_panel.teams.clone()
-                    .map(|panel| panel.into_any_element()),
+                Some(WorkspaceTab::Chat { panel }) => Some(panel.clone().into_any_element()),
                 Some(WorkspaceTab::Settings { view, .. }) => {
                     Some(gpui::IntoElement::into_any_element(view.clone()))
                 },

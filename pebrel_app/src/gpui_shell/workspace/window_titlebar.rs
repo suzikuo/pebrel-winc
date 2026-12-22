@@ -124,6 +124,9 @@ impl NebulaWorkspace {
     /// The platform owns the inset next to its native window controls.
     pub(super) fn title_bar_right_controls(&self, _cx: &mut Context<Self>) -> gpui::Div {
         let controls = title_bar_panel_controls()
+            .when(self.tabs_position == pebrel_settings::TabsPositionName::Top, |controls| {
+                controls.child(self.render_teams_toolbar(_cx))
+            })
             .gap(px(TITLE_BAR_CONTROL_GAP))
             .pr(px(crate::platform::window_chrome::RIGHT_CONTROLS_INSET));
         #[cfg(windows)]

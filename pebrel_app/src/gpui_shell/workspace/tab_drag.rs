@@ -142,11 +142,11 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn over_ephemeral_bar(&self, position: Point<Pixels>, cx: &Context<Self>) -> bool {
-        self.details_panel.teams.as_ref().is_some_and(|panel| panel.read(cx).ephemeral_hit(position))
+        self.chat_in_main() && self.teams_panel().is_some_and(|panel| panel.read(cx).ephemeral_hit(position))
     }
 
     pub(super) fn drop_team_pane(&self, pane_id: u64, cx: &mut Context<Self>) {
-        let Some(panel) = self.details_panel.teams.clone() else { return };
+        let Some(panel) = self.teams_panel().cloned() else { return };
         let Ok(id) = i64::try_from(pane_id) else { return };
         // The live pane picker reads this workspace, so release its update borrow first.
         cx.defer(move |cx| {

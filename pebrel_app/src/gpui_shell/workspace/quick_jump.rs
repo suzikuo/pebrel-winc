@@ -49,7 +49,7 @@ fn tab_rows(
             WorkspaceTab::Terminal { .. } => {
                 (language.pick("终端", "Terminal"), IconName::SquareTerminal.path())
             },
-            WorkspaceTab::Chat => (language.text(crate::i18n::Message::WorkspaceTeamsSegmentMessages), IconName::PanelLeft.path()),
+            WorkspaceTab::Chat { .. } => (language.text(crate::i18n::Message::WorkspaceTeamsSegmentMessages), IconName::PanelLeft.path()),
             WorkspaceTab::Settings { .. } => {
                 (language.pick("设置", "Settings"), IconName::Settings.path())
             },

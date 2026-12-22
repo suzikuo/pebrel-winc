@@ -26,8 +26,7 @@ impl NebulaWorkspace {
                     Some(view) => view.read(cx).focus_handle(cx),
                     None => return,
                 },
-                Some(WorkspaceTab::Chat) => {
-                    let Some(panel) = &self.details_panel.teams else { return };
+                Some(WorkspaceTab::Chat { panel }) => {
                     let Some(input) = &panel.read(cx).chat_input else { return };
                     input.read(cx).focus_handle(cx)
                 },
@@ -62,7 +61,7 @@ impl NebulaWorkspace {
             }
             self.reveal_active_tab();
             // Keep the focused terminal context even when Settings opens before the next frame.
-            self.remember_teams_terminal(cx);
+            self.remember_teams_terminal();
             if let Some(WorkspaceTab::Terminal { panes, .. }) = self.tabs.get(ix) {
                 for pane in panes {
                     pane.view.update(cx, |view, cx| view.release_staggered_startup_command(cx));

@@ -202,7 +202,6 @@ impl TeamsPanel {
                 panel.report_preview =
                     Some(ReportPreview { title: path.display().to_string(), body, error: None });
                 panel.local_preview = Some(path);
-                cx.emit(OpenChatTabRequested);
                 cx.notify();
             });
         }));

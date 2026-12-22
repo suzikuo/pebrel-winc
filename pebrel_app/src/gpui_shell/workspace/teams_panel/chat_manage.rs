@@ -139,7 +139,6 @@ impl TeamsPanel {
             for (action, label) in [
                 ("manage", Message::WorkspaceTeamsChatManage),
                 ("config", Message::WorkspaceTeamsChatConfig),
-                ("open", Message::WorkspaceTeamsChatOpenTab),
                 ("dissolve", Message::WorkspaceTeamsChatDissolve),
             ] {
                 if action == "dissolve" && id == "general" {
@@ -158,17 +157,9 @@ impl TeamsPanel {
                         if let Some(panel) = owner.upgrade() {
                             panel.update(cx, |panel, cx| {
                                 panel.member_menu = None;
-                                if action == "open" {
-                                    panel.select_thread(id.clone(), cx);
-                                    cx.emit(OpenChatTabRequested);
-                                } else {
-                                    panel.open_group_dialog(
-                                        id.clone(),
-                                        action == "dissolve",
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                panel.open_group_dialog(
+                                    id.clone(), action == "dissolve", window, cx,
+                                );
                                 cx.notify();
                             });
                         }

@@ -73,6 +73,7 @@ mod member_ops;
 mod route;
 mod selectors;
 mod settings_dialog;
+mod workspace_chat;
 
 use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
 use route::PaneOwnerSnapshot;
@@ -126,7 +127,6 @@ pub(super) struct FocusPaneRequested {
 /// Emitted by "start Hub": the workspace opens the background hub terminal tab.
 /// The panel does not spawn a process itself, so the hub is owned by Pebrel.
 pub(super) struct OpenHubTabRequested;
-pub(super) struct OpenChatTabRequested;
 
 /// Emitted by "open task board": the workspace opens a foreground terminal tab
 /// running the project's TUI board. The panel resolves the launch identity; the
@@ -305,6 +305,8 @@ pub(super) struct TeamsPanel {
     /// waiting to be loaded into the composer.
     drafts: std::collections::HashMap<(String, String), String>,
     last_channels: std::collections::HashMap<String, String>,
+    channel_views: std::collections::HashMap<(String, String), workspace_chat::ChannelView>,
+    terminal_route: Option<workspace_chat::TerminalRoute>,
     pending_draft_restore: Option<String>,
     pub(super) follow_deferred: bool,
     /// Main-chat member/task detail stack and its focus owner.
@@ -363,7 +365,6 @@ pub(super) struct TeamsPanel {
 }
 
 impl gpui::EventEmitter<FocusPaneRequested> for TeamsPanel {}
-impl gpui::EventEmitter<OpenChatTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenHubTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenBoardTabRequested> for TeamsPanel {}
 impl gpui::EventEmitter<OpenDocumentRequested> for TeamsPanel {}
@@ -473,6 +474,8 @@ impl TeamsPanel {
             member_row_focus: std::cell::RefCell::new(std::collections::HashMap::new()),
             drafts: std::collections::HashMap::new(),
             last_channels: std::collections::HashMap::new(),
+            channel_views: Default::default(),
+            terminal_route: None,
             pending_draft_restore: None,
             follow_deferred: false,
             chat_detail: Default::default(),
@@ -589,7 +592,9 @@ impl TeamsPanel {
                         if !panel.active || panel.generation != generation {
                             return false;
                         }
-                        panel.start_fetch(cx);
+                        if !panel.loading {
+                            panel.start_fetch(cx);
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -607,61 +612,6 @@ impl TeamsPanel {
         }
     }
 
-    fn start_fetch(&mut self, cx: &mut Context<Self>) {
-        if self.command_center.is_some() && !self.wide_chat {
-            self.fetch_command_center(cx);
-            return;
-        }
-        let fetch = self.fetch.clone();
-        let pane_snapshot = self.pane_owner_for_fetch();
-        let query = TeamsFetchQuery {
-            cwd: self.cwd.clone(),
-            pane_id: self.active_pane_id,
-            pane_instance: self.active_pane_instance,
-            group: self.active_group.clone(),
-            pane_snapshot,
-            resolve: std::mem::take(&mut self.resolve_pending),
-            // Only an explicit user pick (or a draft-deferred team) pins the
-            // snapshot. Auto-follow re-evaluates evidence every poll.
-            project_id: self.explicit_project_id(),
-            cached_matches: self.data.hub_matches.clone(),
-            thread_id: Some(
-                self.pending_reminder_jump
-                    .as_ref()
-                    .map(|jump| jump.thread_id.clone())
-                    .unwrap_or_else(|| self.active_thread_id()),
-            ),
-            thread_anchor_rowid: self.chat_anchor_rowid,
-        };
-        let generation = self.generation;
-        let pane_context = (query.pane_id, query.pane_instance);
-        self.loading = true;
-        let task = cx.background_executor().spawn(async move { (fetch)(query) });
-        self.fetch_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                let loading_painted = panel.loading_painted;
-                panel.loading = false;
-                panel.loading_painted = false;
-                if panel.generation != generation
-                    || (panel.active_pane_id, panel.active_pane_instance) != pane_context
-                {
-                    return;
-                }
-                let changed = panel.apply(outcome, cx);
-                panel.sync_chat_feed(cx);
-                panel.resume_ephemeral(cx);
-                let refetch = std::mem::take(&mut panel.pending_anchor_refetch);
-                if changed || loading_painted {
-                    cx.notify();
-                }
-                if refetch {
-                    panel.start_fetch(cx);
-                }
-            });
-        }));
-    }
-
     /// Applies one poll result and reports whether any visible state changed.
     /// Equivalent polls leave the panel untouched so the cached chat subtree can
     /// skip repaint; task/request lifecycle fields stay here for all callers.
@@ -676,6 +626,9 @@ impl TeamsPanel {
         if self.online != outcome.online {
             self.online = outcome.online;
             changed = true;
+        }
+        if self.wide_chat && !self.online {
+            return changed;
         }
         match outcome.snapshot {
             Ok(mut snapshot) => {
@@ -712,7 +665,6 @@ impl TeamsPanel {
                     self.reply = None;
                     self.card_ui = Default::default();
                     self.agent_stream = None;
-                    self.finish_team_switch(next.is_some());
                     self.pending_chat_bottom = true;
                     self.chat_at_tail = false;
                     self.chat_read_inflight = None;
@@ -735,6 +687,7 @@ impl TeamsPanel {
                     self.report_run_toggled.clear();
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
+                    self.finish_team_switch(next.is_some(), cx);
                     changed = true;
                 }
                 if self.resolve_pending_reminder_jump() {

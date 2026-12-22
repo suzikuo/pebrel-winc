@@ -64,7 +64,7 @@ impl TeamsPanel {
                         })),
                 )
             })
-            .when(has_team && self.project_pinned && !self.project_picker_open, |row| {
+            .when(!self.wide_chat && has_team && self.project_pinned && !self.project_picker_open, |row| {
                 row.child(
                     Button::new("teams-follow-restore")
                         .xsmall()
@@ -1061,11 +1061,16 @@ impl Render for TeamsPanel {
         }
         if !self.project_picker_open
             && self.data.project.is_some()
-            && (self.wide_chat || (self.segment == Segment::Messages && self.in_conversation))
+            && self.command_center.is_none()
+            && self.create_team.is_none()
+            && (!self.wide_chat || self.online)
+            && self.segment == Segment::Messages
+            && (self.wide_chat || self.in_conversation)
         {
             let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(cx));
             let chat = self.render_group_chat_view(cx);
-            let body: gpui::AnyElement = match (self.wide_chat, detail) {
+            let side_by_side = self.wide_chat && window.viewport_size().width >= px(860.);
+            let body: gpui::AnyElement = match (side_by_side, detail) {
                 // Wide: side by side so the report stays readable while typing.
                 (true, Some(detail)) => h_flex()
                     .size_full()
@@ -1104,7 +1109,17 @@ impl Render for TeamsPanel {
                 .p_2()
                 .gap_2()
                 .text_sm()
-                .when(self.wide_chat, |view| view.child(self.render_status_bar(cx)))
+                .when(self.wide_chat, |view| view.child(
+                    h_flex().child(div().flex_1().child(self.render_status_bar(cx)))
+                        .child(self.command_center_button(cx))
+                        .child(Button::new("teams-workspace-overview").small().ghost()
+                            .debug_selector(|| "teams-workspace-overview".to_owned())
+                            .label(language.text(Message::WorkspaceTeamsSegmentOverview))
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.set_segment(Segment::Overview, window, cx);
+                            }))),
+                ))
+                .children(self.render_terminal_route(cx))
                 .child(self.ephemeral_bar(cx))
                 .children(self.render_feedback_banner(cx))
                 .child(body)
@@ -1140,7 +1155,8 @@ impl Render for TeamsPanel {
             .gap_2()
             .text_sm();
 
-        root = root.child(status).child(self.command_center_button(cx));
+        root = root.child(status).child(self.command_center_button(cx))
+            .children(self.render_terminal_route(cx));
         if let Some(label) = self.report_loading.clone() {
             root = root.child(
                 div()
@@ -1230,7 +1246,7 @@ impl Render for TeamsPanel {
                 .into_any_element();
         };
 
-        if project.ephemeral {
+        if project.ephemeral && self.segment == Segment::Messages {
             return root.child(self.render_group_chat_view(cx)).into_any_element();
         }
         root = root.child(self.render_hero_card(&project, cx));
