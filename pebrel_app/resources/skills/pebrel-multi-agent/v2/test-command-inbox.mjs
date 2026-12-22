@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OrchStore } from "./db.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
-import { startHub } from "./orch-hub.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 async function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-inbox-"));
-  const hub = await startHub({ port: 0, quiet: true, registryPath: path.join(dir, "registry.json"),
+  const hub = await orchFixture.hub({ port: 0, quiet: true, registryPath: path.join(dir, "registry.json"),
     pebrelRunner: () => ({ ok: true, result: { panes: [] } }) });
   const daemons = [];
   t.after(async () => {
@@ -30,8 +31,7 @@ async function fixture(t) {
     assert.equal(init.status, 201);
     const project = init.data.project;
     if (!online) return { project, store: new OrchStore(path.join(project.bus, "v2", "state.sqlite")) };
-    const daemon = await startDaemon({ busDir: project.bus, projectRoot: root, port: 0, enablePebrel: false,
-      hubUrl: hub.meta.url, hubToken: hub.hubToken, hubProjectId: project.id,
+    const daemon = await orchFixture.connectedDaemon(hub, project.id, { busDir: project.bus, projectRoot: root, port: 0, enablePebrel: false,
       pebrelListFn: () => ({ ok: false, error: "no_panes_in_fixture" }) });
     daemons.push(daemon);
     return { project, store: daemon.store };

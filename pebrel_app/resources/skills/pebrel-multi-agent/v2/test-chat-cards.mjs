@@ -12,8 +12,9 @@ import {
   validateCardResponse,
 } from "./cards.mjs";
 import { listDueWakes } from "./delivery.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
-import { startHub } from "./orch-hub.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 function storeFixture(t, { nowFn } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-cards-"));
@@ -220,7 +221,7 @@ test("expired, closed, unauthorized and tampered submissions fail with stable co
 
 async function daemonFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-cards-"));
-  const hub = await startHub({
+  const hub = await orchFixture.hub({
     port: 0, quiet: true, registryPath: path.join(dir, "registry.json"),
     pebrelRunner: () => ({ ok: true, result: { panes: [] } }),
   });
@@ -231,9 +232,8 @@ async function daemonFixture(t) {
     body: JSON.stringify({ root, name: "cards", group: "group-cards" }),
   }).then((res) => res.json());
   assert.ok(init.project?.id);
-  const daemon = await startDaemon({
+  const daemon = await orchFixture.connectedDaemon(hub, init.project.id, {
     busDir: init.project.bus, projectRoot: root, port: 0, enablePebrel: false,
-    hubUrl: hub.meta.url, hubToken: hub.hubToken, hubProjectId: init.project.id,
     pebrelListFn: () => ({ ok: false, error: "no_panes_in_fixture" }),
   });
   daemon.store.upsertMember({ id: "pm", role: "pm", cli: "pi" });

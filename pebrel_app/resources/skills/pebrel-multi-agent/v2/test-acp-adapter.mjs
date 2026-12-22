@@ -15,8 +15,10 @@ import { assertProviderAdapter } from "./provider-adapter.mjs";
 import { AgentRuntimeHostClient, startAgentRuntimeHost } from "./agent-runtime-host.mjs";
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { switchTarget } from "./member-quota-signals.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 import { getAcpConfig, hasAcp, loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 // Real wire fixtures captured verbatim from local `agy acp --stdio` (Antigravity ACP Server 1.5.30).
 const REAL_INIT_RESULT = {
@@ -580,10 +582,9 @@ for (const actor of ['dev-opus', 'lead', 'chair']) test(`headless ${actor} follo
   const panes = new Map([[12, { pane_id: 12, window_id: 1, state_change_seq: 1, task_state: "idle" }]]);
   const instance = { instance_generation: "gen-1", process_id: 900 };
 
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
     busDir: bus,
-    hubMetaDir: path.join(root, "no-hub"),
     mount,
     pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [...panes.values()] } }),
     pebrelReadViewportFn: () => "",
@@ -819,10 +820,9 @@ test("switch-agent supports ACP CLIs and cleanly falls back to PTY for non-ACP C
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const mount = { id: "switch-test", url: `http://127.0.0.1:${server.address().port}`, runtimeHostDir: hostDir };
   const panes = new Map();
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
     busDir: bus,
-    hubMetaDir: path.join(root, "no-hub"),
     mount,
     pebrelListFn: () => ({ ok: true, result: { instance_generation: "g1", process_id: 1, panes: [...panes.values()] } }),
     pebrelReadViewportFn: () => "❯\n",

@@ -7,6 +7,9 @@ import { AgentRuntimeHostClient, startAgentRuntimeHost, hostIdentity } from './a
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+useOrchTestFixture();
 
 test('auto-all filters each statement without masking later system guards', () => {
   for (const [command, expected] of [

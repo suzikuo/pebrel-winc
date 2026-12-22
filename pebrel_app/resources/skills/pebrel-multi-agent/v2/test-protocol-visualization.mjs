@@ -3,10 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { startDaemon } from "./orch-daemon.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 
-process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
-process.env.ORCH_HUB_DISCOVERY = "0";
+const orchFixture = useOrchTestFixture();
 
 async function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-protocol-viz-"));
@@ -42,10 +41,8 @@ async function fixture(t) {
     get store() { return daemon.store; },
     get daemon() { return daemon; },
   };
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
-    hubUrl: "",
-    hubMetaDir: path.join(root, "no-hub"),
     keepaliveEnabled: false,
     pebrelListFn: () => ({ ok: true, result: { panes: [...panes.values()] } }),
     pebrelSendFn: (paneId, _windowId, text) => {

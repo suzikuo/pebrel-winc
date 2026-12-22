@@ -4,13 +4,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { startDaemon } from "./orch-daemon.mjs";
-import { startHub } from "./orch-hub.mjs";
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
 import { memberOperationError } from "./member-quota.mjs";
 import { PiAgentSession } from "./pi-agent-session.mjs";
 import { startPiRuntimeHost } from "./pi-runtime-host.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const ok = { ok: true };
 const ready = "❯\n";
@@ -79,7 +80,7 @@ async function fixture(t, { rpc = false } = {}) {
     },
   };
   const start = async () => {
-    daemon = await startDaemon({ projectRoot: root, busDir: bus, hubMetaDir: path.join(root, "no-hub"),
+    daemon = await orchFixture.standalone({ projectRoot: root, busDir: bus,
       leaseTtlMs: 10_000, nowFn: () => now, jitterFn: () => 0, keepaliveEnabled: true, mount,
       pebrelListFn: () => ({ ok: true, result: { ...f.runtimeInstance, panes: [...panes.values()] } }),
       pebrelReadViewportFn: (p) => screens.get(p.pane_id) ?? ready,
@@ -119,7 +120,6 @@ async function fixture(t, { rpc = false } = {}) {
   return f;
 }
 
-process.env.PEBREL_CLI = "pebrel-not-installed-for-quota-tests";
 
 test("provider diagnostics interpret retry headers and bound the jitter and backoff", () => {
   const now = Date.parse("2026-12-10T12:00:00Z");
@@ -351,9 +351,9 @@ test("the Hub publishes paused members and proxies retry and switch with their u
   const registryPath = path.join(f.root, "hub", "registry.json");
   fs.mkdirSync(path.dirname(registryPath));
   fs.writeFileSync(registryPath, JSON.stringify({ projects: [
-    { id: "fixture", name: "fixture", root: f.root, bus: f.bus },
+    { id: "fixture", name: "fixture", group: "member-quota-fixture", root: f.root, bus: f.bus },
   ] }));
-  const hub = await startHub({ quiet: true, port: 0, registryPath, unified: false });
+  const hub = await orchFixture.hub({ quiet: true, port: 0, registryPath, unified: false });
   t.after(() => hub.stop());
   const request = async (route, body) => {
     const response = await fetch(`${hub.meta.url}/api/projects/fixture/${route}`, body == null ? {} : {

@@ -8,9 +8,11 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { startAgentRuntimeHost } from './agent-runtime-host.mjs';
-import { startHub } from "./orch-hub.mjs";
 import { ProjectMounts } from "./project-mounts.mjs";
 import { startWslHost } from "./wsl-host.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const send = (url, data, token) => fetch(url, {
   method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -53,7 +55,7 @@ test("mounted WSL proxy follows host health without a daemon beacon", async (t) 
   await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p], daemons: [daemon] }));
   process.env.ORCH_WSL_BEACON_POLL_MS = "80";
   // Use the existing registration without launching a real distro at startup.
-  hub = await startHub({ port: 0, quiet: true, registryPath, unified: false });
+  hub = await orchFixture.hub({ registryPath, unified: false, mockServers: [host] });
   const entry = () => hub.registry.daemons[0];
   async function waitFor(status) {
     for (let i = 0; i < 100; i++) {
@@ -84,7 +86,7 @@ test("unified HTTP, SSE and project databases isolate data and degraded mounts",
   const projects = await Promise.all([project(dir, "alpha"), project(dir, "beta"), project(dir, "broken", "{")]);
   await writeFile(registryPath, JSON.stringify({ version: 1, projects }));
   const options = { port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false } };
-  hub = await startHub(options);
+  hub = await orchFixture.hub(options);
   const url = (id, route) => `${hub.meta.url}/api/projects/${id}/${route}`;
   const [alpha, beta, broken] = await Promise.all(projects.map((p) => send(url(p.id, "mount")).then(async (res) => ({ status: res.status, data: await res.json() }))));
   assert.equal(alpha.data.daemon.pid, process.pid);
@@ -113,7 +115,7 @@ test("unified HTTP, SSE and project databases isolate data and degraded mounts",
   } finally { events.abort(); }
 
   await hub.stop();
-  hub = await startHub(options);
+  hub = await orchFixture.hub(options);
   const members = await fetch(url("alpha", "members")).then((res) => res.json());
   assert.equal(members.members[0].id, "alpha-only");
   assert.equal(await send(url("alpha", "unmount")).then((res) => res.status), 200);
@@ -135,7 +137,7 @@ test('mounted Hub persists channels and manages chat members and attachments', a
   await writeFile(path.join(hostDir, 'host.json'), JSON.stringify(host.meta));
   const p = await project(dir, 'alpha', JSON.stringify({ members: roster.map(m => ({ ...m, rpc: true })) }));
   await writeFile(registryPath, JSON.stringify({ version: 1, projects: [p] }));
-  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false } });
+  hub = await orchFixture.hub({ registryPath, projectOptions: { enablePebrel: false } });
   const base = `${hub.meta.url}/api/projects/alpha`;
   const request = async (route, body, method = body ? 'POST' : 'GET') => {
     const res = await fetch(`${base}/${route}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -229,7 +231,7 @@ test('Hub forwards member stream cursors and keeps each project scoped', async t
       ] } };
     },
   };
-  hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions: { enablePebrel: false, agentSessions } });
+  hub = await orchFixture.hub({ registryPath, projectOptions: { enablePebrel: false, agentSessions } });
   const base = `${hub.meta.url}/api/projects/alpha`;
   for (const path of ['/', '/index.html', '/app.js']) {
     const response = await fetch(`${hub.meta.url}${path}`);
@@ -263,7 +265,7 @@ test("explicit bind and launchSeat share pane ownership across projects and gene
   const pebrelRunner = (argv) => ({ ok: true, result: argv.includes("snapshot")
     ? { ...instance, windows: [{ id: 1, tabs: [{ index: 0, panes: [pane] }] }] }
     : { ...instance, panes: [pane] } });
-  hub = await startHub({ port: 0, quiet: true, registryPath, pebrelRunner, projectOptions: {
+  hub = await orchFixture.hub({ registryPath, pebrelRunner, projectOptions: {
     enablePebrel: false, pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [pane] } }),
   } });
   const url = (id, route) => `${hub.meta.url}/api/projects/${id}/${route}`;
@@ -324,15 +326,20 @@ test("WSL ensure reuses matching hosts and replaces stale code once under conten
   t.after(async () => {
     const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
     if (record) {
-      const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").catch(() => "");
-      if (args.split("\0").includes(metadata)) process.kill(record.pid, "SIGTERM");
+      const command = `/proc/${record.pid}/cmdline`;
+      const isOurHost = async () => (await readFile(command, "utf8").catch(() => "")).split("\0")[3] === metadata;
+      if (await isOurHost()) {
+        process.kill(record.pid, "SIGTERM");
+        for (let attempt = 0; attempt < 60 && await isOurHost(); attempt++) await delay(50);
+        assert.equal(await isOurHost(), false, "fixture WSL Host did not exit");
+      }
     }
     await rm(home, { recursive: true, force: true });
   });
   await cp(new URL("../", import.meta.url), skill, { recursive: true });
   const ensure = async () => {
     const { stdout } = await promisify(execFile)(process.execPath, [script, "ensure", key, path.join(home, "claims")], {
-      env: { ...process.env, HOME: home, ORCH_HUB_DISCOVERY: "0" }, timeout: 9000,
+      env: orchFixture.childEnv({ home }), timeout: 9000,
     });
     return JSON.parse(stdout.trim().split("ORCH_WSL_HOST=").at(-1));
   };

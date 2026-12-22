@@ -9,9 +9,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildMemberArgs, getTuiCommand, hasNativeHooks, isTuiReady, loadCatalog, prepareWorkerAgent, validateCatalog } from "../scripts/cli-catalog.mjs";
 import { resolveTeamRole } from "./team.mjs";
 import { APPROVAL_MODES, effectiveOrchConfig, loadOrchConfig, queryOrchConfig } from "./orch-config.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
 import { isEnhancedSafeReadonlyChain, ResidentApprover } from "./approver.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const orch = fileURLToPath(new URL("./orch.mjs", import.meta.url));
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -161,7 +163,7 @@ test("CLI and MCP see live effective configuration including hot approval update
     { id: "qa", role: "qa", cli: "pi", effort: "max" },
     { id: "designer", role: "designer", cli: "antigravity", mode: "accept-edits" },
   ] });
-  daemon = await startDaemon({ busDir: dir, projectRoot: dir, enablePebrel: false, hubMetaDir: path.join(dir, "no-hub"), cacheTtlMs: 1234 });
+  daemon = await orchFixture.standalone({ busDir: dir, projectRoot: dir, enablePebrel: false, cacheTtlMs: 1234 });
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "v2", "daemon.json"), "utf8"));
   const headers = { authorization: `Bearer ${meta.token}`, "content-type": "application/json" };
   async function request(endpoint, body = null, method = body ? "POST" : "GET") {
@@ -181,7 +183,8 @@ test("CLI and MCP see live effective configuration including hot approval update
   assert.equal(direct.effective.keepalive.max_count, 7);
   assert.equal(direct.effective.session_reset.cache_ttl_ms, 1234);
   assert.deepEqual(JSON.parse((await call("config_show", { cli: "qoder" })).result.content[0].text), direct);
-  const cli = await promisify(execFile)(process.execPath, [orch, "config", "show", "--bus", dir, "--cli", "qoder"]);
+  const cli = await promisify(execFile)(process.execPath, [orch, "config", "show", "--bus", dir, "--cli", "qoder"],
+    { env: orchFixture.childEnv() });
   assert.deepEqual(JSON.parse(cli.stdout), direct);
   assert.equal(JSON.parse((await call("config_validate", {})).result.content[0].text).ok, true);
 
@@ -196,7 +199,7 @@ test("CLI and MCP see live effective configuration including hot approval update
   assert.equal(saved.approval_mode, "auto-all");
   assert.equal(saved.approval_policy.audit_file_mirror, false);
   await daemon.stop();
-  daemon = await startDaemon({ busDir: dir, projectRoot: dir, enablePebrel: false, hubMetaDir: path.join(dir, "no-hub") });
+  daemon = await orchFixture.standalone({ busDir: dir, projectRoot: dir, enablePebrel: false });
   const restarted = await (await fetch(`${daemon.meta.url}/approval/config`, {
     headers: { authorization: `Bearer ${daemon.meta.token}` },
   })).json();

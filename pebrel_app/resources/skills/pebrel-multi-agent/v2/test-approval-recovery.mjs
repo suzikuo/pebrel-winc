@@ -11,8 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AcpClient } from "./acp-client.mjs";
 import { AcpAgentSession } from "./acp-agent-session.mjs";
 import { startAgentRuntimeHost } from "./agent-runtime-host.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
 import { evaluateRedlines } from "./redlines.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const INIT_RESULT = {
   protocolVersion: 1,
@@ -131,10 +133,9 @@ async function setup(t, { timeoutSec = 0 } = {}) {
   const mount = { id: "approval-recovery", url: `http://127.0.0.1:${server.address().port}`, runtimeHostDir: hostDir };
   const panes = new Map();
   const instance = { instance_generation: "gen-1", process_id: 901 };
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
     busDir: bus,
-    hubMetaDir: path.join(root, "no-hub"),
     mount,
     pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [...panes.values()] } }),
     pebrelReadViewportFn: () => "",

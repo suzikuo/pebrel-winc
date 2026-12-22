@@ -3,15 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { startDaemon } from "./orch-daemon.mjs";
 import { classifySessionCache, resolveCacheTtl } from "./cache-policy.mjs";
 import { effectiveOrchConfig, loadOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 
-// Keep isolated invocations from discovering the user's real Pebrel CLI or Hub.
-process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
-process.env.ORCH_HUB_DISCOVERY = "0";
+const orchFixture = useOrchTestFixture();
 
 const success = { ok: true };
 
@@ -88,10 +86,8 @@ async function fixture(t, { policy = null, ...options } = {}) {
     },
     get daemon() { return daemon; },
   };
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
-    hubUrl: "",
-    hubMetaDir: path.join(root, "no-hub"),
     keepaliveEnabled: false,
     nowFn: () => now,
     pebrelListFn: () => controls.list(),

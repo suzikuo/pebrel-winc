@@ -4,10 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { startHub, validateTeam } from "./orch-hub.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
+import { validateTeam } from "./orch-hub.mjs";
 import { handleProjectInit } from "./project-init.mjs";
 import { linuxToWslUnc, wslDistro } from "./wsl-env.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 async function fixture(t, paneId = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-project-init-"));
@@ -15,7 +17,7 @@ async function fixture(t, paneId = null) {
   const root = path.join(dir, "Sample with spaces");
   const instance = { process_id: 123, instance_generation: "project-init" };
   const pane = { id: paneId, pane_id: paneId, window_id: 1, cwd: root };
-  const hub = await startHub({ port: 0, quiet: true, registryPath, pebrelRunner: () => ({ ok: true, result: {
+  const hub = await orchFixture.hub({ port: 0, quiet: true, registryPath, pebrelRunner: () => ({ ok: true, result: {
     ...instance, windows: paneId == null ? [] : [{ id: 1, tabs: [{ panes: [pane] }] }],
   } }) });
   fs.mkdirSync(root);
@@ -129,10 +131,10 @@ test("WSL UNC roots retain the distro and store a guest-side project path", { sk
 
 test("start_now binds the explicit coordinator after an idempotent init", async (t) => {
   const { hub, root, teamPath, instance, pane } = await fixture(t, 42);
-  const [status, project] = await init(hub, { root, template: "lean", members: [{ id: "helper", on_leave: true }] });
+  const [status, project] = await init(hub, { root, group: "project-init-fixture", template: "lean", members: [{ id: "helper", on_leave: true }] });
   assert.equal(status, 201);
-  const daemon = await startDaemon({ busDir: path.dirname(teamPath), projectRoot: root, port: 0,
-    enablePebrel: false, hubUrl: hub.meta.url, hubToken: hub.hubToken, hubProjectId: project.project.id,
+  const daemon = await orchFixture.connectedDaemon(hub, project.project.id, { busDir: path.dirname(teamPath), projectRoot: root, port: 0,
+    enablePebrel: false,
     pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [pane] } }) });
   try {
     const [status, response] = await init(hub, { root, start_now: true, coordinator_pane_id: 42 });

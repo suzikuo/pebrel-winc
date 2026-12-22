@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OrchStore } from "./db.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
@@ -24,7 +26,7 @@ function fixture(t) {
 }
 
 async function daemonFor({ root, busDir }) {
-  return startDaemon({ busDir, projectRoot: root, port: 0, enablePebrel: false });
+  return orchFixture.standalone({ busDir, projectRoot: root, port: 0, enablePebrel: false });
 }
 
 test("explicit completion cannot create an unclaimable merge item", async (t) => {

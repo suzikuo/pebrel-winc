@@ -6,7 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { startHub } from './orch-hub.mjs';
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const cli = fileURLToPath(new URL('./orch.mjs', import.meta.url));
 const teams = '/api/ephemeral-teams';
@@ -18,7 +20,7 @@ async function fixture(t) {
   const sent = [];
   const panes = [11, 12, 13].map(pane_id => ({ pane_id, window_id: 7, task_state: 'idle', agent: { kind: 'pi' } }));
   let delivered = Promise.withResolvers();
-  const hub = await startHub({ port: 0, registryPath, quiet: true,
+  const hub = await orchFixture.hub({ port: 0, registryPath, quiet: true,
     pebrelRunner: args => { unsafe.push(args); return { ok: false }; },
     projectOptions: {
       pebrelListFn: () => ({ ok: true, result: { process_id: 25, instance_generation: 'mock', panes } }),
@@ -105,7 +107,7 @@ test('temporary chat sends only to idle peers, accepts CLI replies and pauses un
     assert.ok(sent[0].text.endsWith(`node "${cli}" send --bus "${project.bus}" --from "pane-1" --to all --thread "general" --body "<你的回复>"`));
     assert.doesNotMatch(sent[0].text, /team_inbox|job_complete|submit_turn_artifact/);
     await promisify(execFile)(process.execPath, [cli, 'send', '--bus', project.bus, '--from', 'pane-1',
-      '--to', 'all', '--thread', 'general', '--body', '第一轮'], { cwd, env: { ...process.env, ORCH_HUB_DISCOVERY: '0' } });
+      '--to', 'all', '--thread', 'general', '--body', '第一轮'], { cwd, env: orchFixture.childEnv() });
     assert.equal(sent.length, 1);
     panes[1].task_state = 'idle';
     await untilSent(2);

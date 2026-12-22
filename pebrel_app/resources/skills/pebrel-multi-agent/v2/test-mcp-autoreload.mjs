@@ -14,9 +14,11 @@ import { fileURLToPath } from "node:url";
 
 import { writeMcpConfigFile } from "./orch.mjs";
 import { buildCliArgv } from "./team.mjs";
+import { assertFixtureEndpoint, useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-process.env.ORCH_HUB_DISCOVERY = "0";
 
 function makeTempDir(prefix = "orch-mcp-autoreload-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -34,6 +36,8 @@ function closedPort() {
 }
 
 function writeMeta(busDir, { url, token }) {
+  assertFixtureEndpoint(url);
+  orchFixture.assertPath(path.join(busDir, "v2", "daemon.json"));
   fs.mkdirSync(path.join(busDir, "v2"), { recursive: true });
   fs.writeFileSync(
     path.join(busDir, "v2", "daemon.json"),
@@ -42,8 +46,10 @@ function writeMeta(busDir, { url, token }) {
 }
 
 function startMcp(busDir) {
+  orchFixture.assertPath(busDir);
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(__dirname, "orch-mcp.mjs"), "--bus", busDir, "--member", "tester"], {
     stdio: ["pipe", "pipe", "pipe"],
+    env: orchFixture.childEnv(),
     windowsHide: true,
   });
   const pending = new Map();
@@ -167,7 +173,11 @@ test("2. orch-mcp self-heals ECONNREFUSED by re-reading daemon.json (new port+to
     assert.equal(body.state, "queued");
     assert.equal(calls.ack - before, 1);
   } finally {
-    mcp.child.kill();
+    if (mcp.child.exitCode == null && mcp.child.signalCode == null) {
+      const exited = new Promise(resolve => mcp.child.once("exit", resolve));
+      mcp.child.kill();
+      await exited;
+    }
     await new Promise((r) => server.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
   }

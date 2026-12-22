@@ -5,7 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { startDaemon } from "./orch-daemon.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-undo-"));
@@ -40,10 +42,8 @@ async function fixture(t, options = {}) {
     },
     get daemon() { return daemon; },
   };
-  daemon = await startDaemon({
+  daemon = await orchFixture.standalone({
     projectRoot: root,
-    hubUrl: "",
-    hubMetaDir: path.join(root, "no-hub"),
     keepaliveEnabled: false,
     nowFn: () => now,
     pebrelListFn: () => ({ ok: true, result: { panes: [...panes.values()] } }),

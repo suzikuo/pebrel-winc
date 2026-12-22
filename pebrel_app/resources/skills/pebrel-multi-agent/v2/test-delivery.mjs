@@ -15,8 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { needsThreadIsolation, startDaemon } from "./orch-daemon.mjs";
+import { needsThreadIsolation } from "./orch-daemon.mjs";
 import { panesFromSnapshot } from "./attention-dispatcher.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const reset = { ok: false, error: { code: "cli_transport_error", message: "os error 10054" } };
 const success = { ok: true };
@@ -82,10 +85,8 @@ async function fixture(t, options = {}) {
     get daemon() { return daemon; },
   };
   const start = async () => {
-    daemon = await startDaemon({
+    daemon = await orchFixture.standalone({
       projectRoot: root,
-      hubUrl: "",
-      hubMetaDir: path.join(root, "no-hub"),
       keepaliveEnabled: false,
       nowFn: () => now,
       pebrelListFn: () => controls.list(),
@@ -182,10 +183,6 @@ function writeTeam(f, routes) {
 function audit(store, action) {
   return store.db.prepare("SELECT * FROM audit_log WHERE action = ? ORDER BY id").all(action);
 }
-
-// Keep isolated invocations from discovering the user's real Pebrel CLI or Hub.
-process.env.PEBREL_CLI = "pebrel-not-installed-for-tests";
-process.env.ORCH_HUB_DISCOVERY = "0";
 
 test("Pebrel event envelopes expose the authoritative pane lifecycle snapshot", () => {
   const pane = { id: 10, task_state: "finished", state_change_seq: 7, agent: { session_id: "session-10", state_source: "osc7501" } };
@@ -965,7 +962,7 @@ test('CLI positional, named and thread ACK stay scoped to the recipient', async 
   f.bind('dev', 1); f.bind('qa', 2);
   const { store } = f.daemon;
   const cli = (...args) => promisify(execFile)(process.execPath, [fileURLToPath(new URL('./orch.mjs', import.meta.url)),
-    'ack', ...args, '--member', 'dev', '--bus', path.join(f.root, '.agent-bus')]);
+    'ack', ...args, '--member', 'dev', '--bus', path.join(f.root, '.agent-bus')], { env: orchFixture.childEnv() });
   for (const flag of [[], ['--id']]) {
     const m = threadMessage(store, 'all', 'general', '@全员 hello', 'human');
     await cli(...flag, m.id);

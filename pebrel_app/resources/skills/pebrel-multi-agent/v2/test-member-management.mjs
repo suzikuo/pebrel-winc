@@ -8,8 +8,10 @@ import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { OrchStore } from "./db.mjs";
-import { startDaemon } from "./orch-daemon.mjs";
-import { coordinatorCwdMatches, startHub } from "./orch-hub.mjs";
+import { coordinatorCwdMatches } from "./orch-hub.mjs";
+import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+
+const orchFixture = useOrchTestFixture();
 
 const roster = [
   { id: "lead", role: "lead", cli: "pi", is_coordinator: true },
@@ -27,7 +29,7 @@ async function fixture(t, members = roster) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   fs.writeFileSync(teamPath, JSON.stringify({ members }));
   const registryPath = path.join(root, "registry.json");
-  fs.writeFileSync(registryPath, JSON.stringify({ version: 1, projects: [{ id: "demo", root, bus, name: "Demo" }] }));
+  fs.writeFileSync(registryPath, JSON.stringify({ version: 1, projects: [{ id: "demo", root, bus, name: "Demo", group: "member-management-fixture" }] }));
   const runtime = { instance: { process_id: 123, instance_generation: "first" }, available: true, panes: [] };
   const pane = (id, cwd = root, window_id = 1) => ({ id, pane_id: id, window_id, cwd, agent: { kind: "pi" }, task_state: "running" });
   const listed = () => ({ ok: true, result: { ...runtime.instance, panes: runtime.panes } });
@@ -36,7 +38,7 @@ async function fixture(t, members = roster) {
     enablePebrel: false, pebrelListFn: listed,
     pebrelPaneCloseFn: (args) => { closed.push(args); return { ok: true }; },
   };
-  const hub = await startHub({ port: 0, quiet: true, registryPath, projectOptions, pebrelRunner: () => {
+  const hub = await orchFixture.hub({ port: 0, quiet: true, registryPath, projectOptions, pebrelRunner: () => {
     if (!runtime.available) return { ok: false };
     const ids = [...new Set(runtime.panes.map((p) => p.window_id))];
     return { ok: true, result: { ...runtime.instance, windows: ids.map((id) => ({
@@ -57,8 +59,7 @@ async function fixture(t, members = roster) {
     fs.rmSync(root, { force: true, recursive: true, maxRetries: 5 });
   });
   const startLegacy = async (options = {}) => {
-    daemon = await startDaemon({ busDir: bus, projectRoot: root, ...projectOptions, ...options, port: 0,
-      hubUrl: hub.meta.url, hubToken: hub.hubToken, hubProjectId: "demo" });
+    daemon = await orchFixture.connectedDaemon(hub, "demo", { busDir: bus, projectRoot: root, ...projectOptions, ...options });
     return daemon;
   };
   return { root, bus, teamPath, dbPath, url, call, post, runtime, pane, listed, closed, startLegacy };
