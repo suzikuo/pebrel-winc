@@ -14,7 +14,7 @@ The registry exposes member bindings, project roots and WSL distribution identif
 
 ## Decision
 
-Active resolve and polling share the same selection function. Explicit selection and unique pane bindings precede worktrees and project roots. Equal-strength evidence remains visible for manual selection. Group fallback requires a unique running project with a confirmed root. Cached Hub paths are scoped to the project's registry roots and path namespace. A populated root list is authoritative. The display root is used for routing only when the list is absent or empty. Legacy pane ownership is scoped to the focused terminal view's GPUI entity ID and expires without fresh registry binding evidence.
+Active resolve and polling share the same selection function. Explicit selection and unique pane bindings precede worktrees and project roots. Equal-strength evidence remains visible for manual selection. Group fallback requires a unique running project with a confirmed root. Resolve can discover projects, so the panel lists the registry afterward. Before routing or caching a hit, it checks that the later list still registers the matched root or the main checkout of its worktree alias for that project in the same path namespace. Cached Hub paths remain scoped to that project's registry roots and path namespace. A populated root list is authoritative. The display root is used for routing only when the list is absent or empty. Legacy pane ownership is scoped to the focused terminal view's GPUI entity ID and expires without fresh registry binding evidence.
 
 ## Rejected alternatives
 
@@ -26,7 +26,7 @@ The terminal supplies cwd and pane facts without checking the filesystem in the 
 
 ## Validation
 
-See the route module's unit cases and the Teams pane tests for pane ownership, ties, path namespaces, active and cached evidence, and missing selections. The poll regression transfers a live directory between projects without changing the terminal cwd. The panel regression reuses a numeric pane ID with a new terminal entity and covers legacy missing and empty bindings.
+See the route module's unit cases and the Teams pane tests for pane ownership, ties, path namespaces, active and cached evidence, and missing selections. The poll regressions transfer a live directory between projects without changing the terminal cwd, including a transfer between the resolve and registry responses. The panel regression reuses a numeric pane ID with a new terminal entity and covers legacy missing and empty bindings.
 
 ## Supersedes
 

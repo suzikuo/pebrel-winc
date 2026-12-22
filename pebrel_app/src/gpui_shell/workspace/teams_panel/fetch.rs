@@ -240,9 +240,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             matches: Vec::new(),
         };
     }
-    // Active resolve fetches fresh hub path evidence once per cwd change; polls
-    // reuse the cached matches. Both feed the same unified routing function
-    // below, which also recomputes local registry evidence every time.
+    // Resolve can discover a project, so list the registry afterward. The poll
+    // checks the resolved roots against that list before routing or caching them.
     let resolve_matches = if query.resolve {
         query
             .cwd

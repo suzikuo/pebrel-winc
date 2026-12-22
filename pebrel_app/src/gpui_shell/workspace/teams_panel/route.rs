@@ -627,11 +627,21 @@ pub(super) fn current_hub_matches(
     projects: &[ProjectSummary],
 ) -> Vec<CachedHubMatch> {
     if let Some(matches) = resolved {
-        return matches.into_iter()
+        return matches
+            .into_iter()
             .filter_map(|path| {
                 let project = projects.iter().find(|project| project.id == path.project_id)?;
-                path.matched_root.as_ref()?;
-                Some(CachedHubMatch { path, registry: project.into() })
+                let matched_root = project_path_signature(project, path.matched_root.as_deref()?)?;
+                let candidates = cwd_candidates(&matched_root);
+                let registry = RegistryPathEvidence::from(project);
+                // Resolve runs before the registry list. Bind the hit only if
+                // its root (or the main checkout of its alias) is still registered.
+                let still_registered = registry
+                    .roots
+                    .iter()
+                    .filter_map(|root| project_path_signature(project, root))
+                    .any(|root| candidates.contains(&root));
+                still_registered.then_some(CachedHubMatch { path, registry })
             })
             .collect();
     }
@@ -1192,21 +1202,31 @@ mod tests {
         let mut query = TeamsFetchQuery {
             cwd: Some("/work/shared/src".into()), resolve: true, ..Default::default()
         };
+        let alias_root = "/work/c-wt/dev";
         let alias_query = TeamsFetchQuery {
-            cwd: Some("/work/c-alias/src".into()), resolve: true, ..Default::default()
+            cwd: Some("/work/c-wt/dev/src".into()),
+            resolve: true,
+            ..Default::default()
         };
-        let probe = |_: &[ProjectSummary], _: &[ProjectMatch]| health(&[
-            ("/work/shared", RootHealth::Valid),
-            ("/work/a", RootHealth::Valid),
-            ("/work/c-alias", RootHealth::Valid),
-        ]);
+        let probe = |_: &[ProjectSummary], _: &[ProjectMatch]| {
+            health(&[
+                ("/work/shared", RootHealth::Valid),
+                ("/work/a", RootHealth::Valid),
+                (alias_root, RootHealth::Valid),
+            ])
+        };
         let (initial, cache) = route_poll(
             &query, Some(vec![hub_match("a", Some("/work/shared"))]), &projects, probe,
         );
         assert_eq!(selected(initial.outcome), Some(("a".into(), RouteSource::ProjectRoot)));
-        let (fresh_alias, alias_cache) = route_poll(
-            &alias_query, Some(vec![hub_match("c", Some("/work/c-alias"))]), &projects, probe,
-        );
+        let alias_hit = ProjectMatch {
+            root: "/work/c".into(),
+            ..hub_match("c", Some(alias_root))
+        };
+        let (fresh_alias, alias_cache) =
+            route_poll(&alias_query, Some(vec![alias_hit.clone()]), &projects, probe);
+        assert_eq!(alias_cache.len(), 1);
+        assert_eq!(alias_cache[0].path, alias_hit);
 
         // The old display root still exists on disk, but stopped being a
         // registry routing root when B took ownership.
@@ -1234,6 +1254,65 @@ mod tests {
         }, None, &projects, probe);
         assert_eq!(selected(fresh_alias.outcome.clone()), Some(("c".into(), RouteSource::ProjectRoot)));
         assert_eq!(cached_alias.outcome, fresh_alias.outcome);
+        assert_eq!(cached_alias.matches, vec![alias_hit]);
+    }
+
+    #[test]
+    fn fetch_poll_rejects_resolve_hit_transferred_before_registry_list() {
+        use super::super::fetch::{TeamsFetchQuery, route_poll};
+
+        let a = project("a", "/work/shared");
+        let stale = hub_match(&a.id, Some(&a.root));
+
+        // Resolve has already returned. The newer registry retains A's display
+        // root but lists /work/shared as an effective root only for idle B.
+        let a = ProjectSummary { roots: vec!["/work/a".into()], ..a };
+        let mut b = project("b", "/work/shared");
+        b.state = "idle".into();
+        let projects = [a, b];
+        let probe = |_: &[ProjectSummary], _: &[ProjectMatch]| {
+            health(&[("/work/shared", RootHealth::Valid), ("/work/a", RootHealth::Valid)])
+        };
+        let query = TeamsFetchQuery {
+            cwd: Some("/work/shared/src".into()),
+            resolve: true,
+            ..Default::default()
+        };
+        let (active, cache) = route_poll(&query, Some(vec![stale]), &projects, probe);
+        let poll_query = TeamsFetchQuery {
+            resolve: false,
+            cached_matches: cache.clone(),
+            ..query
+        };
+        let (poll, poll_cache) = route_poll(&poll_query, None, &projects, probe);
+
+        for routed in [active, poll] {
+            assert_eq!(selected(routed.outcome), Some(("b".into(), RouteSource::ProjectRoot)));
+            assert_eq!(routed.matches, vec![hub_match("b", Some("/work/shared"))]);
+        }
+        assert!(cache.is_empty());
+        assert!(poll_cache.is_empty());
+    }
+
+    #[test]
+    fn resolve_cache_checks_effective_root_and_alias_in_project_namespace() {
+        let mut summary = project("a", "/work/repo");
+        summary.wsl_distro = Some("Ubuntu".into());
+        summary.roots.clear();
+        for (matched_root, accepted) in [
+            ("//wsl.localhost/ubuntu/work/repo/", true),
+            ("//wsl$/Ubuntu/work/repo-worktrees/dev", true),
+            ("//wsl$/Debian/work/repo-wt/dev", false),
+            ("/work/repo/sub", false),
+            ("/work/repo-alias", false),
+        ] {
+            let cache = current_hub_matches(
+                Some(vec![hub_match("a", Some(matched_root))]),
+                &[],
+                std::slice::from_ref(&summary),
+            );
+            assert_eq!(!cache.is_empty(), accepted, "{matched_root}");
+        }
     }
 
     #[test]
