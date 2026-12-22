@@ -587,24 +587,41 @@ impl HubClient {
         Ok(())
     }
 
-    /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
+    /// Save a member channel and report whether the Hub restarted the member.
     pub fn set_member_channel(
         &self,
         project: &str,
         member: &str,
         channel: &str,
         restart: bool,
-    ) -> Result<(), HubError> {
+    ) -> Result<bool, HubError> {
+        #[derive(serde::Deserialize)]
+        struct ChannelResponse {
+            ok: bool,
+            #[serde(default)]
+            restarted: bool,
+            error: Option<String>,
+        }
+
         let url = self.url(&format!(
             "/api/projects/{}/members/{}/channel",
             encode_path_segment(project),
             encode_path_segment(member)
         ));
         let body = serde_json::json!({"channel": channel, "restart": restart}).to_string();
-        self.execute_with_rejection("POST", &url, Some(body.as_bytes()))?;
-        Ok(())
+        let response = self.execute_with_rejection("POST", &url, Some(body.as_bytes()))?;
+        let result: ChannelResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if !result.ok {
+            return Err(HubError::Rejected {
+                status: response.status,
+                message: result.error.unwrap_or_else(|| "member channel update rejected".into()),
+            });
+        }
+        Ok(result.restarted)
     }
 
+    /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
     pub fn restart_member(&self, project_id: &str, member_id: &str) -> Result<(), HubError> {
         let url = self.url(&format!(
             "/api/projects/{}/members/{}/restart",

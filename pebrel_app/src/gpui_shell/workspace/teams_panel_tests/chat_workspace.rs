@@ -208,6 +208,101 @@ fn workspace_member_entries_share_the_editor_and_failed_submission_preserves_inp
 }
 
 #[gpui::test]
+fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = HubEndpoint { url: format!("http://{}", listener.local_addr().unwrap()) };
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, reply) in [
+            ("409 Conflict", r#"{"ok":false,"error":"fixture rejected"}"#),
+            ("200 OK", r#"{"ok":true,"restarted":false}"#),
+            ("200 OK", r#"{"ok":true,"restarted":false}"#),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /api/projects/proj/members/m1/channel "));
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            requests.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+        requests
+    });
+
+    let (panel, window) = open_workspace(cx);
+    panel.update(window, |panel, cx| {
+        panel.data.members[0].state = "offline".into();
+        panel.data.members[0].channel = Some("pty".into());
+        panel.endpoint = Some(endpoint.clone());
+        cx.notify();
+    });
+    draw(window);
+    click(window, "teams-chat-members");
+    click(window, "teams-agent-capsule-m1");
+    click(window, "teams-member-agent-channel-acp");
+    assert!(window.debug_bounds("teams-member-agent-feedback").is_some());
+    panel.read_with(window, |panel, _| {
+        let feedback = panel.member_editor_feedback.as_ref().unwrap();
+        assert!(!feedback.success);
+        assert!(feedback.message.contains("fixture rejected"));
+        assert_eq!(panel.data.members[0].channel.as_deref(), Some("pty"));
+    });
+
+    let mut saved = workspace_snapshot();
+    saved.members[0].state = "offline".into();
+    saved.members[0].channel = Some("acp".into());
+    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(saved));
+    click(window, "teams-member-agent-channel-acp");
+    panel.read_with(window, |panel, _| {
+        let feedback = panel.member_editor_feedback.as_ref().unwrap();
+        assert!(feedback.success && feedback.message.contains("下次上线生效"));
+        assert_eq!(panel.data.members[0].channel.as_deref(), Some("acp"));
+    });
+
+    // A live request can reach the Hub after the member goes offline.
+    let mut saved = workspace_snapshot();
+    saved.members[0].state = "offline".into();
+    saved.members[0].channel = Some("pty".into());
+    panel.update(window, |panel, cx| {
+        panel.data.members[0].state = "idle".into();
+        panel.endpoint = Some(endpoint);
+        panel.fetch = snapshot_fetch(saved);
+        cx.notify();
+    });
+    draw(window);
+    click(window, "teams-member-agent-channel-pty");
+    panel.read_with(window, |panel, _| {
+        let feedback = panel.member_editor_feedback.as_ref().unwrap();
+        assert!(feedback.success && feedback.message.contains("下次上线生效"));
+    });
+    assert_eq!(
+        server.join().unwrap(),
+        [
+            serde_json::json!({"channel":"acp","restart":false}),
+            serde_json::json!({"channel":"acp","restart":false}),
+            serde_json::json!({"channel":"pty","restart":true}),
+        ]
+    );
+}
+
+#[gpui::test]
 fn workspace_approval_strip_survives_channel_changes_and_exposes_recovery(cx: &mut TestAppContext) {
     let (panel, window) = open_workspace(cx);
     assert!(window.debug_bounds("teams-workspace-approval-strip").is_none());

@@ -71,6 +71,10 @@ fn supports_channel(member: &Member, channel: &str) -> bool {
         }
 }
 
+fn channel_is_current(member: &Member, channel: &str) -> bool {
+    format::member_channel(member) == if channel == "pty" { "terminal" } else { channel }
+}
+
 impl TeamsPanel {
     pub(super) fn member_agent_button(&self, member: &Member, cx: &mut Context<Self>) -> Button {
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -196,7 +200,8 @@ impl TeamsPanel {
                         cx.theme().muted_foreground,
                     ));
             }
-            if timing == Ok(ApplyTiming::Live)
+            if timing.is_ok()
+                && !panel.data.daemon_offline
                 && let Some(member) = member
             {
                 let mut channels = h_flex().gap_1();
@@ -204,8 +209,7 @@ impl TeamsPanel {
                     .into_iter()
                     .filter(|channel| supports_channel(member, channel))
                 {
-                    let active = format::member_channel(member)
-                        == if channel == "pty" { "terminal" } else { channel };
+                    let active = channel_is_current(member, channel);
                     let owner = owner.clone();
                     let project = project.clone();
                     let id = id.clone();
@@ -214,6 +218,7 @@ impl TeamsPanel {
                             format!("teams-member-agent-channel-{channel}"),
                             active,
                         )
+                        .debug_selector(move || format!("teams-member-agent-channel-{channel}"))
                         .label(channel.to_ascii_uppercase())
                         .disabled(active || changed || busy)
                         .on_click(move |_, _, cx| {
@@ -416,10 +421,11 @@ impl TeamsPanel {
         channel: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if self.member_editor_timing(project, id) != Ok(ApplyTiming::Live)
-            || self
-                .member_editor_target(project, id)
-                .is_none_or(|member| !supports_channel(member, channel))
+        let Ok(timing) = self.member_editor_timing(project, id) else { return };
+        if self.data.daemon_offline
+            || self.member_editor_target(project, id).is_none_or(|member| {
+                !supports_channel(member, channel) || channel_is_current(member, channel)
+            })
         {
             return;
         }
@@ -432,7 +438,12 @@ impl TeamsPanel {
         let lookup = key.clone();
         let generation = self.generation;
         let task = cx.background_executor().spawn(async move {
-            HubClient::new(endpoint).set_member_channel(&lookup.0, &lookup.1, channel, true)
+            HubClient::new(endpoint).set_member_channel(
+                &lookup.0,
+                &lookup.1,
+                channel,
+                timing == ApplyTiming::Live,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -444,13 +455,18 @@ impl TeamsPanel {
                 let Some(member) = panel.member_editor_target(&key.0, &key.1) else { return };
                 let language = crate::gpui_shell::config::ui_language(cx);
                 let (success, message) = match result {
-                    Ok(()) => {
+                    Ok(restarted) => {
                         let name = format::member_name(member);
+                        let label = if restarted {
+                            Message::WorkspaceTeamsWorkspaceAgentChannelFeedback
+                        } else {
+                            Message::WorkspaceTeamsWorkspaceAgentChannelSaved
+                        };
                         panel.start_fetch(cx);
                         (
                             true,
                             language.format(
-                                Message::WorkspaceTeamsWorkspaceAgentChannelFeedback,
+                                label,
                                 &[("member", &name), ("channel", &channel.to_ascii_uppercase())],
                             ),
                         )

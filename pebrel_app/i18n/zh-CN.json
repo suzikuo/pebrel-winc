@@ -2041,6 +2041,7 @@
       "workspace_agent_saved": "{name} 已保存为 {agent}，下次上线生效",
       "workspace_agent_changed": "团队或成员已切换，请重新打开编辑器",
       "workspace_agent_channel_feedback": "{member} 的通道已切换为 {channel}",
+      "workspace_agent_channel_saved": "{member} 的通道已保存为 {channel}，下次上线生效",
       "chat_new_thread": "新建讨论",
       "chat_new_thread_title": "新建讨论群",
       "chat_thread_topic": "讨论主题",

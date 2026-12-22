@@ -1250,8 +1250,8 @@ fn channel_and_im_fields_support_old_and_new_snapshots() {
     assert_eq!(thread.unread_count, 2);
     assert_eq!(thread.last_message_preview.as_deref(), Some("你好"));
     assert_eq!(serde_json::from_str::<super::ThreadInfo>("{}").unwrap().unread_count, 0);
-    let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
-    client.set_member_channel("proj 1", "lead", "acp", true).unwrap();
+    let (client, recorded) = client_with(ok_json(r#"{"ok":true,"restarted":true}"#));
+    assert!(client.set_member_channel("proj 1", "lead", "acp", true).unwrap());
     let calls = recorded.requests();
     assert_eq!(calls[0].0, "POST");
     assert!(calls[0].1.ends_with("/projects/proj%201/members/lead/channel"));
