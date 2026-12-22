@@ -82,11 +82,11 @@ impl TeamsPanel {
             multiple: true,
             prompt: Some("添加图片或文件".into()),
         });
-        let key = (self.generation, self.active_thread_id());
+        let key = self.draft_key();
         cx.spawn(async move |this, cx| {
             let result = picker.await;
             let _ = this.update(cx, |panel, cx| {
-                if key != (panel.generation, panel.active_thread_id()) {
+                if key.is_none() || key != panel.draft_key() {
                     return;
                 }
                 match result {
@@ -248,6 +248,9 @@ pub(super) fn file_chips_element(
                     .label("×")
                     .on_click(chat_listener(panel, move |panel, _, _, cx| {
                         panel.chat_files.retain(|f| f != &remove);
+                        if panel.release_deferred_follow(cx) {
+                            panel.start_fetch(cx);
+                        }
                         cx.notify();
                     })),
             );

@@ -83,16 +83,20 @@ impl TeamsPanel {
         let cli = if member.cli.trim().is_empty() { "default" } else { member.cli.trim() };
         let model = model_value(member);
         let label = format!("{cli} · {model}");
+        let edit = language.format(
+            Message::WorkspaceTeamsWorkspaceEditAgentFor,
+            &[("member", &format::member_name(member))],
+        );
         Button::new(SharedString::from(selector.clone()))
             .small()
             .outline()
-            .max_w(px(144.))
+            .max_w(px(115.))
             .min_w_0()
-            .child(div().min_w_0().truncate().child(label))
-            .tooltip(language.format(
-                Message::WorkspaceTeamsWorkspaceEditAgentFor,
-                &[("member", &format::member_name(member))],
-            ))
+            .flex_shrink_0()
+            .child(div().min_w_0().truncate().child(cli.to_owned()))
+            .child(div().flex_shrink_0().child("✎"))
+            .aria_label(format!("{edit} · {label}"))
+            .tooltip(format!("{edit} · {label}"))
             .debug_selector(move || selector.clone())
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.open_member_agent_editor(&id, window, cx);

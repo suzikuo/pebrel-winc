@@ -303,6 +303,163 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
 }
 
 #[gpui::test]
+fn workspace_header_keeps_its_controls_at_the_logical_breakpoints(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    panel.update(window, |panel, cx| {
+        panel.data.project.as_mut().unwrap().state = "idle".into();
+        panel.data.threads[0].title = "这是一条需要截断的频道标题".repeat(8);
+        panel.data.approvals = snapshot().approvals;
+        panel.data.protocols.push(crate::teams::ThreadProtocol {
+            thread_id: "general".into(),
+            state: "running".into(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    for width in [439., 440., 520., 759., 760., 1100.] {
+        window.simulate_resize(size(px(width), px(900.)));
+        draw(window);
+        draw(window);
+        let header = window.debug_bounds("teams-chat-header").unwrap();
+        let channel = window.debug_bounds("teams-chat-header-channel").unwrap();
+        let details = window.debug_bounds("teams-chat-details").unwrap();
+        let approvals = window.debug_bounds("teams-workspace-approval-strip").unwrap();
+        assert!(details.right() <= header.right(), "{width}px");
+        assert!(approvals.size.width >= header.size.width, "{width}px");
+        assert_eq!(window.debug_bounds("teams-workspace-list-toggle").is_some(), width < 760.);
+        if width < 760. {
+            let start = window.debug_bounds("teams-workspace-start").unwrap();
+            assert_eq!(start.bottom() <= channel.top(), width < 440., "{width}px");
+        }
+        if width == 1100. {
+            let protocol = window.debug_bounds("teams-chat-protocol-status").unwrap();
+            assert!(protocol.size.width <= px(160.));
+            click(window, "teams-chat-details");
+            let composer = window.debug_bounds("teams-chat-composer").unwrap();
+            assert!(composer.size.width < approvals.size.width);
+            assert!(composer.size.width >= px(460.));
+        }
+    }
+}
+
+#[gpui::test]
+fn workspace_team_overlay_focus_returns_or_enters_selected_channel(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    let (panel, window) = open_workspace(cx);
+    window.simulate_resize(size(px(520.), px(720.)));
+    draw(window);
+    draw(window);
+    click(window, "teams-chat-details");
+    click(window, "teams-workspace-list-toggle");
+    assert!(window.debug_bounds("teams-chat-input").is_none());
+    window.update(|window, cx| {
+        let search = panel.read(cx).workspace_team_search.as_ref().unwrap();
+        assert!(search.read(cx).focus_handle(cx).is_focused(window));
+    });
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-workspace-list").is_none());
+    assert!(window.debug_bounds("teams-chat-detail").is_some());
+    window.update(|window, cx| assert!(panel.read(cx).workspace_team_toggle_focus.is_focused(window)));
+    click(window, "teams-workspace-list-toggle");
+    click(window, "teams-chat-thread-review");
+    window.update(|window, cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.selected_thread_id, "review");
+        assert!(panel.chat_input.as_ref().unwrap().read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn workspace_cross_team_approval_focus_waits_for_snapshot_and_survives_poll(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    let mut beta = workspace_snapshot();
+    let destination = project("beta", "/work/beta");
+    beta.project = Some(destination.clone());
+    beta.all_projects.push(destination.clone());
+    beta.approvals = snapshot().approvals;
+    beta.approvals[0].project_id = "beta".into();
+    beta.approvals[0].command = Some("printf 'approval'".into());
+    panel.update(window, |panel, cx| {
+        panel.data.all_projects.push(destination);
+        panel.fetch = snapshot_fetch(beta);
+        panel.open_workspace_approvals("beta".into(), cx);
+        assert!(panel.loading);
+        assert!(!panel.chat_detail.is_open());
+    });
+    draw(window);
+    window.update(|window, cx| assert!(panel.read(cx).detail_focus.is_focused(window)));
+    click(window, "teams-approval-command-toggle-ap1");
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    assert!(window.debug_bounds("teams-approval-command-body-ap1").is_some());
+    window.update(|window, cx| assert!(panel.read(cx).approval_command_focus.is_focused(window)));
+}
+
+#[gpui::test]
+fn workspace_recipient_modes_stay_together_below_440px_of_composer_content(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    panel.update(window, |panel, cx| {
+        let mut second = panel.data.members[0].clone();
+        second.id = "second".into();
+        panel.data.members.push(second);
+        panel.pending_draft_restore = Some("@m1 @second 内容".into());
+        cx.notify();
+    });
+    for (width, stacked) in [(520., false), (439., true)] {
+        window.simulate_resize(size(px(width), px(720.)));
+        draw(window);
+        draw(window);
+        let summary = window.debug_bounds("teams-chat-recipients").unwrap();
+        let independent = window.debug_bounds("teams-joint-separate").unwrap();
+        let joint = window.debug_bounds("teams-joint-joint").unwrap();
+        assert_eq!(independent.top(), joint.top());
+        assert_eq!(summary.center().y < independent.top(), stacked);
+    }
+}
+
+#[gpui::test]
+fn workspace_approval_command_copies_the_raw_text_and_keeps_short_window_actions_visible(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    let raw = format!("printf '%s' first\n{}\nlast --preserve-this-final-argument", "printf 'long line'\n".repeat(30));
+    let mut approvals = snapshot().approvals;
+    approvals[0].command = Some(raw.clone());
+    approvals[0].pane_id = None;
+    let mut second = approvals[0].clone();
+    second.id = "ap2".into();
+    second.command = Some("second\n--end".into());
+    approvals.push(second);
+    panel.update(window, |panel, cx| {
+        panel.data.approvals = approvals;
+        cx.notify();
+    });
+    window.simulate_resize(size(px(520.), px(360.)));
+    draw(window);
+    draw(window);
+    click(window, "teams-workspace-approval-strip");
+    click(window, "teams-approval-command-toggle-ap1");
+    assert!(window.debug_bounds("teams-approval-locate-ap1").is_none());
+    let drawer = window.debug_bounds("teams-chat-detail").unwrap();
+    let command = window.debug_bounds("teams-approval-command-body-ap1").unwrap();
+    let allow = window.debug_bounds("teams-approve-ap1").unwrap();
+    assert!(command.size.height > px(0.) && command.size.height <= px(180.));
+    assert!(allow.bottom() <= drawer.bottom());
+    window.simulate_keystrokes("end enter");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.approval_command_scroll.offset().y < px(0.));
+        assert!(panel.deciding.is_empty());
+    });
+    click(window, "teams-approval-copy-command");
+    window.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some(raw.as_str())));
+    click(window, "teams-approval-command-toggle-ap1");
+    click(window, "teams-approval-command-toggle-ap2");
+    assert!(window.debug_bounds("teams-approval-command-body-ap1").is_none());
+    assert!(window.debug_bounds("teams-approval-command-body-ap2").is_some());
+}
+
+#[gpui::test]
 fn workspace_approval_strip_survives_channel_changes_and_exposes_recovery(cx: &mut TestAppContext) {
     let (panel, window) = open_workspace(cx);
     assert!(window.debug_bounds("teams-workspace-approval-strip").is_none());

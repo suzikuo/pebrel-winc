@@ -1359,6 +1359,54 @@ fn unsent_draft_defers_team_follow_until_cleared_or_sent(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn attachment_only_draft_defers_terminal_follow(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    panel.update(window, |panel, cx| {
+        panel.data = chat_snapshot();
+        panel.chat_files.push("report.md".into());
+        panel.resume_terminal_follow(cx);
+        assert!(panel.follow_deferred);
+        panel.chat_files.clear();
+        assert!(panel.release_deferred_follow(cx));
+    });
+}
+
+#[gpui::test]
+fn send_completion_reconciles_the_originating_draft_after_switch(cx: &mut TestAppContext) {
+    for (succeeds, edit, expected) in [
+        (true, false, ""),
+        (true, true, "edited"),
+        (false, false, "original"),
+    ] {
+        let (panel, window) = open(cx);
+        let mut alpha = chat_snapshot();
+        alpha.all_projects = vec![project("proj", "/work/orch"), project("beta", "/work/beta")];
+        window.update(|window, cx| panel.update(cx, |panel, cx| {
+            panel.data = alpha;
+            panel.online = true;
+            panel.enter_team_chat();
+            panel.pending_draft_restore = Some("original".into());
+            panel.ensure_chat_input(window, cx);
+            panel.send_thread_message_fn = Arc::new(move |project, thread, body, _, _, _| {
+                assert_eq!((project, thread, body), ("proj", "general", "original"));
+                if succeeds { Ok(None) } else { Err("send rejected".into()) }
+            });
+            panel.send_chat(window, cx);
+            if edit {
+                panel.pending_draft_restore = Some("edited".into());
+            }
+            panel.reset_for_project("beta".into(), cx);
+        }));
+        window.run_until_parked();
+        panel.update(window, |panel, cx| {
+            assert!(!panel.chat_sending);
+            panel.reset_for_project("proj".into(), cx);
+            assert_eq!(panel.current_draft_text(cx), expected);
+        });
+    }
+}
+
+#[gpui::test]
 fn team_and_channel_drafts_restore_across_manual_switches(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     let all_projects = vec![project("proj", "/work/orch"), project("beta", "/work/beta")];
@@ -1386,6 +1434,11 @@ fn team_and_channel_drafts_restore_across_manual_switches(cx: &mut TestAppContex
     click_control(window, "teams-chat-input");
     window.simulate_input("alpha draft");
     draw(window);
+    panel.update(window, |panel, _| {
+        panel.chat_files = vec!["report.md".into()];
+        panel.reply = Some(("older-than-cache".into(), "已知摘要".into()));
+        panel.draft_joint_override = Some(MultiMentionDefault::Joint);
+    });
 
     // Switch to beta via the manual project picker path.
     let state = Arc::new(std::sync::Mutex::new(beta.clone()));
@@ -1432,6 +1485,9 @@ fn team_and_channel_drafts_restore_across_manual_switches(cx: &mut TestAppContex
     panel.update(window, |panel, cx| {
         assert_eq!(panel.selected_thread_id, "general");
         assert_eq!(panel.current_draft_text(cx), "alpha draft");
+        assert_eq!(panel.chat_files, ["report.md"]);
+        assert_eq!(panel.reply, Some(("older-than-cache".into(), "已知摘要".into())));
+        assert_eq!(panel.draft_joint_override, Some(MultiMentionDefault::Joint));
     });
 
     // And back to beta: it remembers the ops channel and its draft.

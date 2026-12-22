@@ -461,7 +461,7 @@ impl TeamsPanel {
         if current.is_empty() || current == "general" {
             return "general".to_owned();
         }
-        if (self.wide_chat && self.data.threads.is_empty())
+        if self.data.threads.is_empty()
             || self.data.threads.iter().any(|thread| thread.id == current) {
             current.to_owned()
         } else {
@@ -519,22 +519,10 @@ impl TeamsPanel {
             return was_anchored;
         }
         self.stash_current_draft(cx);
-        self.chat_files.clear();
-        self.selected_thread_id = thread_id.clone();
+        self.selected_thread_id = thread_id;
+        self.load_current_draft();
         self.restore_channel_view(cx);
         self.remember_channel();
-        let draft = self
-            .data
-            .project
-            .as_ref()
-            .map(|project| project.id.clone())
-            .and_then(|project_id| self.drafts.get(&(project_id, thread_id)).cloned())
-            .unwrap_or_default();
-        self.pending_draft_restore = Some(draft);
-        self.reply = None;
-        self.mention_index = 0;
-        self.mention_dismissed = None;
-        self.draft_joint_override = None;
         true
     }
 
@@ -616,7 +604,7 @@ impl TeamsPanel {
         self.chat_feed.as_ref().map(|feed| feed.read(cx).render_count).unwrap_or(0)
     }
 
-    fn messages<'a>(&'a self, id: &'a str) -> impl DoubleEndedIterator<Item = &'a TeamMessage> {
+    pub(super) fn messages<'a>(&'a self, id: &'a str) -> impl DoubleEndedIterator<Item = &'a TeamMessage> {
         let source = if self.data.active_thread_id.as_deref() == Some(id)
             && !self.data.thread_messages.is_empty()
         {
@@ -701,37 +689,15 @@ impl TeamsPanel {
     }
 
     /// Current send destination shown inside the composer: team · channel.
-    pub(super) fn chat_destination_label(&self, cx: &Context<Self>) -> String {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let team = self
-            .data
-            .project
-            .as_ref()
-            .map(|project| {
-                if project.name.is_empty() { project.id.clone() } else { project.name.clone() }
-            })
-            .unwrap_or_default();
-        let thread_id = self.active_thread_id();
-        let protocol = self.protocol_for_thread(&thread_id);
-        let thread = self
-            .data
-            .threads
-            .iter()
-            .find(|thread| thread.id == thread_id)
-            .cloned()
-            .unwrap_or_else(|| crate::teams::ThreadInfo { id: thread_id, ..Default::default() });
-        let channel = thread_display_title(language, &thread, protocol);
-        format!("{team} · {channel}")
-    }
-
     pub(super) fn render_group_chat_view(
         &mut self,
+        composer_width: gpui::Pixels,
         cx: &mut Context<'_, Self>,
     ) -> gpui::AnyElement {
         // Polling and thread changes can alter available targets without editing the draft.
         self.chat_draft = self.draft_state(cx);
         let content = if self.wide_chat || self.in_conversation {
-            self.render_conversation(cx)
+            self.render_conversation(composer_width, cx)
         } else {
             self.render_discussions(cx)
         };
@@ -880,6 +846,8 @@ impl TeamsPanel {
                             )
                             .on_click(cx.listener(move |panel, _, _, cx| {
                                 panel.workspace_team_list_open = false;
+                                panel.pending_approval_focus = None;
+                                panel.workspace_conversation_focus_pending = panel.wide_chat;
                                 panel.select_thread(tid.clone(), cx)
                             })),
                     ),
@@ -945,53 +913,62 @@ impl TeamsPanel {
         (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
-    pub(super) fn render_conversation_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_conversation_header(
+        &self,
+        width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use super::chat_workspace::{OVERLAY_WORKSPACE, STACKED_HEADER, team_list_width};
+        use gpui_component::menu::PopupMenuItem;
+
         let language = crate::gpui_shell::config::ui_language(cx);
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let active_id = self.active_thread_id();
-        let active_protocol = self.protocol_for_thread(&active_id).cloned();
-        let title = self
-            .data
-            .threads
-            .iter()
-            .find(|t| t.id == active_id)
-            .map(|t| thread_display_title(language, t, active_protocol.as_ref()))
-            .unwrap_or_default();
-        let status_bar = active_protocol.as_ref().map(|proto| {
-            let status_dot = if proto.state == "aborted" {
-                theme.muted_foreground
+        let active_protocol = self.protocol_for_thread(&active_id);
+        let title = self.data.threads.iter().find(|t| t.id == active_id)
+            .map(|t| thread_display_title(language, t, active_protocol))
+            .filter(|title| !title.is_empty()).unwrap_or(active_id);
+        let overlay = self.wide_chat && width < px(OVERLAY_WORKSPACE);
+        let stacked = overlay && width < px(STACKED_HEADER);
+        let available = if self.wide_chat && !overlay { width - team_list_width(width) } else { width };
+        let protocol_width = ((available - px(16.)) * 0.35).min(px(160.));
+        let status_bar = active_protocol.map(|proto| {
+            let (status_dot, short_status) = if proto.state == "aborted" {
+                (theme.muted_foreground, "中止")
             } else if proto.is_terminal() {
-                theme.success
+                (theme.success, "完成")
             } else if proto.paused {
-                theme.warning
+                (theme.warning, "暂停")
             } else {
-                theme.primary
+                (theme.primary, "协作")
             };
-            let status_text =
-                format::protocol_progress_line(language, Some(proto), &self.data.members);
-            h_flex()
-                .items_center()
+            let progress = format::protocol_progress_line(language, Some(proto), &self.data.members);
+            Button::new("teams-chat-protocol-status")
+                .small()
+                .ghost()
                 .min_w_0()
-                .max_w(gpui::relative(0.4))
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(theme.secondary)
+                .max_w(protocol_width)
+                .aria_label(progress.clone())
+                .tooltip(progress.clone())
                 .debug_selector(|| "teams-chat-protocol-status".to_owned())
-                .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(status_dot))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(status_text),
-                )
+                .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(status_dot))
+                .child(div().flex_1().min_w_0().truncate().text_xs()
+                    .child(if overlay { short_status.to_owned() } else { progress.clone() }))
+                .dropdown_menu(move |menu, _, _| {
+                    let progress = progress.clone();
+                    menu.item(PopupMenuItem::element(move |_, _| {
+                        div().max_w(px(300.)).whitespace_normal().child(progress.clone())
+                    }))
+                })
         });
 
-        h_flex().gap_1().items_center()
+        let mut team = overlay.then(|| h_flex().min_w_0().gap_1()
+            .max_w(if stacked { gpui::relative(1.) } else { gpui::relative(0.42) })
+            .child(self.workspace_team_switcher(true, cx))
+            .children(self.data.project.as_ref().and_then(|project| self.workspace_team_control(project, cx))));
+        let channel_tip = title.clone();
+        let row = h_flex().w_full().min_w_0().gap_1().items_center()
+            .debug_selector(|| "teams-chat-header-channel".into())
             .when(!self.wide_chat, |bar| bar.child(
                 Button::new("chat-back").small().ghost()
                     .label(language.text(Message::WorkspaceTeamsChatBack))
@@ -1001,24 +978,30 @@ impl TeamsPanel {
                         cx.notify();
                     })),
             ))
-            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM)
-                .child(if title.is_empty() { active_id } else { title }))
+            .children(if stacked { None } else { team.take() })
+            .child(div().id("teams-chat-channel-title").flex_1().min_w_0().truncate()
+                .tab_index(0).aria_label(title.clone()).font_weight(gpui::FontWeight::MEDIUM)
+                .focus(|style| style.text_color(theme.primary))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(channel_tip.clone()).build(window, cx))
+                .child(format!("# {title}")))
             .children(status_bar)
-            .child(Button::new("chat-detail-members").small().ghost()
+            .child(Button::new("chat-detail-members").small().ghost().flex_shrink_0()
                 .label(language.text(Message::WorkspaceTeamsWorkspaceMembers))
                 .debug_selector(|| "teams-chat-members".into())
                 .on_click(cx.listener(|panel, _, window, cx| {
                     panel.open_chat_detail(chat_details::ChatDetailView::Members, window, cx);
                 })))
-            .child(Button::new("chat-detail").small().ghost()
+            .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
                 .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
                 .debug_selector(|| "teams-chat-details".into())
-                .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))))
+                .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))));
+        v_flex().w_full().min_w_0().debug_selector(|| "teams-chat-header".into())
+            .children(team)
+            .child(row)
             .into_any_element()
-
     }
 
-    fn render_conversation(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+    fn render_conversation(&mut self, composer_width: gpui::Pixels, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         self.sync_chat_feed(cx);
         let feed = self.chat_feed.clone().expect("chat feed initialized above");
         let latest = feed.read(cx).model().latest();
@@ -1071,7 +1054,7 @@ impl TeamsPanel {
                         .child(label),
                 )
             })
-            .child(self.render_group_chat_composer(active_protocol.as_ref(), cx))
+            .child(self.render_group_chat_composer(active_protocol.as_ref(), composer_width, cx))
             .into_any_element();
         self.maybe_advance_thread_read(rendered_tail, cx);
         element
@@ -1080,8 +1063,11 @@ impl TeamsPanel {
     fn render_group_chat_composer(
         &self,
         active_protocol: Option<&ThreadProtocol>,
+        composer_width: gpui::Pixels,
         cx: &mut Context<'_, Self>,
     ) -> gpui::AnyElement {
+        use gpui_component::menu::PopupMenuItem;
+
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1103,7 +1089,8 @@ impl TeamsPanel {
 
         let mut composer = v_flex()
             .gap_1()
-            .p_2()
+            .px_2()
+            .pb_2()
             .rounded_md()
             .border_1()
             .border_color(theme.border)
@@ -1115,16 +1102,7 @@ impl TeamsPanel {
             .debug_selector(|| "teams-chat-composer".to_owned())
             .flex_shrink_0()
             .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_xs()
-                    .text_color(muted)
-                    .debug_selector(|| "teams-chat-destination".to_owned())
-                    .child(self.chat_destination_label(cx)),
-            )
-            .child(
-                h_flex().id("teams-chat-resize").w_full().h(px(10.)).justify_center()
+                h_flex().id("teams-chat-resize").w_full().h(px(10.)).items_center().justify_center()
                     .debug_selector(|| "teams-chat-resize".into())
                     .cursor_row_resize().rounded_md()
                     .hover(|s| s.bg(theme.secondary))
@@ -1145,10 +1123,17 @@ impl TeamsPanel {
                         cx.notify();
                     })),
             )
-            // Escape bubbles after the input handled IME unmark/inline completion:
-            // first close the picker for the token under the caret, then the quote.
+            // Escape closes the caret's mention picker before clearing a quote.
+            .capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, window, cx| {
+                super::chat_workspace::consume_composition_escape(panel.chat_input.as_ref(), window, cx);
+            }))
             .on_action(cx.listener(|panel, _: &gpui_component::input::Escape, _, cx| {
-                if panel.dismiss_mention_picker(cx) || panel.reply.take().is_some() {
+                if panel.dismiss_mention_picker(cx) {
+                    cx.stop_propagation();
+                } else if panel.reply.take().is_some() {
+                    if panel.release_deferred_follow(cx) {
+                        panel.start_fetch(cx);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1181,6 +1166,9 @@ impl TeamsPanel {
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(line.clone()))
                 .child(Button::new("cancel-reply").small().ghost().label("×").on_click(cx.listener(|panel, _, _, cx| {
                     panel.reply = None;
+                    if panel.release_deferred_follow(cx) {
+                        panel.start_fetch(cx);
+                    }
                     cx.notify();
                 })))))
             // A recalled message never overwrites an unsent draft: the user picks
@@ -1223,59 +1211,59 @@ impl TeamsPanel {
         if !self.chat_files.is_empty() {
             composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx));
         }
-        for id in &draft.mentioned {
-            let label = if id == "all" {
-                "所有人".to_owned()
-            } else {
-                self.data
-                    .members
-                    .iter()
-                    .find(|member| &member.id == id)
-                    .map(format::member_name)
-                    .unwrap_or_else(|| id.clone())
-            };
-            composer = composer.child(div().text_xs().text_color(muted).child(format!("@{label}")));
-        }
-        if show_joint_mode {
-            let joint = joint_mode == MultiMentionDefault::Joint;
-            let separate = joint_mode == MultiMentionDefault::Separate;
-            composer = composer.child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .px_1()
+        if !draft.mentioned.is_empty() {
+            let recipients: Vec<_> = draft.mentioned.iter().map(|id| {
+                if id == "all" {
+                    "@所有人".to_owned()
+                } else {
+                    let label = self.data.members.iter().find(|member| &member.id == id)
+                        .map(format::member_name).unwrap_or_else(|| id.clone());
+                    format!("@{label}")
+                }
+            }).collect();
+            let stacked = composer_width < px(440.);
+            let visible = recipients.len().min(if stacked || show_joint_mode { 1 } else { 2 });
+            let mut summary = h_flex().gap_1().flex_1().min_w_0()
+                .debug_selector(|| "teams-chat-recipients".into())
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted)
+                    .child(recipients[..visible].join("、")));
+            if recipients.len() > visible {
+                summary = summary.child(
+                    Button::new("teams-chat-recipients-more").xsmall().ghost().flex_shrink_0()
+                        .label(format!("+{}", recipients.len() - visible))
+                        .aria_label("查看全部收件人")
+                        .dropdown_menu(move |menu, _, _| {
+                            let names = recipients.join("、");
+                            menu.item(PopupMenuItem::element(move |_, _| {
+                                div().max_w(px(300.)).whitespace_normal().child(names.clone())
+                            }))
+                        })
+                );
+            }
+            let modes = show_joint_mode.then(|| {
+                let joint = joint_mode == MultiMentionDefault::Joint;
+                h_flex().gap_1().flex_shrink_0()
                     .debug_selector(|| "teams-joint-switch".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(muted)
-                            .debug_selector(|| "teams-joint-hint".to_owned())
-                            .child(if joint {
-                                "一起审查，通过后统一提交"
-                            } else {
-                                "分别通知每位成员，各自处理"
-                            }),
-                    )
-                    .child(
-                        selectors::selectable_chip("teams-joint-separate", separate)
-                            .debug_selector(|| "teams-joint-separate".to_owned())
-                            .label("分别通知")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.choose_joint_mode(MultiMentionDefault::Separate, cx);
-                            })),
-                    )
-                    .child(
-                        selectors::selectable_chip("teams-joint-joint", joint)
-                            .debug_selector(|| "teams-joint-joint".to_owned())
-                            .label("联合处理")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.choose_joint_mode(MultiMentionDefault::Joint, cx);
-                            })),
-                    ),
-            );
+                    .child(selectors::selectable_chip("teams-joint-separate", !joint)
+                        .debug_selector(|| "teams-joint-separate".to_owned())
+                        .label("分别通知")
+                        .tooltip("分别通知每位成员，各自处理")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.choose_joint_mode(MultiMentionDefault::Separate, cx);
+                        })))
+                    .child(selectors::selectable_chip("teams-joint-joint", joint)
+                        .debug_selector(|| "teams-joint-joint".to_owned())
+                        .label("联合处理")
+                        .tooltip("一起审查，通过后统一提交")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.choose_joint_mode(MultiMentionDefault::Joint, cx);
+                        })))
+            });
+            composer = if stacked {
+                composer.child(v_flex().w_full().min_w_0().gap_1().child(summary).children(modes))
+            } else {
+                composer.child(h_flex().w_full().min_w_0().gap_1().child(summary).children(modes))
+            };
         }
         // The picker attaches to the input's top edge and follows its width.
         let picker = picker_open.then(|| {

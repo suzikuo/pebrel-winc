@@ -233,7 +233,7 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    pub(super) fn render_chat_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_chat_detail(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let theme_border = theme.border;
         let theme_bg = theme.background;
@@ -303,16 +303,16 @@ impl TeamsPanel {
             .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(title))
             .child(close);
 
-        let body: gpui::AnyElement = match &top {
-            ChatDetailView::Members => self.render_member_list(&top, cx),
-            ChatDetailView::Group => self.render_detail_group(cx),
-            ChatDetailView::Team => self.render_detail_team(cx),
-            ChatDetailView::Approvals => self.render_detail_approvals(cx),
-            ChatDetailView::RunReports => self.render_reports_view(cx),
-            ChatDetailView::Tasks => self.render_task_list(cx),
-            ChatDetailView::Member(id) => self.render_member_detail(id, cx),
-            ChatDetailView::Task(id) => self.render_task_detail(id, cx),
-            ChatDetailView::Report(_) => self.render_report_detail(cx),
+        let body = match &top {
+            ChatDetailView::Members => vec![self.render_member_list(&top, cx)],
+            ChatDetailView::Group => vec![self.render_detail_group(cx)],
+            ChatDetailView::Team => vec![self.render_detail_team(cx)],
+            ChatDetailView::Approvals => self.render_detail_approvals(window, cx),
+            ChatDetailView::RunReports => vec![self.render_reports_view(cx)],
+            ChatDetailView::Tasks => vec![self.render_task_list(cx)],
+            ChatDetailView::Member(id) => vec![self.render_member_detail(id, cx)],
+            ChatDetailView::Task(id) => vec![self.render_task_detail(id, cx)],
+            ChatDetailView::Report(_) => vec![self.render_report_detail(cx)],
         };
         let scroll = self.chat_detail.scroll.clone();
 
@@ -367,9 +367,12 @@ impl TeamsPanel {
                         div()
                             .id("teams-chat-detail-scroll")
                             .size_full()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            .child(body),
+                            .children(body),
                     )
                     .child(
                         div()
@@ -389,23 +392,14 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
         key: String,
         selector: String,
-        label: String,
+        content: gpui::AnyElement,
         selected: bool,
         view: ChatDetailView,
         index: usize,
-        avatar_id: Option<&str>,
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let focus = self.chat_detail.row_focus_handle(&key, cx);
         let debug_selector = selector.clone();
-        let mut content = h_flex().items_center().gap_2().min_w_0().w_full();
-        if let Some(member_id) = avatar_id {
-            let member_id = member_id.to_owned();
-            content = content.child(member_identity::avatar(&member_id, 20.0).debug_selector(
-                move || format!("teams-detail-member-avatar-{member_id}"),
-            ));
-        }
-        content = content.child(div().flex_1().min_w_0().truncate().child(label));
         div()
             .id(SharedString::from(format!("{selector}-row")))
             .debug_selector(move || debug_selector.clone())
@@ -416,7 +410,7 @@ impl TeamsPanel {
             .rounded_md()
             .cursor_pointer()
             .track_focus(&focus)
-            .tab_stop(true)
+            .tab_index(0)
             .when(selected, |row| row.bg(theme.primary.opacity(0.15)))
             .hover(|row| row.bg(theme.secondary))
             .child(content)
@@ -444,15 +438,47 @@ impl TeamsPanel {
             let Some(member) = members.iter().find(|member| &member.id == id) else { continue };
             let member_id = id.clone();
             let selector = format!("teams-detail-member-{id}");
+            let secondary_id = SharedString::from(format!("member-secondary-{id}"));
             let station = station_state(member, &self.data.approval_config);
             let state = station_state_label(language, station);
-            let job = self.job_title(member).map(|title| format!(" · {title}")).unwrap_or_default();
-            let label = format!("{} · {state}{job}", format::member_name(member));
-            let row = self.detail_row(cx, key, selector, label,
-                index == self.chat_detail.selection, view, index, Some(member_id.as_str()));
+            let status_color = match station {
+                format::StationState::Working => cx.theme().success,
+                format::StationState::Pending => cx.theme().warning,
+                format::StationState::Idle | format::StationState::OfflineOrLeave => muted,
+            };
+            let name = format::member_name(member);
+            let title = self.job_title(member);
+            let secondary = match title {
+                Some(title) => Some(format!("{state} · {title}")),
+                None if member.on_leave => Some("休假中".to_owned()),
+                None if matches!(station, format::StationState::Working | format::StationState::Pending)
+                    || (station == format::StationState::OfflineOrLeave && member.pane_id.is_some()) =>
+                    Some(state.to_owned()),
+                None => None,
+            };
+            let status_tip = format!("{name} · {state}");
+            let avatar = member_identity::avatar(&member_id, 20.0)
+                .debug_selector(move || format!("teams-detail-member-avatar-{member_id}"));
+            let first_line = h_flex().w_full().min_w_0().gap_1().items_center()
+                .child(avatar)
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().id("member-status").size(px(7.)).rounded_full().flex_shrink_0()
+                    .bg(status_color)
+                    .aria_label(state)
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)));
+            let row = self.detail_row(cx, key, selector, first_line.into_any_element(),
+                index == self.chat_detail.selection, view, index);
             let editor = self.member_agent_button(member, cx);
-            list = list.child(h_flex().gap_1().w_full().min_w_0()
-                .child(div().flex_1().min_w_0().child(row)).child(editor));
+            list = list.child(v_flex().w_full().min_w_0()
+                .child(h_flex().gap_1().w_full().min_w_0()
+                    .child(div().flex_1().min_w_0().child(row)).child(editor))
+                .when_some(secondary, |row, text| {
+                    let tooltip = text.clone();
+                    row.child(div().id(secondary_id).pl_8().min_w_0().truncate().text_xs()
+                        .text_color(muted)
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                        .child(text))
+                }));
         }
         list.into_any_element()
     }
@@ -520,17 +546,19 @@ impl TeamsPanel {
             .into_any_element()
     }
 
-    fn render_detail_approvals(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut body = v_flex().gap_2();
+    fn render_detail_approvals(&self, window: &Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let approvals = self.data.project.as_ref().map(|project| self.pending_approvals(project)).unwrap_or_default();
         if approvals.is_empty() {
             let language = crate::gpui_shell::config::ui_language(cx);
-            body = body.child(div().child(language.text(Message::WorkspaceTeamsWorkspaceApprovalEmpty)));
+            return vec![div().child(language.text(Message::WorkspaceTeamsWorkspaceApprovalEmpty)).into_any_element()];
         }
-        for approval in approvals {
-            body = body.child(self.render_approval(approval, cx));
-        }
-        body.into_any_element()
+        // Reserve the title, metadata, and two button rows on a narrow card.
+        let viewport = self.chat_detail.scroll.bounds().size.height;
+        let available = if viewport > px(0.) { viewport } else { window.viewport_size().height - px(142.) };
+        let command_height = (available - px(132.)).clamp(px(0.), px(180.));
+        approvals.into_iter().enumerate().map(|(index, approval)| {
+            self.render_approval_card(approval, Some((index, command_height)), cx)
+        }).collect()
     }
 
     fn render_task_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -568,11 +596,10 @@ impl TeamsPanel {
                 cx,
                 key,
                 selector,
-                label,
+                div().w_full().min_w_0().truncate().child(label).into_any_element(),
                 index == self.chat_detail.selection,
                 view,
                 index,
-                None,
             ));
         }
         list.into_any_element()

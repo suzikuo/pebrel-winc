@@ -19,7 +19,7 @@ pub(in super::super) struct PaneDrag {
     pub(super) source: CrossWindowTerminalDrag,
     press: Point<Pixels>,
     position: Point<Pixels>,
-    pub(super) active: bool,
+    pub(in super::super) active: bool,
     force_new_window: bool,
     pub(super) target: PaneDrop,
 }

@@ -8,6 +8,24 @@
 use super::route::PANE_SNAPSHOT_TTL;
 use super::*;
 
+pub(super) type DraftKey = (String, String);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SavedDraft {
+    pub(super) text: String,
+    pub(super) files: Vec<String>,
+    pub(super) reply: Option<(String, String)>,
+    pub(super) joint_override: Option<MultiMentionDefault>,
+}
+
+impl SavedDraft {
+    fn has_content(&self) -> bool {
+        !self.text.trim().is_empty() || !self.files.is_empty() || self.reply.is_some()
+    }
+}
+
+pub(super) const REVOKED_REPLY: &str = "原消息已撤回";
+
 impl TeamsPanel {
     /// Workspace context for start requests (focused pane and tab group).
     pub(in crate::gpui_shell::workspace) fn set_context(
@@ -111,23 +129,80 @@ impl TeamsPanel {
             .unwrap_or_default()
     }
 
-    pub(super) fn chat_input_has_text(&self, cx: &Context<Self>) -> bool {
-        !self.current_draft_text(cx).trim().is_empty()
+    pub(super) fn draft_key(&self) -> Option<DraftKey> {
+        self.data.project.as_ref().map(|project| (project.id.clone(), self.active_thread_id()))
     }
 
-    /// Save the unsent composer text under the current (team, channel) before
-    /// the panel switches away from it.
+    pub(super) fn draft_snapshot(&self, cx: &Context<Self>) -> SavedDraft {
+        SavedDraft {
+            text: self.current_draft_text(cx),
+            files: self.chat_files.clone(),
+            reply: self.reply.clone(),
+            joint_override: self.draft_joint_override,
+        }
+    }
+
+    pub(super) fn has_chat_draft(&self, cx: &Context<Self>) -> bool {
+        !self.chat_files.is_empty() || self.reply.is_some() || !self.current_draft_text(cx).trim().is_empty()
+    }
+
+    pub(super) fn release_deferred_follow(&mut self, cx: &Context<Self>) -> bool {
+        if self.follow_deferred && !self.project_pinned && !self.has_chat_draft(cx) {
+            self.follow_deferred = false;
+            self.selected_project = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn stash_current_draft(&mut self, cx: &Context<Self>) {
-        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
-            return;
-        };
-        let thread_id = self.active_thread_id();
-        let text = self.current_draft_text(cx);
-        let key = (project_id, thread_id);
-        if text.trim().is_empty() {
-            self.drafts.remove(&key);
+        let Some(key) = self.draft_key() else { return };
+        let draft = self.draft_snapshot(cx);
+        if draft.has_content() {
+            self.drafts.insert(key, draft);
         } else {
-            self.drafts.insert(key, text);
+            self.drafts.remove(&key);
+        }
+    }
+
+    pub(super) fn load_current_draft(&mut self) {
+        let draft = self.draft_key().and_then(|key| self.drafts.get(&key).cloned()).unwrap_or_default();
+        self.apply_draft(draft);
+    }
+
+    fn apply_draft(&mut self, draft: SavedDraft) {
+        self.pending_draft_restore = Some(draft.text);
+        self.chat_files = draft.files;
+        self.reply = draft.reply;
+        self.draft_joint_override = draft.joint_override;
+        self.mention_index = 0;
+        self.mention_dismissed = None;
+        self.update_revoked_reply();
+    }
+
+    pub(super) fn acknowledge_draft_send(
+        &mut self,
+        key: &DraftKey,
+        sent: &SavedDraft,
+        cx: &Context<Self>,
+    ) {
+        if self.draft_key().as_ref() == Some(key) {
+            if &self.draft_snapshot(cx) == sent {
+                self.drafts.remove(key);
+                self.apply_draft(SavedDraft::default());
+            }
+        } else if self.drafts.get(key) == Some(sent) {
+            self.drafts.remove(key);
+        }
+    }
+
+    pub(super) fn update_revoked_reply(&mut self) {
+        let Some((id, _)) = self.reply.as_ref() else { return };
+        let thread_id = self.active_thread_id();
+        if self.messages(&thread_id).any(|message| &message.id == id && chat_undo::is_revoked(message))
+            && let Some((_, summary)) = self.reply.as_mut()
+        {
+            *summary = REVOKED_REPLY.to_owned();
         }
     }
 
@@ -167,12 +242,11 @@ impl TeamsPanel {
             "general".to_owned()
         };
         self.selected_thread_id = thread_id.clone();
-        let text = self.drafts.get(&(project_id, thread_id)).cloned().unwrap_or_default();
-        self.pending_draft_restore = Some(text);
-        self.restore_channel_view(cx);
         if reset_input {
             self.reset_chat_input();
         }
+        self.load_current_draft();
+        self.restore_channel_view(cx);
     }
 
     /// After a team switch: restore the target team's channel and draft, or
@@ -183,6 +257,7 @@ impl TeamsPanel {
         } else {
             self.reset_chat_input();
             self.selected_thread_id = "general".to_owned();
+            self.load_current_draft();
         }
     }
 
@@ -194,7 +269,7 @@ impl TeamsPanel {
         self.resolve_pending = true;
         self.matches.clear();
         self.data.hub_matches.clear();
-        if self.chat_input_has_text(cx) && self.data.project.is_some() {
+        if self.has_chat_draft(cx) && self.data.project.is_some() {
             self.follow_deferred = true;
             self.selected_project = self.data.project.as_ref().map(|project| project.id.clone());
         } else {
@@ -260,12 +335,10 @@ impl TeamsPanel {
         self.reports_task = None;
         self.expanded_job = None;
         self.in_conversation = false;
-        self.chat_files.clear();
         self.local_preview = None;
         self.report_preview = None;
         self.preview_media = None;
         self.report_task = None;
-        self.reply = None;
         self.agent_stream = None;
         self.chat_detail = Default::default();
         self.sidebar_member_detail = None;
@@ -277,7 +350,7 @@ impl TeamsPanel {
         self.chat_read_tail = None;
         self.pending_reminder_jump = None;
         self.card_ui = Default::default();
-        self.restore_team_channel_draft(true, cx);
+        self.finish_team_switch(self.data.project.is_some(), cx);
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;
         self.settings_feedback = None;

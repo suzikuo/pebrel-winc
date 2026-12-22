@@ -93,6 +93,8 @@ fn offline_picker_waits_for_hub_and_disbands_back_to_list(cx: &mut TestAppContex
     });
     draw(window);
     assert!(window.debug_bounds("teams-chat-wide").is_some());
+    click_control(window, "teams-workspace-status");
+    draw(window);
     click_control(window, "teams-ephemeral-disband");
     draw(window);
     assert_eq!(*calls.lock().unwrap(), vec![vec![7, 9], vec![]]);

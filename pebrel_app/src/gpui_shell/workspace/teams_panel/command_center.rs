@@ -68,7 +68,7 @@ impl TeamsPanel {
                 .xsmall()
                 .outline()
                 .debug_selector(|| "teams-command-center".to_owned())
-                .label(language.text(if self.command_center.is_some() {
+                .label(language.text(if self.command_center.is_some() && !self.wide_chat {
                     Message::WorkspaceTeamsCommandBack
                 } else {
                     Message::WorkspaceTeamsCommandTitle
@@ -336,29 +336,44 @@ impl TeamsPanel {
             );
         }
         let filter = self.render_command_filters(center, cx).into_any_element();
-        let inbox = self.render_command_inbox(center, cx);
-        div()
+        let inbox = self.render_command_inbox(center, cx).into_any_element();
+        let back = Button::new("teams-command-back").small().ghost()
+            .label(language.text(Message::WorkspaceTeamsCommandBack))
+            .debug_selector(|| "teams-command-back".into())
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.close_command_center();
+                if panel.conversation_visible() {
+                    panel.workspace_conversation_focus_pending = true;
+                } else {
+                    panel.workspace_team_toggle_focus.focus(window, cx);
+                }
+                panel.start_fetch(cx);
+                cx.notify();
+            }));
+        v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scrollbar()
             .debug_selector(|| "teams-command-view".to_owned())
+            .child(div().px_2().child(back))
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .px_2()
-                    .pb_2()
-                    .child(filter)
-                    .when_some(
-                        center.fetch_error.as_ref().or(center.action_error.as_ref()),
-                        |body, error| {
-                            body.child(div().text_xs().text_color(danger).child(error.clone()))
-                        },
-                    )
-                    .child(approvals)
-                    .child(teams)
-                    .child(inbox),
+                div().flex_1().min_h_0().overflow_y_scrollbar().child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .px_2()
+                        .pb_2()
+                        .child(filter)
+                        .when_some(
+                            center.fetch_error.as_ref().or(center.action_error.as_ref()),
+                            |body, error| {
+                                body.child(div().text_xs().text_color(danger).child(error.clone()))
+                            },
+                        )
+                        .child(approvals)
+                        .child(teams)
+                        .child(inbox),
+                ),
             )
     }
 

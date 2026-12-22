@@ -641,8 +641,17 @@ impl TeamsPanel {
         approval: Approval,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        self.render_approval_card(approval, None, cx)
+    }
+
+    pub(super) fn render_approval_card(
+        &self,
+        approval: Approval,
+        drawer: Option<(usize, gpui::Pixels)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let key = (approval.project_id.clone(), approval.id.clone());
         let pending = approval.is_pending();
         let synthetic = approval.permission_issue.is_some() && approval.id.starts_with("issue:");
@@ -668,6 +677,7 @@ impl TeamsPanel {
             Button::new(SharedString::from(debug.clone()))
                 .xsmall()
                 .ghost()
+                .flex_shrink_0()
                 .icon(IconName::ExternalLink)
                 .tooltip(language.text(Message::WorkspaceTeamsLocate))
                 .debug_selector(move || debug.clone())
@@ -675,8 +685,56 @@ impl TeamsPanel {
                     cx.listener(move |panel, _, _, cx| panel.request_focus(pane_id, None, cx)),
                 )
         });
-        let command =
-            approval.command.clone().or_else(|| approval.summary_zh.clone()).unwrap_or_default();
+        let summary = approval.command.as_deref().or(approval.summary_zh.as_deref())
+            .unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        let command = approval.command.clone().filter(|command| !command.is_empty());
+        let expanded = self.expanded_approval_command.as_ref() == Some(&key);
+        let command_id = approval.id.clone();
+        let command_toggle_id = format!("teams-approval-command-toggle-{command_id}");
+        let command_height = drawer.map_or(px(180.), |(_, height)| height);
+        let command_scroll = self.approval_command_scroll.clone();
+        let command_box = command.as_ref().filter(|_| expanded).map(|command| {
+            let foreground = theme.foreground;
+            div()
+                .id("approval-command-scroll")
+                .track_focus(&self.approval_command_focus)
+                .tab_index(0)
+                .aria_label("完整命令")
+                .debug_selector(move || format!("teams-approval-command-body-{command_id}"))
+                .max_h(command_height)
+                .min_w_0()
+                .overflow_y_scroll()
+                .track_scroll(&command_scroll)
+                .p_1()
+                .rounded_md()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .focus(|style| style.border_color(theme.primary))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(foreground)
+                .whitespace_normal()
+                .on_key_down(move |event, window, cx| {
+                    let mut offset = command_scroll.offset();
+                    let page = command_scroll.bounds().size.height;
+                    offset.y += match event.keystroke.key.as_str() {
+                        "up" => px(20.),
+                        "down" => px(-20.),
+                        "pageup" => page,
+                        "pagedown" => -page,
+                        "home" => command_scroll.max_offset().y,
+                        "end" => -command_scroll.max_offset().y,
+                        "enter" => px(0.),
+                        _ => return,
+                    };
+                    offset.y = offset.y.clamp(-command_scroll.max_offset().y, px(0.));
+                    command_scroll.set_offset(offset);
+                    window.refresh();
+                    cx.stop_propagation();
+                })
+                .child(command.clone())
+        });
         let retry_label = if recovering {
             language.text(Message::WorkspaceTeamsApprovalRetrying)
         } else if pending {
@@ -690,6 +748,9 @@ impl TeamsPanel {
                 move || format!("teams-approval-{}", id)
             })
             .gap_1()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .p_2()
             .rounded_md()
             .border_1()
@@ -697,13 +758,14 @@ impl TeamsPanel {
             .child(
                 h_flex()
                     .gap_2()
+                    .min_w_0()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(approval.project_name.clone())
+                    .child(div().min_w_0().truncate().child(approval.project_name.clone()))
                     .when_some(approval.member_id.clone(), |row, member| {
                         row.child(participant_label(language, &self.data.members, &member))
                     })
-                    .child(div().text_color(state_color(theme, risk_state(&approval.risk))).child(
+                    .child(div().text_color(state_color(&theme, risk_state(&approval.risk))).child(
                         format!(
                             "{}: {}",
                             language.text(Message::WorkspaceTeamsRisk),
@@ -711,13 +773,13 @@ impl TeamsPanel {
                         ),
                     )),
             )
-            .when(!command.is_empty(), |row| {
+            .when(!summary.is_empty(), |row| {
                 row.child(
                     div()
                         .font_family(theme.mono_font_family.clone())
                         .text_xs()
                         .truncate()
-                        .child(command.clone()),
+                        .child(summary),
                 )
             })
             .when(!pending && !synthetic && !approval.status.is_empty(), |row| {
@@ -743,9 +805,48 @@ impl TeamsPanel {
                         .child(reason),
                 )
             })
+            .children(command_box)
             .child(
                 h_flex()
                     .gap_1()
+                    .flex_wrap()
+                    .when_some(command, |row, command| {
+                        row.child(
+                            Button::new(SharedString::from(command_toggle_id.clone()))
+                                .xsmall()
+                                .ghost()
+                                .flex_shrink_0()
+                                .label(if expanded { "收起完整命令" } else { "查看完整命令" })
+                                .debug_selector(move || command_toggle_id.clone())
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    if panel.expanded_approval_command.as_ref() == Some(&key) {
+                                        panel.expanded_approval_command = None;
+                                    } else {
+                                        panel.expanded_approval_command = Some(key.clone());
+                                        panel.approval_command_scroll = Default::default();
+                                        if let Some((index, _)) = drawer {
+                                            panel.chat_detail.scroll.scroll_to_item(index);
+                                        }
+                                        panel.approval_command_focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(expanded, |row| {
+                            row.child(
+                                Button::new("teams-approval-copy-command")
+                                    .xsmall()
+                                    .ghost()
+                                    .flex_shrink_0()
+                                    .label("复制命令")
+                                    .debug_selector(|| "teams-approval-copy-command".into())
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()));
+                                        panel.feedback_success(Message::CommandsCopied, cx);
+                                    })),
+                            )
+                        })
+                    })
                     .when(pending, |row| {
                         row.child(
                             Button::new(SharedString::from(format!(
@@ -753,6 +854,7 @@ impl TeamsPanel {
                                 approval_id
                             )))
                             .small()
+                            .flex_shrink_0()
                             .debug_selector({
                                 let approval_id = approval_id.clone();
                                 move || format!("teams-approve-{}", approval_id)
@@ -775,6 +877,7 @@ impl TeamsPanel {
                             )))
                             .small()
                             .ghost()
+                            .flex_shrink_0()
                             .debug_selector({
                                 let approval_id = approval.id.clone();
                                 move || format!("teams-deny-{}", approval_id)
@@ -800,6 +903,7 @@ impl TeamsPanel {
                             .small()
                             .outline()
                             .loading(recovering)
+                            .flex_shrink_0()
                             .debug_selector({
                                 let approval_id = retry_approval.clone();
                                 move || format!("teams-approval-retry-{}", approval_id)
@@ -1035,17 +1139,20 @@ impl TeamsPanel {
 
 impl Render for TeamsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = self.render_teams_content(window, cx);
         if self.wide_chat {
-            self.render_workspace_layout(body, window, cx)
+            let width = self.workspace_bounds.map_or(window.viewport_size().width, |bounds| bounds.width);
+            let list_covers_chat = self.workspace_team_list_open
+                && width < px(chat_workspace::OVERLAY_WORKSPACE);
+            let body = (!list_covers_chat).then(|| self.render_teams_content(width, window, cx));
+            self.render_workspace_layout(body, width, window, cx)
         } else {
-            body
+            self.render_teams_content(window.viewport_size().width, window, cx)
         }
     }
 }
 
 impl TeamsPanel {
-    fn render_teams_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_teams_content(&mut self, width: gpui::Pixels, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         #[cfg(all(test, feature = "gpui-test-support"))]
         {
             self.test_render_count += 1;
@@ -1071,19 +1178,18 @@ impl TeamsPanel {
             self.ensure_chat_input(window, cx);
             self.ensure_card_inputs(window, cx);
         }
-        if !self.project_picker_open
-            && self.data.project.is_some()
-            && self.command_center.is_none()
-            && self.create_team.is_none()
-            && (!self.wide_chat || self.online)
-            && (self.wide_chat || self.segment == Segment::Messages)
-            && self.report_preview.is_none()
-            && (self.wide_chat || self.in_conversation)
-        {
-            let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(cx));
-            let chat = self.render_group_chat_view(cx);
-            let width = window.viewport_size().width;
+        if self.conversation_visible() {
+            self.apply_workspace_focus(window, cx);
+            let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(window, cx));
             let side_by_side = self.wide_chat && width >= px(chat_workspace::WIDE_WORKSPACE);
+            let sidebar = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) {
+                chat_workspace::team_list_width(width)
+            } else { px(0.) };
+            let drawer = if side_by_side && detail.is_some() { px(360.) } else { px(0.) };
+            let composer_width = if self.wide_chat {
+                width - sidebar - drawer - px(34.)
+            } else { px(0.) };
+            let chat = self.render_group_chat_view(composer_width, cx);
             let overlay_width = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) { px(320.) } else { width.min(px(360.)) };
             let body: gpui::AnyElement = match (side_by_side, detail) {
                 // Wide: side by side so the report stays readable while typing.
@@ -1127,7 +1233,7 @@ impl TeamsPanel {
                 .children(self.render_terminal_route(cx))
                 .when(!self.wide_chat, |view| view.child(self.ephemeral_bar(cx)))
                 .children(self.render_feedback_banner(cx))
-                .child(self.render_conversation_header(cx))
+                .child(self.render_conversation_header(width, cx))
                 .children(self.render_workspace_approval_strip(cx))
                 .child(div().flex_1().min_h_0().w_full().child(body))
                 .children(self.render_member_menu())
@@ -1254,7 +1360,7 @@ impl TeamsPanel {
         };
 
         if project.ephemeral && self.segment == Segment::Messages {
-            return root.child(self.render_group_chat_view(cx)).into_any_element();
+            return root.child(self.render_group_chat_view(px(0.), cx)).into_any_element();
         }
         root = root.child(self.render_hero_card(&project, cx));
         if let Some(strip) = self.render_pending_approvals(&project, cx) {

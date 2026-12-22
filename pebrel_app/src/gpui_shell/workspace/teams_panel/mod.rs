@@ -231,10 +231,18 @@ pub(super) struct TeamsPanel {
     pub(super) hub_starting: bool,
     pub(super) history_expanded: bool,
     pub(super) segment: Segment,
+    workspace_bounds: Option<gpui::Size<gpui::Pixels>>,
     workspace_team_list_open: bool,
+    workspace_team_toggle_focus: gpui::FocusHandle,
+    workspace_team_search_pending: bool,
+    workspace_conversation_focus_pending: bool,
     workspace_team_search: Option<Entity<InputState>>,
     /// Pending-approval strip shows every card instead of the first one.
     pub(super) approvals_expanded: bool,
+    expanded_approval_command: Option<(String, String)>,
+    approval_command_scroll: gpui::ScrollHandle,
+    approval_command_focus: gpui::FocusHandle,
+    pending_approval_focus: Option<String>,
     /// Job id whose detail block is expanded in the Jobs segment.
     pub(super) expanded_job: Option<String>,
     /// Report runs the user flipped away from the default (first run open).
@@ -307,7 +315,7 @@ pub(super) struct TeamsPanel {
     member_row_focus: std::cell::RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
     /// Unsent draft per (team, channel), last channel per team and the text
     /// waiting to be loaded into the composer.
-    drafts: std::collections::HashMap<(String, String), String>,
+    drafts: std::collections::HashMap<chat_follow::DraftKey, chat_follow::SavedDraft>,
     last_channels: std::collections::HashMap<String, String>,
     channel_views: std::collections::HashMap<(String, String), workspace_chat::ChannelView>,
     terminal_route: Option<workspace_chat::TerminalRoute>,
@@ -424,9 +432,17 @@ impl TeamsPanel {
             hub_starting: false,
             history_expanded: false,
             segment: Segment::Messages,
+            workspace_bounds: None,
             workspace_team_list_open: false,
+            workspace_team_toggle_focus: cx.focus_handle(),
+            workspace_team_search_pending: false,
+            workspace_conversation_focus_pending: false,
             workspace_team_search: None,
             approvals_expanded: false,
+            expanded_approval_command: None,
+            approval_command_scroll: Default::default(),
+            approval_command_focus: cx.focus_handle(),
+            pending_approval_focus: None,
             expanded_job: None,
             report_run_toggled: std::collections::HashSet::new(),
             watchers_toggled: false,
@@ -550,7 +566,7 @@ impl TeamsPanel {
                 self.matches.clear();
                 self.data.hub_matches.clear();
                 if !self.project_pinned {
-                    if self.chat_input_has_text(cx) && self.data.project.is_some() {
+                    if self.has_chat_draft(cx) && self.data.project.is_some() {
                         // Keep the draft's team; the chat lists switchable projects.
                         self.follow_deferred = true;
                         self.selected_project =
@@ -649,6 +665,12 @@ impl TeamsPanel {
                 // Stash the leaving team's draft before the snapshot swaps it out.
                 if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
                     self.begin_team_switch(cx);
+                } else if !snapshot.threads.is_empty()
+                    && self.selected_thread_id != "general"
+                    && !snapshot.threads.iter().any(|thread| thread.id == self.selected_thread_id)
+                {
+                    self.select_channel("general".to_owned(), cx);
+                    changed = true;
                 }
                 let previous_anchor = self.data.thread_anchor_rowid;
                 if self.data != snapshot {
@@ -659,20 +681,16 @@ impl TeamsPanel {
                 // Reports and expanded details belong to one project; drop them
                 // when the bound team changes so no stale report is shown.
                 if next != previous {
-                    let approval_target = next.as_ref() == self.selected_project.as_ref()
-                        && self.chat_detail.top() == Some(&chat_details::ChatDetailView::Approvals);
                     self.reports.clear();
                     self.reports_error = None;
                     self.reports_loading = false;
                     self.reports_task = None;
                     self.expanded_job = None;
                     self.in_conversation = false;
-                    self.chat_files.clear();
                     self.local_preview = None;
                     self.preview_media = None;
                     self.report_preview = None;
                     self.report_task = None;
-                    self.reply = None;
                     self.card_ui = Default::default();
                     self.agent_stream = None;
                     self.pending_chat_bottom = true;
@@ -698,10 +716,6 @@ impl TeamsPanel {
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
                     self.finish_team_switch(next.is_some(), cx);
-                    if approval_target && next.is_some() {
-                        self.enter_team_chat();
-                        self.show_chat_detail(chat_details::ChatDetailView::Approvals);
-                    }
                     changed = true;
                 }
                 if self.resolve_pending_reminder_jump(cx) {
@@ -710,15 +724,7 @@ impl TeamsPanel {
                 if self.arm_anchored_page(previous_anchor) {
                     changed = true;
                 }
-                if self.selected_thread_id != self.active_thread_id()
-                    && !self.data.threads.is_empty()
-                {
-                    self.selected_thread_id = self.active_thread_id();
-                    self.pending_chat_bottom = true;
-                    self.chat_files.clear();
-                    self.reply = None;
-                    changed = true;
-                }
+                self.update_revoked_reply();
                 if self
                     .feedback
                     .as_ref()

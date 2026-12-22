@@ -39,7 +39,7 @@ impl TeamsPanel {
         match self.segment {
             Segment::Overview => self.render_overview(cx),
             Segment::Jobs => self.render_jobs_view(cx),
-            Segment::Messages => self.render_group_chat_view(cx),
+            Segment::Messages => self.render_group_chat_view(px(0.), cx),
             Segment::Reports => self.render_reports_view(cx),
         }
     }

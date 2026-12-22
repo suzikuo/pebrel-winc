@@ -43,6 +43,7 @@ fn send(endpoint: HubEndpoint, request: Request) -> Result<Response, String> {
 pub(super) struct Ephemeral {
     pub(super) bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     window_id: Option<i64>,
+    terminal_dragging: bool,
     pub(super) pending: Option<(Vec<i64>, Task<()>)>,
     task: Option<Task<()>>,
     pub(super) send: SendRequest,
@@ -53,6 +54,7 @@ impl Default for Ephemeral {
         Self {
             bounds: Default::default(),
             window_id: None,
+            terminal_dragging: false,
             pending: None,
             task: None,
             send: Arc::new(send),
@@ -65,11 +67,18 @@ impl TeamsPanel {
         self.ephemeral.window_id = i64::try_from(id).ok();
     }
 
+    pub(in crate::gpui_shell::workspace) fn set_ephemeral_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) {
+        if self.ephemeral.terminal_dragging != dragging {
+            self.ephemeral.terminal_dragging = dragging;
+            cx.notify();
+        }
+    }
+
     pub(in crate::gpui_shell::workspace) fn ephemeral_hit(&self, position: Point<Pixels>) -> bool {
         self.active && self.ephemeral.bounds.get().is_some_and(|bounds| bounds.contains(&position))
     }
 
-    fn ephemeral_busy(&self) -> bool {
+    pub(super) fn ephemeral_busy(&self) -> bool {
         self.ephemeral.pending.is_some()
             || self.ephemeral.task.is_some()
             || self.disbanding.is_some()
@@ -82,22 +91,22 @@ impl TeamsPanel {
 
     pub(super) fn ephemeral_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let bounds = self.ephemeral.bounds.clone();
-        let busy = self.ephemeral_busy();
-        let current = self.temporary_project();
+        let dragging = self.ephemeral.terminal_dragging;
+        let hint = if self.temporary_project().is_some() { "拖入窗格加入本群" } else { "拖入终端窗格" };
         let label = if self.ephemeral.pending.is_some() {
-            "正在连接团队服务…"
+            "连接中…"
         } else if self.ephemeral.task.is_some() {
             "处理中…"
+        } else if dragging {
+            hint
         } else {
-            "⚡ 临时组团"
+            "⚡临时组团"
         };
         h_flex()
             .relative()
-            .flex_shrink_0()
+            .min_w_0()
             .w_full()
             .items_center()
-            .gap_2()
-            .px_2()
             .debug_selector(|| "teams-ephemeral-drop".into())
             .child(
                 gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
@@ -107,42 +116,16 @@ impl TeamsPanel {
             .child(
                 Button::new("teams-ephemeral")
                     .small()
+                    .w_full()
+                    .min_w_0()
                     .outline()
-                    .label(label)
+                    .selected(dragging)
+                    .child(div().min_w_0().truncate().child(label))
+                    .tooltip(hint)
                     .debug_selector(|| "teams-ephemeral".into())
-                    .disabled(busy)
+                    .disabled(self.ephemeral_busy())
                     .on_click(cx.listener(|panel, _, window, cx| panel.pick_panes(window, cx))),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if current.is_some() {
-                        "拖入窗格加入本群"
-                    } else {
-                        "拖入终端标签或窗格"
-                    }),
-            )
-            .when_some(current, |row, project| {
-                let id = project.id.clone();
-                row.child(
-                    Button::new("teams-ephemeral-disband")
-                        .small()
-                        .danger()
-                        .label("解散")
-                        .tooltip("解散临时团队，保留所有终端窗格")
-                        .debug_selector(|| "teams-ephemeral-disband".into())
-                        .disabled(busy || !self.online)
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            if panel.temporary_project().is_some_and(|p| p.id == id) {
-                                panel.run_ephemeral(Request::Disband(id.clone()), cx);
-                            }
-                        })),
-                )
-            })
             .into_any_element()
     }
 
@@ -275,7 +258,7 @@ impl TeamsPanel {
         }
     }
 
-    fn run_ephemeral(&mut self, request: Request, cx: &mut Context<Self>) {
+    pub(super) fn run_ephemeral(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.ephemeral_busy() {
             return;
         }

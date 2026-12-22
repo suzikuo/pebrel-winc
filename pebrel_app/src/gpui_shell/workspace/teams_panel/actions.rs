@@ -110,12 +110,7 @@ impl TeamsPanel {
                     cx.notify();
                 }
                 // Emptying the draft releases the deferred auto-follow.
-                if panel.follow_deferred
-                    && !panel.project_pinned
-                    && !panel.chat_input_has_text(cx)
-                {
-                    panel.follow_deferred = false;
-                    panel.selected_project = None;
+                if panel.release_deferred_follow(cx) {
                     panel.start_fetch(cx);
                 }
             } else if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -130,8 +125,8 @@ impl TeamsPanel {
         if let Some(text) = self.pending_draft_restore.take() {
             input.update(cx, |state, cx| state.set_value(text, window, cx));
         }
-        self.chat_draft = self.draft_state(cx);
         self.chat_input = Some(input);
+        self.chat_draft = self.draft_state(cx);
     }
 
     pub(super) fn chat_targets(&self) -> impl Iterator<Item = &Member> {
@@ -151,23 +146,22 @@ impl TeamsPanel {
         if self.chat_sending || !self.online || self.data.daemon_offline || self.data.approval_config.daemon_offline {
             return;
         }
-        let Some(input) = self.chat_input.clone() else {
-            return;
-        };
-        let body = {
-            let value = input.read(cx).value();
-            value.trim().to_owned()
-        };
-        let attachments = self.chat_files.clone();
+        let Some(key) = self.draft_key() else { return };
+        self.update_revoked_reply();
+        let submitted = self.draft_snapshot(cx);
+        let body = submitted.text.trim().to_owned();
+        let attachments = submitted.files.clone();
         if body.is_empty() && attachments.is_empty() {
             return;
         }
-        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
+        if submitted.reply.as_ref().is_some_and(|(_, summary)| summary == chat_follow::REVOKED_REPLY) {
+            self.feedback_error(FeedbackSource::Chat, "原消息已撤回，请取消引用后重试".into());
+            cx.notify();
             return;
-        };
-        let thread_id = self.active_thread_id();
-        let reply = self.reply.clone();
-        let reply_id = reply.as_ref().map(|r| r.0.clone());
+        }
+        let (project_id, thread_id) = key.clone();
+        let reply_id = submitted.reply.as_ref().map(|reply| reply.0.clone());
+        let root = self.data.project.as_ref().map(|project| PathBuf::from(&project.root)).unwrap_or_default();
         let joint = chat_joint::sends_joint(
             self.multi_mention_default,
             self.draft_joint_override,
@@ -177,12 +171,11 @@ impl TeamsPanel {
             self.feedback = None;
         }
         self.chat_sending = true;
-        let submitted = body.clone();
         let send_thread = self.send_thread_message_fn.clone();
-        let generation = self.generation;
-        let sent_thread = thread_id.clone();
-        let sent_files = attachments.clone();
         let task = cx.background_executor().spawn(async move {
+            if let Some(file) = attachments.iter().find(|file| !root.join(file).is_file()) {
+                return Err(format!("附件无法访问，请移除或重新选择：{file}"));
+            }
             let body = if body.is_empty() { "请查看附件" } else { &body };
             (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments, joint)
         });
@@ -190,33 +183,18 @@ impl TeamsPanel {
             let result = task.await;
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.chat_sending = false;
-                if panel.generation != generation {
-                    cx.notify();
-                    return;
-                }
+                let still_visible = panel.draft_key().as_ref() == Some(&key);
                 match result {
                     Ok(created) => {
-                        if panel.active_thread_id() != sent_thread {
-                            panel.start_fetch(cx);
+                        panel.acknowledge_draft_send(&key, &submitted, cx);
+                        if !still_visible {
                             cx.notify();
                             return;
                         }
-                        panel.chat_files.retain(|file| !sent_files.contains(file));
-                        if panel.reply == reply { panel.reply = None; }
-                        if let Some(input) = panel.chat_input.clone().filter(|i| i.read(cx).value().trim() == submitted) {
-                            input.update(cx, |input, cx| input.set_value("", window, cx));
-                            panel.chat_draft = Default::default();
-                            panel.mention_index = 0;
-                            panel.mention_dismissed = None;
-                            panel.draft_joint_override = None;
+                        if panel.pending_draft_restore.is_some() && panel.chat_input.is_some() {
+                            panel.ensure_chat_input(window, cx);
                         }
-                        if panel.follow_deferred
-                            && !panel.project_pinned
-                            && !panel.chat_input_has_text(cx)
-                        {
-                            panel.follow_deferred = false;
-                            panel.selected_project = None;
-                        }
+                        panel.release_deferred_follow(cx);
                         panel.chat_anchor_rowid = None;
                         panel.chat_anchor_scroll_pending = false;
                         panel.chat_read_retry_pending = false;

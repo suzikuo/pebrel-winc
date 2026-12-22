@@ -43,7 +43,12 @@ impl Render for NebulaWorkspace {
                     let terminal = self.render_terminal_tab(self.active, !scratch_focused, cx);
                     Some(self.render_with_scratch(terminal, scratch_focused, cx))
                 },
-                Some(WorkspaceTab::Chat { panel }) => Some(panel.clone().into_any_element()),
+                Some(WorkspaceTab::Chat { panel }) => {
+                    let dragging = self.pane_drag.as_ref().is_some_and(|drag| drag.active)
+                        || self.tab_drag.as_ref().is_some_and(|drag| drag.active);
+                    panel.update(cx, |panel, cx| panel.set_ephemeral_dragging(dragging, cx));
+                    Some(panel.clone().into_any_element())
+                },
                 Some(WorkspaceTab::Settings { view, .. }) => {
                     Some(gpui::IntoElement::into_any_element(view.clone()))
                 },
