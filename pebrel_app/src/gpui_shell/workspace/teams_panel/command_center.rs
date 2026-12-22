@@ -75,6 +75,7 @@ impl TeamsPanel {
                 }))
                 .on_click(cx.listener(|panel, _, _, cx| {
                     panel.create_team = None;
+                    panel.workspace_team_list_open = false;
                     panel.report_preview = None;
                     panel.report_task = None;
                     panel.report_loading = None;

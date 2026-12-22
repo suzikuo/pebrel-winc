@@ -1245,9 +1245,7 @@ fn wide_chat_switches_projects_until_terminal_moves_outside_root(cx: &mut TestAp
         panel.set_active(true, Some("F:/work/a".into()), cx);
     });
     draw(window);
-    click_control(window, "teams-switch");
-    draw(window);
-    click_control(window, "teams-project-b");
+    click_control(window, "teams-workspace-project-b");
     draw(window);
     assert!(window.debug_bounds("teams-chat-wide").is_some());
     panel.update(window, |panel, cx| {
@@ -1995,3 +1993,5 @@ mod overview;
 mod watchers;
 
 mod wsl;
+
+mod chat_workspace;

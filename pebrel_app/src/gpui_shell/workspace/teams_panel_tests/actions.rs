@@ -382,35 +382,14 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut snapshot_data = config_snapshot("manual", 120, false);
-    snapshot_data.members.push(Member {
-        id: "lead".to_owned(),
-        role: "CEO".to_owned(),
-        cli: "claude".to_owned(),
-        model: "default".to_owned(),
-        is_coordinator: true,
-        state: "running".to_owned(),
-        ..Member::default()
-    });
+    let snapshot_data = config_snapshot("manual", 120, false);
     let base_config = snapshot_data.approval_config.clone();
     panel.update(window, |panel, _| {
         panel.fetch = counting_fetch(snapshot_data, calls.clone());
     });
     let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let model_switches = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let model_sink = model_switches.clone();
     panel.update(window, |panel, _| {
         panel.update_approval_fn = approval_seam(base_config, recorded.clone());
-        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
-            model_sink.lock().unwrap().push((
-                project.to_owned(),
-                member.to_owned(),
-                cli.to_owned(),
-                model.to_owned(),
-                live,
-            ));
-            Ok(crate::teams::MemberModelUpdateOutcome::HotSwitched)
-        });
     });
     panel.update(window, |panel, cx| panel.set_active(true, None, cx));
     draw(window);
@@ -465,47 +444,27 @@ fn timeout_dialog_validates_and_unattended_toggle_saves(cx: &mut TestAppContext)
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-    assert!(window.debug_bounds("teams-settings-model-picker-m1").is_none());
-    click_control(window, "teams-model-toggle");
-    draw(window);
-    assert!(window.debug_bounds("teams-dialog-scroll").unwrap().size.height <= px(560.));
-    assert!(window.debug_bounds("teams-settings-model-locked-lead").is_none());
-    assert!(window.debug_bounds("teams-settings-cli-picker-lead").is_none());
-    assert!(window.debug_bounds("teams-settings-cli-picker-m1").is_none());
-    assert!(window.debug_bounds("teams-channel-lead-pty").is_some());
-    assert!(window.debug_bounds("teams-settings-model-picker-m1").is_some());
-    let model_input = window.debug_bounds("teams-settings-model-input-m1").expect("m1 model input");
-    window.simulate_click(model_input.center(), Modifiers::default());
-    window.simulate_keystrokes("ctrl-a");
-    window.simulate_input("gpt-5.4");
-    draw(window);
-    let apply = window.debug_bounds("teams-settings-model-apply-m1").expect("m1 apply");
-    window.simulate_click(apply.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-    assert_eq!(
-        *model_switches.lock().unwrap(),
-        vec![("proj".to_owned(), "m1".to_owned(), "".to_owned(), "gpt-5.4".to_owned(), true)]
-    );
+    assert!(window.debug_bounds("teams-model-toggle").is_none());
 }
 
 #[gpui::test]
-fn settings_switches_cli_without_a_model_edit(cx: &mut TestAppContext) {
-    check_settings_cli_switch(cx, true);
+fn editor_switches_cli_without_a_model_edit(cx: &mut TestAppContext) {
+    check_member_editor_cli_switch(cx, true);
 }
 
 #[gpui::test]
-fn settings_saves_offline_cli_with_new_model(cx: &mut TestAppContext) {
-    check_settings_cli_switch(cx, false);
+fn editor_saves_offline_cli_with_new_model(cx: &mut TestAppContext) {
+    check_member_editor_cli_switch(cx, false);
 }
 
-fn check_settings_cli_switch(cx: &mut TestAppContext, live: bool) {
+fn check_member_editor_cli_switch(cx: &mut TestAppContext, live: bool) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
     let mut data = config_snapshot("manual", 120, false);
     data.members[0].cli = "qodercli".into();
     data.members[0].model = if live { "default" } else { "old-model" }.into();
     data.members[0].state = if live { "idle" } else { "offline" }.into();
+    data.members[0].current_job_id = None;
     let calls = Arc::new(AtomicUsize::new(0));
     let switches = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = switches.clone();
@@ -522,33 +481,29 @@ fn check_settings_cli_switch(cx: &mut TestAppContext, live: bool) {
         panel.set_active(true, None, cx);
     });
     draw(window);
-    for selector in [
-        "teams-settings-button",
-        "teams-model-toggle",
-        "teams-settings-model-apply-m1",
-        "teams-settings-cli-picker-m1",
-        "teams-settings-cli-picker-m1-option-pi",
-    ] {
+    panel.update_in(window, |panel, window, cx| panel.open_member_agent_editor("m1", window, cx));
+    draw(window);
+    for selector in ["teams-member-agent-cli", "teams-member-agent-cli-option-pi"] {
         click_control(window, selector);
         draw(window);
     }
     if !live {
-        click_control(window, "teams-settings-model-input-m1");
+        click_control(window, "teams-member-agent-model-input");
         window.simulate_keystrokes("ctrl-a");
         window.simulate_input("new-model");
         draw(window);
     }
-    click_control(window, "teams-settings-model-apply-m1");
+    click_control(window, "teams-member-agent-apply");
     draw(window);
     let expected = if live { "proj/m1/pi/default/true" } else { "proj/m1/pi/new-model/false" };
     assert_eq!(*switches.lock().unwrap(), [expected]);
     panel.update(window, |panel, _| {
-        let (ok, detail) = panel.settings_feedback.as_ref().unwrap();
-        assert!(*ok && detail.contains("pi"));
-        assert_eq!(detail.contains("下次上线生效"), !live);
+        let feedback = panel.member_editor_feedback.as_ref().unwrap();
+        assert!(feedback.success && feedback.message.contains("pi"));
+        assert_eq!(feedback.message.contains("下次上线生效"), !live);
     });
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(window.debug_bounds("teams-settings-feedback").is_some());
+    assert!(window.debug_bounds("teams-member-agent-feedback").is_some());
 }
 
 #[gpui::test]
@@ -798,7 +753,7 @@ fn settings_scrolls_on_short_windows_and_keeps_close_visible(cx: &mut TestAppCon
     let scroll = window.debug_bounds("teams-dialog-scroll").unwrap();
     let close = window.debug_bounds("teams-settings-close").unwrap();
     assert!(close.bottom() <= px(340.) && scroll.bottom() <= close.top(), "{scroll:?} {close:?}");
-    let before = window.debug_bounds("teams-model-toggle").unwrap();
+    let before = window.debug_bounds("teams-params-unattended-toggle").unwrap();
     window.simulate_event(gpui::ScrollWheelEvent {
         position: scroll.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
@@ -806,7 +761,7 @@ fn settings_scrolls_on_short_windows_and_keeps_close_visible(cx: &mut TestAppCon
         modifiers: Default::default(),
     });
     draw(window);
-    assert!(window.debug_bounds("teams-model-toggle").unwrap().top() < before.top());
+    assert!(window.debug_bounds("teams-params-unattended-toggle").unwrap().top() < before.top());
     // The opening animation may still move by a pixel. The same hit target must work.
     window.simulate_click(close.center(), Modifiers::default());
     draw(window);

@@ -16,7 +16,10 @@ pub(super) struct CreateTeamPanel {
 
 impl TeamsPanel {
     pub(super) fn create_team_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
-        let label = if id == "teams-create-empty" { "在当前目录快速建队" } else { "快速建队" };
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let label = if self.wide_chat {
+            language.text(Message::WorkspaceTeamsWorkspaceCreate)
+        } else if id == "teams-create-empty" { "在当前目录快速建队" } else { "快速建队" };
         Button::new(id)
             .small()
             .ghost()
@@ -50,9 +53,8 @@ impl TeamsPanel {
             cx.notify();
         });
         form.update(cx, |form, cx| form.root.update(cx, |input, cx| input.focus(window, cx)));
-        if self.command_center.take().is_some() {
-            self.fetch_task = None;
-        }
+        self.close_command_center();
+        self.workspace_team_list_open = false;
         self.create_team = Some(CreateTeamPanel { form, _subscription: subscription });
         cx.notify();
     }

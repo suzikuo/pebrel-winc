@@ -201,6 +201,13 @@ fn chat_snapshot() -> TeamsSnapshot {
     data
 }
 
+fn open_group_settings(window: &mut VisualTestContext) {
+    click_control(window, "teams-chat-details");
+    draw(window);
+    click_control(window, "teams-group-settings");
+    draw(window);
+}
+
 fn shared_fetch(state: Arc<std::sync::Mutex<TeamsSnapshot>>) -> TeamsFetch {
     Arc::new(move |_query: TeamsFetchQuery| TeamsFetchResult {
         endpoint: Some(endpoint()),
@@ -227,14 +234,14 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
     draw(window);
     click_control(window, "teams-chat-thread-general");
     draw(window);
-    assert!(window.debug_bounds("teams-approval-banner").is_some());
+    assert!(window.debug_bounds("teams-workspace-approval-strip").is_some());
     panel.update(window, |panel, cx| {
         assert!(panel.processing_label().unwrap().contains("新消息已排队"));
         panel.data.approvals.clear();
         cx.notify();
     });
     draw(window);
-    assert!(window.debug_bounds("teams-approval-banner").is_none());
+    assert!(window.debug_bounds("teams-workspace-approval-strip").is_none());
     open_member_menu(window, "teams-message-msg-general-1");
     assert!(window.debug_bounds("teams-chat-copy").is_some());
     click_control(window, "teams-chat-reply");
@@ -671,8 +678,7 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
     draw(window);
     click_control(window, "teams-chat-thread-review-arch");
     draw(window);
-    click_control(window, "teams-chat-manage");
-    draw(window);
+    open_group_settings(window);
     click_control(window, "teams-group-title");
     window.simulate_keystrokes("ctrl-a");
     window.simulate_input("新名称");
@@ -693,8 +699,7 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
         );
         assert!(p.chat_placeholder().contains("已固定"));
     });
-    click_control(window, "teams-chat-manage");
-    draw(window);
+    open_group_settings(window);
     click_control(window, "teams-group-toggle-pm");
     draw(window);
     panel.read_with(window, |p, _| assert!(!p.chat_placeholder().contains("已固定")));
@@ -807,7 +812,7 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     click_control(window, "teams-group-cancel");
     draw(window);
     open_member_menu(window, "teams-chat-thread-review-arch");
-    assert!(window.debug_bounds("teams-group-menu-manage").is_some());
+    assert!(window.debug_bounds("teams-group-menu-config").is_some());
     assert!(window.debug_bounds("teams-group-menu-dissolve").is_some());
     window.simulate_keystrokes("escape");
     click_control(window, "teams-chat-thread-review-arch");
@@ -818,8 +823,7 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     draw(window);
     assert!(window.debug_bounds("teams-mention-qa").is_none());
     assert!(window.debug_bounds("teams-mention-dev").is_some());
-    click_control(window, "teams-chat-manage");
-    draw(window);
+    open_group_settings(window);
     click_control(window, "teams-group-member-dev");
     draw(window);
     click_control(window, "teams-group-member-qa");
@@ -828,8 +832,7 @@ fn group_chat_menu_edits_members_and_confirms_archive(cx: &mut TestAppContext) {
     draw(window);
     assert!(window.debug_bounds("teams-mention-qa").is_some());
     assert!(window.debug_bounds("teams-mention-dev").is_none());
-    click_control(window, "teams-chat-manage");
-    draw(window);
+    open_group_settings(window);
     click_control(window, "teams-group-dissolve");
     draw(window);
     assert_eq!(state.lock().unwrap().protocols[0].revision, 4);

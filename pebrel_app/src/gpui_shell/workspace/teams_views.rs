@@ -439,7 +439,7 @@ impl TeamsPanel {
         column.into_any_element()
     }
 
-    fn render_reports_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_reports_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;

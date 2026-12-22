@@ -96,8 +96,8 @@ fn offline_picker_waits_for_hub_and_disbands_back_to_list(cx: &mut TestAppContex
     click_control(window, "teams-ephemeral-disband");
     draw(window);
     assert_eq!(*calls.lock().unwrap(), vec![vec![7, 9], vec![]]);
-    assert!(window.debug_bounds("teams-project-list").is_some());
-    assert!(window.debug_bounds("teams-project-fixed").is_some());
+    assert!(window.debug_bounds("teams-workspace-list").is_some());
+    assert!(window.debug_bounds("teams-workspace-project-fixed").is_some());
     assert!(window.debug_bounds("teams-ephemeral-disband").is_none());
 }
 

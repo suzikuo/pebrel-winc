@@ -347,6 +347,8 @@ impl TeamsPanel {
             .unwrap_or("暂无任务")
             .to_owned();
         let owner = cx.entity().downgrade();
+        let edit_owner = owner.clone();
+        let edit_id = member.id.clone();
         let avatar_id = member.id.clone();
         let member = member.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
@@ -364,6 +366,24 @@ impl TeamsPanel {
                     .child(detail.clone())
                     .child(div().truncate().child(job.clone()))
             }))
+            .item(
+                PopupMenuItem::element(move |_, _| {
+                    div().debug_selector(|| "teams-member-agent-editor".into())
+                        .child(language.text(Message::WorkspaceTeamsWorkspaceEditAgent))
+                })
+                .on_click({
+                    let owner = edit_owner.clone();
+                    let id = edit_id.clone();
+                    move |_, window, cx| {
+                        if let Some(panel) = owner.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.member_menu = None;
+                                panel.open_member_agent_editor(&id, window, cx);
+                            });
+                        }
+                    }
+                }),
+            )
             .item(
                 PopupMenuItem::element(|_, _| {
                     div()
@@ -710,22 +730,7 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         // Polling and thread changes can alter available targets without editing the draft.
         self.chat_draft = self.draft_state(cx);
-        let content = if self.wide_chat {
-            h_flex()
-                .size_full()
-                .gap_3()
-                .items_start()
-                .debug_selector(|| "teams-chat-wide".into())
-                .child(
-                    div()
-                        .w(gpui::relative(0.3))
-                        .max_w(px(300.))
-                        .h_full()
-                        .child(self.render_discussions(cx)),
-                )
-                .child(div().flex_1().min_w_0().h_full().child(self.render_conversation(cx)))
-                .into_any_element()
-        } else if self.in_conversation {
+        let content = if self.wide_chat || self.in_conversation {
             self.render_conversation(cx)
         } else {
             self.render_discussions(cx)
@@ -785,7 +790,7 @@ impl TeamsPanel {
         row.into_any_element()
     }
 
-    fn render_discussions(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+    pub(super) fn render_discussions(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let mut list = v_flex().w_full().gap_2().pr_2();
         for thread in self.available_threads() {
@@ -874,6 +879,7 @@ impl TeamsPanel {
                                     ),
                             )
                             .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.workspace_team_list_open = false;
                                 panel.select_thread(tid.clone(), cx)
                             })),
                     ),
@@ -884,7 +890,8 @@ impl TeamsPanel {
             || self.data.project.is_none()
             || self.creating_thread;
         v_flex()
-            .size_full()
+            .w_full()
+            .when(!self.wide_chat, |list| list.h_full())
             .gap_2()
             .debug_selector(|| "teams-chat-threads".into())
             .child(
@@ -900,7 +907,9 @@ impl TeamsPanel {
                         }),
                     ),
             )
-            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
+            .child(if self.wide_chat { list.into_any_element() } else {
+                div().flex_1().min_h_0().overflow_y_scrollbar().child(list).into_any_element()
+            })
             .into_any_element()
     }
 
@@ -936,19 +945,9 @@ impl TeamsPanel {
         (!labels.is_empty()).then(|| labels.join(" · "))
     }
 
-    fn render_conversation(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
-        self.sync_chat_feed(cx);
-        let feed = self.chat_feed.clone().expect("chat feed initialized above");
-        let latest = feed.read(cx).model().latest();
-        let rendered_tail = feed.read(cx).model().tail();
-        // The feed owns the scroll container, so its cached layout has a definite
-        // viewport size instead of needing content measurement.
-        let feed_element =
-            feed.cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
+    pub(super) fn render_conversation_header(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let theme_secondary = theme.secondary;
-        let theme_muted = theme.muted_foreground;
         let active_id = self.active_thread_id();
         let active_protocol = self.protocol_for_thread(&active_id).cloned();
         let title = self
@@ -958,75 +957,6 @@ impl TeamsPanel {
             .find(|t| t.id == active_id)
             .map(|t| thread_display_title(language, t, active_protocol.as_ref()))
             .unwrap_or_default();
-        let manage_id = active_id.clone();
-        let member_attention = self.chat_member_attention_count();
-        let task_attention = self.chat_task_attention_count();
-        let bar = h_flex()
-            .gap_1()
-            .items_center()
-            .when(!self.wide_chat, |bar| {
-                bar.child(
-                    Button::new("chat-back")
-                        .small()
-                        .ghost()
-                        .label(language.text(Message::WorkspaceTeamsChatBack))
-                        .debug_selector(|| "teams-chat-back".into())
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.in_conversation = false;
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(title),
-            )
-            .child(
-                Button::new("chat-detail-members")
-                    .small()
-                    .ghost()
-                    .label(if member_attention > 0 {
-                        format!("成员 {member_attention}")
-                    } else {
-                        "成员".to_owned()
-                    })
-                    .debug_selector(|| "teams-chat-members".into())
-                    .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.open_chat_detail(
-                            chat_details::ChatDetailView::Members,
-                            window,
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                Button::new("chat-detail-tasks")
-                    .small()
-                    .ghost()
-                    .label(if task_attention > 0 {
-                        format!("任务 {task_attention}")
-                    } else {
-                        "任务".to_owned()
-                    })
-                    .debug_selector(|| "teams-chat-tasks".into())
-                    .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.open_chat_detail(chat_details::ChatDetailView::Tasks, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("chat-manage")
-                    .small()
-                    .ghost()
-                    .label(language.text(Message::WorkspaceTeamsChatThreadMembers))
-                    .debug_selector(|| "teams-chat-manage".into())
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.open_group_dialog(manage_id.clone(), false, window, cx);
-                    })),
-            );
         let status_bar = active_protocol.as_ref().map(|proto| {
             let status_dot = if proto.state == "aborted" {
                 theme.muted_foreground
@@ -1041,6 +971,8 @@ impl TeamsPanel {
                 format::protocol_progress_line(language, Some(proto), &self.data.members);
             h_flex()
                 .items_center()
+                .min_w_0()
+                .max_w(gpui::relative(0.4))
                 .gap_2()
                 .px_2()
                 .py_1()
@@ -1059,6 +991,46 @@ impl TeamsPanel {
                 )
         });
 
+        h_flex().gap_1().items_center()
+            .when(!self.wide_chat, |bar| bar.child(
+                Button::new("chat-back").small().ghost()
+                    .label(language.text(Message::WorkspaceTeamsChatBack))
+                    .debug_selector(|| "teams-chat-back".into())
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.in_conversation = false;
+                        cx.notify();
+                    })),
+            ))
+            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM)
+                .child(if title.is_empty() { active_id } else { title }))
+            .children(status_bar)
+            .child(Button::new("chat-detail-members").small().ghost()
+                .label(language.text(Message::WorkspaceTeamsWorkspaceMembers))
+                .debug_selector(|| "teams-chat-members".into())
+                .on_click(cx.listener(|panel, _, window, cx| {
+                    panel.open_chat_detail(chat_details::ChatDetailView::Members, window, cx);
+                })))
+            .child(Button::new("chat-detail").small().ghost()
+                .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
+                .debug_selector(|| "teams-chat-details".into())
+                .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))))
+            .into_any_element()
+
+    }
+
+    fn render_conversation(&mut self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+        self.sync_chat_feed(cx);
+        let feed = self.chat_feed.clone().expect("chat feed initialized above");
+        let latest = feed.read(cx).model().latest();
+        let rendered_tail = feed.read(cx).model().tail();
+        // The feed owns the scroll container, so its cached layout has a definite
+        // viewport size instead of needing content measurement.
+        let feed_element =
+            feed.cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
+        let theme = cx.theme();
+        let theme_secondary = theme.secondary;
+        let theme_muted = theme.muted_foreground;
+        let active_protocol = self.protocol_for_thread(&self.active_thread_id()).cloned();
         self.prepare_chat_scroll(latest.clone());
         let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
             self.feedback
@@ -1086,15 +1058,6 @@ impl TeamsPanel {
             .min_h_0()
             .gap_2()
             .debug_selector(|| "teams-view-messages".to_owned())
-            .child(bar)
-            .when_some(
-                self.data
-                    .project
-                    .as_ref()
-                    .and_then(|p| self.pending_approvals(p).into_iter().next()),
-                |column, approval| column.child(self.approval_banner(&approval, cx)),
-            )
-            .children(status_bar)
             .child(stream)
             .when_some(self.processing_label(), |view, label| {
                 view.child(

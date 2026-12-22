@@ -821,6 +821,8 @@ pub(super) fn default_switch_member_model(
     } else {
         client
             .update_member_model_roster(project_id, member_id, cli, model)
+            // Reloading the roster cannot update an Agent that is offline.
+            .map(|_| MemberModelUpdateOutcome::SavedNextStart)
             .map_err(|error| error.to_string())
     }
 }

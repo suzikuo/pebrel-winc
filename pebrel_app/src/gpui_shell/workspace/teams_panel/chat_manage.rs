@@ -137,7 +137,6 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             for (action, label) in [
-                ("manage", Message::WorkspaceTeamsChatManage),
                 ("config", Message::WorkspaceTeamsChatConfig),
                 ("dissolve", Message::WorkspaceTeamsChatDissolve),
             ] {

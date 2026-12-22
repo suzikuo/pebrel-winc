@@ -51,6 +51,8 @@ mod chat_feed;
 mod chat_follow;
 mod chat_files;
 mod chat_manage;
+mod chat_workspace;
+mod member_editor;
 mod chat_mentions;
 mod chat_joint;
 mod chat_undo;
@@ -229,6 +231,8 @@ pub(super) struct TeamsPanel {
     pub(super) hub_starting: bool,
     pub(super) history_expanded: bool,
     pub(super) segment: Segment,
+    workspace_team_list_open: bool,
+    workspace_team_search: Option<Entity<InputState>>,
     /// Pending-approval strip shows every card instead of the first one.
     pub(super) approvals_expanded: bool,
     /// Job id whose detail block is expanded in the Jobs segment.
@@ -333,7 +337,8 @@ pub(super) struct TeamsPanel {
     pub(super) cli_catalog: Option<Vec<crate::teams::TeamCli>>,
     pub(super) cli_catalog_loading: bool,
     /// Member ids whose model switch/save is in flight.
-    pub(super) switching_models: std::collections::HashSet<String>,
+    switching_models: std::collections::HashSet<(String, String)>,
+    member_editor_feedback: Option<member_editor::MemberEditorFeedback>,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
     pub(super) card_ui: cards::CardUiStore,
@@ -419,6 +424,8 @@ impl TeamsPanel {
             hub_starting: false,
             history_expanded: false,
             segment: Segment::Messages,
+            workspace_team_list_open: false,
+            workspace_team_search: None,
             approvals_expanded: false,
             expanded_job: None,
             report_run_toggled: std::collections::HashSet::new(),
@@ -491,6 +498,7 @@ impl TeamsPanel {
             cli_catalog: None,
             cli_catalog_loading: false,
             switching_models: std::collections::HashSet::new(),
+            member_editor_feedback: None,
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
             card_ui: Default::default(),
@@ -651,6 +659,8 @@ impl TeamsPanel {
                 // Reports and expanded details belong to one project; drop them
                 // when the bound team changes so no stale report is shown.
                 if next != previous {
+                    let approval_target = next.as_ref() == self.selected_project.as_ref()
+                        && self.chat_detail.top() == Some(&chat_details::ChatDetailView::Approvals);
                     self.reports.clear();
                     self.reports_error = None;
                     self.reports_loading = false;
@@ -688,6 +698,10 @@ impl TeamsPanel {
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
                     self.finish_team_switch(next.is_some(), cx);
+                    if approval_target && next.is_some() {
+                        self.enter_team_chat();
+                        self.show_chat_detail(chat_details::ChatDetailView::Approvals);
+                    }
                     changed = true;
                 }
                 if self.resolve_pending_reminder_jump(cx) {
@@ -1269,7 +1283,9 @@ impl TeamsPanel {
                 if panel.controlling.as_deref() == Some(lookup.as_str()) {
                     panel.controlling = None;
                 }
-                if panel.generation != generation {
+                if panel.generation != generation
+                    || panel.data.project.as_ref().is_none_or(|project| project.id != lookup)
+                {
                     return;
                 }
                 match result {

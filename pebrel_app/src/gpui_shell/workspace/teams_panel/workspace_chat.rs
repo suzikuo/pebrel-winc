@@ -57,6 +57,7 @@ impl TeamsPanel {
         outcome: TeamsFetchResult,
         cx: &mut Context<Self>,
     ) {
+        self.workspace_team_list_open = false;
         let (notice, projects) = if !outcome.online {
             (Message::WorkspaceTeamsTerminalOffline, Vec::new())
         } else if let Ok(snapshot) = outcome.snapshot {
@@ -97,18 +98,24 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         self.close_workspace_overlays();
+        self.workspace_team_list_open = false;
         self.terminal_route = None;
         if self.data.project.as_ref().is_none_or(|project| project.id != project_id) {
             self.show_project(project_id, cx);
         }
         self.project_picker_open = false;
-        self.segment = Segment::Overview;
+        if self.wide_chat {
+            self.enter_team_chat();
+            self.show_chat_detail(chat_details::ChatDetailView::Approvals);
+        } else {
+            self.segment = Segment::Overview;
+        }
         self.approvals_expanded = true;
         cx.notify();
     }
 
     /// Clear views that can cover explicit workspace navigation and route feedback.
-    fn close_workspace_overlays(&mut self) {
+    pub(super) fn close_workspace_overlays(&mut self) {
         self.close_command_center();
         self.agent_stream = None;
         self.create_team = None;

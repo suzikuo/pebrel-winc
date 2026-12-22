@@ -24,16 +24,39 @@ pub(super) struct ChatReportRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ChatDetailView {
     Members,
+    Group,
+    Team,
     Tasks,
+    Approvals,
+    RunReports,
     Member(String),
     Task(String),
     Report(ChatReportRef),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DetailPage {
+    #[default]
+    Group,
+    Team,
+    Tasks,
+}
+
+impl DetailPage {
+    fn view(self) -> ChatDetailView {
+        match self {
+            Self::Group => ChatDetailView::Group,
+            Self::Team => ChatDetailView::Team,
+            Self::Tasks => ChatDetailView::Tasks,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct ChatDetailState {
     /// Bottom of the stack is the list; the top is what the pane shows now.
     pub stack: Vec<ChatDetailView>,
+    pub(super) page: DetailPage,
     /// Shared by every detail level so switching wide/narrow keeps position.
     pub scroll: gpui::ScrollHandle,
     pub row_focus: HashMap<String, gpui::FocusHandle>,
@@ -67,44 +90,29 @@ fn detail_row_key(view: &ChatDetailView) -> Option<String> {
 }
 
 impl TeamsPanel {
-    /// Members or tasks that need the user's attention, shown on the title bar
-    /// entries using data already in the snapshot.
-    pub(super) fn chat_member_attention_count(&self) -> usize {
-        let approvals = self
-            .data
-            .project
-            .as_ref()
-            .map(|project| self.pending_approvals(project).len())
-            .unwrap_or(0);
-        let members = self
-            .data
-            .members
-            .iter()
-            .filter(|member| member.quota_paused() || member.state == "failed")
-            .count();
-        approvals + members
+    pub(super) fn show_chat_detail(&mut self, root: ChatDetailView) {
+        if self.chat_detail.top() != Some(&root) {
+            self.chat_detail = ChatDetailState {
+                stack: vec![root],
+                page: self.chat_detail.page,
+                ..ChatDetailState::default()
+            };
+        }
     }
 
-    pub(super) fn chat_task_attention_count(&self) -> usize {
-        self.data.jobs.iter().filter(|job| job.state == "review").count()
-    }
-
-    /// Open a detail list from the title bar. Re-opening the same root keeps
-    /// the existing navigation depth instead of collapsing it.
     pub(super) fn open_chat_detail(
         &mut self,
         root: ChatDetailView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chat_detail.stack.first() != Some(&root) {
-            self.chat_detail = ChatDetailState {
-                stack: vec![root],
-                ..ChatDetailState::default()
-            };
-        }
+        self.show_chat_detail(root);
         self.detail_focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn open_workspace_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_chat_detail(self.chat_detail.page.view(), window, cx);
     }
 
     pub(super) fn push_chat_detail(
@@ -145,7 +153,7 @@ impl TeamsPanel {
         } else {
             let top = self.chat_detail.top().cloned().expect("non-empty stack");
             let mut focused_row = false;
-            if matches!(top, ChatDetailView::Members | ChatDetailView::Tasks)
+            if matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks)
                 && let Some(key) = detail_row_key(&popped)
             {
                 let rows = self.detail_rows(&top);
@@ -166,10 +174,11 @@ impl TeamsPanel {
 
     fn detail_rows(&self, list: &ChatDetailView) -> Vec<(String, ChatDetailView)> {
         match list {
-            ChatDetailView::Members => self
+            ChatDetailView::Members | ChatDetailView::Group => self
                 .data
                 .members
                 .iter()
+                .filter(|member| list != &ChatDetailView::Group || self.is_group_participant(&member.id))
                 .map(|member| {
                     (format!("members/{}", member.id), ChatDetailView::Member(member.id.clone()))
                 })
@@ -190,7 +199,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(top) = self.chat_detail.top().cloned() else { return };
-        if !matches!(top, ChatDetailView::Members | ChatDetailView::Tasks) {
+        if !matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks) {
             return;
         }
         let rows = self.detail_rows(&top);
@@ -205,7 +214,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(top) = self.chat_detail.top().cloned() else { return };
-        if !matches!(top, ChatDetailView::Members | ChatDetailView::Tasks) {
+        if !matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks) {
             return;
         }
         let rows = self.detail_rows(&top);
@@ -231,7 +240,12 @@ impl TeamsPanel {
         let Some(top) = self.chat_detail.top().cloned() else {
             return div().into_any_element();
         };
+        let language = crate::gpui_shell::config::ui_language(cx);
         let title = match &top {
+            ChatDetailView::Group => language.text(Message::WorkspaceTeamsWorkspaceGroup).to_owned(),
+            ChatDetailView::Team => language.text(Message::WorkspaceTeamsWorkspaceTeam).to_owned(),
+            ChatDetailView::Approvals => language.text(Message::WorkspaceTeamsPendingApprovals).to_owned(),
+            ChatDetailView::RunReports => language.text(Message::WorkspaceTeamsWorkspaceReportsByRun).to_owned(),
             ChatDetailView::Members => format!("成员 ({})", self.data.members.len()),
             ChatDetailView::Tasks => format!("任务 ({})", self.data.jobs.len()),
             ChatDetailView::Member(id) => self
@@ -272,7 +286,10 @@ impl TeamsPanel {
             .tooltip("关闭详情")
             .debug_selector(|| "teams-detail-close".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
-                panel.chat_detail = ChatDetailState::default();
+                panel.chat_detail = ChatDetailState {
+                    page: panel.chat_detail.page,
+                    ..Default::default()
+                };
                 if let Some(input) = panel.chat_input.clone() {
                     input.update(cx, |state, cx| state.focus(window, cx));
                 }
@@ -287,7 +304,11 @@ impl TeamsPanel {
             .child(close);
 
         let body: gpui::AnyElement = match &top {
-            ChatDetailView::Members => self.render_member_list(cx),
+            ChatDetailView::Members => self.render_member_list(&top, cx),
+            ChatDetailView::Group => self.render_detail_group(cx),
+            ChatDetailView::Team => self.render_detail_team(cx),
+            ChatDetailView::Approvals => self.render_detail_approvals(cx),
+            ChatDetailView::RunReports => self.render_reports_view(cx),
             ChatDetailView::Tasks => self.render_task_list(cx),
             ChatDetailView::Member(id) => self.render_member_detail(id, cx),
             ChatDetailView::Task(id) => self.render_task_detail(id, cx),
@@ -333,6 +354,9 @@ impl TeamsPanel {
             .bg(theme_bg)
             .text_sm()
             .child(header)
+            .when(self.chat_detail.stack.first().is_some_and(|root| matches!(root,
+                ChatDetailView::Group | ChatDetailView::Team | ChatDetailView::Tasks)),
+                |drawer| drawer.child(self.render_detail_tabs(cx)))
             .child(
                 div()
                     .relative()
@@ -403,10 +427,10 @@ impl TeamsPanel {
             .into_any_element()
     }
 
-    fn render_member_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_member_list(&mut self, root: &ChatDetailView, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
-        let rows = self.detail_rows(&ChatDetailView::Members);
+        let rows = self.detail_rows(root);
         if self.chat_detail.selection >= rows.len() {
             self.chat_detail.selection = rows.len().saturating_sub(1);
         }
@@ -424,18 +448,89 @@ impl TeamsPanel {
             let state = station_state_label(language, station);
             let job = self.job_title(member).map(|title| format!(" · {title}")).unwrap_or_default();
             let label = format!("{} · {state}{job}", format::member_name(member));
-            list = list.child(self.detail_row(
-                cx,
-                key,
-                selector,
-                label,
-                index == self.chat_detail.selection,
-                view,
-                index,
-                Some(member_id.as_str()),
-            ));
+            let row = self.detail_row(cx, key, selector, label,
+                index == self.chat_detail.selection, view, index, Some(member_id.as_str()));
+            let editor = self.member_agent_button(member, cx);
+            list = list.child(h_flex().gap_1().w_full().min_w_0()
+                .child(div().flex_1().min_w_0().child(row)).child(editor));
         }
         list.into_any_element()
+    }
+
+    fn render_detail_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let mut tabs = h_flex().gap_1();
+        for (page, id, label) in [
+            (DetailPage::Group, "teams-detail-group-tab", Message::WorkspaceTeamsWorkspaceGroup),
+            (DetailPage::Team, "teams-detail-team-tab", Message::WorkspaceTeamsWorkspaceTeam),
+            (DetailPage::Tasks, "teams-detail-tasks-tab", Message::WorkspaceTeamsWorkspaceTasks),
+        ] {
+            tabs = tabs.child(selectors::selectable_chip(id, self.chat_detail.page == page)
+                .label(language.text(label)).debug_selector(move || id.to_owned())
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.chat_detail.page = page;
+                    panel.open_workspace_details(window, cx);
+                })));
+        }
+        tabs.into_any_element()
+    }
+
+    fn is_group_participant(&self, member: &str) -> bool {
+        let thread = self.active_thread_id();
+        if let Some(protocol) = self.protocol_for_thread(&thread) {
+            return protocol.participants.contains_key(member);
+        }
+        self.data.threads.iter().find(|entry| entry.id == thread)
+            .is_none_or(|entry| entry.members.is_empty() || entry.members.iter().any(|id| id == member))
+    }
+
+    fn render_detail_group(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let thread = self.active_thread_id();
+        let language = crate::gpui_shell::config::ui_language(cx);
+        v_flex().gap_2()
+            .child(Button::new("teams-group-settings").small().outline()
+                .label(language.text(Message::WorkspaceTeamsChatConfig))
+                .debug_selector(|| "teams-group-settings".into())
+                .disabled(!self.data.threads.iter().any(|entry| entry.id == thread))
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.open_group_dialog(thread.clone(), false, window, cx);
+                })))
+            .child(self.render_member_list(&ChatDetailView::Group, cx))
+            .into_any_element()
+    }
+
+    fn render_detail_team(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let disabled = self.adding_member || !self.online || self.data.daemon_offline
+            || self.data.approval_config.daemon_offline;
+        v_flex().gap_2()
+            .child(self.render_overview_status_bar(cx))
+            .child(h_flex().gap_1().flex_wrap()
+                .children(self.data.project.as_ref().and_then(|project| self.workspace_team_control(project, cx)))
+                .child(self.render_more_menu(cx)))
+            .child(h_flex().gap_1().flex_wrap()
+                .child(Button::new("teams-add-member").small().ghost()
+                    .debug_selector(|| "teams-add-member".into())
+                    .label(language.text(Message::WorkspaceTeamsAddMember)).disabled(disabled)
+                    .on_click(cx.listener(|panel, _, window, cx| panel.open_add_member_dialog(None, false, window, cx))))
+                .child(Button::new("teams-adopt-pane").small().ghost()
+                    .debug_selector(|| "teams-adopt-pane".into())
+                    .label(language.text(Message::WorkspaceTeamsAdoptPane)).disabled(disabled)
+                    .on_click(cx.listener(|panel, _, window, cx| panel.open_add_member_dialog(None, true, window, cx)))))
+            .into_any_element()
+    }
+
+    fn render_detail_approvals(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut body = v_flex().gap_2();
+        let approvals = self.data.project.as_ref().map(|project| self.pending_approvals(project)).unwrap_or_default();
+        if approvals.is_empty() {
+            let language = crate::gpui_shell::config::ui_language(cx);
+            body = body.child(div().child(language.text(Message::WorkspaceTeamsWorkspaceApprovalEmpty)));
+        }
+        for approval in approvals {
+            body = body.child(self.render_approval(approval, cx));
+        }
+        body.into_any_element()
     }
 
     fn render_task_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -444,7 +539,21 @@ impl TeamsPanel {
         if self.chat_detail.selection >= rows.len() {
             self.chat_detail.selection = rows.len().saturating_sub(1);
         }
-        let mut list = v_flex().w_full().gap_1();
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let mut list = v_flex().w_full().gap_1().child(h_flex().gap_1().flex_wrap()
+            .child(Button::new("teams-detail-board").small().ghost()
+                .label(language.text(Message::WorkspaceTeamsOpenTaskBoard))
+                .debug_selector(|| "teams-detail-board".into())
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    if let Some(project) = panel.data.project.clone() { panel.open_task_board(&project, cx); }
+                })))
+            .child(Button::new("teams-detail-reports").small().ghost()
+                .label(language.text(Message::WorkspaceTeamsWorkspaceReportsByRun))
+                .debug_selector(|| "teams-detail-reports".into())
+                .on_click(cx.listener(|panel, _, window, cx| {
+                    panel.push_chat_detail(ChatDetailView::RunReports, window, cx);
+                    panel.load_reports(cx);
+                }))));
         if rows.is_empty() {
             list = list.child(div().text_xs().text_color(muted).child("暂无任务"));
         }

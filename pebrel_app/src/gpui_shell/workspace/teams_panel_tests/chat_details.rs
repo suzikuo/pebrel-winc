@@ -28,6 +28,13 @@ fn chat_with_details() -> TeamsSnapshot {
     data
 }
 
+fn open_tasks(window: &mut VisualTestContext) {
+    click_control(window, "teams-chat-details");
+    draw(window);
+    click_control(window, "teams-detail-tasks-tab");
+    draw(window);
+}
+
 fn open_conversation(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut VisualTestContext) {
     let (panel, window) = open_default(cx);
     panel.update(window, |panel, cx| {
@@ -47,10 +54,8 @@ fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = open_conversation(cx);
-    // The task entry advertises the job waiting for review.
-    assert!(window.debug_bounds("teams-chat-tasks").is_some());
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    assert!(window.debug_bounds("teams-chat-tasks").is_none());
+    open_tasks(window);
     assert!(window.debug_bounds("teams-chat-detail").is_some());
     click_control(window, "teams-detail-task-job1");
     draw(window);
@@ -68,7 +73,7 @@ fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
         "pane missing after back, stack={stack:?} view={:?} composer={:?} tasks={:?}",
         window.debug_bounds("teams-view-messages"),
         window.debug_bounds("teams-chat-composer"),
-        window.debug_bounds("teams-chat-tasks"),
+        window.debug_bounds("teams-chat-details"),
     );
     assert!(window.debug_bounds("teams-detail-task").is_none());
     assert!(
@@ -112,7 +117,7 @@ fn browser_back_action_pops_the_stack_and_never_leaves_the_group(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn opening_the_same_root_keeps_depth_and_closing_restores_input_focus(
+fn members_returns_to_full_roster_and_closing_restores_input_focus(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = open_conversation(cx);
@@ -120,12 +125,11 @@ fn opening_the_same_root_keeps_depth_and_closing_restores_input_focus(
     draw(window);
     click_control(window, "teams-detail-member-m1");
     draw(window);
-    // Re-opening "members" from the title bar must not stack a second root.
+    // Members always opens the full roster, including from a member detail.
     click_control(window, "teams-chat-members");
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack.len(), 2);
-        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
+        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Members]);
     });
     click_control(window, "teams-detail-close");
     draw(window);
@@ -133,8 +137,7 @@ fn opening_the_same_root_keeps_depth_and_closing_restores_input_focus(
     // The draft typed before opening survives opening and closing the detail.
     window.simulate_input("draft text");
     draw(window);
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    open_tasks(window);
     click_control(window, "teams-detail-close");
     draw(window);
     panel.update(window, |panel, cx| {
@@ -145,13 +148,13 @@ fn opening_the_same_root_keeps_depth_and_closing_restores_input_focus(
 #[gpui::test]
 fn wide_chat_places_the_detail_beside_the_conversation(cx: &mut TestAppContext) {
     let (panel, window) = open_conversation(cx);
+    window.simulate_resize(size(px(1200.), px(900.)));
     panel.update(window, |panel, cx| {
         panel.wide_chat = true;
         cx.notify();
     });
     draw(window);
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    open_tasks(window);
     let conversation = window.debug_bounds("teams-view-messages").unwrap();
     let detail = window.debug_bounds("teams-chat-detail").unwrap();
     // Side by side: the two columns never overlap.
@@ -185,8 +188,7 @@ fn report_detail_is_a_level_between_the_task_and_back_to_chat(cx: &mut TestAppCo
             Ok("# Report\nbody line".to_owned())
         });
     });
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    open_tasks(window);
     click_control(window, "teams-detail-task-job1");
     draw(window);
     assert!(window.debug_bounds("teams-detail-open-report-job1").is_some());
@@ -233,14 +235,14 @@ fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
     let (panel, window) = open_conversation(cx);
     let long_body = (0..120).map(|i| format!("report line {i}")).collect::<Vec<_>>().join("\n");
     let body = long_body.clone();
+    window.simulate_resize(size(px(1200.), px(900.)));
     panel.update(window, |panel, cx| {
         panel.wide_chat = true;
         panel.report_content_fn = Arc::new(move |_, _, _| Ok(body.clone()));
         cx.notify();
     });
     draw(window);
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    open_tasks(window);
     click_control(window, "teams-detail-task-job1");
     draw(window);
     click_control(window, "teams-detail-open-report-job1");
@@ -274,6 +276,7 @@ fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
         assert_eq!(panel.chat_detail.scroll.offset().y, scrolled, "scroll position survives narrow");
     });
 
+    window.simulate_resize(size(px(1200.), px(900.)));
     panel.update(window, |panel, cx| {
         panel.wide_chat = true;
         cx.notify();
@@ -292,6 +295,7 @@ fn arrow_keys_enter_and_back_restore_list_row_focus_while_composer_keeps_input_p
 ) {
     let (panel, window) = open_conversation(cx);
     window.update(|_, cx| crate::gpui_shell::workspace::keyboard_bindings::init(cx));
+    window.simulate_resize(size(px(1200.), px(900.)));
     panel.update(window, |panel, cx| {
         panel.wide_chat = true;
         panel.data.members.push(Member {
@@ -347,8 +351,7 @@ fn arrow_keys_enter_and_back_restore_list_row_focus_while_composer_keeps_input_p
 #[gpui::test]
 fn navigate_back_mouse_event_and_local_back_action_pop_one_level(cx: &mut TestAppContext) {
     let (panel, window) = open_conversation(cx);
-    click_control(window, "teams-chat-tasks");
-    draw(window);
+    open_tasks(window);
     click_control(window, "teams-detail-task-job1");
     draw(window);
     let detail = window.debug_bounds("teams-chat-detail").unwrap();

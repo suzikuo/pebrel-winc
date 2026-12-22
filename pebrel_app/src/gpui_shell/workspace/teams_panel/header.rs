@@ -374,12 +374,13 @@ impl TeamsPanel {
             )
     }
 
-    fn render_more_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_more_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let team_json = self.team_json_path();
         let entity = cx.entity().downgrade();
         let board_label = language.text(Message::WorkspaceTeamsOpenTaskBoard);
         let board_project = self.data.project.clone();
+        let show_board = !self.wide_chat;
         let board_disabled = board_project.is_none();
         let open_label = language.text(Message::WorkspaceTeamsOpenTeamJson);
         let hint_label = language.text(Message::WorkspaceTeamsTeamJsonUnavailable);
@@ -395,7 +396,7 @@ impl TeamsPanel {
             .disabled(disband_disabled)
             .dropdown_menu_with_anchor(gpui::Anchor::BottomRight, move |menu, _, _| {
                 let mut menu = menu.external_link_icon(false);
-                {
+                if show_board {
                     let board_project = board_project.clone();
                     let board_entity = entity.clone();
                     menu = menu.item(
@@ -1034,6 +1035,17 @@ impl TeamsPanel {
 
 impl Render for TeamsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.render_teams_content(window, cx);
+        if self.wide_chat {
+            self.render_workspace_layout(body, window, cx)
+        } else {
+            body
+        }
+    }
+}
+
+impl TeamsPanel {
+    fn render_teams_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         #[cfg(all(test, feature = "gpui-test-support"))]
         {
             self.test_render_count += 1;
@@ -1064,12 +1076,15 @@ impl Render for TeamsPanel {
             && self.command_center.is_none()
             && self.create_team.is_none()
             && (!self.wide_chat || self.online)
-            && self.segment == Segment::Messages
+            && (self.wide_chat || self.segment == Segment::Messages)
+            && self.report_preview.is_none()
             && (self.wide_chat || self.in_conversation)
         {
             let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(cx));
             let chat = self.render_group_chat_view(cx);
-            let side_by_side = self.wide_chat && window.viewport_size().width >= px(860.);
+            let width = window.viewport_size().width;
+            let side_by_side = self.wide_chat && width >= px(chat_workspace::WIDE_WORKSPACE);
+            let overlay_width = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) { px(320.) } else { width.min(px(360.)) };
             let body: gpui::AnyElement = match (side_by_side, detail) {
                 // Wide: side by side so the report stays readable while typing.
                 (true, Some(detail)) => h_flex()
@@ -1078,9 +1093,8 @@ impl Render for TeamsPanel {
                     .child(div().flex_1().min_w_0().h_full().child(chat))
                     .child(
                         div()
-                            .w(gpui::relative(0.36))
-                            .min_w(px(240.0))
-                            .max_w(px(380.0))
+                            .w(px(352.))
+                            .flex_shrink_0()
                             .h_full()
                             .child(detail),
                     )
@@ -1095,9 +1109,10 @@ impl Render for TeamsPanel {
                         div()
                             .absolute()
                             .top_0()
-                            .left_0()
                             .right_0()
                             .bottom_0()
+                            .w(if self.wide_chat { overlay_width } else { width })
+                            .max_w_full()
                             .occlude()
                             .child(detail),
                     )
@@ -1109,20 +1124,12 @@ impl Render for TeamsPanel {
                 .p_2()
                 .gap_2()
                 .text_sm()
-                .when(self.wide_chat, |view| view.child(
-                    h_flex().child(div().flex_1().child(self.render_status_bar(cx)))
-                        .child(self.command_center_button(cx))
-                        .child(Button::new("teams-workspace-overview").small().ghost()
-                            .debug_selector(|| "teams-workspace-overview".to_owned())
-                            .label(language.text(Message::WorkspaceTeamsSegmentOverview))
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.set_segment(Segment::Overview, window, cx);
-                            }))),
-                ))
                 .children(self.render_terminal_route(cx))
-                .child(self.ephemeral_bar(cx))
+                .when(!self.wide_chat, |view| view.child(self.ephemeral_bar(cx)))
                 .children(self.render_feedback_banner(cx))
-                .child(body)
+                .child(self.render_conversation_header(cx))
+                .children(self.render_workspace_approval_strip(cx))
+                .child(div().flex_1().min_h_0().w_full().child(body))
                 .children(self.render_member_menu())
                 .into_any_element();
         }
@@ -1137,7 +1144,7 @@ impl Render for TeamsPanel {
                 .gap_2()
                 .text_sm()
                 .child(status)
-                .child(self.command_center_button(cx))
+                .when(!self.wide_chat, |root| root.child(self.command_center_button(cx)))
                 .child(self.render_report_preview(cx))
                 .into_any_element();
         }
@@ -1155,7 +1162,7 @@ impl Render for TeamsPanel {
             .gap_2()
             .text_sm();
 
-        root = root.child(status).child(self.command_center_button(cx))
+        root = root.child(status).when(!self.wide_chat, |root| root.child(self.command_center_button(cx)))
             .children(self.render_terminal_route(cx));
         if let Some(label) = self.report_loading.clone() {
             root = root.child(
@@ -1185,7 +1192,7 @@ impl Render for TeamsPanel {
             return root.child(self.render_command_center(cx)).into_any_element();
         }
 
-        root = root.child(self.ephemeral_bar(cx));
+        root = root.when(!self.wide_chat, |root| root.child(self.ephemeral_bar(cx)));
         if !self.online {
             let hub_label = if self.hub_starting {
                 "正在启动团队服务…"
@@ -1213,7 +1220,7 @@ impl Render for TeamsPanel {
                 .into_any_element();
         }
 
-        if !self.data.all_projects.is_empty()
+        if !self.wide_chat && !self.data.all_projects.is_empty()
             && (self.project_picker_open || self.data.project.is_none())
         {
             return root.child(self.render_project_list(cx)).into_any_element();
@@ -1242,7 +1249,7 @@ impl Render for TeamsPanel {
             };
             return root
                 .child(hint)
-                .child(div().px_2().child(self.create_team_button("teams-create-empty", cx)))
+                .when(!self.wide_chat, |root| root.child(div().px_2().child(self.create_team_button("teams-create-empty", cx))))
                 .into_any_element();
         };
 
