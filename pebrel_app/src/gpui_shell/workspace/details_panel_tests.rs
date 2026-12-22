@@ -703,8 +703,11 @@ fn chat_uses_last_terminal_while_drawer_is_closed(cx: &mut TestAppContext) {
         workspace.update(cx, |view, cx| {
             view.side_panel.open = false;
             for (pane, path) in [(1, "F:/work/a"), (2, "F:/work/b")] {
-                let terminal = (pane, Some(path.into()), Some(path.to_owned()));
-                view.sync_teams_context(false, Some(terminal), window, cx);
+                view.details_panel.last_terminal_pane = Some(pane);
+                view.details_panel.last_terminal_instance = Some(gpui::EntityId::from(pane as u64));
+                view.details_panel.last_terminal_cwd = Some(path.into());
+                view.details_panel.last_terminal_group = Some(path.to_owned());
+                view.sync_teams_context(false, window, cx);
                 assert!(!panel.read(cx).active);
             }
             view.open_chat_tab(window, cx);

@@ -4,7 +4,10 @@
 //! Kept out of `mod.rs` so the state machine and the skeleton layout stay
 //! readable; the panel only ever calls through the `Arc<dyn Fn>` seam types.
 
-use super::route::{PaneOwnerSnapshot, RouteOutcome, probe_root_health, route_query};
+use super::route::{
+    CachedHubMatch, PaneOwnerSnapshot, RootHealthMap, RouteOutcome, RoutedEvidence,
+    current_hub_matches, probe_root_health, route_query,
+};
 use super::*;
 use crate::teams::{
     Approval, ApprovalConfig, ApprovalConfigUpdate, ApprovalDecisionOutcome, ApprovalDelivery,
@@ -56,7 +59,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub ambiguous_projects: Vec<String>,
     /// Only Hub-supplied aliases are carried between resolves. Registry matches
     /// are recomputed on each poll from the current project roots.
-    pub hub_matches: Vec<ProjectMatch>,
+    pub hub_matches: Vec<CachedHubMatch>,
 }
 
 impl TeamsSnapshot {
@@ -95,6 +98,7 @@ impl Default for TeamsFetchResult {
 pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cwd: Option<PathBuf>,
     pub pane_id: Option<i64>,
+    pub pane_instance: Option<gpui::EntityId>,
     pub group: Option<String>,
     /// Legacy same-pane owner snapshot used only when `member_bindings` is absent.
     pub pane_snapshot: Option<PaneOwnerSnapshot>,
@@ -102,7 +106,7 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub project_id: Option<String>,
     /// Path evidence cached from the last active resolve, so polls between
     /// resolves feed the same selection function without re-resolving.
-    pub cached_matches: Vec<ProjectMatch>,
+    pub cached_matches: Vec<CachedHubMatch>,
     pub thread_id: Option<String>,
     pub thread_anchor_rowid: Option<u64>,
 }
@@ -212,6 +216,18 @@ pub(in crate::gpui_shell::workspace) type TeamsToggleRecovery =
 pub(in crate::gpui_shell::workspace) type TeamsResetRecovery =
     Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+pub(super) fn route_poll(
+    query: &TeamsFetchQuery,
+    resolved: Option<Vec<ProjectMatch>>,
+    projects: &[ProjectSummary],
+    probe: impl FnOnce(&[ProjectSummary], &[ProjectMatch]) -> RootHealthMap,
+) -> (RoutedEvidence, Vec<CachedHubMatch>) {
+    let hub_matches = current_hub_matches(resolved, &query.cached_matches, projects);
+    let paths: Vec<_> = hub_matches.iter().map(|entry| entry.path.clone()).collect();
+    let health = probe(projects, &paths);
+    (route_query(query, &paths, projects, &health, Instant::now()), hub_matches)
+}
+
 pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
@@ -239,9 +255,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
     let mut matches = Vec::new();
     let snapshot = (|| {
         let projects = client.list_projects().map_err(|error| error.to_string())?;
-        let hub_matches = resolve_matches.unwrap_or_else(|| query.cached_matches.clone());
-        let health = probe_root_health(&projects, &hub_matches);
-        let routed = route_query(&query, &hub_matches, &projects, &health, Instant::now());
+        let (routed, hub_matches) = route_poll(&query, resolve_matches, &projects, probe_root_health);
         let outcome = routed.outcome;
         matches = routed.matches;
         let (project, missing_project, ambiguous_projects) = match &outcome {

@@ -43,7 +43,7 @@ fn global_picker_orders_by_activity_then_name_and_keeps_choice_until_cwd_changes
     draw(window);
     assert!(window.debug_bounds("teams-chat-back").is_some());
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(17), None);
+        panel.set_context(Some(17), None, None);
         panel.set_active(true, Some("/unrelated".into()), cx);
     });
     draw(window);
@@ -58,6 +58,68 @@ fn global_picker_orders_by_activity_then_name_and_keeps_choice_until_cwd_changes
         assert!(!panel.project_pinned);
         assert!(panel.selected_project.is_none());
     });
+}
+
+#[gpui::test]
+fn reused_numeric_pane_id_drops_legacy_owner_through_panel_fetch(cx: &mut TestAppContext) {
+    use super::super::fetch::route_poll;
+    use super::super::route::{RootHealthMap, RouteOutcome};
+
+    let (panel, window) = open_default(cx);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let fetch_phase = phase.clone();
+    let pane_instance = gpui::EntityId::from(1);
+    let replacement = gpui::EntityId::from(2);
+    panel.update(window, |panel, cx| {
+        panel.fetch = Arc::new(move |query| {
+            let mut owner = project("owner", "/other/owner");
+            owner.member_bindings = match fetch_phase.load(Ordering::SeqCst) {
+                0 => Some(vec![crate::teams::MemberBinding { pane_id: Some(42), worktree: None }]),
+                1 => None,
+                _ => Some(Vec::new()),
+            };
+            let all_projects = vec![owner.clone()];
+            let (routed, _) = route_poll(&query, None, &all_projects, |_, _| RootHealthMap::default());
+            TeamsFetchResult {
+                endpoint: None,
+                online: true,
+                snapshot: Ok(TeamsSnapshot {
+                    project: matches!(routed.outcome, RouteOutcome::Selected { .. }).then_some(owner),
+                    all_projects,
+                    ..Default::default()
+                }),
+                matches: routed.matches,
+            }
+        });
+        panel.set_context(Some(42), Some(pane_instance), None);
+        panel.set_active(true, Some("/elsewhere".into()), cx);
+    });
+    let selected = |window: &mut gpui::VisualTestContext| {
+        draw(window);
+        panel.read_with(window, |panel, _| panel.selected_project.clone())
+    };
+    assert_eq!(selected(window).as_deref(), Some("owner"));
+
+    phase.store(1, Ordering::SeqCst);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    assert_eq!(selected(window).as_deref(), Some("owner"));
+
+    phase.store(2, Ordering::SeqCst);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    assert_eq!(selected(window), None);
+    phase.store(1, Ordering::SeqCst);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    assert_eq!(selected(window), None, "an empty list clears a prior legacy owner");
+
+    phase.store(0, Ordering::SeqCst);
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    assert_eq!(selected(window).as_deref(), Some("owner"));
+    phase.store(1, Ordering::SeqCst);
+    panel.update(window, |panel, cx| {
+        panel.set_context(Some(42), Some(replacement), None);
+        panel.set_active(true, Some("/elsewhere".into()), cx);
+    });
+    assert_eq!(selected(window), None, "a different pane instance reused id 42");
 }
 
 #[gpui::test]
@@ -78,7 +140,7 @@ fn global_start_is_scoped_to_the_target_and_only_enters_chat_on_success(cx: &mut
                 Ok(())
             }
         });
-        panel.set_context(Some(17), Some("unrelated".into()));
+        panel.set_context(Some(17), None, Some("unrelated".into()));
         panel.set_active(true, Some("/unrelated".into()), cx);
     });
     draw(window);

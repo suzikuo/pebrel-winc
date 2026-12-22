@@ -210,6 +210,7 @@ pub(super) struct TeamsPanel {
     /// Focused pane / tab group of the workspace, refreshed every frame so a
     /// start request can reuse the pane the user is looking at.
     pub(super) active_pane_id: Option<i64>,
+    active_pane_instance: Option<gpui::EntityId>,
     pub(super) pane_choices: Option<Box<dyn Fn(&App) -> Vec<(String, String)>>>,
     pub(super) active_group: Option<String>,
     /// Set while the cwd changed; the next fetch resolves it once.
@@ -404,6 +405,7 @@ impl TeamsPanel {
             group_changed: false,
             ephemeral: Default::default(),
             active_pane_id: None,
+            active_pane_instance: None,
             pane_choices: None,
             active_group: None,
             resolve_pending: false,
@@ -512,20 +514,6 @@ impl TeamsPanel {
         }
     }
 
-    /// Workspace context for start requests (focused pane and tab group).
-    pub(super) fn set_context(&mut self, pane_id: Option<i64>, group: Option<String>) {
-        if self.active_pane_id != pane_id {
-            // A pane switch or reuse invalidates any legacy owner snapshot.
-            self.pane_owner_snapshot = None;
-        }
-        if self.active_pane_id != pane_id || self.active_group != group {
-            self.resolve_pending = true;
-        }
-        self.group_changed |= self.active_group != group;
-        self.active_pane_id = pane_id;
-        self.active_group = group;
-    }
-
     /// The workspace keeps polling while the drawer or the chat tab is visible.
     pub(super) fn set_active(
         &mut self,
@@ -629,6 +617,7 @@ impl TeamsPanel {
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
             pane_id: self.active_pane_id,
+            pane_instance: self.active_pane_instance,
             group: self.active_group.clone(),
             pane_snapshot,
             resolve: std::mem::take(&mut self.resolve_pending),
@@ -645,6 +634,7 @@ impl TeamsPanel {
             thread_anchor_rowid: self.chat_anchor_rowid,
         };
         let generation = self.generation;
+        let pane_context = (query.pane_id, query.pane_instance);
         self.loading = true;
         let task = cx.background_executor().spawn(async move { (fetch)(query) });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
@@ -653,7 +643,9 @@ impl TeamsPanel {
                 let loading_painted = panel.loading_painted;
                 panel.loading = false;
                 panel.loading_painted = false;
-                if panel.generation != generation {
+                if panel.generation != generation
+                    || (panel.active_pane_id, panel.active_pane_instance) != pane_context
+                {
                     return;
                 }
                 let changed = panel.apply(outcome, cx);

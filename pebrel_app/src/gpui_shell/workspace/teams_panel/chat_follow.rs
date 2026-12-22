@@ -9,6 +9,26 @@ use super::route::PANE_SNAPSHOT_TTL;
 use super::*;
 
 impl TeamsPanel {
+    /// Workspace context for start requests (focused pane and tab group).
+    pub(in crate::gpui_shell::workspace) fn set_context(
+        &mut self,
+        pane_id: Option<i64>,
+        pane_instance: Option<gpui::EntityId>,
+        group: Option<String>,
+    ) {
+        let pane_changed = (self.active_pane_id, self.active_pane_instance) != (pane_id, pane_instance);
+        if pane_changed {
+            self.pane_owner_snapshot = None;
+        }
+        if pane_changed || self.active_group != group {
+            self.resolve_pending = true;
+        }
+        self.group_changed |= self.active_group != group;
+        self.active_pane_id = pane_id;
+        self.active_pane_instance = pane_instance;
+        self.active_group = group;
+    }
+
     /// Explicit selection intent sent to the fetch layer: a manual pin or a
     /// draft-deferred team. Auto-follow sends `None` so polls re-evaluate
     /// evidence instead of treating the previous project id as intent.
@@ -49,10 +69,12 @@ impl TeamsPanel {
         changed
     }
 
-    /// Keep only observations from the current pane. Legacy responses may
-    /// seed the snapshot from live members, but cannot extend its lifetime.
+    /// Only an observed registry binding can start or renew the snapshot.
+    /// Legacy responses may retain a snapshot for the same pane instance.
     pub(super) fn remember_pane_owner(&mut self, snapshot: &TeamsSnapshot) {
-        let Some(pane_id) = self.active_pane_id.filter(|pane| *pane > 0) else {
+        let (Some(pane_id), Some(pane_instance)) =
+            (self.active_pane_id.filter(|pane| *pane > 0), self.active_pane_instance)
+        else {
             return;
         };
         let owner = super::route::unique_pane_owner(&snapshot.all_projects, pane_id);
@@ -60,29 +82,24 @@ impl TeamsPanel {
             self.pane_owner_snapshot = None;
             return;
         };
-        let previous = self
-            .pane_owner_snapshot
-            .take()
-            .filter(|owner| owner.project_id == project.id && owner.pane_id == pane_id);
         if owner == super::route::PaneBinding::Unique(project.id.as_str()) {
             self.pane_owner_snapshot = Some(PaneOwnerSnapshot {
-                project_id: project.id.clone(), pane_id, captured_at: std::time::Instant::now(),
+                project_id: project.id.clone(),
+                pane_id,
+                pane_instance,
+                captured_at: std::time::Instant::now(),
             });
-        } else if owner == super::route::PaneBinding::None && project.member_bindings.is_none() {
-            self.pane_owner_snapshot = previous.or_else(|| {
-                let members_on_pane =
-                    snapshot.members.iter().filter(|member| member.pane_id == Some(pane_id));
-                let legacy_owner = !snapshot.daemon_offline && members_on_pane.count() == 1;
-                legacy_owner.then(|| PaneOwnerSnapshot {
-                    project_id: project.id.clone(), pane_id, captured_at: std::time::Instant::now(),
-                })
-            });
+        } else if owner != super::route::PaneBinding::None || project.member_bindings.is_some()
+            || self.pane_owner_snapshot.as_ref().is_some_and(|previous| previous.project_id != project.id)
+        {
+            self.pane_owner_snapshot = None;
         }
     }
 
     pub(super) fn pane_owner_for_fetch(&self) -> Option<PaneOwnerSnapshot> {
         self.pane_owner_snapshot.as_ref()
-            .filter(|snapshot| snapshot.captured_at.elapsed() <= PANE_SNAPSHOT_TTL)
+            .filter(|snapshot| self.active_pane_instance == Some(snapshot.pane_instance)
+                && snapshot.captured_at.elapsed() <= PANE_SNAPSHOT_TTL)
             .cloned()
     }
 

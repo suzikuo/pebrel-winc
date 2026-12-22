@@ -39,6 +39,7 @@ fn pane_binding_beats_another_projects_worktree_group_and_root() {
     let route = RouteInput {
         cwd: Some(Path::new("/repo/wt/src")),
         pane_id: Some(42),
+        pane_instance: None,
         group: Some("other"),
         explicit_project_id: None,
         pane_snapshot: None,
@@ -68,6 +69,7 @@ fn worktree_matches_whole_components_then_falls_back_to_roots_and_group() {
     let mut route = RouteInput {
         cwd: Some(Path::new("/repo/wt/src")),
         pane_id: None,
+        pane_instance: None,
         group: Some("dev"),
         explicit_project_id: None,
         pane_snapshot: None,
@@ -109,14 +111,17 @@ fn worktree_matches_whole_components_then_falls_back_to_roots_and_group() {
 fn previous_pane_owner_is_only_used_for_legacy_summaries() {
     let mut projects = [wsl_project("owner", &["/repo"])];
     let now = Instant::now();
+    let instance = gpui::EntityId::from(1);
     let snapshot = PaneOwnerSnapshot {
         project_id: "owner".to_owned(),
         pane_id: 42,
+        pane_instance: instance,
         captured_at: now,
     };
     let route = RouteInput {
         cwd: Some(Path::new("/elsewhere")),
         pane_id: Some(42),
+        pane_instance: Some(instance),
         group: None,
         explicit_project_id: None,
         pane_snapshot: Some(&snapshot),
@@ -137,6 +142,7 @@ fn previous_pane_owner_is_only_used_for_legacy_summaries() {
     let route = RouteInput {
         cwd: Some(Path::new("/elsewhere")),
         pane_id: Some(42),
+        pane_instance: Some(instance),
         group: None,
         explicit_project_id: None,
         pane_snapshot: Some(&snapshot),

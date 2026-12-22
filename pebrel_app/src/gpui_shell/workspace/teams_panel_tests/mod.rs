@@ -556,7 +556,7 @@ fn start_team_passes_the_active_pane_and_group_to_the_control_seam(cx: &mut Test
         });
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), Some("Team A".to_owned()));
+        panel.set_context(Some(42), None, Some("Team A".to_owned()));
         panel.set_active(true, None, cx);
     });
     draw(window);
@@ -1030,7 +1030,7 @@ fn binding_the_coordinator_uses_the_active_pane_and_refetches(cx: &mut TestAppCo
         });
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(77), None);
+        panel.set_context(Some(77), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);
@@ -1655,7 +1655,7 @@ fn success_feedback_auto_dismisses_and_can_be_closed(cx: &mut TestAppContext) {
         panel.start_fn = Arc::new(|_, _, _| Ok(()));
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
+        panel.set_context(Some(42), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);

@@ -41,6 +41,7 @@ pub(super) struct DetailsPanelState {
     last_terminal_cwd: Option<std::path::PathBuf>,
     last_terminal_group: Option<String>,
     pub(super) last_terminal_pane: Option<i64>,
+    last_terminal_instance: Option<gpui::EntityId>,
 }
 
 impl Default for DetailsPanelState {
@@ -62,6 +63,7 @@ impl Default for DetailsPanelState {
             last_terminal_cwd: None,
             last_terminal_group: None,
             last_terminal_pane: None,
+            last_terminal_instance: None,
         }
     }
 }
@@ -292,25 +294,22 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let terminal = self.active_pane_id().map(|pane| {
-            (pane, self.active_teams_cwd(cx), self.active_tab_group_name())
-        });
-        self.sync_teams_context(open, terminal, window, cx);
+        self.remember_teams_terminal(cx);
+        self.sync_teams_context(open, window, cx);
     }
 
-    pub(super) fn sync_teams_context(
-        &mut self,
-        open: bool,
-        terminal: Option<(i64, Option<std::path::PathBuf>, Option<String>)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((pane, cwd, group)) = terminal {
-            // Keep all three together even when Files/Git or no drawer is visible.
-            self.details_panel.last_terminal_cwd = cwd;
-            self.details_panel.last_terminal_group = group;
-            self.details_panel.last_terminal_pane = Some(pane);
-        }
+    pub(super) fn remember_teams_terminal(&mut self, cx: &App) {
+        let Some(pane) = self.active_pane_id() else { return };
+        let Some(view) = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view) else {
+            return;
+        };
+        self.details_panel.last_terminal_instance = Some(view.entity_id());
+        self.details_panel.last_terminal_cwd = self.active_teams_cwd(cx);
+        self.details_panel.last_terminal_group = self.active_tab_group_name();
+        self.details_panel.last_terminal_pane = Some(pane);
+    }
+
+    fn sync_teams_context(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let wide = self.chat_in_main();
         if !wide && (!open || !self.details_panel.teams_open) {
             self.deactivate_teams_panel(cx);
@@ -324,7 +323,11 @@ impl NebulaWorkspace {
                 cx.notify();
             }
             let details = &self.details_panel;
-            panel.set_context(details.last_terminal_pane, details.last_terminal_group.clone());
+            panel.set_context(
+                details.last_terminal_pane,
+                details.last_terminal_instance,
+                details.last_terminal_group.clone(),
+            );
             panel.set_active(true, details.last_terminal_cwd.clone(), cx);
         });
     }

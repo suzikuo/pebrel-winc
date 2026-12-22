@@ -155,6 +155,7 @@ fn probe_local(path: &Path) -> RootHealth {
 pub(in crate::gpui_shell::workspace) struct PaneOwnerSnapshot {
     pub project_id: String,
     pub pane_id: i64,
+    pub pane_instance: gpui::EntityId,
     pub captured_at: Instant,
 }
 
@@ -208,6 +209,7 @@ pub(super) enum RouteOutcome {
 pub(super) struct RouteInput<'a> {
     pub cwd: Option<&'a Path>,
     pub pane_id: Option<i64>,
+    pub pane_instance: Option<gpui::EntityId>,
     pub group: Option<&'a str>,
     pub explicit_project_id: Option<&'a str>,
     pub pane_snapshot: Option<&'a PaneOwnerSnapshot>,
@@ -240,6 +242,7 @@ pub(super) fn route_query(
     let outcome = select_terminal_project(&RouteInput {
         cwd: query.cwd.as_deref(),
         pane_id: query.pane_id,
+        pane_instance: query.pane_instance,
         group: query.group.as_deref(),
         explicit_project_id: query.project_id.as_deref(),
         pane_snapshot: query.pane_snapshot.as_ref(),
@@ -385,7 +388,7 @@ pub(super) fn unique_pane_owner(projects: &[ProjectSummary], pane: i64) -> PaneB
 }
 
 fn snapshot_applies(input: &RouteInput<'_>, snapshot: &PaneOwnerSnapshot, pane: i64) -> bool {
-    if snapshot.pane_id != pane {
+    if snapshot.pane_id != pane || input.pane_instance != Some(snapshot.pane_instance) {
         return false;
     }
     let Some(project) = input.projects.iter().find(|project| project.id == snapshot.project_id)
@@ -575,14 +578,70 @@ fn root_health(health: &RootHealthMap, project: &ProjectSummary, root: &str) -> 
 }
 
 fn project_roots(project: &ProjectSummary) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for root in std::iter::once(&project.root).chain(&project.roots) {
-        let trimmed = root.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_owned());
+    let mut roots: Vec<_> = project.roots.iter()
+        .map(|root| root.trim())
+        .filter(|root| !root.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if roots.is_empty() && !project.root.trim().is_empty() {
+        roots.push(project.root.trim().to_owned());
+    }
+    roots
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegistryPathEvidence {
+    root: String,
+    roots: Vec<String>,
+    bus: String,
+    runtime: Option<String>,
+    distro: Option<String>,
+}
+
+impl From<&ProjectSummary> for RegistryPathEvidence {
+    fn from(project: &ProjectSummary) -> Self {
+        let mut roots = project_roots(project);
+        roots.sort_unstable();
+        roots.dedup();
+        Self {
+            root: project.root.clone(),
+            roots,
+            bus: project.bus.clone(),
+            runtime: project.runtime.clone(),
+            distro: project.wsl_distro.clone(),
         }
     }
-    out
+}
+
+/// Resolve evidence includes aliases not listed verbatim in the registry.
+/// Cache it only as long as the corresponding project's path inputs agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpui_shell::workspace) struct CachedHubMatch {
+    pub(super) path: ProjectMatch,
+    registry: RegistryPathEvidence,
+}
+
+pub(super) fn current_hub_matches(
+    resolved: Option<Vec<ProjectMatch>>,
+    cached: &[CachedHubMatch],
+    projects: &[ProjectSummary],
+) -> Vec<CachedHubMatch> {
+    if let Some(matches) = resolved {
+        return matches.into_iter()
+            .filter_map(|path| {
+                let project = projects.iter().find(|project| project.id == path.project_id)?;
+                path.matched_root.as_ref()?;
+                Some(CachedHubMatch { path, registry: project.into() })
+            })
+            .collect();
+    }
+    cached.iter()
+        .filter(|entry| {
+            projects.iter().find(|project| project.id == entry.path.project_id)
+                .is_some_and(|project| RegistryPathEvidence::from(project) == entry.registry)
+        })
+        .cloned()
+        .collect()
 }
 
 struct PathEvidence {
@@ -938,6 +997,7 @@ mod tests {
         RouteInput {
             cwd: cwd.map(Path::new),
             pane_id: None,
+            pane_instance: None,
             group,
             explicit_project_id: None,
             pane_snapshot: None,
@@ -1097,18 +1157,18 @@ mod tests {
         let health = health(&[("/work", RootHealth::Valid), ("/work/orch", RootHealth::Valid)]);
         let resolved =
             vec![hub_match("narrow", Some("/work/orch")), hub_match("wide", Some("/work"))];
-        let query = |resolve: bool, cached: Vec<ProjectMatch>| TeamsFetchQuery {
+        let query = |resolve| TeamsFetchQuery {
             cwd: Some("/work/orch/src".into()),
             resolve,
-            cached_matches: cached,
             ..Default::default()
         };
         let now = Instant::now();
-        let active = route_query(&query(true, Vec::new()), &resolved, &projects, &health, now);
-        let cached_query = query(false, resolved);
-        let cached =
-            route_query(&cached_query, &cached_query.cached_matches, &projects, &health, now);
-        let no_resolve = route_query(&query(false, Vec::new()), &[], &projects, &health, now);
+        let active = route_query(&query(true), &resolved, &projects, &health, now);
+        let from_resolve = current_hub_matches(Some(resolved), &[], &projects);
+        let cached = current_hub_matches(None, &from_resolve, &projects);
+        let cached_paths: Vec<_> = cached.into_iter().map(|entry| entry.path).collect();
+        let cached = route_query(&query(false), &cached_paths, &projects, &health, now);
+        let no_resolve = route_query(&query(false), &[], &projects, &health, now);
         for routed in [&active, &cached, &no_resolve] {
             assert_eq!(
                 selected(routed.outcome.clone()),
@@ -1118,6 +1178,62 @@ mod tests {
         }
         assert_eq!(active.matches, cached.matches);
         assert_eq!(cached.matches, no_resolve.matches);
+    }
+
+    #[test]
+    fn fetch_poll_drops_removed_registry_root_but_retains_valid_hub_aliases() {
+        use super::super::fetch::{TeamsFetchQuery, route_poll};
+
+        let mut a = project("a", "/work/shared");
+        a.roots.push("/work/a".into());
+        let mut c = project("c", "/work/c");
+        c.roots.push("/work/c-extra".into());
+        let mut projects = vec![a, c];
+        let mut query = TeamsFetchQuery {
+            cwd: Some("/work/shared/src".into()), resolve: true, ..Default::default()
+        };
+        let alias_query = TeamsFetchQuery {
+            cwd: Some("/work/c-alias/src".into()), resolve: true, ..Default::default()
+        };
+        let probe = |_: &[ProjectSummary], _: &[ProjectMatch]| health(&[
+            ("/work/shared", RootHealth::Valid),
+            ("/work/a", RootHealth::Valid),
+            ("/work/c-alias", RootHealth::Valid),
+        ]);
+        let (initial, cache) = route_poll(
+            &query, Some(vec![hub_match("a", Some("/work/shared"))]), &projects, probe,
+        );
+        assert_eq!(selected(initial.outcome), Some(("a".into(), RouteSource::ProjectRoot)));
+        let (fresh_alias, alias_cache) = route_poll(
+            &alias_query, Some(vec![hub_match("c", Some("/work/c-alias"))]), &projects, probe,
+        );
+
+        // The old display root still exists on disk, but stopped being a
+        // registry routing root when B took ownership.
+        projects[0].roots = vec!["/work/a".into()];
+        projects[1].roots.reverse();
+        projects.insert(0, project("b", "/work/shared"));
+        query.resolve = false;
+        query.cached_matches = cache;
+        let (poll, cache) = route_poll(&query, None, &projects, probe);
+        let (uncached, _) = route_poll(&TeamsFetchQuery {
+            cached_matches: Vec::new(), ..query.clone()
+        }, None, &projects, probe);
+        let (active, _) = route_poll(&TeamsFetchQuery {
+            resolve: true, ..query.clone()
+        }, Some(vec![hub_match("b", Some("/work/shared"))]), &projects, probe);
+        assert_eq!(selected(poll.outcome.clone()), Some(("b".into(), RouteSource::ProjectRoot)));
+        assert_eq!(poll.outcome, active.outcome);
+        assert_eq!(poll.outcome, uncached.outcome);
+        assert_eq!(poll.matches, uncached.matches);
+        assert!(cache.is_empty());
+
+        // The unrelated project's alias survives a reorder of its roots.
+        let (cached_alias, _) = route_poll(&TeamsFetchQuery {
+            resolve: false, cached_matches: alias_cache, ..alias_query
+        }, None, &projects, probe);
+        assert_eq!(selected(fresh_alias.outcome.clone()), Some(("c".into(), RouteSource::ProjectRoot)));
+        assert_eq!(cached_alias.outcome, fresh_alias.outcome);
     }
 
     #[test]
@@ -1190,11 +1306,14 @@ mod tests {
         let health = health(&[("/work/legacy", RootHealth::Valid)]);
         let matches = Vec::new();
         let now = Instant::now();
-        let snapshot =
-            PaneOwnerSnapshot { project_id: "legacy".to_owned(), pane_id: 42, captured_at: now };
+        let pane_instance = gpui::EntityId::from(1);
+        let snapshot = PaneOwnerSnapshot {
+            project_id: "legacy".to_owned(), pane_id: 42, pane_instance, captured_at: now,
+        };
         // cwd outside any root: only the fresh same-pane snapshot keeps the team.
         let mut route = input(&projects, &matches, &health, Some("/elsewhere"), None);
         route.pane_id = Some(42);
+        route.pane_instance = Some(pane_instance);
         route.pane_snapshot = Some(&snapshot);
         route.now = now;
         assert_eq!(
@@ -1202,10 +1321,14 @@ mod tests {
             Some(("legacy".to_owned(), RouteSource::PaneSnapshot))
         );
 
-        // Different pane (switched/reused): cleared.
         route.pane_id = Some(43);
         assert_eq!(select_terminal_project(&route), RouteOutcome::Unresolved);
         route.pane_id = Some(42);
+        route.pane_instance = Some(gpui::EntityId::from(2));
+        assert_eq!(select_terminal_project(&route), RouteOutcome::Unresolved);
+        route.pane_instance = None;
+        assert_eq!(select_terminal_project(&route), RouteOutcome::Unresolved);
+        route.pane_instance = Some(pane_instance);
 
         // Timeout: cleared.
         route.now = now + PANE_SNAPSHOT_TTL + Duration::from_millis(1);
@@ -1218,6 +1341,7 @@ mod tests {
         let route = RouteInput {
             cwd: Some(Path::new("/elsewhere")),
             pane_id: Some(42),
+            pane_instance: Some(pane_instance),
             group: None,
             explicit_project_id: None,
             pane_snapshot: Some(&snapshot),

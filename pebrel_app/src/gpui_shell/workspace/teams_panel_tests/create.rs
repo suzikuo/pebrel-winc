@@ -101,7 +101,7 @@ fn create_team_actions_use_the_catalog_and_select_the_created_project(cx: &mut T
                 .unwrap_or_default()),
             matches: Vec::new(),
         });
-        panel.set_context(Some(42), Some("Current group".to_owned()));
+        panel.set_context(Some(42), None, Some("Current group".to_owned()));
         panel.set_active(true, Some(PathBuf::from("F:/work/orch")), cx);
     });
     for (start, entry, action) in [

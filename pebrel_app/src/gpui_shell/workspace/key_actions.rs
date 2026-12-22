@@ -61,11 +61,9 @@ impl NebulaWorkspace {
                 meta.has_bell = false;
             }
             self.reveal_active_tab();
-            if let Some(WorkspaceTab::Terminal { panes, focused, .. }) = self.tabs.get(ix) {
-                // Remember the terminal the user actually switched to; the Teams
-                // drawer reuses it as the coordinator pane after a detour into
-                // settings.
-                self.details_panel.last_terminal_pane = i64::try_from(*focused).ok();
+            // Keep the focused terminal context even when Settings opens before the next frame.
+            self.remember_teams_terminal(cx);
+            if let Some(WorkspaceTab::Terminal { panes, .. }) = self.tabs.get(ix) {
                 for pane in panes {
                     pane.view.update(cx, |view, cx| view.release_staggered_startup_command(cx));
                 }

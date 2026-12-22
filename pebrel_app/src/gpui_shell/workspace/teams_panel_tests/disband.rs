@@ -12,7 +12,7 @@ fn disband_menu_opens_a_modal_with_cancel_focused_and_enter_sends_nothing(
         panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
+        panel.set_context(Some(42), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);
@@ -56,7 +56,7 @@ fn disband_confirm_requires_the_exact_id_and_sends_the_origin_pane(cx: &mut Test
         panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
+        panel.set_context(Some(42), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);
@@ -103,7 +103,7 @@ fn disband_checkbox_opts_into_deleting_the_bus(cx: &mut TestAppContext) {
         panel.disband_fn = disband_seam(disbanded_ok("proj"), calls.clone());
     });
     panel.update(window, |panel, cx| {
-        panel.set_context(Some(42), None);
+        panel.set_context(Some(42), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);

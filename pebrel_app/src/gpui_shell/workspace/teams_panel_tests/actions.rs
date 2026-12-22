@@ -568,7 +568,7 @@ fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppC
             ("4".into(), "Pane #4 · first".into()),
             ("9".into(), "Pane #9 · active".into()),
         ]));
-        panel.set_context(Some(9), None);
+        panel.set_context(Some(9), None, None);
         panel.set_active(true, None, cx);
     });
     draw(window);
