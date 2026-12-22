@@ -16,12 +16,12 @@ import crypto from "node:crypto";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
-import { OrchStore, newId, appendAuditMirror, messageRecipients } from "./db.mjs";
+import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { headlessGuard } from './headless-guard.mjs';
 import { collaborationError } from "./turn-ledger.mjs";
-import { deliverRunning, formatDispatch, formatWake, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff, directReplyAckId, deliveryAckId } from "./delivery.mjs";
+import { deliverRunning, formatDispatch, formatWake, jointWakeCurrent, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff, directReplyAckId, deliveryAckId } from "./delivery.mjs";
 import {
   MEMORY_MATCH_TOOL,
   MAX_SKELETON_LINES,
@@ -95,7 +95,7 @@ const DIRECT_REPLY_MAX_CHARS = 500;
 const DIRECT_REPLY_MAX_BYTES = 1200;
 
 function directReplyPlan(store, memberId, target, item, pane) {
-  if (!item || item.kind !== "message" || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
+  if (!item || item.kind !== "message" || item.joint || !["chat", "reply", "steer"].includes(item.message_kind)) return null;
   const message = store.getMessage(item.item_id, memberId);
   if (!message || Number(message.actionable) === 0) return null;
   if (message.reply_to || (message.attachments && message.attachments.length)) return null;
@@ -105,7 +105,7 @@ function directReplyPlan(store, memberId, target, item, pane) {
   if (store.db.prepare("SELECT 1 FROM obligations WHERE member_id = ? AND state IN ('open','escalated') LIMIT 1").get(memberId)) return null;
   if (target?.current_job_id) return null;
   if (store.db.prepare("SELECT 1 FROM jobs WHERE assigned_to = ? AND state IN ('assigned','running') LIMIT 1").get(memberId)) return null;
-  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2 });
+  const unprocessed = store.listInbox(memberId, { statuses: ["queued", "delivered"], limit: 2, currentJointOnly: true });
   if (unprocessed.length !== 1 || unprocessed[0].id !== message.id) return null;
   if (pane && pane.exited === true) return null;
   const ackDeliveryId = item.wake_key || deliveryAckId(memberId, message) || directReplyAckId(memberId, message.id);
@@ -691,13 +691,15 @@ export async function startDaemon({
   }
   const { viaRuntime, defaultSendToPane, defaultReadPane, defaultListPanes, defaultSendKeyToPane,
     defaultWaitPaneAdvance } = createPebrelPaneOperations(ipc, runPebrelJsonAsync);
-  const sendToPane = (paneId, windowId, text) => invokePaneFn(pebrelSendFn || defaultSendToPane, paneId, windowId, text);
-  const sendTurn = async (pane, text) => {
+  const sendToPane = (paneId, windowId, text, stillCurrent) =>
+    invokePaneFn(pebrelSendFn || defaultSendToPane, paneId, windowId, text, stillCurrent);
+  const sendTurn = async (pane, text, stillCurrent) => {
     if (pane?.rpc_session) {
       const result = await rpcSessions.command(pane.member_id, "send_turn", { id: pane.rpc_session, text, context: pane.agent.session_id });
       return result.ok ? result : { ok: false, error: { code: result.error, uncertain: Boolean(result.uncertain) } };
     }
-    return viaRuntime(() => ipc.send_turn(pane, text), () => sendToPane(pane.pane_id, pane.window_id, text));
+    return viaRuntime(() => ipc.send_turn(pane, text),
+      () => sendToPane(pane.pane_id, pane.window_id, text, stillCurrent), stillCurrent);
   };
   const readPane = (paneId, windowId, lines = 80) => retryPaneTransport(() =>
     invokePaneFn(pebrelReadFn || defaultReadPane, paneId, windowId, lines));
@@ -3046,7 +3048,7 @@ export async function startDaemon({
 
   function residentNeedsRecovery(memberId) {
     return Boolean(store.db.prepare("SELECT 1 FROM runs WHERE state = 'running' LIMIT 1").get()) ||
-      store.listInbox(memberId, { limit: 1 }).length > 0;
+      store.listInbox(memberId, { limit: 1, currentJointOnly: true }).length > 0;
   }
 
   function currentResidentSeed(incident) {
@@ -4115,8 +4117,8 @@ export async function startDaemon({
   // In-flight recall claims: a concurrent repeat awaits the winning request's
   // interrupt outcomes instead of sending a second cancel.
   const revocationsInFlight = new Map();
-  // Running-turn injections that already sent their RPC but have not returned:
-  // a recall waits for the real result instead of reporting them as withdrawn.
+  // A recall waits for running-turn injections and joint wakes already in flight
+  // instead of reporting them as withdrawn before the transport returns.
   const inflightDeliveries = new Map();
   const beginInflightDelivery = (item) => {
     const key = `${item.item_id}:${item.member_id}`;
@@ -4318,6 +4320,14 @@ export async function startDaemon({
         const member = p.member_id ?? store.getMemberByPane(p.pane_id)?.id;
         return started && member ? [[member, typeof started === 'number' ? started : Date.parse(started)]] : [];
       })));
+      let onLeave;
+      store.advanceJointDeliveries(memberId => {
+        onLeave ??= new Set((readTeamJson()?.members ?? []).filter(m => m.on_leave === true).map(m => m.id));
+        if (onLeave.has(memberId)) return "on_leave";
+        const member = store.getMember(memberId);
+        if (!member || member.state === "offline") return "offline";
+        return null;
+      }, maxWakeDelay);
       const targetIds = new Set([...dueWakes().map((item) => item.member_id), ...jobByMember.keys()]);
       for (const toId of targetIds) {
         if (stopping) break;
@@ -4449,14 +4459,15 @@ export async function startDaemon({
         const items = pendingForSeat();
         const threadId = items[0]?.thread_id;
         if (!threadId || !stillBound() || stopping) continue;
-        // A recall that landed after the wake snapshot must not be delivered.
-        const work = items.filter((item) => item.thread_id === threadId && !isRecalledMessage(store, item));
-        if (!work.length) continue;
         if (!ephemeral && enablePebrel && !expectedPane?.rpc_session && paneIdentity(expectedPane)) {
           const screen = await liveScreen(expectedPane).catch(() => null);
           if (!stillBound() || stopping) continue;
           memberQuota.rememberTurn(target, expectedPane, screen);
         }
+        // The seat can change while fetching the screen or setting up the turn.
+        const work = items.filter(item => item.thread_id === threadId &&
+          (item.joint ? jointWakeCurrent(store, item) : !isRecalledMessage(store, item)));
+        if (!work.length) continue;
         const protectedWork = work.some((item) => item.kind === "obligation");
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
         store.ensureThread({ id: threadId, run_id: runIdFromThread(threadId), created_by: "scheduler" });
@@ -4476,11 +4487,20 @@ export async function startDaemon({
         const prompt = ephemeral ? ephemeralWake(absBus, toId, threadId, work) : formatWake(work, { epoch, context: context.mode,
           snapshot: context.mode === "snapshot" || previous !== threadId || explicit ? context.snapshot : "",
           directReply });
-        const sent = ipc || expectedPane?.rpc_session ? await sendTurn(expectedPane, prompt) : await sendToPane(paneId, winId, prompt);
-        const rejected = !sent?.ok && (sent?.error?.uncertain === false || ["pane_not_found", "target_not_found", "target_busy", "stale_agent_session",
-          "cannot_target_remote_pane", "input_in_progress"].includes(sent?.error?.code));
-        if (epoch && rejected) ledger.end(toId, epoch, "not_submitted");
-        recordWakeAttempt(store, work, { sent: Boolean(sent?.ok), now: nowFn(), maxDelayMs: maxWakeDelay, rejected });
+        const jointWork = work.filter(item => item.joint);
+        const inflight = jointWork.map(beginInflightDelivery);
+        const stillCurrent = jointWork.length ? () => jointWork.every(item => jointWakeCurrent(store, item)) : null;
+        let sent;
+        let rejected;
+        try {
+          sent = ipc || expectedPane?.rpc_session
+            ? await sendTurn(expectedPane, prompt, stillCurrent) : await sendToPane(paneId, winId, prompt, stillCurrent);
+          rejected = !sent?.ok && isDefiniteTransportFailure(sent);
+          if (epoch && rejected) ledger.end(toId, epoch, "not_submitted");
+          recordWakeAttempt(store, work, { sent: Boolean(sent?.ok), now: nowFn(), maxDelayMs: maxWakeDelay, rejected });
+        } finally {
+          for (const handle of inflight) handle.settle(sent);
+        }
         if (epoch && !sent?.ok && !rejected) {
           store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
             decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
@@ -5184,22 +5204,15 @@ export async function startDaemon({
         body.from_id ??= body.from ?? 'human';
         if (body.from_id === 'human') body.to_id ??= 'all';
         if (body.reply_to && !body.thread_id) body.thread_id = store.getMessage(body.reply_to)?.thread_id;
-        const message = ephemeral ? sendEphemeral(body) : body.kind === "ask" ? collaboration.ask(body.from_id, { to: body.to_id, question: body.body,
-          thread_id: body.thread_id }).message : store.sendMessage(body, await liveSenderContext(body.from_id));
-        let joint_review = null;
-        if (body.joint && ['human', 'user'].includes(message.from_id) && !ephemeral) {
-          const broadcast = /@(?:all|全员|所有人)(?![\p{L}\p{N}_-])/iu.test(String(message.body));
-          const recipients = messageRecipients(message).map((entry) => entry.member).filter((id) => store.getMember(id));
-          if (!broadcast && recipients.length >= 2) {
-            const mentions = Array.from(String(message.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), (match) => match[1]);
-            const ordered = [...new Set([...mentions.filter((id) => recipients.includes(id)), ...recipients])];
-            const owner = typeof body.joint_owner === 'string' && recipients.includes(body.joint_owner)
-              ? body.joint_owner : ordered[0];
-            joint_review = store.openJointReview({
-              message_id: message.id, thread_id: message.thread_id, owner_id: owner,
-              reviewers: ordered.filter((id) => id !== owner),
-            });
-          }
+        let message;
+        let joint_review;
+        if (ephemeral) message = sendEphemeral(body);
+        else if (body.kind === "ask") {
+          message = collaboration.ask(body.from_id, { to: body.to_id, question: body.body, thread_id: body.thread_id }).message;
+        } else {
+          const context = await liveSenderContext(body.from_id);
+          if (body.joint) ({ message, joint_review } = store.sendJointMessage(body, context));
+          else message = store.sendMessage(body, context);
         }
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, { ok: true, message, ...(joint_review ? { joint_review } : {}) });
@@ -5215,6 +5228,7 @@ export async function startDaemon({
         let body = {};
         try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
         try {
+          if (scopedMember && scopedMember !== body.member_id) throw collaborationError("joint_review_forbidden", 403);
           const outcome = store.respondJointReview(id, body);
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
           return sendJson(res, 200, { ok: true, ...outcome });
@@ -5228,6 +5242,7 @@ export async function startDaemon({
         let body = {};
         try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
         try {
+          if (scopedMember && scopedMember !== body.member_id) throw collaborationError("joint_enqueue_forbidden", 403);
           const outcome = store.enqueueJointReview(id, body);
           setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
           return sendJson(res, 200, { ok: true, ...outcome });
@@ -6462,7 +6477,8 @@ export async function startDaemon({
       if (fullScan) pruneClosedWakes(store);
       const activeTurns = store.db.prepare("SELECT 1 FROM turns WHERE ended_at IS NULL LIMIT 1").get();
       const activeProtocols = store.db.prepare("SELECT 1 FROM thread_protocols WHERE paused = 0 LIMIT 1").get();
-      if (fullScan || activeTurns || activeProtocols || dueWakes(null, 1).length) reconcile({ scanPanes: enablePebrel }).catch(() => {});
+      const dueJoint = store.db.prepare("SELECT 1 FROM joint_review_turn WHERE deadline_at IS NULL OR deadline_at <= ? LIMIT 1").get(nowFn());
+      if (fullScan || activeTurns || activeProtocols || dueJoint || dueWakes(null, 1).length) reconcile({ scanPanes: enablePebrel }).catch(() => {});
     } catch (err) {
       console.warn(`[orch-daemon] delivery sweep failed: ${err?.message || err}`);
     }

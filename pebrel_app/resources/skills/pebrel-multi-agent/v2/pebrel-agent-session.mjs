@@ -185,18 +185,18 @@ export class PebrelAgentSession extends EventEmitter {
 }
 
 export function createPebrelPaneOperations(ipc, runCli) {
-  async function viaRuntime(operation, legacy) {
+  async function viaRuntime(operation, legacy, stillCurrent = null) {
     if (!ipc) return legacy();
     const result = await operation();
-    return ipc.canUseLegacy(result) ? legacy() : result;
+    return ipc.canUseLegacy(result) && (!stillCurrent || stillCurrent()) ? legacy() : result;
   }
 
-  const defaultSendToPane = (paneId, windowId, text) => {
+  const defaultSendToPane = (paneId, windowId, text, stillCurrent) => {
     const a = ["pane", "send", String(paneId), text];
     if (windowId != null) a.push("--window", String(windowId));
     return viaRuntime(() => ipc.client.request("pane.prompt", {
       pane_id: paneId, window_id: windowId ?? null, text, submit: true,
-    }, { mutation: true }), () => runCli(a, 8000));
+    }, { mutation: true }), () => runCli(a, 8000), stillCurrent);
   };
   const defaultReadPane = (paneId, windowId, lines = 80) => {
     const a = ["pane", "read", String(paneId), "--lines", String(lines)];

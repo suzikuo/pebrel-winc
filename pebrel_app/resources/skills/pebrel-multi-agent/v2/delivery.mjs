@@ -15,8 +15,8 @@ export async function retryPaneTransport(invoke, beforeRetry = null) {
   return result;
 }
 
-// Transport scheduling only tracks undelivered messages and unclaimed leases.
-// Business action retries come from obligations after an observed turn end.
+// Joint turns use the first unanswered, unskipped participant. Append the owner
+// when expanding the JSON array, then sort its final index before the reviewers.
 export const DELIVERY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS delivery_wakes (
   kind TEXT NOT NULL,
@@ -36,20 +36,53 @@ CREATE TABLE IF NOT EXISTS delivery_replies (
   PRIMARY KEY (member_id, message_id),
   UNIQUE (ack_delivery_id)
 );
-CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
+CREATE TABLE IF NOT EXISTS joint_review_delivery (
+  message_id TEXT NOT NULL REFERENCES joint_reviews(message_id) ON DELETE CASCADE,
+  member_id TEXT NOT NULL,
+  deadline_at INTEGER NOT NULL,
+  skipped_reason TEXT,
+  submitted_at INTEGER,
+  PRIMARY KEY (message_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_joint_reviews_active ON joint_reviews(message_id)
+  WHERE state IN ('awaiting_review', 'changes_requested');
 DROP VIEW IF EXISTS delivery_work;
+DROP VIEW IF EXISTS joint_review_turn;
+CREATE VIEW joint_review_turn AS
+  SELECT j.message_id, seat.value AS member_id, d.deadline_at, d.submitted_at
+    FROM joint_reviews j
+    JOIN messages source ON source.id = j.message_id AND source.revoked_at IS NULL
+    JOIN json_each(json_insert(j.reviewers_json, '$[#]', j.owner_id)) seat
+      ON seat.key = (
+        SELECT candidate.key
+          FROM json_each(json_insert(j.reviewers_json, '$[#]', j.owner_id)) candidate
+          LEFT JOIN json_each(j.approvals_json) vote ON vote.key = candidate.value
+          LEFT JOIN joint_review_delivery previous ON previous.message_id = j.message_id
+            AND previous.member_id = candidate.value
+         WHERE vote.key IS NULL AND previous.skipped_reason IS NULL
+         ORDER BY candidate.key <> json_array_length(candidate.json) - 1, candidate.key LIMIT 1
+      )
+    LEFT JOIN joint_review_delivery d ON d.message_id = j.message_id AND d.member_id = seat.value
+   WHERE j.state IN ('awaiting_review', 'changes_requested');
+CREATE INDEX IF NOT EXISTS idx_messages_pending_wake ON messages(to_id, created_at) WHERE acked_at IS NULL;
 CREATE VIEW delivery_work AS
   SELECT 'message' AS kind, id AS item_id, to_id AS member_id, created_at AS generation,
          thread_id, body, from_id, kind AS message_kind, status, NULL AS run_id, NULL AS title,
          NULL AS lease_expires_at, 0 AS blocking, id AS wake_key
     FROM messages WHERE status = 'queued' AND to_id <> 'all' AND actionable = 1 AND NOT EXISTS (
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
-    )
+    ) AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = messages.id)
   UNION ALL
   SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
          r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
     FROM messages m, json_each(m.receipts_json) r
     WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL AND m.actionable = 1
+      AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+  UNION ALL
+  SELECT 'message', m.id, j.member_id, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
+         'queued', NULL, NULL, NULL, 0, m.id || ':' || j.member_id
+    FROM joint_review_turn j JOIN messages m ON m.id = j.message_id
+    WHERE j.deadline_at IS NOT NULL AND j.submitted_at IS NULL AND m.actionable = 1
   UNION ALL
   SELECT 'assigned', id, assigned_to, COALESCE(assigned_at, updated_at),
          'run:' || run_id, NULL, NULL, NULL, state, run_id, title, lease_expires_at, 0, id
@@ -87,9 +120,10 @@ const generationMatch = `work.kind = wake.kind AND work.wake_key = wake.item_id
 
 export function listDueWakes(store, { now, memberId = null, limit = -1, excludePaused = false }) {
   return store.db.prepare(`
-    SELECT work.*, m.attachments_json, COALESCE(wake.attempts, 0) AS attempts
+    SELECT work.*, m.attachments_json, j.message_id IS NOT NULL AS joint, COALESCE(wake.attempts, 0) AS attempts
       FROM delivery_work AS work
       LEFT JOIN messages m ON work.kind='message' AND work.item_id=m.id
+      LEFT JOIN joint_reviews j ON j.message_id = m.id
       LEFT JOIN delivery_wakes AS wake ON ${generationMatch}
      WHERE (wake.next_at IS NULL OR wake.next_at <= ?)
        AND (work.lease_expires_at IS NULL OR work.lease_expires_at >= ?)
@@ -119,7 +153,13 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
     if (kind === "obligation" && !rejected) continue;
     const delay = Math.min(maxDelayMs, 10_000 * 2 ** Math.min(item.attempts, 30));
     const persisted = upsert.run(Math.min(item.attempts + 1, 31), now + delay, kind, id, memberId, generation);
-    if (!persisted.changes) continue;
+    if (sent && item.joint) {
+      // The member can respond while the Runtime request is in flight. Record
+      // the accepted submission even if its seat has since left delivery_work.
+      store.db.prepare(`UPDATE joint_review_delivery SET submitted_at = ?
+        WHERE message_id = ? AND member_id = ? AND submitted_at IS NULL`).run(now, id, memberId);
+    }
+    if (!persisted.changes && !(sent && item.joint)) continue;
     if (sent && kind === "message") {
       if (item.wake_key !== id) {
         // Never resurrect a receipt the human already recalled while the send was in flight.
@@ -173,10 +213,18 @@ function attachmentContext(items) {
 // Re-reads the live queue for one running-turn injection. A wake snapshot may
 // be stale by the time an earlier RPC in the same batch returns: a human recall
 // may have tombstoned the message or withdrawn the recipient's receipt.
+export function jointWakeCurrent(store, item) {
+  return Boolean(store.db.prepare(`SELECT 1 FROM delivery_work
+    WHERE kind = 'message' AND item_id = ? AND member_id = ? AND generation = ?`)
+    .get(item.item_id, item.member_id, item.generation));
+}
+
 export function messageDeliverableToRunning(store, item) {
   if (item?.kind !== 'message' || !item.item_id || !item.member_id) return false;
   const message = store.getMessage(item.item_id);
-  if (!message || message.revoked_at || message.status === 'revoked' || message.acked_at) return false;
+  if (!message || message.revoked_at || message.status === 'revoked') return false;
+  if (item.joint) return jointWakeCurrent(store, item);
+  if (message.acked_at) return false;
   if (message.to_id === 'all') {
     let receipts;
     try { receipts = JSON.parse(message.receipts_json || '{}'); } catch { return false; }
@@ -196,7 +244,8 @@ export async function deliverRunning(store, sessions, pane, turn, items, now, de
     if (!messageDeliverableToRunning(store, item)) continue;
     const handle = tracker?.begin?.(item) ?? null;
     const method = item.from_id === 'human' || item.message_kind === 'steer' ? 'steer' : 'follow_up';
-    const text = `[${item.thread_id} · ${item.from_id}] ${item.body}${attachmentContext([item])}`;
+    const text = `[${item.thread_id} · ${item.from_id}] ${item.body}${attachmentContext([item])}`
+      + (item.joint ? `\nJoint review ${item.item_id}. Call joint_review_respond with your decision.` : "");
     let result = null;
     try {
       result = await sessions.command(item.member_id, 'deliver_running', { id: pane.rpc_session,
@@ -245,7 +294,9 @@ export function formatWake(items, { epoch, context, snapshot, directReply = null
     label.push(corrections.length ? `correction(${corrections.length})` : `obligation(${obligations.length})`);
     detail.push(obligations.map((item) => `${item.message_kind} ${item.title} [${item.item_id}]`).join(", "));
   }
-  if (messages.some(item => item.from_id === 'human') && !directReply) detail.push('请用 team_send(to="human") 在原群回复客户。');
+  const jointIds = messages.filter(item => item.joint).map(item => item.item_id);
+  if (jointIds.length) detail.push(`Joint review [${jointIds.join(",")}]. Call joint_review_respond with your decision.`);
+  if (messages.some(item => item.from_id === 'human' && !item.joint) && !directReply) detail.push('请用 team_send(to="human") 在原群回复客户。');
   if (epoch) detail.push(`Turn ${epoch}.`);
   if (directReply) {
     detail.push(`短消息直回: 无需先调 team_inbox，可直接调用 team_send(to=${JSON.stringify(directReply.from_id)}, reply_to=${JSON.stringify(directReply.message_id)}, ack_delivery_id=${JSON.stringify(directReply.ack_delivery_id)}, body="<回复内容>") 回复；回执会随回复原子确认。`);

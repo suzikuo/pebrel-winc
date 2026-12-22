@@ -5,19 +5,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { deliverRunning, listDueWakes } from "./delivery.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 
 const orchFixture = useOrchTestFixture();
 
-async function fixture(t, options = {}) {
+async function fixture(t, { onSend, teamMembers, ...options } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-joint-"));
   const panes = new Map();
   const sends = [];
   let daemon;
-  const http = async (api, body, method = body === undefined ? "GET" : "POST") => {
+  const http = async (api, body, method = body === undefined ? "GET" : "POST", headers = {}) => {
     const res = await fetch(`${daemon.meta.url}${api}`, {
       method,
-      headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json", ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     return { status: res.status, body: await res.json() };
@@ -28,16 +29,25 @@ async function fixture(t, options = {}) {
     });
     return JSON.parse(res.body.result.content[0].text);
   };
-  daemon = await orchFixture.standalone({
+  if (teamMembers) {
+    const busDir = path.join(root, ".agent-bus");
+    fs.mkdirSync(busDir);
+    fs.writeFileSync(path.join(busDir, "team.json"), JSON.stringify({ members: teamMembers }));
+  }
+  const start = () => orchFixture.standalone({
     projectRoot: root,
     keepaliveEnabled: false,
     pebrelListFn: () => ({ ok: true, result: { panes: [...panes.values()] } }),
-    pebrelSendFn: (paneId, _windowId, text) => { sends.push({ paneId, text }); return { ok: true }; },
+    pebrelSendFn: (paneId, _windowId, text) => {
+      sends.push({ paneId, text });
+      return onSend?.(paneId, text) ?? { ok: true };
+    },
     pebrelSendKeyFn: () => ({ ok: true }),
     pebrelReadFn: () => ({ ok: true }),
     pebrelWaitFn: () => ({ ok: true }),
     ...options,
   });
+  daemon = await start();
   t.after(async () => {
     await daemon?.stop();
     fs.rmSync(root, { recursive: true, force: true });
@@ -55,7 +65,12 @@ async function fixture(t, options = {}) {
     pane.task_state = state;
     pane.state_change_seq += 1;
   };
-  return { daemon, http, mcp, store: daemon.store, panes, sends, bind, paneState };
+  const restart = async () => {
+    await daemon.stop();
+    daemon = await start();
+    return daemon;
+  };
+  return { daemon, http, mcp, store: daemon.store, panes, sends, bind, paneState, restart };
 }
 
 const sendJoint = (http, body = "@pm @dev 一起审查这个方案", extra = {}) =>
@@ -64,7 +79,7 @@ const sendJoint = (http, body = "@pm @dev 一起审查这个方案", extra = {})
 test("joint message creates one record keyed by the source message", async t => {
   const { http, store } = await fixture(t);
   const created = await sendJoint(http);
-  assert.equal(created.status, 200);
+  assert.equal(created.status, 200, created.body.error);
   const messageId = created.body.message.id;
   const review = created.body.joint_review;
   assert.equal(review.message_id, messageId);
@@ -73,9 +88,7 @@ test("joint message creates one record keyed by the source message", async t => 
   assert.equal(review.state, "awaiting_review");
   assert.deepEqual(review.waiting_on, ["pm", "dev"]);
 
-  // Retrying creation returns the same record instead of forking a second one.
-  const again = store.openJointReview({ message_id: messageId, owner_id: "dev", reviewers: ["pm"] });
-  assert.equal(again.owner_id, "pm");
+  assert.equal(review.active_reviewer_id, "pm");
   assert.equal(store.listJointReviews("general").length, 1);
 
   // Without the joint flag (or with a single recipient) no record is created.
@@ -93,39 +106,50 @@ test("joint message creates one record keyed by the source message", async t => 
   assert.equal(store.listJointReviews("general").length, 1);
 });
 
-test("concurrent creation calls keep one record per source message", async t => {
+test("concurrent HTTP creation publishes source messages and reviews atomically", async t => {
   const { http, store } = await fixture(t);
-  const messageId = (await sendJoint(http)).body.message.id;
-  const opened = await Promise.all(Array.from({ length: 8 }, (_, index) =>
-    Promise.resolve().then(() => store.openJointReview({
-      message_id: messageId, thread_id: "general",
-      owner_id: index === 0 ? "pm" : "dev", reviewers: index === 0 ? ["dev"] : ["pm"],
-    }))));
-  assert.ok(opened.every((review) => review.message_id === messageId));
-  assert.equal(opened[0].owner_id, "pm");
-  assert.ok(opened.slice(1).every((review) => review.owner_id === "pm"));
-  assert.equal(store.listJointReviews("general").length, 1);
+  const visibleAtCommit = new Map();
+  const unsubscribe = store.onEvent(event => {
+    if (event.kind === "message.queued") visibleAtCommit.set(event.entity_id, store.getJointReview(event.entity_id)?.owner_id);
+  });
+  try {
+    const created = await Promise.all(Array.from({ length: 4 }, () => sendJoint(http)));
+    for (const result of created) {
+      assert.equal(result.status, 200, result.body.error);
+      assert.equal(visibleAtCommit.get(result.body.message.id), "pm");
+    }
+    assert.equal(store.listJointReviews("general").length, 4);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test("participants confirm through MCP inbox tools and only the owner enqueues once", async t => {
   const { http, mcp, store } = await fixture(t);
   const messageId = (await sendJoint(http)).body.message.id;
   const devInbox = await mcp("dev", "team_inbox");
-  assert.ok(devInbox.next_allowed_actions.includes("joint_review_respond"));
-  assert.equal(devInbox.joint_reviews[0].message_id, messageId);
-  assert.equal(devInbox.joint_reviews[0].owner_id, "pm");
+  assert.ok(!devInbox.next_allowed_actions.includes("joint_review_respond"));
+  assert.ok(!devInbox.messages.some(message => message.id === messageId));
+  assert.ok(!devInbox.joint_reviews);
+  const earlyResponse = await mcp("dev", "joint_review_respond", { message_id: messageId, decision: "approve" });
+  assert.equal(earlyResponse.error, "joint_review_not_current");
+  const history = await http("/threads/general/messages");
+  assert.ok(history.body.messages.some(message => message.id === messageId));
   const unauthorized = await mcp("qa", "joint_review_respond", { message_id: messageId, decision: "approve" });
   assert.equal(unauthorized.ok, false);
   assert.equal(unauthorized.error, "joint_review_forbidden");
-  const devApproved = await mcp("dev", "joint_review_respond", { message_id: messageId, decision: "approve" });
-  assert.equal(devApproved.ok, true);
-  assert.deepEqual(devApproved.review.waiting_on, ["pm"]);
   const early = await mcp("pm", "joint_review_enqueue", { message_id: messageId });
   assert.equal(early.ok, false);
   assert.equal(early.error, "joint_waiting");
   const pmInbox = await mcp("pm", "team_inbox");
   assert.ok(pmInbox.next_allowed_actions.includes("joint_review_respond"));
   await mcp("pm", "joint_review_respond", { message_id: messageId, decision: "approve" });
+  const reviewerInbox = await mcp("dev", "team_inbox");
+  assert.ok(reviewerInbox.next_allowed_actions.includes("joint_review_respond"));
+  assert.equal(reviewerInbox.joint_reviews[0].message_id, messageId);
+  const devApproved = await mcp("dev", "joint_review_respond", { message_id: messageId, decision: "approve" });
+  assert.equal(devApproved.ok, true);
+  assert.deepEqual(devApproved.review.waiting_on, []);
   const readyInbox = await mcp("pm", "team_inbox");
   assert.ok(readyInbox.next_allowed_actions.includes("joint_review_enqueue"));
   const forbidden = await mcp("dev", "joint_review_enqueue", { message_id: messageId });
@@ -178,16 +202,15 @@ test("confirmations, objections and re-review drive the record state", async t =
   assert.equal((await respond("qa", "approve")).status, 403, "non-participants cannot respond");
   assert.equal((await respond("dev", "maybe")).status, 400);
 
-  let res = await respond("dev", "approve");
+  assert.equal((await respond("dev", "approve")).status, 409);
+  let res = await respond("pm", "approve");
   assert.equal(res.body.review.state, "awaiting_review");
-  assert.deepEqual(res.body.review.waiting_on, ["pm"]);
+  assert.deepEqual(res.body.review.waiting_on, ["dev"]);
 
   res = await respond("dev", "request_changes");
   assert.equal(res.body.review.state, "changes_requested");
+  assert.equal(res.body.review.active_reviewer_id, null);
   assert.deepEqual(res.body.review.dissent, ["dev"]);
-  // Objection blocks enqueue even after the owner approves.
-  res = await respond("pm", "approve");
-  assert.equal(res.body.review.state, "changes_requested");
   assert.deepEqual(res.body.review.waiting_on, ["dev"]);
   const blocked = await http(`/messages/${messageId}/joint/enqueue`, { member_id: "pm" });
   assert.equal(blocked.status, 409);
@@ -281,6 +304,227 @@ test("waiting state names busy or offline members until they confirm", async t =
   assert.equal(blocked.body.error, "joint_waiting");
   assert.deepEqual(blocked.body.waiting_on, ["dev"]);
 });
+
+test("explicit owner and three participants wake in order across seen, ack and concurrent decisions", async t => {
+  const sendStarted = Promise.withResolvers();
+  const finishSend = Promise.withResolvers();
+  const f = await fixture(t, {
+    onSend(paneId, text) {
+      if (paneId !== 5 || !text.includes("Call joint_review_respond")) return;
+      sendStarted.resolve();
+      return finishSend.promise;
+    },
+  });
+  const { http, mcp, daemon, store, bind, sends } = f;
+  bind("pm", 5);
+  bind("dev", 6);
+  bind("qa", 7);
+  const result = await sendJoint(http, "@dev @qa @pm @dev 审查", { joint_owner: "pm" });
+  assert.equal(result.status, 200, result.body.error);
+  const { message, joint_review } = result.body;
+  const { id } = message;
+  assert.deepEqual(joint_review.reviewers, ["dev", "qa"]);
+  const respond = (member_id, decision = "approve", headers) =>
+    http(`/messages/${id}/joint/respond`, { member_id, decision }, "POST", headers);
+  const sequence = () => sends.filter(entry => entry.text.includes(id)).map(entry => entry.paneId);
+  try {
+    await sendStarted.promise;
+    assert.deepEqual(sequence(), [5]);
+    const seen = await mcp("pm", "team_inbox");
+    assert.equal(seen.messages.find(item => item.id === id).status, "seen");
+    await http(`/messages/${id}/ack`, { actor_id: "pm" });
+    await http("/messages/ack-thread", { actor_id: "dev", thread_id: "general" });
+    assert.equal(store.listJointReviews()[0].active_reviewer_id, "pm");
+    assert.equal((await respond("dev")).status, 409);
+    assert.equal((await respond("pm", "approve", { "x-orch-member": "qa" })).status, 403);
+    const approvals = await Promise.all([
+      respond("pm").then(res => res.body),
+      mcp("pm", "joint_review_respond", { message_id: id, decision: "approve" }),
+    ]);
+    assert.equal(approvals.filter(res => res.idempotent).length, 1);
+    assert.ok(approvals.every(res => res.review.active_reviewer_id === "dev"));
+    assert.equal((await respond("qa")).status, 409);
+    assert.deepEqual(sequence(), [5], "the in-flight owner submission must settle before the reviewer wake");
+  } finally {
+    finishSend.resolve({ ok: true });
+  }
+  await daemon.reconcile();
+  assert.deepEqual(sequence(), [5, 6], "previous thread ack cannot consume the reviewer wake");
+  const objection = await respond("dev", "request_changes");
+  assert.equal(objection.body.review.state, "changes_requested");
+  assert.equal(objection.body.review.active_reviewer_id, "qa");
+  assert.equal((await respond("dev", "request_changes")).body.idempotent, true);
+  await daemon.reconcile();
+  assert.deepEqual(sequence(), [5, 6, 7]);
+  assert.equal((await respond("qa")).body.review.state, "changes_requested");
+  assert.equal((await respond("dev")).body.review.state, "ready");
+});
+
+test("running RPC injection rechecks the joint seat after selection", async t => {
+  const { daemon, http, mcp, store } = await fixture(t);
+  const { id } = (await sendJoint(http)).body.message;
+  const pending = memberId => listDueWakes(store, { now: Date.now(), memberId }).filter(item => item.item_id === id);
+  await daemon.reconcile();
+  const ownerSnapshot = pending("pm");
+  assert.equal(ownerSnapshot.length, 1);
+  assert.deepEqual(pending("dev"), []);
+  await mcp("pm", "joint_review_respond", { message_id: id, decision: "approve" });
+  await daemon.reconcile();
+  const injections = [];
+  const sessions = {
+    async command(memberId, verb, request) {
+      injections.push({ memberId, verb, text: request.text });
+      return { ok: true };
+    },
+  };
+  const pane = { task_state: "running", rpc_session: "rpc", agent: { session_id: "session" } };
+  const inject = (member_id, items) => deliverRunning(store, sessions, pane,
+    { member_id, thread_id: "general", session_id: "session" }, items, Date.now());
+  await inject("pm", ownerSnapshot);
+  await inject("dev", pending("dev"));
+  assert.deepEqual(injections.map(item => [item.memberId, item.verb]), [["dev", "deliver_running"]]);
+  assert.match(injections[0].text, /joint_review_respond/);
+  assert.deepEqual(pending("dev"), []);
+});
+
+test("offline and on-leave seats are skipped, failed delivery retries, and timeout preserves missing votes", async t => {
+  let now = Date.now();
+  let attempts = 0;
+  const { bind, daemon, http, mcp, sends, store } = await fixture(t, {
+    nowFn: () => now, wakeMaxDelayMs: 30_000,
+    teamMembers: ["pm", "dev", "qa", "last"].map(id => ({ id, role: id, cli: "pi", on_leave: id === "dev" })),
+    onSend(paneId, text) {
+      if (paneId !== 7 || !text.includes("Call joint_review_respond")) return;
+      attempts += 1;
+      if (attempts === 1) return { ok: false, error: { code: "target_busy", uncertain: false } };
+    },
+  });
+  store.upsertMember({ id: "pm", state: "offline", pane_id: null });
+  bind("dev", 6);
+  bind("qa", 7);
+  bind("last", 8);
+  const { body } = await sendJoint(http, "@pm @dev @qa @last 审查");
+  assert.ok(body.message, body.error);
+  const { id } = body.message;
+  const wakes = () => sends.filter(entry => entry.text.includes(id)).map(entry => entry.paneId);
+  const review = () => store.listJointReviews()[0];
+  await daemon.reconcile();
+  assert.deepEqual(wakes(), [7]);
+  assert.deepEqual(review().delivery_skips, { pm: "offline", dev: "on_leave" });
+  assert.equal(review().review_deadline_at, now + 30_000);
+  assert.deepEqual(review().approvals, {});
+  const skippedInbox = await mcp("dev", "team_inbox");
+  assert.ok(!skippedInbox.next_allowed_actions.includes("joint_review_respond"));
+  now += 9_999;
+  await daemon.reconcile();
+  assert.deepEqual(wakes(), [7]);
+  now += 1;
+  await daemon.reconcile();
+  assert.deepEqual(wakes(), [7, 7]);
+  now += 20_000;
+  await daemon.reconcile();
+  assert.deepEqual(wakes(), [7, 7, 8]);
+  assert.equal(review().delivery_skips.qa, "timeout");
+  assert.equal(review().review_deadline_at, now + 30_000);
+  assert.deepEqual(review().waiting_on, ["pm", "dev", "qa", "last"]);
+  assert.equal((await mcp("last", "joint_review_respond", { message_id: id, decision: "approve" })).review.active_reviewer_id, null);
+  assert.equal((await mcp("pm", "joint_review_enqueue", { message_id: id })).error, "joint_waiting");
+  for (const member of ["pm", "dev", "qa"]) {
+    const response = await mcp(member, "joint_review_respond", { message_id: id, decision: "approve" });
+    assert.equal(response.ok, true);
+  }
+  assert.equal(review().state, "ready");
+  assert.deepEqual(wakes(), [7, 7, 8]);
+});
+
+test("old reviews resume from saved decisions, and restart preserves a submitted wake and deadline", async t => {
+  let now = Date.now();
+  const f = await fixture(t, { nowFn: () => now, wakeMaxDelayMs: 30_000 });
+  const { bind, http, sends, store } = f;
+  const source = store.sendMessage({ from_id: "human", to_id: "all", body: "@pm @dev @qa 旧记录" });
+  store.db.prepare(`INSERT INTO joint_reviews
+    (message_id, thread_id, owner_id, reviewers_json, approvals_json, dissent_json, state, revision, created_at, updated_at)
+    VALUES (?, 'general', 'pm', '["dev","qa"]', '{"pm":"approved","dev":"changes_requested"}', '["dev"]',
+      'changes_requested', 3, ?, ?)`).run(source.id, source.created_at, source.created_at);
+  bind("pm", 5);
+  bind("dev", 6);
+  bind("qa", 7);
+  let daemon = await f.restart();
+  await daemon.reconcile();
+  const wakes = () => sends.filter(entry => entry.text.includes(source.id)).map(entry => entry.paneId);
+  assert.deepEqual(wakes(), [7]);
+  const initial = daemon.store.listJointReviews()[0];
+  assert.equal(initial.active_reviewer_id, "qa");
+  assert.equal(initial.review_deadline_at, now + 30_000);
+  now += 10_000;
+  daemon = await f.restart();
+  await daemon.reconcile();
+  assert.deepEqual(wakes(), [7]);
+  const recovered = daemon.store.listJointReviews()[0];
+  assert.equal(recovered.review_deadline_at, initial.review_deadline_at);
+  assert.deepEqual(recovered.approvals, initial.approvals);
+  now += 20_000;
+  await daemon.reconcile();
+  const expired = (await http("/threads/general/joint-reviews")).body.reviews[0];
+  assert.equal(expired.active_reviewer_id, null);
+  assert.deepEqual(expired.delivery_skips, { qa: "timeout" });
+  assert.deepEqual(expired.approvals, { pm: "approved", dev: "changes_requested" });
+});
+
+test("recall waits for the in-flight joint wake and withdraws even a future seat that read the source", async t => {
+  const submitted = Promise.withResolvers();
+  const finishSend = Promise.withResolvers();
+  const { bind, daemon, http, sends, store } = await fixture(t, {
+    onSend(_paneId, text) {
+      if (!text.includes("Call joint_review_respond")) return;
+      submitted.resolve();
+      return finishSend.promise;
+    },
+  });
+  bind("pm", 5);
+  bind("dev", 6);
+  bind("qa", 7);
+  const joint = (await sendJoint(http, "@pm @dev @qa 联合")).body.message.id;
+  const revoked = Promise.withResolvers();
+  const unsubscribe = store.onEvent(event => {
+    if (event.kind === "message.revoked" && event.entity_id === joint) revoked.resolve();
+  });
+  let recall;
+  try {
+    await submitted.promise;
+    await http("/messages/ack-thread", { actor_id: "dev", thread_id: "general" });
+    recall = http(`/messages/${joint}/revoke`, { actor_id: "human" });
+    await revoked.promise;
+    const claim = JSON.parse(store.getMessage(joint).revoke_json).outcomes;
+    assert.equal(claim.find(entry => entry.member_id === "pm").detail, "delivery_in_flight");
+    assert.equal(claim.find(entry => entry.member_id === "dev").outcome, "revoked");
+    const review = store.listJointReviews()[0];
+    assert.equal(review.state, "cancelled");
+    assert.equal(review.active_reviewer_id, null);
+  } finally {
+    unsubscribe();
+    finishSend.resolve({ ok: true });
+  }
+  assert.equal((await recall).status, 200);
+  await daemon.reconcile();
+  assert.deepEqual(sends.filter(entry => entry.text.includes(joint)).map(entry => entry.paneId), [5]);
+});
+
+for (const [body, expected] of [
+  ["@dev 单人", [6]],
+  ["@dev @qa 分别通知", [6, 7]],
+  ["@all 广播通知", [5, 6, 7]],
+]) {
+  test(`ordinary wake: ${body}`, async t => {
+    const { bind, daemon, http, sends } = await fixture(t);
+    bind("pm", 5);
+    bind("dev", 6);
+    bind("qa", 7);
+    const res = await http("/messages", { from_id: "human", to_id: "all", body });
+    await daemon.reconcile();
+    assert.deepEqual(sends.filter(entry => entry.text.includes(res.body.message.id)).map(entry => entry.paneId).sort(), expected);
+  });
+}
 
 test("last reviewer approval wakes an exited owner to enqueue once and post one conclusion", async t => {
   const f = await fixture(t);

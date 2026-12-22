@@ -140,13 +140,15 @@ export class Collaboration {
     const thread = this.ledger.active(member)?.thread_id;
     const inbox = this.store.packageInbox(member, { include_acked, mark_seen: true, thread_id: thread });
     this.syncJobs();
-    const joint_reviews = (this.store.listJointReviews?.() ?? []).filter((review) =>
-      review.required.includes(member) && ['awaiting_review', 'changes_requested', 'ready'].includes(review.state));
+    const canRespond = review => this.store.jointReviewCanRespond(review, member);
+    const canEnqueue = review => review.owner_id === member && review.state === 'ready';
+    const joint_reviews = this.store.listJointReviews(thread || null).filter(review =>
+      ['awaiting_review', 'changes_requested', 'ready'].includes(review.state) && (canRespond(review) || canEnqueue(review)));
     const pending = this.pending(member, thread);
     const next_allowed_actions = [...new Set([
       ...(pending.next_allowed_actions || []),
-      ...(joint_reviews.some((review) => review.waiting_on.includes(member)) ? ['joint_review_respond'] : []),
-      ...(joint_reviews.some((review) => review.owner_id === member && review.state === 'ready') ? ['joint_review_enqueue'] : []),
+      ...(joint_reviews.some(canRespond) ? ['joint_review_respond'] : []),
+      ...(joint_reviews.some(canEnqueue) ? ['joint_review_enqueue'] : []),
     ])];
     return { ...inbox, ...pending, ...(joint_reviews.length ? { joint_reviews } : {}), next_allowed_actions };
   }

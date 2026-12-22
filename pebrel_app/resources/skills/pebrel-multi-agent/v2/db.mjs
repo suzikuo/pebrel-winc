@@ -1188,17 +1188,29 @@ export class OrchStore {
       });
   }
 
-  sendMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null, actionable }, senderContext, recipients) {
+  sendMessage(input, senderContext, recipients) {
+    return this._sendChatMessage(input, senderContext, recipients, false).message;
+  }
+
+  sendJointMessage(input, senderContext) {
+    return this._sendChatMessage(input, senderContext, undefined, true);
+  }
+
+  _sendChatMessage({ thread_id = "general", from_id, to_id, kind = "chat", body, attachments = [], reply_to = null, actionable, joint_owner }, senderContext, recipients, joint) {
     if (!from_id || !to_id) throw new Error("from_id and to_id are required");
     if (!Array.isArray(attachments) || attachments.some(file => typeof file !== 'string' || !file.trim())) throw new Error('invalid_attachments');
     if (attachments.length && !String(body ?? '').trim()) body = '[附件]';
     if (!body || !String(body).trim()) throw new Error("message body is required");
     const ts = this._nowIso();
     const requiresAction = actionable === undefined ? kind !== "system" : actionable !== false;
-    return this.withTx((emit) => this._insertMessage(emit, {
-      msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts, recipients,
-      actionable: requiresAction ? 1 : 0,
-    }, senderContext)).result;
+    return this.withTx((emit) => {
+      const message = this._insertMessage(emit, {
+        msgId: newId("msg"), thread_id, from_id, to_id, kind, body, attachments, reply_to, ts, recipients,
+        actionable: requiresAction ? 1 : 0,
+      }, senderContext);
+      const joint_review = joint ? this._openJointMessageReview(emit, message, joint_owner) : null;
+      return { message, joint_review };
+    }).result;
   }
 
   // Durable dedupe for system notices: the message id is derived from the key,
@@ -1434,7 +1446,7 @@ export class OrchStore {
     return Boolean(this.getMember(actor)) && this.threadVisibleToMember(actor, row.thread_id);
   }
 
-  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null } = {}) {
+  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null, currentJointOnly = false } = {}) {
     const placeholders = statuses.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
@@ -1442,6 +1454,10 @@ export class OrchStore {
          LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
          WHERE (m.to_id = ? OR (r.key IS NOT NULL AND (m.acked_at IS NULL OR r.value = 'acked')))
          AND COALESCE(r.value, m.status) IN (${placeholders})
+         ${currentJointOnly ? `AND (
+           NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+           OR EXISTS (SELECT 1 FROM joint_review_turn j WHERE j.message_id = m.id AND j.member_id = r.key)
+         )` : ""}
          ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, m.id ASC LIMIT ?`,
       )
       .all(String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
@@ -1451,7 +1467,8 @@ export class OrchStore {
   skipOldBroadcasts(now, starts = new Map()) {
     const cutoff = new Date(now - 30 * 60_000).toISOString();
     const rows = this.db.prepare(`SELECT m.id, m.created_at, r.key FROM messages m, json_each(m.receipts_json) r
-      WHERE m.to_id = 'all' AND m.acked_at IS NULL AND r.value IN ('queued','delivered')`).all();
+      WHERE m.to_id = 'all' AND m.acked_at IS NULL AND r.value IN ('queued','delivered')
+        AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)`).all();
     const skip = this.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'skipped')) WHERE id = ?`);
     for (const row of rows) {
       if (row.created_at < cutoff || Date.parse(row.created_at) < starts.get(row.key)) skip.run(row.key, row.id);
@@ -2005,8 +2022,17 @@ export class OrchStore {
         const receipts = safeJsonParse(original.receipts_json, {});
         const members = Object.keys(receipts);
         let allWithdrawn = members.length > 0;
+        const submitted = review ? new Set(this.db.prepare(`
+          SELECT member_id FROM joint_review_delivery WHERE message_id = ? AND submitted_at IS NOT NULL
+          UNION
+          SELECT t.member_id FROM turn_wake_messages w JOIN turns t USING (turn_epoch)
+            WHERE w.message_id = ? AND t.ended_at IS NULL
+        `).all(msgId, msgId).map(row => row.member_id)) : null;
         for (const member of members) {
-          if (['queued', 'skipped'].includes(receipts[member])) {
+          // A joint participant may have read the shared thread before its
+          // turn. That receipt alone does not establish a Runtime submission.
+          const undispatched = submitted && !submitted.has(member) && receipts[member] !== 'delivered';
+          if (undispatched || ['queued', 'skipped'].includes(receipts[member])) {
             // Tombstone the receipt immediately so the queue view drops it; an
             // in-flight RPC settles the real state once its result returns.
             receipts[member] = 'revoked';
@@ -2108,21 +2134,61 @@ export class OrchStore {
 
   // ---------------- Joint review of multi-recipient chat messages ----------------
 
-  /// One collaboration record per source message. Repeating the call returns the
-  /// existing record, so retries or concurrent creation cannot fork a second one.
-  openJointReview({ message_id, thread_id = 'general', owner_id, reviewers = [] }) {
-    if (!message_id || !owner_id) throw new Error('message_id and owner_id are required');
-    const others = [...new Set((reviewers || []).filter((id) => id && id !== owner_id))];
+  _openJointMessageReview(emit, message, requestedOwner) {
+    if (!['human', 'user'].includes(message.from_id)) return null;
+    const mentions = Array.from(message.body.matchAll(/@([\p{L}\p{N}_-]+)/gu), match => match[1]);
+    if (mentions.some(id => /^(?:all|全员|所有人)$/iu.test(id))) return null;
+    const recipients = messageRecipients(message).map(entry => entry.member).filter(id => this.getMember(id));
+    if (recipients.length < 2) return null;
+    const ordered = [...new Set([...mentions.filter(id => recipients.includes(id)), ...recipients])];
+    const owner_id = recipients.includes(requestedOwner) ? requestedOwner : ordered[0];
+    return this._openJointReview(emit, {
+      message_id: message.id, thread_id: message.thread_id, owner_id, reviewers: ordered.filter(id => id !== owner_id),
+    });
+  }
+
+  // The source message and its review are created in the same transaction.
+  _openJointReview(emit, { message_id, thread_id, owner_id, reviewers }) {
     const ts = this._nowIso();
-    return this.withTx((emit) => {
-      const inserted = this.db.prepare(`INSERT OR IGNORE INTO joint_reviews
-        (message_id, thread_id, owner_id, reviewers_json, state, approvals_json, dissent_json, revision, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'awaiting_review', '{}', '[]', 1, ?, ?)`)
-        .run(String(message_id), String(thread_id), String(owner_id), JSON.stringify(others), ts, ts);
-      const saved = this.jointReviewView(this.getJointReview(message_id));
-      if (inserted.changes) emit('joint_review.opened', 'joint_review', message_id, saved);
-      return saved;
-    }).result;
+    this.db.prepare(`INSERT INTO joint_reviews
+      (message_id, thread_id, owner_id, reviewers_json, state, approvals_json, dissent_json, revision, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'awaiting_review', '{}', '[]', 1, ?, ?)`)
+      .run(message_id, thread_id, owner_id, JSON.stringify(reviewers), ts, ts);
+    const saved = this.jointReviewView(this.getJointReview(message_id));
+    emit('joint_review.opened', 'joint_review', message_id, saved);
+    return saved;
+  }
+
+  advanceJointDeliveries(unavailable, timeoutMs) {
+    const now = this._now();
+    const turns = this.db.prepare('SELECT * FROM joint_review_turn').all();
+    const reasonFor = turn => unavailable(turn.member_id) ??
+      (turn.deadline_at != null && turn.deadline_at <= now ? 'timeout' : null);
+    const changed = turns.filter(turn => turn.deadline_at == null || reasonFor(turn));
+    if (!changed.length) return;
+    this.withTx(emit => {
+      const current = this.db.prepare('SELECT * FROM joint_review_turn WHERE message_id = ?');
+      const save = this.db.prepare(`INSERT INTO joint_review_delivery (message_id, member_id, deadline_at, skipped_reason)
+        VALUES (?, ?, ?, ?) ON CONFLICT(message_id, member_id) DO UPDATE SET skipped_reason = excluded.skipped_reason`);
+      for (const { message_id } of changed) {
+        let turn = current.get(message_id);
+        while (turn) {
+          const reason = reasonFor(turn);
+          if (turn.deadline_at == null || reason) {
+            save.run(message_id, turn.member_id, now + timeoutMs, reason);
+          }
+          if (!reason) break;
+          turn = current.get(message_id);
+        }
+        emit('joint_review.updated', 'joint_review', message_id, this.jointReviewView(this.getJointReview(message_id)));
+      }
+    });
+  }
+
+  jointReviewCanRespond(review, memberId) {
+    if (!review?.waiting_on.includes(memberId)) return false;
+    return review.active_reviewer_id === memberId || (review.active_reviewer_id == null &&
+      (Object.hasOwn(review.delivery_skips, memberId) || review.dissent.includes(memberId)));
   }
 
   getJointReview(messageId) {
@@ -2145,7 +2211,15 @@ export class OrchStore {
       : row.state === 'cancelled' ? 'cancelled'
         : row.dissent.length ? 'changes_requested'
           : waiting_on.length === 0 ? 'ready' : 'awaiting_review';
-    return { ...row, state, required, waiting_on };
+    const turn = this.db.prepare('SELECT member_id, deadline_at FROM joint_review_turn WHERE message_id = ?').get(row.message_id);
+    const skipped = this.db.prepare(`SELECT member_id, skipped_reason FROM joint_review_delivery
+      WHERE message_id = ? AND skipped_reason IS NOT NULL`).all(row.message_id);
+    return {
+      ...row, state, required, waiting_on,
+      active_reviewer_id: turn?.member_id ?? null,
+      review_deadline_at: turn?.deadline_at ?? null,
+      delivery_skips: Object.fromEntries(skipped.map(entry => [entry.member_id, entry.skipped_reason])),
+    };
   }
 
   listJointReviews(threadId = null) {
@@ -2220,6 +2294,11 @@ export class OrchStore {
       if (row.state === 'cancelled') return { review: this.jointReviewView(row), idempotent: true, cancelled: true };
       const verdict = decision === 'approve' ? 'approved' : decision === 'request_changes' ? 'changes_requested' : null;
       if (!verdict) throw Object.assign(new Error('invalid_joint_decision'), { status: 400, code: 'invalid_joint_decision' });
+      const view = this.jointReviewView(row);
+      if (Object.hasOwn(row.approvals, member_id) && row.approvals[member_id] === verdict) return { review: view, idempotent: true };
+      if (!Object.hasOwn(row.approvals, member_id) && !this.jointReviewCanRespond(view, member_id)) {
+        throw Object.assign(new Error('joint_review_not_current'), { status: 409, code: 'joint_review_not_current' });
+      }
       const approvals = { ...row.approvals, [member_id]: verdict };
       const dissent = new Set(row.dissent);
       if (verdict === 'approved') dissent.delete(member_id); else dissent.add(member_id);
@@ -2585,7 +2664,7 @@ export class OrchStore {
       .all(mid)
       .map((r) => ({ ...r, depends_on: safeJsonParse(r.depends_on_json, []) }));
     const inboxStatuses = include_acked ? ["queued", "delivered", "seen", "acked"] : statuses;
-    const read = () => this.listInbox(mid, { statuses: inboxStatuses, thread_id });
+    const read = () => this.listInbox(mid, { statuses: inboxStatuses, thread_id, currentJointOnly: true });
     const messages = mark_seen ? this.withTx((emit) => read().map((message) => {
       if (message.to_id === 'all') {
         const receipts = JSON.parse(message.receipts_json);
@@ -4098,7 +4177,9 @@ export class OrchStore {
       );
       const messages = del(
         `DELETE FROM messages WHERE status = 'acked' AND created_at < ?
-           AND id NOT IN (SELECT id FROM messages WHERE status = 'acked' ORDER BY created_at DESC LIMIT ?)`,
+           AND id NOT IN (SELECT id FROM messages WHERE status = 'acked' ORDER BY created_at DESC LIMIT ?)
+           AND NOT EXISTS (SELECT 1 FROM joint_reviews j
+             WHERE j.message_id = messages.id AND j.state IN ('awaiting_review', 'changes_requested', 'ready'))`,
         [cutoff(messageDays), messageMinRows],
       );
       const memories = del("DELETE FROM memories WHERE status IN ('rejected','superseded') AND updated_at < ?", [
