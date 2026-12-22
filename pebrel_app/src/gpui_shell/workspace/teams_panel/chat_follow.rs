@@ -5,9 +5,87 @@
 //! present the panel defers automatic following of the terminal's project and
 //! lists the projects that can be switched to instead.
 
+use super::route::PANE_SNAPSHOT_TTL;
 use super::*;
 
 impl TeamsPanel {
+    /// Explicit selection intent sent to the fetch layer: a manual pin or a
+    /// draft-deferred team. Auto-follow sends `None` so polls re-evaluate
+    /// evidence instead of treating the previous project id as intent.
+    pub(super) fn explicit_project_id(&self) -> Option<String> {
+        if self.project_pinned || self.follow_deferred {
+            self.selected_project.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Keep the explicit selection intent when its project vanished, otherwise
+    /// mirror the routed project. Returns whether visible state changed.
+    pub(super) fn apply_selection_state(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(missing) = self.data.missing_project.clone() {
+            if self.selected_project.as_deref() != Some(missing.as_str()) {
+                self.selected_project = Some(missing);
+                changed = true;
+            }
+            return changed;
+        }
+        let selected = self.data.project.as_ref().map(|project| project.id.clone());
+        if self.selected_project != selected {
+            self.selected_project = selected;
+            changed = true;
+        }
+        if self.selected_project.is_none() {
+            if self.project_pinned {
+                self.project_pinned = false;
+                changed = true;
+            }
+            if self.project_picker_open {
+                self.project_picker_open = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Keep only observations from the current pane. Legacy responses may
+    /// seed the snapshot from live members, but cannot extend its lifetime.
+    pub(super) fn remember_pane_owner(&mut self, snapshot: &TeamsSnapshot) {
+        let Some(pane_id) = self.active_pane_id.filter(|pane| *pane > 0) else {
+            return;
+        };
+        let owner = super::route::unique_pane_owner(&snapshot.all_projects, pane_id);
+        let Some(project) = &snapshot.project else {
+            self.pane_owner_snapshot = None;
+            return;
+        };
+        let previous = self
+            .pane_owner_snapshot
+            .take()
+            .filter(|owner| owner.project_id == project.id && owner.pane_id == pane_id);
+        if owner == super::route::PaneBinding::Unique(project.id.as_str()) {
+            self.pane_owner_snapshot = Some(PaneOwnerSnapshot {
+                project_id: project.id.clone(), pane_id, captured_at: std::time::Instant::now(),
+            });
+        } else if owner == super::route::PaneBinding::None && project.member_bindings.is_none() {
+            self.pane_owner_snapshot = previous.or_else(|| {
+                let members_on_pane =
+                    snapshot.members.iter().filter(|member| member.pane_id == Some(pane_id));
+                let legacy_owner = !snapshot.daemon_offline && members_on_pane.count() == 1;
+                legacy_owner.then(|| PaneOwnerSnapshot {
+                    project_id: project.id.clone(), pane_id, captured_at: std::time::Instant::now(),
+                })
+            });
+        }
+    }
+
+    pub(super) fn pane_owner_for_fetch(&self) -> Option<PaneOwnerSnapshot> {
+        self.pane_owner_snapshot.as_ref()
+            .filter(|snapshot| snapshot.captured_at.elapsed() <= PANE_SNAPSHOT_TTL)
+            .cloned()
+    }
+
     /// Current composer text, whether or not an Input entity already exists.
     pub(super) fn current_draft_text(&self, cx: &Context<Self>) -> String {
         self.chat_input
@@ -97,6 +175,7 @@ impl TeamsPanel {
         self.project_pinned = false;
         self.resolve_pending = true;
         self.matches.clear();
+        self.data.hub_matches.clear();
         if self.chat_input_has_text(cx) && self.data.project.is_some() {
             self.follow_deferred = true;
             self.selected_project = self.data.project.as_ref().map(|project| project.id.clone());
@@ -151,6 +230,7 @@ impl TeamsPanel {
         self.data = TeamsSnapshot {
             project: all_projects.iter().find(|p| p.id == project_id).cloned(),
             all_projects,
+            hub_matches: std::mem::take(&mut self.data.hub_matches),
             ..TeamsSnapshot::default()
         };
         self.selected_project = Some(project_id);

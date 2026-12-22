@@ -638,3 +638,63 @@ fn messages_render_timeline_with_plain_labels(cx: &mut TestAppContext) {
     draw(window);
     assert!(window.debug_bounds("teams-message-full-msg-merge").is_some());
 }
+
+#[gpui::test]
+fn explicit_selection_survives_a_missing_project_and_shows_a_hint(cx: &mut TestAppContext) {
+    let (panel, window) = open_default(cx);
+    let all = vec![project("alpha", "/work/alpha"), project("beta", "/work/beta")];
+    let mut initial = TeamsSnapshot::default();
+    initial.project = Some(all[0].clone());
+    initial.all_projects = all.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(initial);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    // A manual pick pins alpha as the explicit selection intent.
+    panel.update(window, |panel, cx| panel.switch_project("alpha".to_owned(), cx));
+    draw(window);
+
+    let mut missing = TeamsSnapshot::default();
+    missing.all_projects = vec![all[1].clone()];
+    missing.missing_project = Some("alpha".to_owned());
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(missing);
+        panel.refresh(cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("alpha"));
+        assert!(panel.project_pinned);
+        assert!(panel.data.project.is_none());
+    });
+    assert!(window.debug_bounds("teams-selection-missing").is_some());
+    assert!(window.debug_bounds("teams-project-beta").is_some());
+
+    panel.update(window, |panel, cx| panel.set_active(true, Some("/other".into()), cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("alpha"));
+        assert!(panel.project_pinned);
+    });
+}
+
+#[gpui::test]
+fn ambiguous_same_root_shows_options_instead_of_picking_api_order(cx: &mut TestAppContext) {
+    let (panel, window) = open_default(cx);
+    let mut data = TeamsSnapshot::default();
+    data.all_projects = vec![project("first", "/work/shared"), project("second", "/work/shared")];
+    data.ambiguous_projects = vec!["first".to_owned(), "second".to_owned()];
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, Some("/work/shared/src".into()), cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project.is_none());
+        assert_eq!(panel.selected_project, None);
+    });
+    assert!(window.debug_bounds("teams-route-ambiguous").is_some());
+    assert!(window.debug_bounds("teams-project-first").is_some());
+    assert!(window.debug_bounds("teams-project-second").is_some());
+}

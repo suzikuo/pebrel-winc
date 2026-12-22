@@ -3,7 +3,11 @@
 //! `../mod.rs` by responsibility so each file stays inside the line budget.
 
 use super::*;
-use super::super::{fetch, OpenDocumentRequested};
+use super::super::{OpenDocumentRequested, fetch};
+use super::super::route::{
+    PaneOwnerSnapshot, RootHealth, RootHealthMap, RouteInput, RouteOutcome, RouteSource,
+    select_terminal_project,
+};
 use crate::teams::{ProjectSummary, ReportFile, ReportRun};
 use gpui::{Modifiers, TestAppContext};
 use std::cell::RefCell;
@@ -11,6 +15,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 /// A WSL project as the hub reports it: canonical `\\wsl.localhost\<distro>\…`
 /// roots, `runtime == "wsl"`, and the distro name.
@@ -28,49 +33,119 @@ fn wsl_project(id: &str, roots: &[&str]) -> ProjectSummary {
 #[test]
 fn pane_binding_beats_another_projects_worktree_group_and_root() {
     let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
-        {"id":"other","group":"other","root":"/repo","member_bindings":[{"worktree":"/repo/wt"}]},
-        {"id":"owner","member_bindings":[{"pane_id":42}]}
+        {"id":"other","group":"other","root":"/repo","state":"running","member_bindings":[{"worktree":"/repo/wt"}]},
+        {"id":"owner","state":"running","member_bindings":[{"pane_id":42}]}
     ]"#).unwrap();
-    let query = fetch::TeamsFetchQuery {
+    let route = RouteInput {
+        cwd: Some(Path::new("/repo/wt/src")),
         pane_id: Some(42),
-        group: Some("other".into()),
-        cwd: Some("/repo/wt/src".into()),
-        ..Default::default()
+        group: Some("other"),
+        explicit_project_id: None,
+        pane_snapshot: None,
+        projects: &projects,
+        hub_matches: &[],
+        health: &RootHealthMap::default(),
+        now: Instant::now(),
     };
-    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    assert_eq!(
+        select_terminal_project(&route),
+        RouteOutcome::Selected {
+            project_id: "owner".to_owned(),
+            source: RouteSource::PaneBinding,
+        }
+    );
 }
 
 #[test]
-fn worktree_matches_whole_components_then_falls_back_to_group_and_roots() {
+fn worktree_matches_whole_components_then_falls_back_to_roots_and_group() {
     let projects = serde_json::from_str::<Vec<ProjectSummary>>(r#"[
-        {"id":"repo","root":"/repo"},
-        {"id":"group","group":"dev"},
+        {"id":"repo","root":"/repo","state":"idle"},
+        {"id":"group","group":"dev","root":"/group","state":"running"},
         {"id":"owner","member_bindings":[{"worktree":"/repo/wt"}]}
     ]"#).unwrap();
-    let mut query = fetch::TeamsFetchQuery {
-        cwd: Some("/repo/wt/src".into()),
-        group: Some("dev".into()),
-        ..Default::default()
+    let mut health = RootHealthMap::default();
+    health.insert("/group", RootHealth::Valid);
+    let mut route = RouteInput {
+        cwd: Some(Path::new("/repo/wt/src")),
+        pane_id: None,
+        group: Some("dev"),
+        explicit_project_id: None,
+        pane_snapshot: None,
+        projects: &projects,
+        hub_matches: &[],
+        health: &health,
+        now: Instant::now(),
     };
-    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
-    query.cwd = Some("/repo/wt2".into());
-    assert_eq!(fetch::follow_project(&query, &projects), Some("group"));
-    query.group = None;
-    assert_eq!(fetch::follow_project(&query, &projects), None);
-    assert_eq!(fetch::select_project(query.cwd.as_deref(), &projects), Some(0));
+    assert_eq!(
+        select_terminal_project(&route),
+        RouteOutcome::Selected {
+            project_id: "owner".to_owned(),
+            source: RouteSource::MemberWorktree,
+        }
+    );
+    // A sibling directory is outside the worktree but still inside `/repo`.
+    route.cwd = Some(Path::new("/repo/wt2"));
+    assert_eq!(
+        select_terminal_project(&route),
+        RouteOutcome::Selected {
+            project_id: "repo".to_owned(),
+            source: RouteSource::ProjectRoot,
+        }
+    );
+    // No path candidate: the unique running valid group team is used.
+    route.cwd = Some(Path::new("/elsewhere"));
+    assert_eq!(
+        select_terminal_project(&route),
+        RouteOutcome::Selected {
+            project_id: "group".to_owned(),
+            source: RouteSource::GroupFallback,
+        }
+    );
+    route.group = None;
+    assert_eq!(select_terminal_project(&route), RouteOutcome::Unresolved);
 }
 
 #[test]
 fn previous_pane_owner_is_only_used_for_legacy_summaries() {
     let mut projects = [wsl_project("owner", &["/repo"])];
-    let query = fetch::TeamsFetchQuery {
-        pane_id: Some(42),
-        previous_owner: Some("owner".into()),
-        ..Default::default()
+    let now = Instant::now();
+    let snapshot = PaneOwnerSnapshot {
+        project_id: "owner".to_owned(),
+        pane_id: 42,
+        captured_at: now,
     };
-    assert_eq!(fetch::follow_project(&query, &projects), Some("owner"));
+    let route = RouteInput {
+        cwd: Some(Path::new("/elsewhere")),
+        pane_id: Some(42),
+        group: None,
+        explicit_project_id: None,
+        pane_snapshot: Some(&snapshot),
+        projects: &projects,
+        hub_matches: &[],
+        health: &RootHealthMap::default(),
+        now,
+    };
+    assert_eq!(
+        select_terminal_project(&route),
+        RouteOutcome::Selected {
+            project_id: "owner".to_owned(),
+            source: RouteSource::PaneSnapshot,
+        }
+    );
+    drop(route);
     projects[0].member_bindings = Some(Vec::new());
-    assert_eq!(fetch::follow_project(&query, &projects), None);
+    let route = RouteInput {
+        cwd: Some(Path::new("/elsewhere")),
+        pane_id: Some(42),
+        group: None,
+        explicit_project_id: None,
+        pane_snapshot: Some(&snapshot),
+        projects: &projects,
+        hub_matches: &[],
+        health: &RootHealthMap::default(),
+        now,
+    };
+    assert_eq!(select_terminal_project(&route), RouteOutcome::Unresolved);
 }
 
 fn root_hit(cwd: &str, project: &ProjectSummary) -> bool {

@@ -4,6 +4,7 @@
 //! Kept out of `mod.rs` so the state machine and the skeleton layout stay
 //! readable; the panel only ever calls through the `Arc<dyn Fn>` seam types.
 
+use super::route::{PaneOwnerSnapshot, RouteOutcome, probe_root_health, route_query};
 use super::*;
 use crate::teams::{
     Approval, ApprovalConfig, ApprovalConfigUpdate, ApprovalDecisionOutcome, ApprovalDelivery,
@@ -11,6 +12,9 @@ use crate::teams::{
     MemberModelUpdateOutcome, NewTeamMember, PermissionIssue, RecoverySummary, ScriptsSummary,
     TeamSnapshot, TeamTemplateCatalog, ThreadInfo, ThreadProtocol, discover_hub,
 };
+use std::time::Instant;
+
+pub(super) use super::route::{is_wsl_unc, match_project_roots};
 
 pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
 
@@ -45,6 +49,14 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub daemon_status: String,
     pub degraded: bool,
     pub degradation: Vec<String>,
+    /// Explicitly selected project id that vanished from the registry: the UI
+    /// keeps the selection intent and asks the user to choose again.
+    pub missing_project: Option<String>,
+    /// Project ids left tied by the strongest routing evidence layer.
+    pub ambiguous_projects: Vec<String>,
+    /// Only Hub-supplied aliases are carried between resolves. Registry matches
+    /// are recomputed on each poll from the current project roots.
+    pub hub_matches: Vec<ProjectMatch>,
 }
 
 impl TeamsSnapshot {
@@ -84,9 +96,13 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cwd: Option<PathBuf>,
     pub pane_id: Option<i64>,
     pub group: Option<String>,
-    pub previous_owner: Option<String>,
+    /// Legacy same-pane owner snapshot used only when `member_bindings` is absent.
+    pub pane_snapshot: Option<PaneOwnerSnapshot>,
     pub resolve: bool,
     pub project_id: Option<String>,
+    /// Path evidence cached from the last active resolve, so polls between
+    /// resolves feed the same selection function without re-resolving.
+    pub cached_matches: Vec<ProjectMatch>,
     pub thread_id: Option<String>,
     pub thread_anchor_rowid: Option<u64>,
 }
@@ -196,7 +212,7 @@ pub(in crate::gpui_shell::workspace) type TeamsToggleRecovery =
 pub(in crate::gpui_shell::workspace) type TeamsResetRecovery =
     Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
-pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
+pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     let client = HubClient::new(endpoint.clone());
@@ -208,32 +224,40 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             matches: Vec::new(),
         };
     }
-    // Resolve the active cwd once per change; the hub answer also lists every
-    // matching repo. Polls reuse the list computed from the registry instead.
+    // Active resolve fetches fresh hub path evidence once per cwd change; polls
+    // reuse the cached matches. Both feed the same unified routing function
+    // below, which also recomputes local registry evidence every time.
+    let resolve_matches = if query.resolve {
+        query
+            .cwd
+            .as_deref()
+            .and_then(|root| client.resolve_project(root).ok())
+            .map(|resolved| resolved.matches)
+    } else {
+        None
+    };
     let mut matches = Vec::new();
-    if query.resolve {
-        if let Some(root) = query.cwd.as_deref() {
-            matches =
-                client.resolve_project(root).map(|resolved| resolved.matches).unwrap_or_default();
-        }
-    }
     let snapshot = (|| {
         let projects = client.list_projects().map_err(|error| error.to_string())?;
-        if matches.is_empty() {
-            matches = prefix_matches(query.cwd.as_deref(), &projects);
-        }
-        // Without an explicit pick, follow the hub's first match: it sorts by
-        // the specific matched root, which can differ from `project.root` in a
-        // multi-root workspace.
-        let project = match query.project_id.as_deref() {
-            Some(id) => projects.iter().find(|project| project.id == id).cloned(),
-            None => follow_project(&query, &projects)
-                .or_else(|| matches.first().map(|matched| matched.project_id.as_str()))
-                .and_then(|id| projects.iter().find(|project| project.id == id).cloned())
-                .or_else(|| {
-                    select_project(query.cwd.as_deref(), &projects)
-                        .map(|index| projects[index].clone())
-                }),
+        let hub_matches = resolve_matches.unwrap_or_else(|| query.cached_matches.clone());
+        let health = probe_root_health(&projects, &hub_matches);
+        let routed = route_query(&query, &hub_matches, &projects, &health, Instant::now());
+        let outcome = routed.outcome;
+        matches = routed.matches;
+        let (project, missing_project, ambiguous_projects) = match &outcome {
+            RouteOutcome::Selected { project_id, .. } => {
+                let project = projects.iter().find(|project| project.id == *project_id).cloned();
+                (project, None, Vec::new())
+            },
+            RouteOutcome::ExplicitMissing { project_id } => {
+                (None, Some(project_id.clone()), Vec::new())
+            },
+            RouteOutcome::Ambiguous { candidates, .. } => (
+                None,
+                None,
+                candidates.iter().map(|candidate| candidate.project_id.clone()).collect(),
+            ),
+            RouteOutcome::Unresolved => (None, None, Vec::new()),
         };
         if let Some(project) = &project {
             if !matches.iter().any(|matched| matched.project_id == project.id) {
@@ -397,6 +421,9 @@ pub(super) fn default_fetch(query: TeamsFetchQuery) -> TeamsFetchResult {
             daemon_status,
             degraded,
             degradation,
+            missing_project,
+            ambiguous_projects,
+            hub_matches,
         })
     })();
     TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
@@ -508,252 +535,6 @@ pub(super) fn merge_permission_issues(
             permission_issue: Some(issue.clone()),
         });
     }
-}
-
-/// Registry-side mirror of the hub's prefix matching (longest root first, then
-/// name) so polls between resolves still know every repo above the cwd.
-fn prefix_matches(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Vec<ProjectMatch> {
-    let Some(cwd) = cwd else {
-        return Vec::new();
-    };
-    let mut matches: Vec<(usize, ProjectMatch)> = projects
-        .iter()
-        .filter_map(|project| {
-            match_project_roots(cwd, project).map(|(root, length)| {
-                (
-                    length,
-                    ProjectMatch {
-                        project_id: project.id.clone(),
-                        name: project.name.clone(),
-                        root: project.root.clone(),
-                        matched_root: Some(root),
-                    },
-                )
-            })
-        })
-        .collect();
-    matches
-        .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.name.cmp(&right.1.name)));
-    matches.into_iter().map(|(_, matched)| matched).collect()
-}
-
-/// One cwd/root decomposed the same way `orch-hub`'s `wslPathKey` does, so the
-/// panel and the hub agree on what "same repo" means.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PathKind {
-    Windows,
-    Wsl,
-    Posix,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PathSignature {
-    pub(super) kind: PathKind,
-    /// Lower-cased WSL distro; `None` for Windows and distro-less POSIX paths.
-    pub(super) distro: Option<String>,
-    /// Windows paths are lower-cased (NTFS is case-insensitive); WSL/POSIX keep
-    /// their case because the Linux filesystem does not fold it.
-    pub(super) canonical: String,
-}
-
-impl PathSignature {
-    fn with_canonical(&self, canonical: String) -> Self {
-        Self { kind: self.kind.clone(), distro: self.distro.clone(), canonical }
-    }
-}
-
-/// `true` for `\\wsl.localhost\<distro>\…` and `\\wsl$\<distro>\…`.
-pub(super) fn is_wsl_unc(raw: &str) -> bool {
-    let slashed = raw.trim().replace('\\', "/");
-    let Some(rest) = slashed.strip_prefix("//") else { return false };
-    let host = rest.split('/').next().unwrap_or_default().to_ascii_lowercase();
-    host == "wsl.localhost" || host == "wsl$"
-}
-
-/// Decompose one raw path into its signature (spec §3.5 forms 1–5). Pure string
-/// work: the whole point is that matching never touches the 9P redirect, which
-/// is unreachable on some Win11 machines.
-pub(super) fn path_signature(raw: &str) -> Option<PathSignature> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let slashed = text.replace('\\', "/");
-    if let Some(rest) = slashed.strip_prefix("//") {
-        let mut parts = rest.splitn(2, '/');
-        let host = parts.next().unwrap_or_default().to_ascii_lowercase();
-        if host != "wsl.localhost" && host != "wsl$" {
-            // `\\server\share\…` is not a registry root we can match.
-            return None;
-        }
-        let mut tail = parts.next().unwrap_or_default().splitn(2, '/');
-        let distro = tail.next().unwrap_or_default();
-        if distro.is_empty() {
-            return None;
-        }
-        let guest = tail.next().unwrap_or_default();
-        return Some(PathSignature {
-            kind: PathKind::Wsl,
-            distro: Some(distro.to_ascii_lowercase()),
-            canonical: canonical_posix(&format!("/{guest}")),
-        });
-    }
-    let bytes = slashed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let rest = &slashed[2..];
-        // `F:relative` is drive-relative, not a root we can compare.
-        if rest.is_empty() || rest.starts_with('/') {
-            let drive = (bytes[0] as char).to_ascii_lowercase();
-            return Some(PathSignature {
-                kind: PathKind::Windows,
-                distro: None,
-                canonical: canonical_windows(drive, rest),
-            });
-        }
-        return None;
-    }
-    if !slashed.starts_with('/') {
-        return None;
-    }
-    // `/mnt/<盘>/…` is the Windows drive it automounts (spec §3.5 form 3).
-    if let Some((drive, rest)) = wsl_mount_split(&slashed) {
-        return Some(PathSignature {
-            kind: PathKind::Windows,
-            distro: None,
-            canonical: canonical_windows(drive, rest),
-        });
-    }
-    Some(PathSignature {
-        kind: PathKind::Posix,
-        distro: None,
-        canonical: canonical_posix(&slashed),
-    })
-}
-
-fn wsl_mount_split(slashed: &str) -> Option<(char, &str)> {
-    let suffix = slashed.strip_prefix("/mnt/")?;
-    let bytes = suffix.as_bytes();
-    let drive = *bytes.first()?;
-    if !drive.is_ascii_alphabetic() {
-        return None;
-    }
-    let rest = &suffix[1..];
-    if rest.is_empty() || rest.starts_with('/') {
-        Some(((drive as char).to_ascii_lowercase(), rest))
-    } else {
-        None
-    }
-}
-
-fn canonical_windows(drive: char, rest: &str) -> String {
-    format!("{drive}:{}", canonical_posix(rest).to_ascii_lowercase())
-}
-
-/// Collapse repeated separators and trailing slashes; the root stays `/`.
-fn canonical_posix(path: &str) -> String {
-    let mut canonical = String::with_capacity(path.len());
-    for segment in path.split('/') {
-        if segment.is_empty() {
-            continue;
-        }
-        canonical.push('/');
-        canonical.push_str(segment);
-    }
-    if canonical.is_empty() {
-        canonical.push('/');
-    }
-    canonical
-}
-
-/// `parent` contains `child`. Windows never matches WSL or POSIX (spec §3.5.2):
-/// the two runtimes must never share a team.
-pub(super) fn signature_contains(parent: &PathSignature, child: &PathSignature) -> bool {
-    match (&parent.kind, &child.kind) {
-        (PathKind::Windows, PathKind::Windows) => {
-            canonical_contains(&parent.canonical, &child.canonical)
-        },
-        (PathKind::Wsl, PathKind::Wsl) => {
-            parent.distro == child.distro && canonical_contains(&parent.canonical, &child.canonical)
-        },
-        // A distro-less POSIX path is the only ambiguous pairing; the hub keeps
-        // `distro` on both sides in the normal chain, so this stays a fallback.
-        (PathKind::Posix, PathKind::Posix) => {
-            canonical_contains(&parent.canonical, &child.canonical)
-        },
-        (PathKind::Wsl, PathKind::Posix) | (PathKind::Posix, PathKind::Wsl) => {
-            canonical_contains(&parent.canonical, &child.canonical)
-        },
-        _ => false,
-    }
-}
-
-fn canonical_contains(parent: &str, child: &str) -> bool {
-    if parent == "/" {
-        return child.starts_with('/');
-    }
-    if parent.ends_with('/') {
-        return child.starts_with(parent);
-    }
-    child == parent
-        || child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/')
-}
-
-/// `…/app-worktrees/dev` (or `…/app-wt/dev`) → the main repo's canonical path.
-/// Worker tabs live in sibling worktrees, so without this the panel would lose
-/// the team the moment a worker tab is focused (spec §3.5.3, R9).
-fn worktree_main_canonical(canonical: &str) -> Option<String> {
-    let parts: Vec<&str> = canonical.split('/').collect();
-    for index in 1..parts.len() {
-        let part = parts[index];
-        let marker = part.strip_suffix("-worktrees").or_else(|| part.strip_suffix("-wt"));
-        let Some(base) = marker.filter(|base| !base.is_empty()) else { continue };
-        let mut rebuilt: Vec<&str> = parts[..index].to_vec();
-        rebuilt.push(base);
-        // Drop the worktree name that follows the marker component.
-        if index + 1 < parts.len() {
-            rebuilt.extend(parts.iter().skip(index + 2));
-        }
-        return Some(rebuilt.join("/"));
-    }
-    None
-}
-
-/// `[project.root]` when the hub sends no `roots` (older hubs, single-root
-/// workspace).
-fn project_root_signatures(project: &ProjectSummary) -> Vec<(String, PathSignature)> {
-    let roots: Vec<&String> =
-        if project.roots.is_empty() { vec![&project.root] } else { project.roots.iter().collect() };
-    roots
-        .into_iter()
-        .filter(|root| !root.trim().is_empty())
-        .filter_map(|root| path_signature(root).map(|signature| (root.clone(), signature)))
-        .collect()
-}
-
-/// Longest registry root of `project` containing `cwd`, plus that root's
-/// canonical length for the longest-prefix ordering.
-pub(super) fn match_project_roots(cwd: &Path, project: &ProjectSummary) -> Option<(String, usize)> {
-    let child = path_signature(&cwd.to_string_lossy())?;
-    let roots = project_root_signatures(project);
-    if roots.is_empty() {
-        return None;
-    }
-    let mut candidates = vec![child.clone()];
-    if let Some(main) = worktree_main_canonical(&child.canonical) {
-        candidates.push(child.with_canonical(main));
-    }
-    let mut best: Option<(String, usize)> = None;
-    for candidate in &candidates {
-        for (root, signature) in &roots {
-            if signature_contains(signature, candidate) {
-                let length = signature.canonical.len();
-                if best.as_ref().is_none_or(|(_, longest)| length > *longest) {
-                    best = Some((root.clone(), length));
-                }
-            }
-        }
-    }
-    best
 }
 
 pub(super) fn default_decide(
@@ -1077,64 +858,4 @@ pub(super) fn default_report_content(
     HubClient::new(endpoint)
         .read_report(project_id, run_id, name)
         .map_err(|error| error.to_string())
-}
-
-/// Prefer explicit member ownership over unrelated registry roots. Older hubs
-/// can still identify the current project's panes through its last snapshot.
-pub(super) fn follow_project<'a>(
-    query: &TeamsFetchQuery,
-    projects: &'a [ProjectSummary],
-) -> Option<&'a str> {
-    if let Some(pane) = query.pane_id.filter(|id| *id > 0) {
-        if let Some(owner) = projects
-            .iter()
-            .find(|project| {
-                project.member_bindings.iter().flatten().any(|member| member.pane_id == Some(pane))
-            })
-            .or_else(|| {
-                projects.iter().find(|project| {
-                    project.member_bindings.is_none()
-                        && query.previous_owner.as_ref() == Some(&project.id)
-                })
-            })
-        {
-            return Some(&owner.id);
-        }
-    }
-    if let Some(cwd) = query.cwd.as_ref().and_then(|path| path_signature(&path.to_string_lossy())) {
-        let mut best = None;
-        for project in projects {
-            for member in project.member_bindings.iter().flatten() {
-                let Some(root) = member.worktree.as_deref().and_then(path_signature) else {
-                    continue;
-                };
-                let length = root.canonical.len();
-                if signature_contains(&root, &cwd) && best.is_none_or(|(_, size)| length > size) {
-                    best = Some((project.id.as_str(), length));
-                }
-            }
-        }
-        if let Some((id, _)) = best {
-            return Some(id);
-        }
-    }
-    let group = query.group.as_deref()?.trim();
-    projects
-        .iter()
-        .find(|project| !group.is_empty() && project.group.as_deref() == Some(group))
-        .map(|project| project.id.as_str())
-}
-
-/// Longest root prefix wins. No project means the cwd is unbound: the panel then
-/// shows an empty state instead of picking an arbitrary registry entry.
-pub(super) fn select_project(cwd: Option<&Path>, projects: &[ProjectSummary]) -> Option<usize> {
-    let cwd = cwd?;
-    let mut best: Option<(usize, usize)> = None;
-    for (index, project) in projects.iter().enumerate() {
-        let Some((_, length)) = match_project_roots(cwd, project) else { continue };
-        if best.is_none_or(|(_, longest)| length > longest) {
-            best = Some((index, length));
-        }
-    }
-    best.map(|(index, _)| index)
 }

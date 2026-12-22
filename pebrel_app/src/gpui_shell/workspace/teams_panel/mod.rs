@@ -70,21 +70,24 @@ mod format;
 mod header;
 mod member_identity;
 mod member_ops;
+mod route;
 mod selectors;
 mod settings_dialog;
 
 use feedback::{Feedback, FeedbackKind, FeedbackSource, feedback_text};
+use route::PaneOwnerSnapshot;
+pub(super) use route::terminal_wsl_path;
 pub(super) use fetch::{
     ScriptAction, TeamsAddMember, TeamsBindCurrentMember, TeamsBindMember, TeamsCreateThread,
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsRecover, TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsRevokeMessage, TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop,
     TeamsStopMember, TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates,
-    TeamsToggleRecovery, TeamsToggleScript, TeamsUpdateApproval,
+    TeamsToggleRecovery, TeamsToggleScript, TeamsUpdateApproval, default_fetch,
 };
 use fetch::{
     TeamsMarkThreadRead, default_add_member, default_bind_member, default_bind_member_current,
-    default_create_thread, default_decide, default_fetch, default_mark_thread_read,
+    default_create_thread, default_decide, default_mark_thread_read,
     default_override_thread, default_recover, default_report_content, default_reports,
     default_reset_recovery, default_restart_member, default_revoke_message,
     default_send_thread_message, default_start, default_stop, default_stop_member,
@@ -200,6 +203,8 @@ pub(super) struct TeamsPanel {
     feedback_seq: u64,
     project_picker_open: bool,
     project_pinned: bool,
+    /// Legacy same-pane owner snapshot (only used when the hub omits bindings).
+    pane_owner_snapshot: Option<PaneOwnerSnapshot>,
     group_changed: bool,
     ephemeral: ephemeral::Ephemeral,
     /// Focused pane / tab group of the workspace, refreshed every frame so a
@@ -395,6 +400,7 @@ impl TeamsPanel {
             feedback_seq: 0,
             project_picker_open: false,
             project_pinned: false,
+            pane_owner_snapshot: None,
             group_changed: false,
             ephemeral: Default::default(),
             active_pane_id: None,
@@ -508,6 +514,10 @@ impl TeamsPanel {
 
     /// Workspace context for start requests (focused pane and tab group).
     pub(super) fn set_context(&mut self, pane_id: Option<i64>, group: Option<String>) {
+        if self.active_pane_id != pane_id {
+            // A pane switch or reuse invalidates any legacy owner snapshot.
+            self.pane_owner_snapshot = None;
+        }
         if self.active_pane_id != pane_id || self.active_group != group {
             self.resolve_pending = true;
         }
@@ -532,13 +542,14 @@ impl TeamsPanel {
                     && let Some(path) = cwd.as_deref()
                 {
                     self.project_pinned =
-                        self.data.project.as_ref().is_some_and(|project| {
+                        self.data.project.as_ref().is_none_or(|project| {
                             fetch::match_project_roots(path, project).is_some()
                         });
                 }
                 self.cwd = cwd;
                 self.resolve_pending = true;
                 self.matches.clear();
+                self.data.hub_matches.clear();
                 if !self.project_pinned {
                     if self.chat_input_has_text(cx) && self.data.project.is_some() {
                         // Keep the draft's team; the chat lists switchable projects.
@@ -614,20 +625,17 @@ impl TeamsPanel {
             return;
         }
         let fetch = self.fetch.clone();
+        let pane_snapshot = self.pane_owner_for_fetch();
         let query = TeamsFetchQuery {
             cwd: self.cwd.clone(),
             pane_id: self.active_pane_id,
             group: self.active_group.clone(),
-            previous_owner: self.data.project.as_ref().and_then(|project| {
-                let pane = self.active_pane_id?;
-                self.data
-                    .members
-                    .iter()
-                    .any(|member| member.pane_id == Some(pane))
-                    .then(|| project.id.clone())
-            }),
+            pane_snapshot,
             resolve: std::mem::take(&mut self.resolve_pending),
-            project_id: self.selected_project.clone(),
+            // Only an explicit user pick (or a draft-deferred team) pins the
+            // snapshot. Auto-follow re-evaluates evidence every poll.
+            project_id: self.explicit_project_id(),
+            cached_matches: self.data.hub_matches.clone(),
             thread_id: Some(
                 self.pending_reminder_jump
                     .as_ref()
@@ -680,6 +688,9 @@ impl TeamsPanel {
         match outcome.snapshot {
             Ok(mut snapshot) => {
                 let previous = self.data.project.as_ref().map(|project| project.id.clone());
+                if self.online {
+                    self.remember_pane_owner(&snapshot);
+                }
                 snapshot.sort_projects();
                 fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
                 // Stash the leaving team's draft before the snapshot swaps it out.
@@ -759,7 +770,8 @@ impl TeamsPanel {
                 }
                 // A resolve result is authoritative; polls between resolves keep
                 // the cached list (the hub may match by group, which a local
-                // prefix scan cannot reproduce).
+                // prefix scan cannot reproduce). With no path evidence at all,
+                // keep the current team selectable in the deferred-follow list.
                 if !outcome.matches.is_empty() {
                     if self.matches != outcome.matches {
                         self.matches = outcome.matches;
@@ -778,21 +790,7 @@ impl TeamsPanel {
                 }
                 // An offline response has no registry and cannot revoke a manual selection.
                 if self.online || !self.project_pinned {
-                    let selected = self.data.project.as_ref().map(|p| p.id.clone());
-                    if self.selected_project != selected {
-                        self.selected_project = selected;
-                        changed = true;
-                    }
-                    if self.selected_project.is_none() {
-                        if self.project_pinned {
-                            self.project_pinned = false;
-                            changed = true;
-                        }
-                        if self.project_picker_open {
-                            self.project_picker_open = false;
-                            changed = true;
-                        }
-                    }
+                    changed |= self.apply_selection_state();
                 }
             },
             Err(message) => {

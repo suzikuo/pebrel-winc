@@ -1558,13 +1558,14 @@ impl NebulaWorkspace {
     /// 那里“不可达就不要”是对的。
     fn active_teams_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
         if let Some(located) = self.active_wsl_cwd(cx) {
-            if let Some(mounted) = crate::shell_detect::wsl_mounted_host_cwd(&located) {
-                return Some(mounted);
-            }
-            return Some(crate::shell_detect::wsl_unc_path(&located.distro, &located.guest));
+            return Some(teams_panel::terminal_wsl_path(&located.distro, &located.guest));
         }
         let view = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view)?;
-        view.read(cx).local_cwd()
+        let view = view.read(cx);
+        let cwd = std::path::Path::new(view.cwd.trim());
+        // Root validation belongs to the background route, and SSH cwd has a
+        // different namespace from local projects.
+        (view.ssh_destination.is_none() && cwd.is_absolute()).then(|| cwd.to_path_buf())
     }
 
     /// Id of the focused terminal pane in the active tab (the pane a team start

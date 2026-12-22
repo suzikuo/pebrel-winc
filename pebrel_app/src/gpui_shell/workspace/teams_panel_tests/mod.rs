@@ -316,26 +316,6 @@ fn draw(window: &mut VisualTestContext) {
 }
 
 #[test]
-fn project_selection_uses_the_longest_root_prefix_and_never_falls_back() {
-    let projects = vec![project("wide", "/work"), project("narrow", "/work/orch")];
-    let select = fetch::select_project;
-    assert_eq!(select(Some(Path::new("/work/orch/src")), &projects), Some(1));
-    assert_eq!(select(Some(Path::new("/work")), &projects), Some(0));
-    assert_eq!(
-        select(Some(Path::new("/work/other")), &projects),
-        Some(0),
-        "a cwd under the wide root still belongs to it"
-    );
-    assert_eq!(
-        select(Some(Path::new("/srv/other")), &projects),
-        None,
-        "an unrelated cwd must not borrow another team"
-    );
-    assert_eq!(select(None, &projects), None);
-    assert_eq!(select(Some(Path::new("/work/orch")), &[]), None);
-}
-
-#[test]
 fn risk_colors_only_treat_high_severity_as_danger() {
     assert_eq!(risk_state("high"), "error");
     assert_eq!(risk_state("CRITICAL"), "error");

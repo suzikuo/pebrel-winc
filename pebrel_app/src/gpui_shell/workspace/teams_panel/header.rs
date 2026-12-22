@@ -95,6 +95,27 @@ impl TeamsPanel {
         let success = cx.theme().success;
         let hover = cx.theme().secondary;
         let pressed = cx.theme().primary.opacity(0.15);
+        let warning = cx.theme().warning;
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let mut hints = v_flex().w_full().gap_1().px_2();
+        if self.data.missing_project.is_some() {
+            hints = hints.child(
+                div()
+                    .text_xs()
+                    .text_color(warning)
+                    .debug_selector(|| "teams-selection-missing".to_owned())
+                    .child(language.text(Message::WorkspaceTeamsSelectionMissing)),
+            );
+        }
+        if self.data.ambiguous_projects.len() > 1 {
+            hints = hints.child(
+                div()
+                    .text_xs()
+                    .text_color(warning)
+                    .debug_selector(|| "teams-route-ambiguous".to_owned())
+                    .child(language.text(Message::WorkspaceTeamsMultiRepoHint)),
+            );
+        }
         let mut list = v_flex().w_full().gap_2().px_2();
         for project in &self.data.all_projects {
             let id = project.id.clone();
@@ -190,6 +211,7 @@ impl TeamsPanel {
             .min_h_0()
             .gap_2()
             .debug_selector(|| "teams-project-list".into())
+            .child(hints)
             .child(div().px_2().child("全部团队"))
             .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
             .child(div().px_2().pb_2().child(self.create_team_button("teams-create-empty", cx)))
@@ -1189,6 +1211,12 @@ impl Render for TeamsPanel {
                     .debug_selector(|| "teams-loading".to_owned())
                     .text_color(muted)
                     .child(language.text(Message::CommonLoading))
+            } else if self.data.missing_project.is_some() {
+                div()
+                    .px_2()
+                    .debug_selector(|| "teams-selection-missing".to_owned())
+                    .text_color(cx.theme().warning)
+                    .child(language.text(Message::WorkspaceTeamsSelectionMissing))
             } else {
                 div()
                     .px_2()

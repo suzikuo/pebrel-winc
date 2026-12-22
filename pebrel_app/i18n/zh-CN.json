@@ -1790,6 +1790,7 @@
       "empty": "无项目",
       "empty_hint": "启动 orch-hub 查看团队。",
       "not_configured": "当前目录未配置团队",
+      "selection_missing": "所选团队已不存在，请重新选择",
       "multi_repo_hint": "当前目录匹配多个仓库，请选择要查看的项目。",
       "copy_command": "复制命令",
       "deny": "拒绝",
