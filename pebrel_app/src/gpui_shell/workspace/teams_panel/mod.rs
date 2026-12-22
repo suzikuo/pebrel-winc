@@ -690,7 +690,7 @@ impl TeamsPanel {
                     self.finish_team_switch(next.is_some(), cx);
                     changed = true;
                 }
-                if self.resolve_pending_reminder_jump() {
+                if self.resolve_pending_reminder_jump(cx) {
                     changed = true;
                 }
                 if self.arm_anchored_page(previous_anchor) {

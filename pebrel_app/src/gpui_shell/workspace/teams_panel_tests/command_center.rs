@@ -170,6 +170,85 @@ fn command_center_routes_global_actions_and_opens_an_unrelated_project(cx: &mut 
 }
 
 
+fn assert_same_team_entry_resumes_polling(
+    cx: &mut TestAppContext,
+    open_destination: impl FnOnce(&mut TeamsPanel, &mut Context<TeamsPanel>),
+) {
+    let (endpoint, _requests, _stop) = serve_command_center();
+    let (release_response, held_response) = futures::channel::oneshot::channel();
+    let (panel, window) = open(cx);
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.selected_project = Some("alpha".into());
+        panel.fetch = Arc::new(move |query| {
+            assert_eq!(query.project_id.as_deref(), Some("alpha"));
+            let mut snapshot = project_snapshot("alpha", "/work/alpha");
+            let poll = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            snapshot.workspace_approvals.push(crate::teams::Approval {
+                id: format!("poll-{poll}"),
+                project_id: "alpha".into(),
+                ..Default::default()
+            });
+            TeamsFetchResult {
+                endpoint: Some(endpoint.clone()),
+                online: true,
+                snapshot: Ok(snapshot),
+                matches: Vec::new(),
+            }
+        });
+        panel.set_active(true, None, cx);
+    });
+    wait_labeled(window, "initial team approval", |window| {
+        panel.read_with(window, |panel, _| panel.workspace_approvals().first().is_some())
+    });
+    panel.update(window, |panel, cx| {
+        let center = panel.command_center.insert(Default::default());
+        center.response_gate = Some(held_response);
+        panel.start_fetch(cx);
+    });
+    draw(window);
+    panel.update(window, |panel, cx| {
+        assert!(panel.loading);
+        open_destination(panel, cx);
+        assert!(panel.command_center.is_none());
+        assert!(!panel.loading);
+    });
+    draw(window);
+    assert!(release_response.send(()).is_err(), "the old response callback was canceled");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.workspace_approvals()[0].id, "poll-1");
+    });
+    window.executor().advance_clock(POLL_INTERVAL);
+    wait_labeled(window, "refreshed team approval", |window| {
+        panel.read_with(window, |panel, _| panel.workspace_approvals()[0].id == "poll-2")
+    });
+    panel.read_with(window, |panel, _| {
+        assert!(panel.command_center.is_none());
+        assert_eq!(panel.selected_project.as_deref(), Some("alpha"));
+    });
+}
+
+#[gpui::test]
+fn same_team_approval_entry_releases_command_center_poll(cx: &mut TestAppContext) {
+    assert_same_team_entry_resumes_polling(cx, |panel, cx| {
+        panel.open_workspace_approvals("alpha".into(), cx);
+        assert!(panel.approvals_expanded);
+    });
+}
+
+#[gpui::test]
+fn same_team_terminal_entry_releases_command_center_poll(cx: &mut TestAppContext) {
+    assert_same_team_entry_resumes_polling(cx, |panel, cx| {
+        panel.show_terminal_route(TeamsFetchResult {
+            online: true,
+            snapshot: Ok(project_snapshot("alpha", "/work/alpha")),
+            ..Default::default()
+        }, cx);
+        assert_eq!(panel.segment, Segment::Messages);
+    });
+}
+
 fn reminder_snapshot(
     project_id: &str,
     root: &str,
@@ -210,6 +289,76 @@ fn chat_message(seq: u64, id: &str, thread_id: &str, body: &str) -> TeamMessage 
         body: body.to_owned(),
         ..Default::default()
     }
+}
+
+#[gpui::test]
+fn reminder_jump_preserves_both_channels_saved_views(cx: &mut TestAppContext) {
+    use crate::gpui_shell::workspace::teams_panel::chat_details::ChatDetailView;
+
+    cx.update(|cx| {
+        let panel = cx.new(TeamsPanel::new);
+        panel.update(cx, |panel, cx| {
+            let threads = vec![thread("general", 0, None, None), thread("release", 0, None, None)];
+            panel.wide_chat = true;
+            panel.online = true;
+            panel.fetch = Arc::new(|_| Default::default());
+            panel.data = reminder_snapshot(
+                "alpha", "/work/alpha", threads.clone(), "release", Vec::new(), None,
+            );
+            panel.selected_thread_id = "release".into();
+            panel.pending_draft_restore = Some("release draft".into());
+            panel.chat_scroll.set_offset(gpui::point(px(0.), px(-84.)));
+            panel.chat_detail.stack.push(ChatDetailView::Members);
+
+            panel.select_thread("general".into(), cx);
+            panel.pending_draft_restore = Some("general draft".into());
+            panel.chat_scroll.set_offset(gpui::point(px(0.), px(-132.)));
+            panel.chat_detail.stack.push(ChatDetailView::Tasks);
+            panel.reset_for_project("beta".into(), cx);
+
+            panel.command_center = Some(Default::default());
+            panel.open_command_channel(
+                crate::teams::InboxMessage {
+                    id: "r1".into(),
+                    project_id: "alpha".into(),
+                    project_name: "Alpha".into(),
+                    thread_id: "release".into(),
+                    from_id: "pm".into(),
+                    created_at: "2026-12-09T15:00:00.000Z".into(),
+                    body: "Release reminder".into(),
+                    unread: false,
+                },
+                cx,
+            );
+            panel.apply(
+                TeamsFetchResult {
+                    online: true,
+                    snapshot: Ok(reminder_snapshot(
+                        "alpha", "/work/alpha", threads, "release", Vec::new(), None,
+                    )),
+                    ..Default::default()
+                },
+                cx,
+            );
+
+            assert!(panel.command_center.is_none());
+            assert!(panel.pending_reminder_jump.is_none());
+            assert_eq!(panel.selected_thread_id, "release");
+            assert_eq!(panel.current_draft_text(cx), "release draft");
+            assert_eq!(panel.chat_scroll.offset().y, px(-84.));
+            assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+
+            panel.select_thread("general".into(), cx);
+            assert_eq!(panel.current_draft_text(cx), "general draft");
+            assert_eq!(panel.chat_scroll.offset().y, px(-132.));
+            assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Tasks));
+
+            panel.select_thread("release".into(), cx);
+            assert_eq!(panel.current_draft_text(cx), "release draft");
+            assert_eq!(panel.chat_scroll.offset().y, px(-84.));
+            assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        });
+    });
 }
 
 #[gpui::test]

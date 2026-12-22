@@ -236,7 +236,11 @@ impl TeamsPanel {
                     .map(|jump| jump.thread_id.clone())
                     .unwrap_or_else(|| self.active_thread_id()),
             ),
-            thread_anchor_rowid: self.chat_anchor_rowid,
+            thread_anchor_rowid: if self.pending_reminder_jump.is_some() {
+                None
+            } else {
+                self.chat_anchor_rowid
+            },
             ..Default::default()
         };
         if self.wide_chat {

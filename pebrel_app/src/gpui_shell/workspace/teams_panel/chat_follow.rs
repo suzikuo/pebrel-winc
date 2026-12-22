@@ -291,41 +291,27 @@ impl TeamsPanel {
     /// Resolve a pending reminder jump after its project snapshot (including
     /// channel metadata such as `first_unread_rowid`) has arrived and after the
     /// project-switch reset in `apply` has run. Returns whether state changed.
-    pub(super) fn resolve_pending_reminder_jump(&mut self) -> bool {
+    pub(super) fn resolve_pending_reminder_jump(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(jump) = self.pending_reminder_jump.clone() else { return false };
         if !self.data.project.as_ref().is_some_and(|project| project.id == jump.project_id) {
             return false;
         }
-        let Some(thread) =
-            self.data.threads.iter().find(|thread| thread.id == jump.thread_id).cloned()
+        let Some(thread) = self.data.threads.iter().find(|thread| thread.id == jump.thread_id)
         else {
             return false;
         };
-        self.selected_thread_id = jump.thread_id.clone();
-        self.in_conversation = true;
-        self.segment = Segment::Messages;
-        self.chat_detail = Default::default();
-        self.sidebar_member_detail = None;
-        self.agent_stream = None;
+        let anchor = thread.first_unread_rowid.filter(|rowid| *rowid > 0);
+        if self.selected_thread_id != jump.thread_id {
+            self.select_channel(jump.thread_id, cx);
+        }
+        self.enter_team_chat();
         self.pending_reminder_jump = None;
-        self.chat_read_tail = None;
-        self.chat_read_inflight = None;
-        self.chat_read_retry_pending = false;
-        let draft = self
-            .drafts
-            .get(&(jump.project_id.clone(), jump.thread_id.clone()))
-            .cloned()
-            .unwrap_or_default();
-        self.pending_draft_restore = Some(draft);
-        if let Some(rowid) = thread.first_unread_rowid.filter(|rowid| *rowid > 0) {
-            self.chat_anchor_rowid = Some(rowid);
-            self.chat_anchor_scroll_pending = true;
+        self.chat_anchor_rowid = anchor;
+        self.chat_anchor_scroll_pending = anchor.is_some();
+        if anchor.is_some() {
             self.pending_chat_bottom = false;
             self.chat_at_tail = false;
             self.pending_anchor_refetch = true;
-        } else {
-            self.chat_anchor_rowid = None;
-            self.pending_chat_bottom = true;
         }
         true
     }

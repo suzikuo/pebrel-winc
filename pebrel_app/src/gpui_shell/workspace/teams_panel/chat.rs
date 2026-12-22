@@ -473,6 +473,15 @@ impl TeamsPanel {
     }
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
+        if self.select_channel(thread_id, cx) {
+            self.sync_chat_feed(cx);
+            self.start_fetch(cx);
+        }
+        cx.notify();
+    }
+
+    /// Update the channel and its saved view before the caller chooses what to fetch.
+    pub(super) fn select_channel(&mut self, thread_id: String, cx: &mut Context<'_, Self>) -> bool {
         let was_anchored = self.chat_anchor_rowid.is_some();
         if self.selected_thread_id != thread_id {
             self.stash_channel_view();
@@ -485,14 +494,9 @@ impl TeamsPanel {
         self.chat_anchor_rowid = None;
         self.chat_anchor_scroll_pending = false;
         self.pending_reminder_jump = None;
-        cx.notify();
         if self.selected_thread_id == thread_id {
-            // Re-selecting the open channel returns from an anchored first-unread
-            // page to the newest messages.
-            if was_anchored {
-                self.start_fetch(cx);
-            }
-            return;
+            // Re-selecting an anchored channel returns to the newest messages.
+            return was_anchored;
         }
         self.stash_current_draft(cx);
         self.chat_files.clear();
@@ -511,8 +515,7 @@ impl TeamsPanel {
         self.mention_index = 0;
         self.mention_dismissed = None;
         self.draft_joint_override = None;
-        self.sync_chat_feed(cx);
-        self.start_fetch(cx);
+        true
     }
 
     /// Rebuilds the cached transcript from current snapshot state. Returns

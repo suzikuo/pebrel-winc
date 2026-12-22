@@ -88,7 +88,7 @@ impl TeamsPanel {
         if !self.data.all_projects.iter().any(|project| project.id == id) {
             self.data.all_projects.push(project);
         }
-        self.command_center = None;
+        self.close_command_center();
         self.switch_project(id, cx);
     }
 
@@ -97,7 +97,7 @@ impl TeamsPanel {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.command_center = None;
+        self.close_command_center();
         self.terminal_route = None;
         self.agent_stream = None;
         self.create_team = None;

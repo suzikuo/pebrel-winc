@@ -28,6 +28,8 @@ pub(super) struct CommandCenter {
     reply: Option<ReplyDraft>,
     busy: Option<(String, String)>,
     action_task: Option<Task<()>>,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(super) response_gate: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 impl CommandCenter {
@@ -76,16 +78,23 @@ impl TeamsPanel {
                     panel.report_preview = None;
                     panel.report_task = None;
                     panel.report_loading = None;
-                    panel.fetch_task = None;
-                    panel.command_center = if panel.command_center.is_some() {
-                        None
-                    } else {
-                        Some(CommandCenter::default())
-                    };
+                    if !panel.close_command_center() {
+                        panel.command_center = Some(CommandCenter::default());
+                    }
                     panel.start_fetch(cx);
                     cx.notify();
                 })),
         )
+    }
+
+    pub(super) fn close_command_center(&mut self) -> bool {
+        if self.command_center.take().is_none() {
+            return false;
+        }
+        self.fetch_task = None;
+        self.loading = false;
+        self.loading_painted = false;
+        true
     }
 
     pub(super) fn fetch_command_center(&mut self, cx: &mut Context<Self>) {
@@ -98,6 +107,8 @@ impl TeamsPanel {
         let online = center.online_only;
         let group = center.group.clone();
         let cursor = center.cursor.clone();
+        #[cfg(all(test, feature = "gpui-test-support"))]
+        let response_gate = center.response_gate.take();
         let request = cx.background_executor().spawn(async move {
             let endpoint = active_endpoint
                 .or_else(|| crate::teams::discover_hub(crate::teams::default_home().as_deref()))
@@ -114,6 +125,10 @@ impl TeamsPanel {
         });
         self.fetch_task = Some(cx.spawn(async move |this, cx| {
             let (endpoint, data) = request.await;
+            #[cfg(all(test, feature = "gpui-test-support"))]
+            if let Some(gate) = response_gate {
+                let _ = gate.await;
+            }
             let _ = this.update(cx, |panel, cx| {
                 let Some(center) = &mut panel.command_center else { return };
                 panel.loading = false;
@@ -154,7 +169,7 @@ impl TeamsPanel {
     }
 
     fn open_command_project(&mut self, project: String, cx: &mut Context<Self>) {
-        self.command_center = None;
+        self.close_command_center();
         self.matches.clear();
         self.resolve_pending = false;
         self.segment = Segment::Overview;
@@ -164,30 +179,23 @@ impl TeamsPanel {
 
     /// Jump from a reminder to its original team and channel, then reveal the
     /// channel's first unread message even when it sits outside the newest page.
-    fn open_command_channel(&mut self, message: InboxMessage, cx: &mut Context<Self>) {
+    pub(super) fn open_command_channel(&mut self, message: InboxMessage, cx: &mut Context<Self>) {
         let thread_id = if message.thread_id.trim().is_empty() {
             "general".to_owned()
         } else {
             message.thread_id.trim().to_owned()
         };
-        self.command_center = None;
+        self.close_command_center();
         self.reset_for_project(message.project_id.clone(), cx);
-        self.segment = Segment::Messages;
-        self.in_conversation = true;
-        self.selected_thread_id = thread_id.clone();
-        let draft = self
-            .drafts
-            .get(&(message.project_id.clone(), thread_id.clone()))
-            .cloned()
-            .unwrap_or_default();
-        self.pending_draft_restore = Some(draft);
-        self.remember_channel();
+        if self.data.project.is_some() && self.selected_thread_id != thread_id {
+            self.select_channel(thread_id.clone(), cx);
+        }
+        self.enter_team_chat();
+        self.sync_chat_feed(cx);
         self.pending_reminder_jump = Some(ReminderJump {
             project_id: message.project_id,
             thread_id,
         });
-        self.pending_chat_bottom = false;
-        self.chat_at_tail = false;
         self.start_fetch(cx);
         cx.notify();
     }
