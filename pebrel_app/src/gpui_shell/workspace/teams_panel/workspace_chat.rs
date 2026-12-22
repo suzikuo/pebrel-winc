@@ -57,29 +57,28 @@ impl TeamsPanel {
         outcome: TeamsFetchResult,
         cx: &mut Context<Self>,
     ) {
-        let notice = if !outcome.online {
-            Message::WorkspaceTeamsTerminalOffline
+        let (notice, projects) = if !outcome.online {
+            (Message::WorkspaceTeamsTerminalOffline, Vec::new())
         } else if let Ok(snapshot) = outcome.snapshot {
             if let Some(project) = snapshot.project {
                 self.open_workspace_project(project, cx);
                 return;
             }
-            if !snapshot.ambiguous_projects.is_empty() {
+            if snapshot.ambiguous_projects.is_empty() {
+                (Message::WorkspaceTeamsTerminalUnresolved, Vec::new())
+            } else {
                 let projects = snapshot
                     .all_projects
                     .into_iter()
                     .filter(|project| snapshot.ambiguous_projects.contains(&project.id))
                     .collect();
-                self.terminal_route =
-                    Some(TerminalRoute { notice: Message::WorkspaceTeamsMultiRepoHint, projects });
-                cx.notify();
-                return;
+                (Message::WorkspaceTeamsMultiRepoHint, projects)
             }
-            Message::WorkspaceTeamsTerminalUnresolved
         } else {
-            Message::WorkspaceTeamsTerminalUnavailable
+            (Message::WorkspaceTeamsTerminalUnavailable, Vec::new())
         };
-        self.terminal_route = Some(TerminalRoute { notice, projects: Vec::new() });
+        self.close_workspace_overlays();
+        self.terminal_route = Some(TerminalRoute { notice, projects });
         cx.notify();
     }
 
@@ -88,7 +87,7 @@ impl TeamsPanel {
         if !self.data.all_projects.iter().any(|project| project.id == id) {
             self.data.all_projects.push(project);
         }
-        self.close_command_center();
+        self.close_workspace_overlays();
         self.switch_project(id, cx);
     }
 
@@ -97,14 +96,8 @@ impl TeamsPanel {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.close_command_center();
+        self.close_workspace_overlays();
         self.terminal_route = None;
-        self.agent_stream = None;
-        self.create_team = None;
-        self.report_preview = None;
-        self.local_preview = None;
-        self.preview_media = None;
-        self.report_task = None;
         if self.data.project.as_ref().is_none_or(|project| project.id != project_id) {
             self.show_project(project_id, cx);
         }
@@ -112,6 +105,14 @@ impl TeamsPanel {
         self.segment = Segment::Overview;
         self.approvals_expanded = true;
         cx.notify();
+    }
+
+    /// Clear views that can cover explicit workspace navigation and route feedback.
+    fn close_workspace_overlays(&mut self) {
+        self.close_command_center();
+        self.agent_stream = None;
+        self.create_team = None;
+        self.close_report_preview();
     }
 
     pub(super) fn render_terminal_route(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -208,7 +209,165 @@ impl TeamsPanel {
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests {
     use super::*;
+    use crate::gpui_shell::workspace::{
+        NebulaWorkspace, pane_header::native_tests::open_split_fixture,
+    };
     use crate::teams::ThreadInfo;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn draw_workspace(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn open_terminal_route_fixture(
+        cx: &mut TestAppContext,
+        root: &Path,
+        terminal_online: bool,
+    ) -> (Entity<NebulaWorkspace>, Entity<TeamsPanel>, VisualTestContext) {
+        let (workspace, mut cx, _) =
+            open_split_fixture(cx, pebrel_settings::TabsPositionName::Top, root);
+        cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+        let panel = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let panel = workspace.ensure_teams_panel(window, cx);
+                let project = ProjectSummary {
+                    id: "alpha".into(),
+                    name: "Alpha".into(),
+                    root: root.display().to_string(),
+                    ..Default::default()
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.fetch = Arc::new(move |query| {
+                        if query.resolve && !terminal_online {
+                            return TeamsFetchResult::default();
+                        }
+                        let thread = query.thread_id.unwrap_or_else(|| "general".to_owned());
+                        TeamsFetchResult {
+                            endpoint: Some(HubEndpoint { url: "http://127.0.0.1:0".into() }),
+                            online: true,
+                            snapshot: Ok(TeamsSnapshot {
+                                project: Some(project.clone()),
+                                all_projects: vec![project.clone()],
+                                threads: vec![ThreadInfo {
+                                    id: "review".into(),
+                                    ..Default::default()
+                                }],
+                                thread_messages: (1..=35)
+                                    .map(|seq| TeamMessage {
+                                        seq,
+                                        id: format!("message-{seq}"),
+                                        thread_id: thread.clone(),
+                                        from_id: "pm".into(),
+                                        to_id: "all".into(),
+                                        kind: "chat".into(),
+                                        body: format!("Message {seq}"),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
+                                active_thread_id: Some(thread),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }
+                    });
+                    panel.refresh(cx);
+                });
+                workspace.open_chat_tab(window, cx);
+                panel
+            })
+        });
+        draw_workspace(&mut cx);
+        (workspace, panel, cx)
+    }
+
+    fn reopen_from_terminal(workspace: &Entity<NebulaWorkspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.activate_tab(0, window, cx);
+                assert!(!workspace.chat_in_main());
+            })
+        });
+        draw_workspace(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let origin = workspace.tabs[0].focused_view().unwrap().entity_id();
+                workspace.open_terminal_team(origin, window, cx);
+            })
+        });
+        draw_workspace(cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.chat_in_main()));
+    }
+
+    #[gpui::test]
+    fn terminal_team_reopens_same_conversation_from_member_stream(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (workspace, panel, mut cx) = open_terminal_route_fixture(cx, root.path(), true);
+        panel.update(&mut cx, |panel, cx| panel.select_thread("review".into(), cx));
+        draw_workspace(&mut cx);
+        let input = cx.debug_bounds("teams-chat-input").unwrap();
+        cx.simulate_click(input.center(), gpui::Modifiers::default());
+        cx.simulate_input("review draft");
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert!(panel.chat_scroll.max_offset().y > px(132.));
+                panel.chat_scroll.set_offset(gpui::point(px(0.), px(-132.)));
+                panel.chat_detail.stack.push(chat_details::ChatDetailView::Tasks);
+                panel.open_agent_stream("member".into(), None, window, cx);
+            })
+        });
+        draw_workspace(&mut cx);
+        assert!(cx.debug_bounds("teams-agent-reset").is_some());
+        assert!(cx.debug_bounds("teams-chat-input").is_none());
+
+        reopen_from_terminal(&workspace, &mut cx);
+        assert!(cx.debug_bounds("teams-agent-reset").is_none());
+        assert!(cx.debug_bounds("teams-chat-input").is_some());
+        assert!(cx.debug_bounds("teams-chat-detail").is_some());
+        panel.update(&mut cx, |panel, cx| {
+            assert_eq!(panel.selected_project.as_deref(), Some("alpha"));
+            assert_eq!(panel.selected_thread_id, "review");
+            assert_eq!(panel.current_draft_text(cx), "review draft");
+            assert_eq!(panel.chat_scroll.offset().y, px(-132.));
+            assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Tasks));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_team_feedback_is_visible_from_member_stream_and_local_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("report.md"), "# Local report").unwrap();
+        let (workspace, panel, mut cx) = open_terminal_route_fixture(cx, root.path(), false);
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.open_agent_stream("member".into(), None, window, cx);
+            })
+        });
+        draw_workspace(&mut cx);
+        assert!(cx.debug_bounds("teams-agent-reset").is_some());
+
+        reopen_from_terminal(&workspace, &mut cx);
+        assert!(cx.debug_bounds("teams-terminal-route").is_some());
+        assert!(cx.debug_bounds("teams-agent-reset").is_none());
+
+        panel.update(&mut cx, |panel, cx| panel.open_chat_path("report.md", cx));
+        draw_workspace(&mut cx);
+        assert!(cx.debug_bounds("teams-report-preview").is_some());
+        assert!(cx.debug_bounds("teams-terminal-route").is_none());
+
+        reopen_from_terminal(&workspace, &mut cx);
+        assert!(cx.debug_bounds("teams-terminal-route").is_some());
+        assert!(cx.debug_bounds("teams-report-preview").is_none());
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.selected_project.as_deref(), Some("alpha"));
+            assert_eq!(
+                panel.terminal_route.as_ref().unwrap().notice,
+                Message::WorkspaceTeamsTerminalOffline
+            );
+        });
+    }
 
     #[gpui::test]
     fn restores_channel_view_by_project_and_thread(cx: &mut gpui::TestAppContext) {

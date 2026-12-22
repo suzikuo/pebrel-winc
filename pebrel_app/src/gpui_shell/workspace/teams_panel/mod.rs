@@ -1748,12 +1748,12 @@ impl TeamsPanel {
         cx.notify();
     }
 
-    pub(super) fn close_report_preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_report_preview(&mut self) {
+        self.report_task = None;
         self.preview_media = None;
         self.local_preview = None;
         self.report_preview = None;
         self.report_loading = None;
-        cx.notify();
     }
 
     /// Read-only view of a report the hub proxied. The header names the file and
@@ -1836,9 +1836,10 @@ impl TeamsPanel {
                             .ghost()
                             .debug_selector(|| "teams-report-preview-close".to_owned())
                             .label(language.pick("关闭", "Close"))
-                            .on_click(
-                                cx.listener(|panel, _, _, cx| panel.close_report_preview(cx)),
-                            ),
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.close_report_preview();
+                                cx.notify();
+                            })),
                     ),
             )
             .when_some(error, |column, error| {
