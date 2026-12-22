@@ -4314,10 +4314,18 @@ export async function startDaemon({
         const pendingForSeat = () => dueWakes(toId).filter(item => {
           const chat = item.kind === 'message' && chatKinds.includes(item.message_kind);
           const humanChat = chat && ['human', 'user'].includes(item.from_id);
-          const dedicatedMemberChat = chat && item.kind === 'message'
-            && (toId === 'lead' || Boolean(protocol.get(item.thread_id)))
-            && item.thread_id !== 'general' && store.getMessage(item.item_id)?.to_id === toId
-            && Boolean(store.getMember(item.from_id));
+          const message = chat ? store.getMessage(item.item_id) : null;
+          const memberChat = chat && Boolean(message) && Boolean(store.getMember(item.from_id));
+          const directMemberChat = memberChat && message.to_id === toId
+            && (item.thread_id === 'general' || toId === 'lead' || Boolean(protocol.get(item.thread_id)));
+          // In general a reply is addressed by the stored original author, never
+          // by @text or a thread-wide broadcast that did not target the seat.
+          const replyTarget = memberChat && item.thread_id === 'general' && message.reply_to
+            ? store.getMessage(message.reply_to) : null;
+          const replyToCoordinator = Boolean(replyTarget)
+            && replyTarget.thread_id === item.thread_id && replyTarget.from_id === toId;
+          const dedicatedMemberChat = memberChat
+            && (item.thread_id === 'general' ? directMemberChat || replyToCoordinator : directMemberChat);
           const actionableWork = item.kind === 'obligation' || item.kind === 'assigned';
           const actionableNotice = item.kind === 'message' && !chat;
           if (coordinator && !humanChat && !dedicatedMemberChat && !actionableWork && !actionableNotice) return false;

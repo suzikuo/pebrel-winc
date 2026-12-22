@@ -649,6 +649,14 @@ function threadMessage(store, to_id, thread_id, body = "Check this thread", from
   return store.sendMessage({ from_id, to_id, thread_id, body });
 }
 
+function memberBroadcast(store, from_id, thread_id, body, recipients = ["lead"]) {
+  store.ensureThread({ id: thread_id });
+  const message = store.sendMessage({ from_id, to_id: "all", thread_id, body });
+  store.db.prepare("UPDATE messages SET receipts_json = ? WHERE id = ?")
+    .run(JSON.stringify(Object.fromEntries(recipients.map((id) => [id, "queued"]))), message.id);
+  return store.getMessage(message.id);
+}
+
 function previousTurn(store, memberId, paneId, threadId = "run:old") {
   store.ensureThread({ id: threadId });
   const ts = Date.now();
@@ -1185,7 +1193,7 @@ test("lead and non-PM coordinator messages stay unread for manual inbox while PM
   const { store, reconcile } = f.daemon;
   for (const [member, pane] of [["lead", 4], ["chair", 5], ["pm-seat", 6], ["pm", 7], ["dev", 10], ["qa", 11]]) previousTurn(store, member, pane);
   const messages = new Map([
-    ["lead", threadMessage(store, "lead", "general")],
+    ["lead", memberBroadcast(store, "pm", "general", "@lead 群聊不直达")],
     ["chair", threadMessage(store, "chair", "run:chair-next")],
     ["pm-seat", threadMessage(store, "pm-seat", "run:pm-seat")],
     ["pm", threadMessage(store, "pm", "run:pm-next", "Lead asks PM to review", "lead")],
@@ -1253,7 +1261,7 @@ test("lead and non-PM coordinator RPC messages stay unread while PM and worker R
   const { store, reconcile } = f.daemon;
   for (const [member, pane] of [["lead", 4], ["chair", 5], ["pm", 6], ["dev", 10]]) previousTurn(store, member, pane);
   const messages = new Map([
-    ["lead", threadMessage(store, "lead", "general")],
+    ["lead", memberBroadcast(store, "pm", "general", "@lead 群聊不直达")],
     ["chair", threadMessage(store, "chair", "run:chair-rpc")],
     ["pm", threadMessage(store, "pm", "run:pm-next", "Lead asks PM to review", "lead")],
     ["dev", threadMessage(store, "dev", "run:dev-rpc")],
@@ -1724,8 +1732,7 @@ test('phase1.1 PM structured ask in general wakes Lead while member chatter and 
   f.bind('lead', 1, 'lead');
   f.bind('pm', 2, 'pm');
   const { store, reconcile } = f.daemon;
-  const chatter = store.sendMessage({ thread_id: 'general', from_id: 'pm', to_id: 'lead',
-    kind: 'chat', body: '@lead 普通闲聊，不触发唤醒' });
+  const chatter = memberBroadcast(store, 'pm', 'general', '@lead 普通闲聊，不触发唤醒');
   await reconcile();
   assert.equal(f.sends.filter(({ paneId }) => paneId === 1).length, 0);
   f.paneState(1, 'running');
