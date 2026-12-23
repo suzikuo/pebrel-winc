@@ -7,11 +7,12 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { OrchStore } from "./db.mjs";
 import { resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
-import { applyPendingAgent, commitPendingAgentIfMatches, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
+import { applyLaunchedAgent, applyPendingAgent, commitPendingAgentIfMatches, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
 import { resolveTeamRole } from "./team.mjs";
 import { messageDeliverableToRunning, deliverRunning } from "./delivery.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 import { startAgentRuntimeHost } from "./agent-runtime-host.mjs";
+import { ProjectAgentSessions } from "./project-agent-sessions.mjs";
 
 const orchFixture = useOrchTestFixture();
 
@@ -333,6 +334,29 @@ test("B2 approver model single source and lead pending-agent helpers", (t) => {
   const cancel = stageNextStartAgentOnTeam(team, "lead", { cli: "qodercli", model: "new-model", mode: null, effort: null });
   assert.equal(cancel.ok, true);
   assert.equal(cancel.pending_next_start, null);
+
+  // Explicit null mode/effort mean clear, not a wildcard. A launch still using
+  // auto/high must publish its live config but keep the clear request staged.
+  const clearTeam = { members: [{ id: "lead", cli: "qodercli", model: "second-lead", mode: "auto", effort: "high",
+    pending_agent: { cli: "qodercli", model: "second-lead", mode: null, effort: null, saved_at: "2026-12-23T00:00:00.000Z" } }] };
+  const keptClear = applyLaunchedAgent(clearTeam, "lead", { cli: "qodercli", model: "second-lead", mode: "auto", effort: "high" });
+  assert.equal(keptClear.applied, false);
+  assert.equal(clearTeam.members[0].mode, "auto");
+  assert.equal(clearTeam.members[0].effort, "high");
+  assert.equal(pendingAgentOf(clearTeam.members[0]).mode, null);
+  assert.equal(pendingAgentOf(clearTeam.members[0]).effort, null);
+  const appliedClear = applyLaunchedAgent(clearTeam, "lead", { cli: "qodercli", model: "second-lead", mode: null, effort: null });
+  assert.equal(appliedClear.applied, true);
+  assert.equal(clearTeam.members[0].mode, null);
+  assert.equal(clearTeam.members[0].effort, null);
+  assert.equal(clearTeam.members[0].pending_agent, undefined);
+
+  // Legacy records that never stored mode/effort keys remain compatible.
+  const legacyTeam = { members: [{ id: "lead", cli: "pi", model: "old", mode: "auto", effort: "high",
+    pending_agent: { cli: "qodercli", model: "new-model", saved_at: "2026-12-23T00:00:00.000Z" } }] };
+  const legacyApplied = applyLaunchedAgent(legacyTeam, "lead", { cli: "qodercli", model: "new-model", mode: "auto", effort: "high" });
+  assert.equal(legacyApplied.applied, true);
+  assert.equal(legacyTeam.members[0].pending_agent, undefined);
 });
 
 test("B2 daemon approval model hot apply and env override read-only", async (t) => {
@@ -864,6 +888,23 @@ test("B2 hub launch keeps live agent config when reusing a pane and uses pending
 });
 
 
+test("B2 headless host start requires explicit created confirmation", async () => {
+  const session = { id: "mock", pane: { exited: false, task_state: "idle" } };
+  let reply = { ok: true, session };
+  const sessions = new ProjectAgentSessions({
+    dir: "/unused", bus: "/unused", readTeam: () => ({ members: [{ id: "lead", cli: "qodercli" }] }),
+    store: { getMember: () => null, db: { prepare: () => ({ get: () => null }) } },
+    client: { command: async () => reply },
+  });
+  const member = { id: "lead", cli: "qodercli", model: "second-lead", pane_id: null };
+  assert.equal((await sessions.startCandidateResult(member, "/tmp")).created, false,
+    "a host reply missing created is not a confirmed new session");
+  reply = { ok: true, session, created: false };
+  assert.equal((await sessions.startCandidateResult(member, "/tmp")).created, false);
+  reply = { ok: true, session, created: true };
+  assert.equal((await sessions.startCandidateResult(member, "/tmp")).created, true);
+});
+
 test("B2 mounted Hub+daemon reuses a real pane, passes staged Qoder config to the host, and keeps pending on failure", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-mounted-b2-"));
   const hostDir = path.join(dir, "pi-runtime");
@@ -1035,7 +1076,8 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
     dir: hostDir,
     createSession: (options) => {
       if (failStarts) throw Object.assign(new Error("mock_start_rejected"), { code: "mock_start_rejected", status: 400 });
-      starts.push({ kind: options.kind, cli: options.member.cli, model: options.model, member_model: options.member.model });
+      starts.push({ kind: options.kind, cli: options.member.cli, model: options.model,
+        member_model: options.member.model, mode: options.mode ?? null, effort: options.effort ?? null });
       const { target, member } = options;
       let state = "idle";
       const gate = readyGate;
@@ -1077,14 +1119,17 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   };
   const readSeed = () => JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
   const readLead = async () => (await request("members")).data.members.find((member) => member.id === "lead");
-  const bindBody = (model) => ({
-    id: "lead", role: "CEO", cli: "qodercli", model, mode: null, effort: null,
+  const bindBody = (model, config = {}) => ({
+    id: "lead", role: "CEO", cli: "qodercli", model,
+    mode: Object.hasOwn(config, "mode") ? config.mode : null,
+    effort: Object.hasOwn(config, "effort") ? config.effort : null,
     pane_id: null, window_id: null, adapter_host: true, launch_kind: "fresh", is_coordinator: true,
   });
+  const stage = (model, config = {}) => request("members/lead/next-start-agent", { cli: "qodercli", model, ...config });
   let res = await request("mount", {});
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.deepEqual((await request("members")).data.members, []);
-  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "next-lead" });
+  res = await stage("next-lead");
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(res.data.current_live.cli, "pi");
   assert.equal(res.data.pending_next_start.model, "next-lead");
@@ -1106,7 +1151,8 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(starts.length, 1);
   assert.equal(sessions.length, 1);
-  assert.deepEqual(starts[0], { kind: "qodercli", cli: "qodercli", model: "next-lead", member_model: "next-lead" });
+  assert.deepEqual(starts[0], { kind: "qodercli", cli: "qodercli", model: "next-lead",
+    member_model: "next-lead", mode: null, effort: null });
   let lead = await readLead();
   assert.equal(lead.cli, "qodercli");
   assert.equal(lead.model, "next-lead");
@@ -1120,7 +1166,7 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   // Stage a newer model, then rebind through POST /members with adapter_host and
   // launch_kind fresh. The host answers with the existing session snapshot, so
   // it is a reuse: live config, pending value and host creation count stay put.
-  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "second-lead" });
+  res = await stage("second-lead");
   assert.equal(res.status, 200, JSON.stringify(res.data));
   res = await request("members", bindBody("second-lead"));
   assert.equal(res.status, 200, JSON.stringify(res.data));
@@ -1143,80 +1189,131 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   assert.equal(lead.model, "next-lead");
   assert.equal(lead.pending_next_start.model, "second-lead");
 
-  // Close the first host session so the next binding creates a new one. While
-  // that creation is in flight, stage a newer value; the launched second-lead
-  // becomes live but the newer third-lead stays staged.
+  // Close the first host session so the next binding creates a new session
+  // with auto/high. While it is in flight stage an explicit clear request for
+  // the same CLI/model; after launch live shows auto/high but the clear request
+  // stays staged rather than being mistaken for a wildcard match.
   sessions[0].close();
   let releaseGate;
   readyGate = { promise: new Promise((resolve) => { releaseGate = resolve; }) };
-  const duringStart = request("members", bindBody("second-lead"));
+  let duringStart = request("members", bindBody("second-lead", { mode: "auto", effort: "high" }));
   for (let i = 0; i < 200 && sessions.length < 2; i++) await sleep(5);
   assert.equal(sessions.length, 2, "host session creation started");
-  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "third-lead" });
+  res = await stage("second-lead", { mode: null, effort: null });
   assert.equal(res.status, 200, JSON.stringify(res.data));
-  assert.equal(res.data.pending_next_start.model, "third-lead");
+  assert.equal(res.data.pending_next_start.mode, null);
+  assert.equal(res.data.pending_next_start.effort, null);
   releaseGate();
   res = await duringStart;
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(sessions.length, 2);
   assert.equal(starts.length, 2);
   assert.equal(starts[1].model, "second-lead");
+  assert.equal(starts[1].mode, "auto");
+  assert.equal(starts[1].effort, "high");
   lead = await readLead();
   assert.equal(lead.model, "second-lead");
-  assert.equal(lead.pending_next_start.model, "third-lead", "a newer staged value survives the in-flight start");
+  assert.equal(lead.mode, "auto");
+  assert.equal(lead.effort, "high");
+  assert.equal(lead.pending_next_start.model, "second-lead");
+  assert.equal(lead.pending_next_start.mode, null, "explicit null mode clear survives the in-flight start");
+  assert.equal(lead.pending_next_start.effort, null, "explicit null effort clear survives the in-flight start");
   seed = readSeed();
   assert.equal(seed.model, "second-lead");
-  assert.equal(seed.pending_agent.model, "third-lead");
+  assert.equal(seed.mode, "auto");
+  assert.equal(seed.effort, "high");
+  assert.equal(seed.pending_agent.mode, null);
+  assert.equal(seed.pending_agent.effort, null);
 
-  // The next genuine new session applies the newer staged model.
+  // A subsequent real new launch applies that clear request.
   sessions[1].close();
-  res = await request("members", bindBody("third-lead"));
+  res = await request("members", bindBody("second-lead", { mode: null, effort: null }));
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(sessions.length, 3);
   assert.equal(starts.length, 3);
-  assert.equal(starts[2].model, "third-lead");
+  assert.equal(starts[2].model, "second-lead");
+  assert.equal(starts[2].mode, null);
+  assert.equal(starts[2].effort, null);
   lead = await readLead();
-  assert.equal(lead.model, "third-lead");
+  assert.equal(lead.model, "second-lead");
+  assert.equal(lead.mode, null);
+  assert.equal(lead.effort, null);
   assert.equal(lead.pending_next_start, null);
   seed = readSeed();
-  assert.equal(seed.model, "third-lead");
+  assert.equal(seed.mode, null);
+  assert.equal(seed.effort, null);
   assert.equal(seed.pending_agent, undefined);
 
-  // bindSpawnedSeat uses the same rules: reuse preserves, failure preserves,
-  // and only a confirmed new headless session publishes and commits.
-  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "fourth-lead" });
+  // A newer model written while another real start is in flight still survives,
+  // and only the following real start applies it.
+  sessions[2].close();
+  readyGate = { promise: new Promise((resolve) => { releaseGate = resolve; }) };
+  duringStart = request("members", bindBody("third-lead"));
+  for (let i = 0; i < 200 && sessions.length < 4; i++) await sleep(5);
+  assert.equal(sessions.length, 4, "second host session creation started");
+  res = await stage("fourth-lead");
   assert.equal(res.status, 200, JSON.stringify(res.data));
-  res = await request("members/lead/spawn", {});
+  releaseGate();
+  res = await duringStart;
   assert.equal(res.status, 200, JSON.stringify(res.data));
-  assert.equal(sessions.length, 3, "spawn reuses the active host slot");
-  assert.equal(starts.length, 3);
+  assert.equal(sessions.length, 4);
+  assert.equal(starts.length, 4);
+  assert.equal(starts[3].model, "third-lead");
   lead = await readLead();
   assert.equal(lead.model, "third-lead");
-  assert.equal(lead.pending_next_start.model, "fourth-lead");
-  assert.equal(readSeed().pending_agent.model, "fourth-lead");
-
-  sessions[2].close();
-  failStarts = true;
-  res = await request("members/lead/spawn", {});
-  assert.equal(res.status, 502, JSON.stringify(res.data));
-  assert.match(res.data.error, /mock_start_rejected/);
-  lead = await readLead();
-  assert.equal(lead.model, "third-lead", "failed spawn keeps the previous live projection");
   assert.equal(lead.pending_next_start.model, "fourth-lead");
   seed = readSeed();
   assert.equal(seed.model, "third-lead");
   assert.equal(seed.pending_agent.model, "fourth-lead");
 
-  failStarts = false;
-  res = await request("members/lead/spawn", {});
+  sessions[3].close();
+  res = await request("members", bindBody("fourth-lead"));
   assert.equal(res.status, 200, JSON.stringify(res.data));
-  assert.equal(sessions.length, 4);
-  assert.equal(starts.length, 4);
-  assert.equal(starts[3].model, "fourth-lead");
+  assert.equal(sessions.length, 5);
+  assert.equal(starts.length, 5);
+  assert.equal(starts[4].model, "fourth-lead");
   lead = await readLead();
   assert.equal(lead.model, "fourth-lead");
   assert.equal(lead.pending_next_start, null);
   seed = readSeed();
   assert.equal(seed.model, "fourth-lead");
+  assert.equal(seed.pending_agent, undefined);
+
+  // bindSpawnedSeat uses the same rules: reuse preserves, failure preserves,
+  // and only a confirmed new headless session publishes and commits.
+  res = await stage("fifth-lead");
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 5, "spawn reuses the active host slot");
+  assert.equal(starts.length, 5);
+  lead = await readLead();
+  assert.equal(lead.model, "fourth-lead");
+  assert.equal(lead.pending_next_start.model, "fifth-lead");
+  assert.equal(readSeed().pending_agent.model, "fifth-lead");
+
+  sessions[4].close();
+  failStarts = true;
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 502, JSON.stringify(res.data));
+  assert.match(res.data.error, /mock_start_rejected/);
+  lead = await readLead();
+  assert.equal(lead.model, "fourth-lead", "failed spawn keeps the previous live projection");
+  assert.equal(lead.pending_next_start.model, "fifth-lead");
+  seed = readSeed();
+  assert.equal(seed.model, "fourth-lead");
+  assert.equal(seed.pending_agent.model, "fifth-lead");
+
+  failStarts = false;
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 6);
+  assert.equal(starts.length, 6);
+  assert.equal(starts[5].model, "fifth-lead");
+  lead = await readLead();
+  assert.equal(lead.model, "fifth-lead");
+  assert.equal(lead.pending_next_start, null);
+  seed = readSeed();
+  assert.equal(seed.model, "fifth-lead");
   assert.equal(seed.pending_agent, undefined);
 });

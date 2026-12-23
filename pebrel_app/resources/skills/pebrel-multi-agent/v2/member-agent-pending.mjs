@@ -87,11 +87,15 @@ export function normalizeRosterPendingAgents(nextTeam, previousTeam, { now = new
   return nextTeam;
 }
 
-function pendingMatchesLaunched(pending, effective) {
+function pendingMatchesLaunched(pending, effective, raw = null) {
+  if (!pending) return false;
   if (pending.cli && effective.cli !== pending.cli) return false;
   if (pending.model && effective.model !== pending.model) return false;
-  if (pending.mode && effective.mode !== pending.mode) return false;
-  if (pending.effort && effective.effort !== pending.effort) return false;
+  // mode/effort explicitly staged as null mean "clear". Only legacy records
+  // that never carried those keys treat the fields as unconstrained.
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  if (source && Object.hasOwn(source, "mode") && effective.mode !== pending.mode) return false;
+  if (source && Object.hasOwn(source, "effort") && effective.effort !== pending.effort) return false;
   return true;
 }
 
@@ -108,7 +112,7 @@ export function applyLaunchedAgent(team, memberId, launched) {
   member.mode = effective.mode;
   member.effort = effective.effort;
   const pending = pendingAgentOf(member);
-  const applied = Boolean(pending && pendingMatchesLaunched(pending, effective));
+  const applied = Boolean(pending && pendingMatchesLaunched(pending, effective, member.pending_agent));
   if (applied) delete member.pending_agent;
   return { applied, agent: effective, pending_next_start: pendingAgentOf(member) };
 }
@@ -121,7 +125,7 @@ export function commitPendingAgentIfMatches(team, memberId, launched) {
   const pending = pendingAgentOf(member);
   if (!pending) return null;
   const effective = agentFieldsOf(launched ?? member);
-  if (!pendingMatchesLaunched(pending, effective)) return null;
+  if (!pendingMatchesLaunched(pending, effective, member.pending_agent)) return null;
   const applied = applyLaunchedAgent(team, memberId, effective);
   return { applied: true, agent: applied.agent };
 }

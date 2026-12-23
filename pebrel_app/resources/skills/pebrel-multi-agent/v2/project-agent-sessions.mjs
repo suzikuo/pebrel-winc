@@ -68,7 +68,7 @@ export class ProjectAgentSessions {
       target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
-    return { session: result.session, created: result.created !== false && result.reused !== true };
+    return { session: result.session, created: result.created === true };
   }
 
   valid(session) {

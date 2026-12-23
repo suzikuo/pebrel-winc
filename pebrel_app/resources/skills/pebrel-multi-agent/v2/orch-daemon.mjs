@@ -3224,9 +3224,13 @@ export async function startDaemon({
   }
 
   async function startHeadlessSession(member) {
-    const result = typeof rpcSessions.startResult === 'function'
-      ? await rpcSessions.startResult(member, member.worktree || absRoot)
-      : { session: await rpcSessions.start(member, member.worktree || absRoot), created: true };
+    let result;
+    if (typeof rpcSessions.startResult === 'function') {
+      result = await rpcSessions.startResult(member, member.worktree || absRoot);
+    } else {
+      const session = await rpcSessions.start(member, member.worktree || absRoot);
+      result = { session, created: session?.created === true };
+    }
     const session = result?.session;
     if (!session || session.pane.exited) throw memberOperationError('adapter_start_failed', 502);
     return { session, created: result.created === true,

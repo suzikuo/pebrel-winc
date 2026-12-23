@@ -857,10 +857,10 @@ async function headlessFixture(t) {
   const calls = [];
   const f = await fixture(t, { agentSessions: {
     wantsRpc: id => id === 'lead', decorate: async panes => [...panes, { ...pane }],
-    start: async () => {
+    startResult: async () => {
       calls.push('start');
       Object.assign(pane, { rpc_session: 'next', task_state: 'idle', state_change_seq: 1, agent: { session_id: 'next' } });
-      return { pane };
+      return { session: { pane }, created: true };
     },
     command: async (_, action) => {
       calls.push(action);
