@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.26",
+      "version": "2.8.27",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -108,8 +108,8 @@
           "len": 16256
         },
         "v2/collaboration.mjs": {
-          "sha256": "a45cb1e192741297f37fdb885bbe2e19d9843d2881a59be2356c98693bbda88e",
-          "len": 21396
+          "sha256": "8d551e3078f8bb670af5df4b2791538be6c64826cb3b826a1f8ab116dac5eda5",
+          "len": 21435
         },
         "v2/command-inbox.mjs": {
           "sha256": "79ef22eb601a917cf202ba3ac283f7b7d8adeb6ea6b77ce29169943434eb47e6",
@@ -120,12 +120,12 @@
           "len": 895
         },
         "v2/db.mjs": {
-          "sha256": "10cf2f7e78b71059e8c93bf8754d9ce1de3bd6479972f5f13a16a131d396304f",
-          "len": 215115
+          "sha256": "75e25b232b2c7b8b96d8d144eed18f4eec88b81bb2f0dc770bdd4ab9f3b1e13b",
+          "len": 217418
         },
         "v2/delivery.mjs": {
-          "sha256": "ff37f2e412ef2cbb3f11b52864f33942c74030a053c037290eb5ad91878c62ad",
-          "len": 19475
+          "sha256": "f2c4e602a42485e4e5c5d66ad69f093a657128ea027e6d76f257cd4ac28fca4c",
+          "len": 20030
         },
         "v2/ephemeral-chat.mjs": {
           "sha256": "5e6e85a59844b8ddce9280cbf405390558a4a47c3ec0c381ec192ec11854dba9",
@@ -136,8 +136,8 @@
           "len": 3869
         },
         "v2/gc.mjs": {
-          "sha256": "e06099ff1c59cbbd2a238690a16497a965caf8e4a2463c014966c283e16b9d6f",
-          "len": 31779
+          "sha256": "f97d46358fcbc57ca058a519da6a0a6fae4601dbea0bf94215713ff1d72d670e",
+          "len": 47556
         },
         "v2/headless-guard.mjs": {
           "sha256": "9b82a4e6fe3710dbbc3d795c1b41062aaa357b76759c9c66ef73c0dfbfa3ca72",
@@ -172,20 +172,24 @@
           "len": 5978
         },
         "v2/member-quota.mjs": {
-          "sha256": "3cfa3e5c34c9066cd827d315c851b4524e992b3b10082b3e3d34d559fc4c5b8b",
-          "len": 15458
+          "sha256": "b9149a299b5f022438f1f593fe6481491130a8e529f46b344ee41fa894adec8f",
+          "len": 15998
         },
         "v2/memory.mjs": {
           "sha256": "9ee41734749ba48fd337c66156b3d76b51840c5bb6ab6641de2811e3c210e98b",
           "len": 17802
         },
         "v2/mentions.mjs": {
-          "sha256": "3dfbc53e219ed2a813fcdbe8cd1bd1a91985dbc9a78882024c011b976f11d0c6",
-          "len": 9510
+          "sha256": "18b1eb9f6d7329a1552cdfd9243d81d271beb9b92908bb664443f6b1946af338",
+          "len": 10277
         },
         "v2/merge-worker.mjs": {
           "sha256": "334e70911ffa947a1e4950f49ac59c7a732a8c05c926cf2f884242996a7b443d",
           "len": 34823
+        },
+        "v2/notice-routing.mjs": {
+          "sha256": "49aab0d47e312afdc8da2447eca7bf54149d460ad9faa2bb6b76a8baca3c14bd",
+          "len": 12895
         },
         "v2/notifier.mjs": {
           "sha256": "b6bf0ef26ab6a70115c8447186fca6eb519c218c984bdc825e1c7faf42c01118",
@@ -196,8 +200,8 @@
           "len": 14466
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "9caccdf09d0fe50b5d363a45e092fd88c365bb949047bdbf6c0417c40c079dcc",
-          "len": 334419
+          "sha256": "fc0500498b2cfc41f817286fb9759cbce0364c3f67f80265d921eea6047d98ac",
+          "len": 335363
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
@@ -212,8 +216,8 @@
           "len": 21557
         },
         "v2/orch.mjs": {
-          "sha256": "9121519e289419a0d501892f556dee9488b00824e2f15c8f640025dac4fe98db",
-          "len": 49305
+          "sha256": "258b04fb35ddbe5662a6c5b4fef121b4b03095856134ad77826f8e33a064b479",
+          "len": 49527
         },
         "v2/pane-ownership.mjs": {
           "sha256": "ce63eba16f538de6f685f92e8f91528a524f4c44b2a12f567fc09f1a4ac4af71",
@@ -312,8 +316,8 @@
           "len": 35247
         },
         "v2/turn-ledger.mjs": {
-          "sha256": "1627c4cf11a946ffab46dfedea0446e3d02cc8d2a05345e263a1e2f720cd2d60",
-          "len": 12841
+          "sha256": "37f20ad7b25854a12a83e3ecd10e7c838efde90ad855372379e9bc8e51427702",
+          "len": 13093
         },
         "v2/worktree.mjs": {
           "sha256": "59c795de44bcbed28726bf9be78fcc27c54d93afbe5647097d2aa898f1d2a906",
