@@ -397,6 +397,7 @@ impl TeamsPanel {
                             }
                             member.model = model.clone();
                         }
+                        panel.reconcile_agent_stream(cx);
                         let agent = if effective_cli.is_empty() {
                             model
                         } else {

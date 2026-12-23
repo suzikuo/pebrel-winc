@@ -306,10 +306,34 @@ fn stream_follows_first_content_then_respects_scroll_for_both_sources() {
 pub(super) struct StreamDraftKey {
     project: String,
     member: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StreamSeat {
+    channel: &'static str,
     pane: Option<i64>,
+    window: Option<i64>,
+}
+
+impl StreamSeat {
+    fn from_member(member: &Member) -> Option<Self> {
+        let channel = format::member_channel(member);
+        if !matches!(channel, "acp" | "rpc")
+            || member.on_leave
+            || matches!(member.state.as_str(), "offline" | "stopped" | "exited")
+        {
+            return None;
+        }
+        Some(Self { channel, pane: member.pane_id, window: member.window_id })
+    }
+
+    fn legacy_rpc_pane(self) -> Option<i64> {
+        self.pane.filter(|_| self.channel == "rpc")
+    }
 }
 
 pub(super) struct AgentStream {
+    seat: StreamSeat,
     project: String,
     member: String,
     pane: Option<i64>,
@@ -337,7 +361,7 @@ impl AgentStream {
 impl TeamsPanel {
     pub(super) fn release_agent_stream(&mut self, cx: &App) {
         if let Some(stream) = self.agent_stream.take() {
-            let draft = StreamDraftKey { project: stream.project, member: stream.member, pane: stream.pane };
+            let draft = StreamDraftKey { project: stream.project, member: stream.member };
             let text = stream.input.read(cx).value();
             if !text.is_empty() {
                 self.agent_stream_drafts.insert(draft, text);
@@ -347,16 +371,47 @@ impl TeamsPanel {
 
     pub(super) fn start_member_stream(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.release_agent_stream(cx);
-        let Some(member) = self.data.members.iter().find(|member| member.id == id) else { return };
-        if !self.online || member.on_leave || matches!(member.state.as_str(), "offline" | "stopped" | "exited") {
-            return;
+        if self.online && let Some(seat) = self.member_stream_seat(id) {
+            self.open_agent_stream(id.to_owned(), seat, window, cx);
         }
-        let pane = match format::member_channel(member) {
-            "acp" => None,
-            "rpc" => member.pane_id,
-            _ => return,
+    }
+
+    fn member_stream_seat(&self, id: &str) -> Option<StreamSeat> {
+        self.data.members.iter().find(|member| member.id == id).and_then(StreamSeat::from_member)
+    }
+
+    fn agent_stream_is_current(&self, stream: &AgentStream) -> bool {
+        self.online
+            && self.data.project.as_ref().is_some_and(|project| project.id == stream.project)
+            && self.member_stream_seat(&stream.member) == Some(stream.seat)
+    }
+
+    pub(super) fn current_agent_stream(&self) -> Option<&AgentStream> {
+        self.agent_stream.as_ref().filter(|stream| self.agent_stream_is_current(stream))
+    }
+
+    pub(super) fn reconcile_agent_stream(&mut self, cx: &App) -> bool {
+        let Some(stream) = self.agent_stream.as_ref().filter(|stream| !self.agent_stream_is_current(stream)) else {
+            return false;
         };
-        self.open_agent_stream(id.to_owned(), pane, window, cx);
+        // Keep the input focus alive until the member page can take it back.
+        self.invalidated_stream_focus = Some((stream.focus.clone(), stream.input.read(cx).focus_handle(cx)));
+        self.release_agent_stream(cx);
+        true
+    }
+
+    pub(super) fn restore_invalidated_stream_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((stream_focus, input_focus)) = self.invalidated_stream_focus.take() else { return };
+        if input_focus.is_focused(window)
+            || stream_focus.is_focused(window)
+            || stream_focus.contains_focused(window, cx)
+        {
+            if self.conversation_visible() && self.chat_detail.is_open() {
+                self.detail_focus.focus(window, cx);
+            } else if !self.wide_chat && self.sidebar_member_detail.is_some() {
+                self.sidebar_detail_focus.focus(window, cx);
+            }
+        }
     }
 
     fn close_agent_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -370,7 +425,7 @@ impl TeamsPanel {
     fn open_agent_stream(
         &mut self,
         member: String,
-        pane: Option<i64>,
+        seat: StreamSeat,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -379,10 +434,11 @@ impl TeamsPanel {
             return;
         }
         let project = project.id.clone();
+        let pane = seat.legacy_rpc_pane();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let draft = self.agent_stream_drafts.remove(&StreamDraftKey {
-            project: project.clone(), member: member.clone(), pane,
+            project: project.clone(), member: member.clone(),
         }).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(draft));
         let poll_input = input.clone();
@@ -402,7 +458,7 @@ impl TeamsPanel {
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(Some((endpoint, since, resets, active))) = this.update(cx, |panel, _| {
-                    let stream = panel.agent_stream.as_ref().filter(|stream| stream.input == poll_input)?;
+                    let stream = panel.current_agent_stream().filter(|stream| stream.input == poll_input)?;
                     Some((
                         panel.endpoint.clone()?,
                         stream.transcript.seq,
@@ -428,6 +484,10 @@ impl TeamsPanel {
                         }
                     })
                     .await;
+                #[cfg(all(test, feature = "gpui-test-support"))]
+                if let Ok(Some(gate)) = this.update(cx, |panel, _| panel.agent_stream_response_gate.take()) {
+                    let _ = gate.await;
+                }
                 let keep = this
                     .update(cx, |panel, cx| {
                         if panel.data.project.as_ref().is_none_or(|project| project.id != key.0)
@@ -436,7 +496,10 @@ impl TeamsPanel {
                             return false;
                         }
                         let visible = panel.member_stream_visible();
-                        let Some(stream) = panel.agent_stream.as_mut().filter(|stream| stream.input == poll_input) else {
+                        if !panel.current_agent_stream().is_some_and(|stream| stream.input == poll_input) {
+                            return false;
+                        }
+                        let Some(stream) = panel.agent_stream.as_mut() else {
                             return false;
                         };
                         if !visible {
@@ -448,10 +511,12 @@ impl TeamsPanel {
                                     if session.pane.pane_id != pane
                                         || stream.session.as_ref().is_some_and(|prior| prior.id != session.id) =>
                                 {
-                                    Some("会话已更换，请重新打开".into())
+                                    Some(crate::gpui_shell::config::ui_language(cx)
+                                        .text(Message::WorkspaceTeamsAgentReplaced).into())
                                 },
                                 Ok(Update::Events(ref page)) if !page.member_id.is_empty() && page.member_id != key.1 => {
-                                    Some("成员会话已变更，请重新打开".into())
+                                    Some(crate::gpui_shell::config::ui_language(cx)
+                                        .text(Message::WorkspaceTeamsAgentReplaced).into())
                                 },
                                 Ok(update) => {
                                     if let Update::Events(page) = &update {
@@ -496,6 +561,7 @@ impl TeamsPanel {
             }
         });
         self.agent_stream = Some(AgentStream {
+            seat,
             project,
             member,
             pane,
@@ -533,6 +599,9 @@ impl TeamsPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let Some(endpoint) = self.endpoint.clone() else { return };
+        if self.current_agent_stream().is_none() {
+            return;
+        }
         let Some(stream) = self.agent_stream.as_mut() else { return };
         let Some(session) = &stream.session else { return };
         if stream.busy
@@ -567,9 +636,10 @@ impl TeamsPanel {
         stream.write = Some(cx.spawn_in(window, async move |this, cx| {
             let outcome = call.await;
             let _ = this.update_in(cx, |panel, window, cx| {
-                let Some(stream) = panel.agent_stream.as_mut().filter(|s| s.input == input) else {
+                if !panel.current_agent_stream().is_some_and(|stream| stream.input == input) {
                     return;
-                };
+                }
+                let Some(stream) = panel.agent_stream.as_mut() else { return };
                 let Some(session) = &mut stream.session else { return };
                 stream.busy = false;
                 match outcome {
@@ -610,7 +680,10 @@ impl TeamsPanel {
     }
 
     pub(super) fn render_agent_stream(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
-        let Some(view) = &self.agent_stream else { return div().into_any_element() };
+        let Some(view) = self.current_agent_stream() else {
+            return div().into_any_element();
+        };
+        let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let session = view.session.as_ref();
         let paused = session.is_some_and(|s| s.paused);
@@ -631,8 +704,8 @@ impl TeamsPanel {
                 .and_then(|s| s.pane.exit_code)
                 .map_or_else(|| "已退出".into(), |code| format!("已退出 · {code}")),
             _ if paused => format!("已暂停 · 排队 {}", session.unwrap().queued),
-            Some("running") => "运行中".into(),
-            Some("idle" | "ready" | "") => "就绪".into(),
+            Some("running") => language.text(Message::WorkspaceTeamsAgentRunning).into(),
+            Some("idle" | "ready" | "") => language.text(Message::WorkspaceTeamsAgentReady).into(),
             Some(state) => state.to_owned(),
         };
         let mut feed = v_flex().gap(px(2.)).w_full();

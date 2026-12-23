@@ -179,6 +179,9 @@ pub(super) struct TeamsPanel {
     pub(super) online: bool,
     create_team: Option<create::CreateTeamPanel>,
     agent_stream: Option<agent_stream::AgentStream>,
+    invalidated_stream_focus: Option<(gpui::FocusHandle, gpui::FocusHandle)>,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    agent_stream_response_gate: Option<futures::channel::oneshot::Receiver<()>>,
     agent_stream_drafts: std::collections::HashMap<agent_stream::StreamDraftKey, SharedString>,
     command_center: Option<command_center::CommandCenter>,
     pub(super) loading: bool,
@@ -397,6 +400,9 @@ impl TeamsPanel {
             online: false,
             create_team: None,
             agent_stream: None,
+            invalidated_stream_focus: None,
+            #[cfg(all(test, feature = "gpui-test-support"))]
+            agent_stream_response_gate: None,
             agent_stream_drafts: Default::default(),
             command_center: None,
             loading: false,
@@ -664,7 +670,7 @@ impl TeamsPanel {
             changed = true;
         }
         if self.wide_chat && !self.online {
-            return changed;
+            return self.reconcile_agent_stream(cx) || changed;
         }
         match outcome.snapshot {
             Ok(mut snapshot) => {
@@ -730,6 +736,7 @@ impl TeamsPanel {
                     self.finish_team_switch(next.is_some(), cx);
                     changed = true;
                 }
+                changed |= self.reconcile_agent_stream(cx);
                 if self.resolve_pending_reminder_jump(cx) {
                     changed = true;
                 }
@@ -771,6 +778,7 @@ impl TeamsPanel {
                 }
             },
             Err(message) => {
+                changed |= self.reconcile_agent_stream(cx);
                 // Keep the previous lists so a transient outage does not erase
                 // approvals or members the user was looking at.
                 if !self.online {

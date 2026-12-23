@@ -1156,6 +1156,7 @@ impl TeamsPanel {
             self.test_render_count += 1;
         }
         self.window_active = window.is_window_active();
+        self.restore_invalidated_stream_focus(window, cx);
         self.loading_painted = self.loading;
         let language = crate::gpui_shell::config::ui_language(cx);
         self.ephemeral.bounds.set(None);

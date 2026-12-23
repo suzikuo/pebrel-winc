@@ -385,10 +385,10 @@ impl TeamsPanel {
                 }),
             )
             .item(
-                PopupMenuItem::element(|_, _| {
+                PopupMenuItem::element(move |_, _| {
                     div()
                         .debug_selector(|| "teams-member-output".into())
-                        .child("打开成员详情")
+                        .child(language.text(Message::WorkspaceTeamsWorkspaceMemberDetails))
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(panel) = owner.upgrade() {
@@ -988,8 +988,8 @@ impl TeamsPanel {
             .children(status_bar)
             .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
                 .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
-                .aria_label("团队与当前群详情")
-                .tooltip("团队与当前群详情")
+                .aria_label(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))
+                .tooltip(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))
                 .debug_selector(|| "teams-chat-details".into())
                 .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))));
         v_flex().w_full().min_w_0().debug_selector(|| "teams-chat-header".into())

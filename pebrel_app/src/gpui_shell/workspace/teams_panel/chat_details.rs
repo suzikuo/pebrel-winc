@@ -290,7 +290,8 @@ impl TeamsPanel {
             .xsmall()
             .ghost()
             .label("←")
-            .tooltip("返回上一级")
+            .aria_label(language.text(Message::WorkspaceTeamsChatBack))
+            .tooltip(language.text(Message::WorkspaceTeamsChatBack))
             .debug_selector(|| "teams-detail-back".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.navigate_chat_detail_back(window, cx);
@@ -299,7 +300,8 @@ impl TeamsPanel {
             .xsmall()
             .ghost()
             .label("×")
-            .tooltip("关闭详情")
+            .aria_label(language.text(Message::CommonClose))
+            .tooltip(language.text(Message::CommonClose))
             .debug_selector(|| "teams-detail-close".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.clear_chat_details(cx);
@@ -319,7 +321,7 @@ impl TeamsPanel {
             })
             .child(close);
 
-        let stream_visible = matches!(top, ChatDetailView::Member(_)) && self.agent_stream.is_some();
+        let stream_visible = matches!(top, ChatDetailView::Member(_)) && self.current_agent_stream().is_some();
         let body = match &top {
             ChatDetailView::Members => vec![
                 self.render_member_list(cx),
@@ -637,7 +639,12 @@ impl TeamsPanel {
         let muted = cx.theme().muted_foreground;
         let Some(member) = self.data.members.iter().find(|member| member.id == id).cloned()
         else {
-            return div().text_xs().text_color(muted).child("成员已不在当前团队").into_any_element();
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .debug_selector(|| "teams-detail-member-missing".into())
+                .child(language.text(Message::WorkspaceTeamsWorkspaceMemberMissing))
+                .into_any_element();
         };
         let team = self
             .data
@@ -650,12 +657,12 @@ impl TeamsPanel {
             .gap_1()
             .debug_selector(|| "teams-detail-member".to_owned())
             .child(Self::member_agent_button(&member, cx.entity().downgrade(), cx))
-            .child(views::detail_row("所属团队", team, muted))
-            .child(views::detail_row("成员 ID", member.id.clone(), muted))
-            .child(views::detail_row("角色", member.role.clone(), muted))
-            .child(views::detail_row("状态", station_state_label(language, station).to_owned(), muted))
+            .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberTeam), team, muted))
+            .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberId), member.id.clone(), muted))
+            .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberRole), member.role.clone(), muted))
+            .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberStatus), station_state_label(language, station).to_owned(), muted))
             .child(views::detail_row(
-                "通道",
+                language.text(Message::WorkspaceTeamsWorkspaceAgentChannel),
                 format::member_channel_label(language, &member).to_owned(),
                 muted,
             ));
@@ -665,10 +672,13 @@ impl TeamsPanel {
                 Button::new("teams-detail-open-job")
                     .small()
                     .ghost()
-                    .label(if title.is_empty() {
-                        format!("当前任务 {job_id}")
-                    } else {
-                        format!("当前任务 {job_id} · {title}")
+                    .label({
+                        let current_job = language.text(Message::WorkspaceTeamsCurrentJob);
+                        if title.is_empty() {
+                            format!("{current_job} {job_id}")
+                        } else {
+                            format!("{current_job} {job_id} · {title}")
+                        }
                     })
                     .debug_selector(|| "teams-detail-open-job".to_owned())
                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -683,21 +693,22 @@ impl TeamsPanel {
                 Button::new("teams-detail-focus-pane")
                     .small()
                     .ghost()
-                    .label("定位终端窗格")
+                    .label(language.text(Message::WorkspaceTeamsWorkspaceMemberLocate))
                     .debug_selector(|| "teams-detail-focus-pane".to_owned())
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.request_focus(pane_id, window_id, cx);
                     })),
             );
         }
-        if self.agent_stream.is_none() {
-            column = column.child(div().text_xs().text_color(muted).child(
-                if format::member_channel(&member) == "terminal" && member.pane_id.is_some() {
-                    "终端会话可在窗格中查看"
-                } else {
-                    "成员会话不可用"
-                }
-            ));
+        if self.current_agent_stream().is_none() {
+            let (selector, message) = if format::member_channel(&member) == "terminal" && member.pane_id.is_some() {
+                ("teams-detail-member-terminal", Message::WorkspaceTeamsWorkspaceTerminalSessionHint)
+            } else {
+                ("teams-detail-member-session-unavailable", Message::WorkspaceTeamsWorkspaceMemberSessionUnavailable)
+            };
+            column = column.child(div().text_xs().text_color(muted)
+                .debug_selector(move || selector.into())
+                .child(language.text(message)));
         }
         column.into_any_element()
     }
@@ -946,11 +957,13 @@ impl TeamsPanel {
             .find(|member| member.id == id)
             .map(format::member_name)
             .unwrap_or_else(|| id.clone());
+        let language = crate::gpui_shell::config::ui_language(cx);
         let back = Button::new("teams-sidebar-member-back")
             .xsmall()
             .ghost()
             .label("←")
-            .tooltip("返回团队视图")
+            .aria_label(language.text(Message::WorkspaceTeamsAgentBack))
+            .tooltip(language.text(Message::WorkspaceTeamsAgentBack))
             .debug_selector(|| "teams-sidebar-member-back".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.navigate_sidebar_member_back(window, cx);
@@ -1002,7 +1015,7 @@ impl TeamsPanel {
                     .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name)),
             )
             .child(body)
-            .when(self.agent_stream.is_some(), |page| page.child(self.render_agent_stream(cx)))
+            .when(self.current_agent_stream().is_some(), |page| page.child(self.render_agent_stream(cx)))
             .into_any_element()
     }
 }

@@ -1,8 +1,73 @@
 use super::{command_center::wait, *};
 
 #[gpui::test]
+fn member_snapshot_changes_cancel_the_stream_and_keep_detail(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.bind_keys(
+        crate::gpui_shell::workspace::keyboard_bindings::chat_detail_navigation_bindings()
+    ));
+    let (panel, window) = open(cx);
+    let mut original = snapshot();
+    original.members[0].channel = Some("acp".into());
+    panel.update(window, |panel, cx| {
+        let fetch_snapshot = original.clone();
+        panel.fetch = Arc::new(move |_| TeamsFetchResult {
+            endpoint: Some(endpoint()), online: true, snapshot: Ok(fetch_snapshot.clone()), matches: Vec::new(),
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+
+    for (change, hint) in [
+        ("removed", "teams-detail-member-missing"),
+        ("pty", "teams-detail-member-terminal"),
+        ("offline", "teams-detail-member-session-unavailable"),
+        ("leave", "teams-detail-member-session-unavailable"),
+        ("pane", "teams-detail-member-session-unavailable"),
+        ("channel", "teams-detail-member-session-unavailable"),
+    ] {
+        panel.update_in(window, |panel, window, cx| {
+            panel.apply(TeamsFetchResult {
+                endpoint: Some(endpoint()), online: true, snapshot: Ok(original.clone()), matches: Vec::new(),
+            }, cx);
+            panel.open_sidebar_member_detail("m1".into(), window, cx);
+            assert!(panel.current_agent_stream().is_some());
+        });
+        draw(window);
+        let mut next = original.clone();
+        match change {
+            "removed" => next.members.clear(),
+            "pty" => next.members[0].channel = Some("pty".into()),
+            "offline" => next.members[0].state = "offline".into(),
+            "leave" => next.members[0].on_leave = true,
+            "pane" => next.members[0].pane_id = Some(8),
+            "channel" => next.members[0].channel = Some("rpc".into()),
+            _ => unreachable!(),
+        }
+        panel.update(window, |panel, cx| {
+            assert!(panel.apply(TeamsFetchResult {
+                endpoint: Some(endpoint()), online: true, snapshot: Ok(next), matches: Vec::new(),
+            }, cx));
+            assert!(panel.agent_stream.is_none(), "{change}");
+            cx.notify();
+        });
+        draw(window);
+        assert!(window.debug_bounds(hint).is_some(), "{change}");
+        assert!(window.debug_bounds("teams-agent-injection").is_none(), "{change}");
+        panel.update_in(window, |panel, window, _| {
+            assert!(panel.sidebar_detail_focus.is_focused(window), "{change}");
+        });
+        window.simulate_keystrokes("escape");
+        draw(window);
+        assert!(window.debug_bounds("teams-sidebar-member-detail").is_none(), "{change}");
+    }
+}
+
+#[gpui::test]
 fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAppContext) {
     use std::io::{BufRead, BufReader, Read, Write};
+    cx.update(|cx| cx.bind_keys(
+        crate::gpui_shell::workspace::keyboard_bindings::chat_detail_navigation_bindings()
+    ));
     let (panel, window) = open(cx);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -21,6 +86,8 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     });
     let resets = Arc::new(AtomicUsize::new(0));
     let count = resets.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let requests = polls.clone();
     let server = std::thread::spawn(move || {
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
@@ -50,6 +117,7 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
                 r#"{"ok":true}"#
             } else {
                 assert!(request.starts_with("GET /api/projects/proj/members/m1/stream?since_seq="));
+                requests.fetch_add(1, Ordering::SeqCst);
                 r#"{"ok":true,"seq":1,"member_id":"m1","events":[{"seq":1,"type":"permission","data":{"approval_id":"ap1","status":"pending"}}]}"#
             };
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
@@ -83,6 +151,39 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     click_control(window, "teams-agent-injection");
     window.simulate_input("hello");
     draw(window);
+    let (release_response, held_response) = futures::channel::oneshot::channel();
+    panel.update(window, |panel, _| panel.agent_stream_response_gate = Some(held_response));
+    window.executor().advance_clock(Duration::from_millis(500));
+    wait(window, |window| {
+        panel.read_with(window, |panel, _| panel.agent_stream_response_gate.is_none())
+    });
+    let pending_count = polls.load(Ordering::SeqCst);
+    let acp = panel.read_with(window, |panel, _| panel.data.clone());
+    panel.update(window, |panel, cx| {
+        let mut pty = acp.clone();
+        pty.members[0].channel = Some("pty".into());
+        pty.members[0].pane_id = Some(8);
+        let fetch_snapshot = pty.clone();
+        panel.fetch = Arc::new(move |_| TeamsFetchResult {
+            endpoint: None, online: true, snapshot: Ok(fetch_snapshot.clone()), matches: Vec::new(),
+        });
+        assert!(panel.apply(TeamsFetchResult {
+            endpoint: None, online: true, snapshot: Ok(pty), matches: Vec::new(),
+        }, cx));
+        cx.notify();
+    });
+    draw(window);
+    assert!(release_response.send(()).is_err(), "the old response callback was canceled");
+    for _ in 0..3 {
+        window.executor().advance_clock(Duration::from_millis(500));
+        draw(window);
+    }
+    assert!(window.debug_bounds("teams-detail-member-terminal").is_some());
+    assert!(window.debug_bounds("teams-agent-transcript").is_none());
+    assert_eq!(polls.load(Ordering::SeqCst), pending_count);
+    panel.update_in(window, |panel, window, _| {
+        assert!(panel.sidebar_detail_focus.is_focused(window));
+    });
     window.simulate_keystrokes("escape");
     draw(window);
     assert!(window.debug_bounds("teams-agent-injection").is_none());
@@ -91,6 +192,17 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
         assert!(panel.agent_stream.is_none());
         assert!(panel.agent_stream_drafts.values().any(|draft| draft == "hello"));
     });
+    panel.update(window, |panel, cx| {
+        let fetch_snapshot = acp.clone();
+        panel.fetch = Arc::new(move |_| TeamsFetchResult {
+            endpoint: None, online: true, snapshot: Ok(fetch_snapshot.clone()), matches: Vec::new(),
+        });
+        panel.apply(TeamsFetchResult {
+            endpoint: None, online: true, snapshot: Ok(acp), matches: Vec::new(),
+        }, cx);
+        cx.notify();
+    });
+    draw(window);
     click_control(window, "teams-agent-stream-m1");
     wait(window, |window| window.debug_bounds("teams-agent-transcript").is_some());
     click_control(window, "teams-agent-injection");
