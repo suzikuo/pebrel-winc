@@ -5070,10 +5070,10 @@ export async function startDaemon({
         if (mid === "approver" || mid === approverId()) {
           return sendJson(res, 409, { ok: false, error: "approver_protected" });
         }
-        memberQuota.cancel(mid);
         await rpcSessions?.close(mid);
         dismissMemberAcpApprovals(mid, "member_stopped", { trigger: "member_stop" });
         const result = store.stopMember(mid);
+        memberQuota.cancel(mid);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
         return sendJson(res, 200, {
           ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },

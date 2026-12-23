@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
-import { memberOperationError } from "./member-quota.mjs";
+import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
 import { PiAgentSession } from "./pi-agent-session.mjs";
 import { startPiRuntimeHost } from "./pi-runtime-host.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
@@ -426,4 +426,106 @@ test("new PTY launch uses each catalog's MCP flag, validates readiness and disca
     readViewport: () => `Do you trust the files in this folder\n${ready}`, close: async (receipt) => dropped.push(receipt.pane_id),
   }), { code: "agent_ready_timeout" });
   assert.deepEqual(dropped, [9]);
+});
+
+test("a paused pane-less RPC member restarts once after stop and ignores late close signals", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-quota-stop-"));
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(bus);
+  const roster = [
+    member("dev", { transport: "rpc" }),
+    member("qa"),
+    member("relay", { transport: "rpc" }),
+    member("lead", { is_coordinator: true }),
+  ];
+  fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({ team: "test", roots: [root], members: roster }));
+  const quota = providerQuota({ message: "usage limit exceeded" });
+  const rpcPane = (id) => ({ member_id: id, rpc_session: `rpc-${id}`, state_change_seq: 2, task_state: "failed",
+    agent: { kind: "pi", session_id: `sess-${id}`, generation: 1 },
+    provider_quota: { context: `sess-${id}`, seq: 2, signal: quota } });
+  const identityFor = (id) => paneIdentity(rpcPane(id));
+  let daemon;
+  const closes = [];
+  const late = [];
+  const sessions = {
+    wantsRpc: (id) => id === "dev" || id === "relay",
+    async close(id) {
+      closes.push(id);
+      daemon.store.headless.add(id);
+      const live = daemon.store.getMember(id);
+      const identity = identityFor(id);
+      daemon.memberQuota.signal(live, identity, `${identity}:rpc:4`, quota);
+      daemon.store.headless.delete(id);
+      setImmediate(() => {
+        late.push(daemon.memberQuota.signal(daemon.store.getMember(id), identity, `${identity}:rpc:8`, quota));
+      });
+    },
+    async startResult(member) {
+      daemon.store.headless.add(member.id);
+      return { created: true, session: { id: `next-${member.id}`, pane: { exited: false, task_state: "idle", member_id: member.id } } };
+    },
+  };
+  daemon = await orchFixture.standalone({
+    projectRoot: root, busDir: bus, leaseTtlMs: 10_000, keepaliveEnabled: false, agentSessions: sessions,
+    pebrelListFn: () => ({ ok: true, result: { ...instance, panes: [] } }),
+    pebrelReadViewportFn: () => ready,
+    pebrelPaneCloseFn: () => ok,
+    pebrelSendFn: () => ok,
+  });
+  t.after(async () => {
+    await daemon?.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const request = async (route, input) => {
+    const response = await fetch(`${daemon.meta.url}${route}`, { method: input == null ? "GET" : "POST",
+      body: input == null ? undefined : JSON.stringify(input),
+      headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" } });
+    return { status: response.status, body: await response.json() };
+  };
+  for (const id of ["dev", "relay"]) {
+    daemon.store.upsertMember({ ...roster.find((item) => item.id === id), pane_id: null, window_id: null, state: "running", worktree: root });
+    daemon.store.headless.add(id);
+    const identity = identityFor(id);
+    assert.equal(daemon.memberQuota.signal(daemon.store.getMember(id), identity, `${identity}:rpc:1`, quota), true);
+  }
+  daemon.store.upsertMember({ ...roster[1], pane_id: 2, window_id: 1, state: "idle" });
+  assert.equal(daemon.memberQuota.frozen("dev"), true, "seated RPC member still records quota");
+
+  const stopped = await request("/members/dev/stop", {});
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+  assert.equal(stopped.body.stopped, true);
+  assert.deepEqual(closes, ["dev"]);
+  assert.equal(daemon.store.getMember("dev").state, "offline");
+  assert.equal(daemon.store.getMember("dev").pane_id, null);
+  assert.equal(daemon.store.headless.has("dev"), false);
+  assert.equal(daemon.memberQuota.get("dev"), undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(late, [false]);
+  assert.equal(daemon.memberQuota.frozen("dev"), false);
+
+  const probe = new MemberQuota({ store: daemon.store, now: () => Date.parse("2026-12-10T12:00:00Z"), runtime: {
+    currentPane: () => true, readViewport: async () => ready, unbindTurn() {},
+  } });
+  await probe.observe(daemon.store.getMember("dev"), rpcPane("dev"), instance);
+  assert.equal(probe.get("dev"), undefined);
+  await probe.observe(daemon.store.getMember("qa"), { ...pane(2), provider_failure: { context: "pi-2", seq: 3, message: "usage limit exceeded" } }, instance);
+  assert.equal(probe.frozen("qa"), true, "a live pane still pauses on a quota failure");
+
+  const restarted = await request("/members", {
+    id: "dev", role: "dev", cli: "pi", model: "default", adapter_host: true, pane_id: null, window_id: null, worktree: root,
+  });
+  assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
+  assert.equal(restarted.body.ok, true);
+  assert.notEqual(restarted.body.member?.state, "quota_paused");
+  assert.equal(daemon.memberQuota.frozen("dev"), false);
+  assert.equal(daemon.store.headless.has("dev"), true);
+
+  const teamStop = await request("/members/stop-team", { closed_pane_ids: [] });
+  assert.equal(teamStop.status, 200, JSON.stringify(teamStop.body));
+  assert.equal(closes.includes("relay"), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(daemon.store.getMember("relay").state, "offline");
+  assert.equal(daemon.memberQuota.frozen("relay"), false);
+  assert.equal(daemon.store.getMember("qa").state, "idle");
+  assert.equal(probe.frozen("qa"), true);
 });
