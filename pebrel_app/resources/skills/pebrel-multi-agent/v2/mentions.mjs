@@ -6,7 +6,8 @@ export const BROADCAST_ALIASES = ["all", "全员", "所有人"];
 
 const BROADCAST_SET = new Set(BROADCAST_ALIASES);
 const ASCII_RUN_CHAR = /[A-Za-z0-9_-]/;
-const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})/;
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})/;
+const INDENTED_CODE = /^(?: {4}|\t)/;
 const URL_RE = /\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:)[^\s<>"'`]+/gi;
 const EMAIL_RE = /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+/g;
 
@@ -14,9 +15,22 @@ function markRange(mask, start, end) {
   for (let i = Math.max(0, start); i < Math.min(mask.length, end); i += 1) mask[i] = 1;
 }
 
+function stripQuotePrefix(line, limit = Infinity) {
+  let rest = line;
+  let depth = 0;
+  while (depth < limit) {
+    const match = /^ {0,3}> ?/.exec(rest);
+    if (!match) break;
+    rest = rest.slice(match[0].length);
+    depth += 1;
+  }
+  return { rest, depth };
+}
+
 function protectedMask(text) {
   const mask = new Uint8Array(text.length);
-  // Fenced code blocks (backtick or tilde fences) are protected line-wise.
+  // Fenced code blocks (backtick or tilde, also inside blockquotes) and
+  // four-space/tab indented code blocks are protected line-wise.
   let offset = 0;
   let fence = null;
   let fenceStart = 0;
@@ -24,17 +38,24 @@ function protectedMask(text) {
     const newline = text.indexOf("\n", offset);
     const lineEnd = newline === -1 ? text.length : newline;
     const line = text.slice(offset, lineEnd).replace(/\r$/, "");
-    const match = FENCE_LINE.exec(line);
     if (fence == null) {
+      const { rest } = stripQuotePrefix(line);
+      const match = FENCE_LINE.exec(rest);
       if (match) {
-        fence = { char: match[1][0], length: match[1].length };
+        const { depth } = stripQuotePrefix(line);
+        fence = { char: match[1][0], length: match[1].length, depth };
         fenceStart = offset;
+      } else if (INDENTED_CODE.test(rest)) {
+        markRange(mask, offset, lineEnd);
       }
     } else {
-      const closing = new RegExp(`^[ \\t]*\\${fence.char}{${fence.length},}[ \\t]*$`);
-      if (closing.test(line)) {
-        markRange(mask, fenceStart, lineEnd);
-        fence = null;
+      const inner = stripQuotePrefix(line, fence.depth);
+      if (inner.depth === fence.depth) {
+        const closing = new RegExp(`^ {0,3}${fence.char}{${fence.length},}[ \\t]*$`);
+        if (closing.test(inner.rest)) {
+          markRange(mask, fenceStart, lineEnd);
+          fence = null;
+        }
       }
     }
     offset = newline === -1 ? text.length : newline + 1;

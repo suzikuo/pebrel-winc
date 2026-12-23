@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { OrchStore } from "./db.mjs";
-import { resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
+import { loadApproverConfig, resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
 import { applyLaunchedAgent, applyPendingAgent, commitPendingAgentIfMatches, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
 import { resolveTeamRole } from "./team.mjs";
 import { messageDeliverableToRunning, deliverRunning } from "./delivery.mjs";
@@ -342,6 +342,30 @@ test("B2 approver model single source and lead pending-agent helpers", (t) => {
     configured_model: "env-model", source: "env", http_enabled: true, effective_model: "env-model",
     editable: false, apply_timing: "restart", env_override: true,
   });
+  // Whitespace-only env/config values are blank and share one parse with the projection.
+  writeConfig({ api_base: "  http://127.0.0.1:9/v1  ", api_key: credential, model: "file-model" });
+  const blankEnv = { ORCH_APPROVER_API_BASE: "   ", ORCH_APPROVER_API_KEY: "  ", ORCH_APPROVER_MODEL: "   ", ORCH_APPROVER_TIMEOUT_MS: "   " };
+  const blankLoaded = loadApproverConfig(configPath, blankEnv);
+  assert.equal(blankLoaded.model, "file-model");
+  assert.equal(blankLoaded.httpEnabled, true);
+  assert.equal(blankLoaded.timeoutMs, 12000);
+  const blankProjection = resolveApproverModel({ configPath, env: blankEnv });
+  assert.equal(blankProjection.configured_model, "file-model");
+  assert.equal(blankProjection.source, "config");
+  assert.equal(blankProjection.http_enabled, true);
+  assert.equal(blankProjection.effective_model, blankLoaded.model);
+  writeConfig({ api_base: "http://127.0.0.1:9/v1", api_key: credential, model: "   " });
+  const blankModel = { ORCH_APPROVER_MODEL: "   " };
+  const blankLoadedModel = loadApproverConfig(configPath, blankModel);
+  assert.equal(blankLoadedModel.model, "deepseek-chat");
+  const blankModelProjection = resolveApproverModel({ configPath, env: blankModel });
+  assert.equal(blankModelProjection.configured_model, null);
+  assert.equal(blankModelProjection.source, "default");
+  assert.equal(blankModelProjection.effective_model, blankLoadedModel.model);
+  writeConfig({ api_base: "http://127.0.0.1:9/v1", api_key: "   ", model: "file-model" });
+  assert.equal(loadApproverConfig(configPath, {}).httpEnabled, false);
+  assert.equal(resolveApproverModel({ configPath, env: {} }).http_enabled, false);
+  assert.equal(resolveApproverModel({ configPath, env: {} }).effective_model, null);
   // Legacy team member model / llm_guard never override the canonical approver model.
   const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-legacy-"));
   t.after(() => fs.rmSync(legacyDir, { recursive: true, force: true }));
@@ -466,6 +490,28 @@ test("B2 daemon approval model hot apply and env override read-only", async (t) 
     configured_model: null, source: "default", http_enabled: true, effective_model: "deepseek-chat",
     editable: true, apply_timing: "hot", env_override: false,
   });
+  // Online projection reflects the loaded runtime config, not later disk edits.
+  const httpConfigPath = path.join(httpFixture.bus, "v2", "approver.json");
+  fs.writeFileSync(httpConfigPath, JSON.stringify({
+    api_base: "http://127.0.0.1:9/v1", api_key: credential, model: "disk-only-model",
+  }));
+  res = await httpFixture.request("/approval/config");
+  assert.equal(res.data.approver_model.configured_model, null);
+  assert.equal(res.data.approver_model.source, "default");
+  assert.equal(res.data.approver_model.effective_model, "deepseek-chat");
+  assert.equal(httpFixture.daemon.approver.config.model, "deepseek-chat");
+  httpFixture.daemon.approver.reloadConfig();
+  res = await httpFixture.request("/approval/config");
+  assert.equal(res.data.approver_model.configured_model, "disk-only-model");
+  assert.equal(res.data.approver_model.source, "config");
+  assert.equal(res.data.approver_model.effective_model, "disk-only-model");
+  // Restore the loaded runtime config before exercising the hot update path.
+  fs.writeFileSync(httpConfigPath, JSON.stringify({
+    api_base: "http://127.0.0.1:9/v1", api_key: credential,
+  }));
+  httpFixture.daemon.approver.reloadConfig();
+  res = await httpFixture.request("/approval/config");
+  assert.equal(res.data.approver_model.effective_model, "deepseek-chat");
   res = await httpFixture.request("/approval/config", { approver_model: "qwen-max" }, "PUT");
   assert.equal(res.status, 200);
   assert.equal(res.data.approver_model.effective_model, "qwen-max");
@@ -475,6 +521,22 @@ test("B2 daemon approval model hot apply and env override read-only", async (t) 
   assert.equal(res.data.approver_model_apply.effective_model, "qwen-max");
   assert.equal(res.data.prev_approver_model, "deepseek-chat");
   assert.equal(httpFixture.daemon.approver.config.model, "qwen-max");
+
+  const blankFixture = await daemonFixture(t, {
+    env: {
+      ORCH_APPROVER_API_BASE: "http://127.0.0.1:9/v1", ORCH_APPROVER_API_KEY: credential, ORCH_APPROVER_MODEL: "   ",
+    },
+    seed({ bus }) {
+      fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+      fs.writeFileSync(path.join(bus, "v2", "approver.json"), JSON.stringify({ model: "file-model" }));
+    },
+  });
+  res = await blankFixture.request("/approval/config");
+  assert.equal(blankFixture.daemon.approver.config.model, "file-model");
+  assert.equal(res.data.approver_model.configured_model, "file-model");
+  assert.equal(res.data.approver_model.source, "config");
+  assert.equal(res.data.approver_model.http_enabled, true);
+  assert.equal(res.data.approver_model.effective_model, "file-model");
 });
 
 test("B1/B2/B3 daemon HTTP contracts: startup hold gate, pending API, lead next-start, clear watermark", async (t) => {

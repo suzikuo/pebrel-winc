@@ -39,7 +39,7 @@ import {
 } from "./memory.mjs";
 import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
-import { ResidentApprover, computeFingerprint, APPROVAL_MODES, resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
+import { ResidentApprover, computeFingerprint, APPROVAL_MODES, approverModelFromConfig, writeApproverModelFile } from "./approver.mjs";
 import { applyLaunchedAgent, applyPendingAgent, buildNextStartAgent, commitPendingAgentIfMatches, nextStartAgentProjection, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
 import { resolveRuntimeEndpoint } from "./pebrel-runtime-client.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
@@ -2676,7 +2676,7 @@ export async function startDaemon({
   }
 
   function approverModelProjection(applyTiming = "hot") {
-    return resolveApproverModel({ configPath: approverCfgPath, env, applyTiming });
+    return approverModelFromConfig(approver.config, { applyTiming });
   }
 
   function approvalConfigPayload() {

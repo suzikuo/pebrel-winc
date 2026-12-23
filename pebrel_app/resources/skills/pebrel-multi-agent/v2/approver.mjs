@@ -274,29 +274,63 @@ function readApproverConfigFile(configPath = null) {
   }
 }
 
+function firstNonBlank(...values) {
+  for (const value of values) {
+    const text = String(value ?? "").trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+// Shared source parsing for the runtime approver config and every projection.
+function resolveApproverSettings(configPath, env) {
+  const fileCfg = readApproverConfigFile(configPath);
+  const envModel = String(env?.ORCH_APPROVER_MODEL ?? "").trim();
+  const fileModel = String(fileCfg?.model ?? "").trim();
+  const configuredModel = envModel || fileModel || null;
+  const apiBase = firstNonBlank(env?.ORCH_APPROVER_API_BASE, fileCfg?.api_base).replace(/\/+$/, "");
+  const apiKey = firstNonBlank(env?.ORCH_APPROVER_API_KEY, fileCfg?.api_key);
+  const timeoutRaw = firstNonBlank(env?.ORCH_APPROVER_TIMEOUT_MS, fileCfg?.timeout_ms);
+  return {
+    fileCfg,
+    envModel,
+    fileModel,
+    configuredModel,
+    apiBase,
+    apiKey,
+    timeoutMs: timeoutRaw ? Number(timeoutRaw) : 12000,
+    httpEnabled: Boolean(apiBase && apiKey),
+    envOverride: Boolean(envModel),
+    model: configuredModel || DEFAULT_APPROVER_MODEL,
+  };
+}
+
+// Single source of truth for projecting a loaded runtime config. Online callers
+// pass the ResidentApprover's current config so disk edits stay pending until a
+// reload; offline callers pass the result of resolveApproverModel's disk read.
+export function approverModelFromConfig(config, { applyTiming = "hot" } = {}) {
+  const configuredModel = String(config?.configuredModel ?? "").trim() || null;
+  const envOverride = Boolean(config?.envOverride);
+  const httpEnabled = Boolean(config?.httpEnabled);
+  const source = envOverride ? "env" : configuredModel ? "config" : httpEnabled ? "default" : "none";
+  return {
+    configured_model: configuredModel,
+    source,
+    http_enabled: httpEnabled,
+    effective_model: httpEnabled ? String(config?.model ?? "").trim() || DEFAULT_APPROVER_MODEL : null,
+    editable: !envOverride,
+    apply_timing: envOverride ? "restart" : applyTiming,
+    env_override: envOverride,
+  };
+}
+
 // Single source of truth for the approver model projection. Environment override
 // wins and is read-only; otherwise approver.json `model`. The model only becomes
 // the effective runtime model when HTTP approval is really enabled (api_base and
 // api_key, from env or approver.json); default model is effective only then.
 // Legacy member.model / team.llm_guard are intentionally ignored.
 export function resolveApproverModel({ configPath = null, env = process.env, applyTiming = "hot" } = {}) {
-  const fileCfg = readApproverConfigFile(configPath);
-  const envModel = String(env?.ORCH_APPROVER_MODEL ?? "").trim();
-  const fileModel = String(fileCfg?.model ?? "").trim();
-  const configuredModel = envModel || fileModel || null;
-  const apiBase = (env?.ORCH_APPROVER_API_BASE || fileCfg?.api_base || "").trim().replace(/\/+$/, "");
-  const apiKey = (env?.ORCH_APPROVER_API_KEY || fileCfg?.api_key || "").trim();
-  const httpEnabled = Boolean(apiBase && apiKey);
-  const source = envModel ? "env" : fileModel ? "config" : httpEnabled ? "default" : "none";
-  return {
-    configured_model: configuredModel,
-    source,
-    http_enabled: httpEnabled,
-    effective_model: httpEnabled ? configuredModel || DEFAULT_APPROVER_MODEL : null,
-    editable: !envModel,
-    apply_timing: envModel ? "restart" : applyTiming,
-    env_override: Boolean(envModel),
-  };
+  return approverModelFromConfig(resolveApproverSettings(configPath, env), { applyTiming });
 }
 
 export function writeApproverModelFile(configPath, model) {
@@ -318,17 +352,16 @@ export function writeApproverModelFile(configPath, model) {
 }
 
 export function loadApproverConfig(configPath = null, env = process.env) {
-  let fileCfg = readApproverConfigFile(configPath);
-  const apiBase = (env?.ORCH_APPROVER_API_BASE || fileCfg.api_base || "").trim().replace(/\/+$/, "");
-  const apiKey = (env?.ORCH_APPROVER_API_KEY || fileCfg.api_key || "").trim();
-  const model = (env?.ORCH_APPROVER_MODEL || fileCfg.model || DEFAULT_APPROVER_MODEL).trim();
-  const timeoutMs = Number(env?.ORCH_APPROVER_TIMEOUT_MS || fileCfg.timeout_ms || 12000);
+  const settings = resolveApproverSettings(configPath, env);
+  const { fileCfg } = settings;
   return {
-    apiBase,
-    apiKey,
-    model,
-    timeoutMs,
-    httpEnabled: Boolean(apiBase && apiKey),
+    apiBase: settings.apiBase,
+    apiKey: settings.apiKey,
+    model: settings.model,
+    timeoutMs: settings.timeoutMs,
+    httpEnabled: settings.httpEnabled,
+    configuredModel: settings.configuredModel,
+    envOverride: settings.envOverride,
     mode: fileCfg.mode ? String(fileCfg.mode) : null,
     policy: fileCfg.policy && typeof fileCfg.policy === "object" ? fileCfg.policy : null,
   };

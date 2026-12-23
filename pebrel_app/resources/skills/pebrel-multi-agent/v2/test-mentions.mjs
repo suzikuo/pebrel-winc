@@ -43,6 +43,13 @@ test("mention scanner preserves ids, Chinese adjacency, longest match and protec
   assert.deepEqual(mentionTargets("`@pm` @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("```\n@pm @全员\n```\n@dev", ids), { broadcast: false, ids: ["dev"] });
   assert.deepEqual(mentionTargets("~~~\n@pm\n~~~\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("    @pm", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(mentionTargets("    @pm @全员", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(mentionTargets("说明\n    @pm @全员\n结束 @qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("> ~~~js\n> @pm\n> ~~~\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("> ~~~\n> @全员\n> ~~~", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(mentionTargets("> @pm", ids), { broadcast: false, ids: ["pm"] });
+  assert.deepEqual(mentionTargets(">     @pm", ids), { broadcast: false, ids: [] });
   assert.deepEqual(mentionTargets("\\@pm @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("https://example.com/@pm @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("mail pm@example.com @qa", ids), { broadcast: false, ids: ["qa"] });
@@ -69,6 +76,11 @@ test("human group delivery uses one scanner for ordinary, broadcast and unknown 
   // Unknown, protected and split ASCII runs do not notify known short ids.
   assert.equal(receipts(store, send("@unknown @pm2")), null);
   assert.deepEqual(receipts(store, send("`@pm` \\@pm https://x.test/@pm pm@example.com @qa")), { qa: "queued" });
+  // Indented code and fenced code inside a quote produce no recipients.
+  assert.equal(receipts(store, send("    @pm")), null);
+  assert.equal(receipts(store, send("    @pm @全员")), null);
+  assert.deepEqual(receipts(store, send("说明\n    @pm @全员\n结束 @qa")), { qa: "queued" });
+  assert.equal(receipts(store, send("> ~~~js\n> @pm\n> @全员\n> ~~~")), null);
 });
 
 test("legacy Unicode member ids still resolve in ordinary delivery", (t) => {
@@ -94,6 +106,8 @@ test("group protocol delivery limits recipients and checks mentioned protocol me
   // Broadcast aliases and protected mentions never trigger membership checks.
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "@所有人在吗" }).thread_id, "group");
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "`@outside` @unknown" }).thread_id, "group");
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "    @outside" }).thread_id, "group");
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "> ~~~\n> @outside\n> ~~~" }).thread_id, "group");
 });
 
 test("joint review uses scanned mention order and treats protected broadcast text literally", (t) => {
