@@ -616,6 +616,7 @@ impl TeamsPanel {
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
+            self.discussion_sidebar.new_discussion_project = None;
             self.discussion_sidebar.pause();
             self.chat_detail.report_task = None;
             self.reports_task = None;
@@ -646,6 +647,7 @@ impl TeamsPanel {
         let mut changed = false;
         if let Some(endpoint) = outcome.endpoint {
             if self.endpoint.as_ref() != Some(&endpoint) {
+                self.data.project_snapshot_unavailable = true;
                 self.discussion_sidebar.pause();
                 self.endpoint = Some(endpoint);
                 changed = true;
@@ -654,6 +656,7 @@ impl TeamsPanel {
         if self.online != outcome.online {
             self.online = outcome.online;
             if !self.online {
+                self.data.project_snapshot_unavailable = true;
                 self.discussion_sidebar.pause();
             }
             changed = true;
@@ -773,6 +776,8 @@ impl TeamsPanel {
                 }
             },
             Err(message) => {
+                changed |= !self.data.project_snapshot_unavailable;
+                self.data.project_snapshot_unavailable = true;
                 changed |= self.reconcile_agent_stream(cx);
                 // Keep the previous lists so a transient outage does not erase
                 // approvals or members the user was looking at.

@@ -209,6 +209,48 @@ fn discussion_sidebar_targets_channels_and_creation_in_the_clicked_team(cx: &mut
 }
 
 #[gpui::test]
+fn discussion_sidebar_retries_full_snapshot_before_opening_target_roster(cx: &mut TestAppContext) {
+    let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (panel, window) = open_discussion_sidebar(cx, |_| {
+        Ok(vec![crate::teams::ThreadInfo { id: "beta-topic".into(), ..Default::default() }])
+    }, fetches.clone());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let beta_fetches = attempts.clone();
+    panel.update(window, |panel, _| {
+        let fetch = panel.fetch.clone();
+        panel.fetch = Arc::new(move |query| {
+            let failed = query.project_id.as_deref() == Some("beta")
+                && beta_fetches.fetch_add(1, Ordering::SeqCst) == 0;
+            let mut outcome = fetch(query);
+            if failed {
+                let snapshot = outcome.snapshot.as_mut().unwrap();
+                snapshot.project_snapshot_unavailable = true;
+                snapshot.members.clear();
+                // The lighter endpoint still returned the team's threads.
+                assert!(!snapshot.discussion_list_failed && !snapshot.threads.is_empty());
+            }
+            outcome
+        });
+    });
+    click(window, "teams-workspace-disclosure-beta");
+    click(window, "teams-chat-new-thread-beta");
+    draw(window);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(window.debug_bounds("teams-chat-thread-beta-topic").is_some());
+    assert!(window.debug_bounds("teams-new-thread-roster-feedback").is_some());
+    assert!(window.debug_bounds("teams-new-thread-dialog").is_none());
+
+    click(window, "teams-new-thread-roster-retry");
+    draw(window);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(fetches.lock().unwrap().last().unwrap().project_id.as_deref(), Some("beta"));
+    assert!(window.debug_bounds("teams-new-thread-roster-feedback").is_none());
+    assert!(window.debug_bounds("teams-new-thread-dialog").is_some());
+    assert!(window.debug_bounds("teams-new-thread-member-beta-member").is_some());
+    assert!(window.debug_bounds("teams-new-thread-member-m1").is_none());
+}
+
+#[gpui::test]
 fn workspace_drawer_overlays_the_conversation_and_reopens_at_the_roster(cx: &mut TestAppContext) {
     use super::super::chat_details::ChatDetailView;
 

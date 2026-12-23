@@ -340,6 +340,7 @@ impl TeamsPanel {
         self.begin_team_switch(cx);
         let all_projects = std::mem::take(&mut self.data.all_projects);
         self.data = TeamsSnapshot {
+            project_snapshot_unavailable: true,
             project: all_projects.iter().find(|p| p.id == project_id).cloned(),
             all_projects,
             hub_matches: std::mem::take(&mut self.data.hub_matches),

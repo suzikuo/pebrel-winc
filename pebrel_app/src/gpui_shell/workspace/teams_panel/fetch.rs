@@ -34,6 +34,8 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub runs: Vec<Run>,
     pub recent_messages: Vec<TeamMessage>,
     pub threads: Vec<ThreadInfo>,
+    /// The bound project's full snapshot has not arrived or its request failed.
+    pub project_snapshot_unavailable: bool,
     /// Neither the project snapshot nor the lightweight endpoint returned a list.
     pub discussion_list_failed: bool,
     pub protocols: Vec<ThreadProtocol>,
@@ -389,6 +391,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             .filter(|approval| project.as_ref().is_some_and(|p| p.id == approval.project_id))
             .cloned()
             .collect();
+        let mut project_snapshot_unavailable = false;
         let mut discussion_list_failed = false;
         let (
             pending_held,
@@ -446,6 +449,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     degradation,
                 ),
                 Err(_) => {
+                    project_snapshot_unavailable = true;
                     discussion_list_failed = true;
                     (
                         crate::teams::HeldSummary::default(),
@@ -537,6 +541,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             runs,
             recent_messages,
             threads,
+            project_snapshot_unavailable,
             discussion_list_failed,
             protocols,
             joint_reviews,

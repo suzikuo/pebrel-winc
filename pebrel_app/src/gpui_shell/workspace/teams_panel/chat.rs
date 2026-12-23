@@ -501,6 +501,7 @@ impl TeamsPanel {
     }
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
+        self.discussion_sidebar.new_discussion_project = None;
         if self.select_channel(thread_id, cx) {
             self.sync_chat_feed(cx);
             self.start_fetch(cx);
@@ -510,7 +511,6 @@ impl TeamsPanel {
 
     /// Update the channel and its saved view before the caller chooses what to fetch.
     pub(super) fn select_channel(&mut self, thread_id: String, cx: &mut Context<'_, Self>) -> bool {
-        self.discussion_sidebar.new_discussion_project = None;
         let was_anchored = self.chat_anchor_rowid.is_some();
         if self.selected_thread_id != thread_id {
             self.stash_channel_view(cx);

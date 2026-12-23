@@ -1193,6 +1193,7 @@ impl TeamsPanel {
                 .children(self.render_feedback_banner(cx))
                 .child(self.render_conversation_header(width, cx))
                 .children(self.render_workspace_approval_strip(cx))
+                .children(self.render_new_discussion_retry(cx))
                 .child(div().flex_1().min_h_0().w_full().child(body))
                 .children(self.render_member_menu())
                 .into_any_element();
@@ -1227,7 +1228,8 @@ impl TeamsPanel {
             .text_sm();
 
         root = root.child(status).when(!self.wide_chat, |root| root.child(self.command_center_button(cx)))
-            .children(self.render_terminal_route(cx));
+            .children(self.render_terminal_route(cx))
+            .children(self.render_new_discussion_retry(cx));
         if let Some(label) = self.report_loading.clone() {
             root = root.child(
                 div()

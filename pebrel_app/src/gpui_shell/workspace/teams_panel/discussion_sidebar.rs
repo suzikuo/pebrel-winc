@@ -72,7 +72,6 @@ impl DiscussionSidebar {
     }
 
     pub(super) fn pause(&mut self) {
-        self.new_discussion_project = None;
         for entry in self.projects.values_mut() {
             entry.request = None;
         }
@@ -134,7 +133,7 @@ impl TeamsPanel {
             self.workspace_team_search_pending = false;
             self.terminal_route = None;
         }
-        if bound && !(self.loading && self.data.threads.is_empty()) {
+        if bound && !self.loading && self.can_create_discussion(&project_id) {
             self.open_new_thread_dialog(window, cx);
             cx.notify();
             return;
@@ -144,10 +143,52 @@ impl TeamsPanel {
             self.enter_team_chat();
         }
         self.discussion_sidebar.new_discussion_project = Some(project_id);
-        if !bound {
+        if !bound || !self.loading {
             self.start_fetch(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn render_new_discussion_retry(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<gpui::AnyElement> {
+        let target = self.discussion_sidebar.new_discussion_project.as_deref()?;
+        if self.can_create_discussion(target) {
+            return None;
+        }
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let status = if self.loading {
+            Message::CommonLoading
+        } else {
+            Message::WorkspaceTeamsChatNewThreadRosterUnavailable
+        };
+        Some(h_flex()
+            .px_2()
+            .gap_2()
+            .flex_wrap()
+            .debug_selector(|| "teams-new-thread-roster-feedback".into())
+            .child(div().child(language.text(status)))
+            .child(Button::new("teams-new-thread-roster-retry")
+                .small()
+                .disabled(self.loading)
+                .debug_selector(|| "teams-new-thread-roster-retry".into())
+                .label(language.text(Message::CommonRetry))
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    if !panel.loading && panel.discussion_sidebar.new_discussion_project.is_some() {
+                        panel.start_fetch(cx);
+                        cx.notify();
+                    }
+                })))
+            .child(Button::new("teams-new-thread-roster-cancel")
+                .small()
+                .ghost()
+                .label(language.text(Message::CommonCancel))
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    panel.discussion_sidebar.new_discussion_project = None;
+                    cx.notify();
+                })))
+            .into_any_element())
     }
 
     pub(super) fn update_discussion_sidebar(&mut self) -> bool {

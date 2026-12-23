@@ -3,7 +3,20 @@ use super::*;
 use crate::teams::{CreateThreadRequest, ThreadProtocol};
 use std::cell::RefCell;
 
+fn discussion_candidate(member: &Member) -> bool {
+    !member.id.trim().is_empty() && !member.is_approver && member.id != "approver"
+}
+
 impl TeamsPanel {
+    pub(super) fn can_create_discussion(&self, project_id: &str) -> bool {
+        self.online
+            && !self.data.project_snapshot_unavailable
+            && !self.data.daemon_offline
+            && self.data.source != "local"
+            && self.data.project.as_ref().is_some_and(|project| project.id == project_id)
+            && self.data.members.iter().any(discussion_candidate)
+    }
+
     pub(super) fn open_new_thread_dialog(
         &mut self,
         window: &mut Window,
@@ -12,7 +25,7 @@ impl TeamsPanel {
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
             return;
         };
-        if self.creating_thread || !self.online || self.data.daemon_offline {
+        if self.creating_thread || !self.can_create_discussion(&project_id) {
             return;
         }
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -29,9 +42,7 @@ impl TeamsPanel {
             .data
             .members
             .iter()
-            .filter(|member| {
-                !member.id.trim().is_empty() && !member.is_approver && member.id != "approver"
-            })
+            .filter(|member| discussion_candidate(member))
             .cloned()
             .collect();
         let selected_cell = Rc::new(RefCell::new(Vec::<String>::new()));
