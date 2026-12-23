@@ -927,7 +927,7 @@ impl TeamsPanel {
         let active_protocol = self.protocol_for_thread(&active_id);
         let title = self.data.threads.iter().find(|t| t.id == active_id)
             .map(|t| thread_display_title(language, t, active_protocol))
-            .filter(|title| !title.is_empty()).unwrap_or(active_id);
+            .filter(|title| !title.is_empty()).unwrap_or_else(|| active_id.clone());
         let overlay = self.wide_chat && width < px(OVERLAY_WORKSPACE);
         let stacked = overlay && width < px(STACKED_HEADER);
         let available = if self.wide_chat && !overlay { width - team_list_width(width) } else { width };
@@ -980,12 +980,17 @@ impl TeamsPanel {
                     })),
             ))
             .children(if stacked { None } else { team.take() })
-            .child(div().id("teams-chat-channel-title").flex_1().min_w_0().truncate()
-                .tab_index(0).aria_label(title.clone()).font_weight(gpui::FontWeight::MEDIUM)
-                .focus(|style| style.text_color(theme.primary))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(channel_tip.clone()).build(window, cx))
-                .child(format!("# {title}")))
+            .child(div().flex_1().min_w_0().when_else(active_id == "general", |slot| {
+                slot.child(self.general_title_button(title.clone(), cx))
+            }, |slot| {
+                slot.child(div().id("teams-chat-channel-title").min_w_0().truncate()
+                    .tab_index(0).aria_label(title.clone()).font_weight(gpui::FontWeight::MEDIUM)
+                    .focus(|style| style.text_color(theme.primary))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(channel_tip.clone()).build(window, cx))
+                    .child(format!("# {title}")))
+            }))
             .children(status_bar)
+            .children(self.pending_held_button(cx))
             .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
                 .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
                 .aria_label(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))

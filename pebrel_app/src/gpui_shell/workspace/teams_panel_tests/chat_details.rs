@@ -50,6 +50,59 @@ fn open_conversation(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut Visua
 }
 
 #[gpui::test]
+fn held_entry_opens_the_member_pending_section_and_releases_it_on_back(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    assert!(window.debug_bounds("teams-held-entry").is_none());
+    panel.update(window, |panel, cx| {
+        panel.data.pending_held = crate::teams::HeldSummary {
+            total: 2,
+            members: vec![crate::teams::HeldMember {
+                member_id: "m1".into(), held_total: 2, batch_version: 3,
+            }],
+        };
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-held-entry");
+    draw(window);
+    click_control(window, "teams-held-member-m1");
+    draw(window);
+    assert!(window.debug_bounds("teams-pending-section").is_some());
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
+    });
+    click_control(window, "teams-detail-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-pending-section").is_none());
+    assert!(window.debug_bounds("teams-member-pending").is_some());
+    click_control(window, "teams-detail-back");
+    draw(window);
+    assert!(window.debug_bounds("teams-held-member-m1").is_some());
+}
+
+#[gpui::test]
+fn approver_capsule_opens_the_effective_model_in_read_only_mode(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    panel.update(window, |panel, cx| {
+        panel.data.members[0].is_approver = true;
+        panel.data.approval_config.approver_model = Some(crate::teams::ApproverModel {
+            effective_model: "env-model".into(),
+            source: "env".into(),
+            editable: false,
+            apply_timing: "restart".into(),
+        });
+        cx.notify();
+    });
+    click_control(window, "teams-chat-details");
+    draw(window);
+    click_control(window, "teams-agent-capsule-m1");
+    draw(window);
+    assert!(window.debug_bounds("teams-approver-model-dialog").is_some());
+    assert!(window.debug_bounds("teams-member-agent-dialog").is_none());
+    assert!(window.debug_bounds("teams-approver-model-save").is_none());
+}
+
+#[gpui::test]
 fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
     cx: &mut TestAppContext,
 ) {

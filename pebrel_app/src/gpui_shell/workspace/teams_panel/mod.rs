@@ -53,6 +53,8 @@ mod chat_files;
 mod chat_manage;
 mod chat_workspace;
 mod member_editor;
+mod pending;
+mod clear_history;
 mod chat_mentions;
 mod chat_joint;
 mod chat_undo;
@@ -176,6 +178,7 @@ pub(super) struct SidebarMemberDetail {
 pub(super) struct TeamsPanel {
     pub(super) data: TeamsSnapshot,
     pub(super) endpoint: Option<HubEndpoint>,
+    clear_history_task: Option<Task<()>>,
     pub(super) online: bool,
     create_team: Option<create::CreateTeamPanel>,
     agent_stream: Option<agent_stream::AgentStream>,
@@ -397,6 +400,7 @@ impl TeamsPanel {
         Self {
             data: TeamsSnapshot::default(),
             endpoint: None,
+            clear_history_task: None,
             online: false,
             create_team: None,
             agent_stream: None,

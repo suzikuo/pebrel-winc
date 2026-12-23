@@ -207,6 +207,7 @@ impl TeamsPanel {
         }
         let Some(project) = &self.data.project else { return };
         let key = (project.id.clone(), self.active_thread_id());
+        self.chat_detail.pending = None;
         self.chat_detail.report_task = None;
         if self.chat_detail.stack.contains(&chat_details::ChatDetailView::RunReports) {
             self.reports_task = None;

@@ -18,6 +18,7 @@ pub(super) struct ChatReportRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ChatDetailView {
     Members,
+    HeldMembers,
     Tasks,
     Approvals,
     RunReports,
@@ -31,6 +32,7 @@ pub(super) struct ChatDetailState {
     /// Bottom of the stack is the list; the top is what the pane shows now.
     pub stack: Vec<ChatDetailView>,
     pub scroll: gpui::ScrollHandle,
+    pub pending: Option<pending::PendingView>,
     pub row_focus: HashMap<String, gpui::FocusHandle>,
     pub selection: usize,
     pub report_body: Option<String>,
@@ -103,6 +105,7 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chat_detail.pending = None;
         self.chat_detail.stack.push(view);
         self.detail_focus.focus(window, cx);
         cx.notify();
@@ -129,6 +132,16 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.chat_detail.pending.take().is_some() {
+            self.detail_focus.focus(window, cx);
+            if self.current_agent_stream().is_none()
+                && let Some(ChatDetailView::Member(id)) = self.chat_detail.top().cloned()
+            {
+                self.start_member_stream(&id, window, cx);
+            }
+            cx.notify();
+            return true;
+        }
         let Some(popped) = self.chat_detail.stack.pop() else { return false };
         if matches!(popped, ChatDetailView::Member(_)) {
             self.release_agent_stream(cx);
@@ -255,6 +268,7 @@ impl TeamsPanel {
         };
         let language = crate::gpui_shell::config::ui_language(cx);
         let title = match &top {
+            ChatDetailView::HeldMembers => "有暂缓投递的成员".to_owned(),
             ChatDetailView::Approvals => language.text(Message::WorkspaceTeamsPendingApprovals).to_owned(),
             ChatDetailView::RunReports => language.text(Message::WorkspaceTeamsWorkspaceReportsByRun).to_owned(),
             ChatDetailView::Members => {
@@ -321,7 +335,9 @@ impl TeamsPanel {
             })
             .child(close);
 
-        let stream_visible = matches!(top, ChatDetailView::Member(_)) && self.current_agent_stream().is_some();
+        let stream_visible = matches!(top, ChatDetailView::Member(_))
+            && self.chat_detail.pending.is_none()
+            && self.current_agent_stream().is_some();
         let body = match &top {
             ChatDetailView::Members => vec![
                 self.render_member_list(cx),
@@ -331,6 +347,7 @@ impl TeamsPanel {
             ChatDetailView::Approvals => self.render_detail_approvals(window, cx),
             ChatDetailView::RunReports => vec![self.render_reports_view(cx)],
             ChatDetailView::Tasks => vec![self.render_task_list(cx)],
+            ChatDetailView::HeldMembers => vec![self.render_held_members(cx)],
             ChatDetailView::Member(id) => vec![self.render_member_detail(id, cx)],
             ChatDetailView::Task(id) => vec![self.render_task_detail(id, cx)],
             ChatDetailView::Report(_) => vec![self.render_report_detail(cx)],
@@ -517,7 +534,7 @@ impl TeamsPanel {
                 index == self.chat_detail.selection, ChatDetailView::Member(id.clone()), index);
             list = list.child(h_flex().gap_1().w_full().min_w_0().items_start()
                 .child(div().flex_1().min_w_0().child(row))
-                .child(Self::member_agent_button(member, owner.clone(), cx)));
+                .child(Self::member_agent_button(member, self.data.approval_config.approver_model.as_ref(), owner.clone(), cx)));
         }
         list.into_any_element()
     }
@@ -634,7 +651,7 @@ impl TeamsPanel {
         list.into_any_element()
     }
 
-    fn render_member_detail(&self, id: &str, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_member_detail(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let Some(member) = self.data.members.iter().find(|member| member.id == id).cloned()
@@ -656,7 +673,7 @@ impl TeamsPanel {
         let mut column = v_flex()
             .gap_1()
             .debug_selector(|| "teams-detail-member".to_owned())
-            .child(Self::member_agent_button(&member, cx.entity().downgrade(), cx))
+            .child(Self::member_agent_button(&member, self.data.approval_config.approver_model.as_ref(), cx.entity().downgrade(), cx))
             .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberTeam), team, muted))
             .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberId), member.id.clone(), muted))
             .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberRole), member.role.clone(), muted))
@@ -709,6 +726,9 @@ impl TeamsPanel {
             column = column.child(div().text_xs().text_color(muted)
                 .debug_selector(move || selector.into())
                 .child(language.text(message)));
+        }
+        if matches!(self.chat_detail.top(), Some(ChatDetailView::Member(current)) if current == id) {
+            column = column.child(self.render_pending_section(id, cx));
         }
         column.into_any_element()
     }
@@ -945,7 +965,7 @@ impl TeamsPanel {
         &mut self,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let Some(detail) = self.sidebar_member_detail.as_ref() else {
             return div().into_any_element();
         };

@@ -95,7 +95,7 @@ fn member_row(
                         })
                 }),
         )
-        .child(TeamsPanel::member_agent_button(member, owner.clone(), cx))
+        .child(TeamsPanel::member_agent_button(member, panel.data.approval_config.approver_model.as_ref(), owner.clone(), cx))
         .child(
             Button::new(SharedString::from(key.clone()))
                 .xsmall()
@@ -139,15 +139,15 @@ impl TeamsPanel {
         let language = crate::gpui_shell::config::ui_language(cx);
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             for (action, label) in [
-                ("config", Message::WorkspaceTeamsChatConfig),
-                ("dissolve", Message::WorkspaceTeamsChatDissolve),
+                ("config", language.text(Message::WorkspaceTeamsChatConfig)),
+                if id == "general" {
+                    ("clear", "清空聊天记录")
+                } else {
+                    ("dissolve", language.text(Message::WorkspaceTeamsChatDissolve))
+                },
             ] {
-                if action == "dissolve" && id == "general" {
-                    continue;
-                }
                 let owner = owner.clone();
                 let id = id.clone();
-                let label = language.text(label);
                 menu = menu.item(
                     PopupMenuItem::element(move |_, _| {
                         div()
@@ -158,9 +158,13 @@ impl TeamsPanel {
                         if let Some(panel) = owner.upgrade() {
                             panel.update(cx, |panel, cx| {
                                 panel.member_menu = None;
-                                panel.open_group_dialog(
-                                    id.clone(), action == "dissolve", window, cx,
-                                );
+                                if action == "clear" {
+                                    panel.open_general_clear(window, cx);
+                                } else {
+                                    panel.open_group_dialog(
+                                        id.clone(), action == "dissolve", window, cx,
+                                    );
+                                }
                                 cx.notify();
                             });
                         }

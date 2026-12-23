@@ -5,7 +5,115 @@ use super::*;
 use crate::teams::ApprovalConfigUpdate;
 use pebrel_settings::MultiMentionDefault;
 
+fn approver_model_source(model: &crate::teams::ApproverModel) -> &'static str {
+    match model.source.as_str() {
+        "env" => "环境变量 ORCH_APPROVER_MODEL",
+        "config" => "团队审批配置",
+        "default" => "默认值",
+        _ => "未知来源",
+    }
+}
+
+fn approver_model_button(
+    config: &crate::teams::ApprovalConfig,
+    owner: gpui::WeakEntity<TeamsPanel>,
+) -> Button {
+    let model = config.approver_model.as_ref();
+    Button::new("teams-settings-approver-model")
+        .small()
+        .outline()
+        .label(model.map_or_else(
+            || "审批模型不可用".into(),
+            |model| format!("审批模型 · {} · {}", model.effective_model, approver_model_source(model)),
+        ))
+        .disabled(model.is_none())
+        .on_click(move |_, window, cx| {
+            if let Some(panel) = owner.upgrade() {
+                panel.update(cx, |panel, cx| panel.open_approver_model_editor(window, cx));
+            }
+        })
+}
+
 impl TeamsPanel {
+    pub(super) fn open_approver_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.data.project.as_ref().map(|project| project.id.clone()) else { return };
+        let value = self.data.approval_config.approver_model.as_ref()
+            .map(|model| model.effective_model.as_str()).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        self.settings_feedback = None;
+        let generation = self.generation;
+        let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
+            let Some(entity) = owner.upgrade() else {
+                return center_modal_dialog(dialog, window, 280.).title("审批模型");
+            };
+            let panel = entity.read(cx);
+            let config = (panel.generation == generation
+                && panel.data.project.as_ref().is_some_and(|current| current.id == project))
+                .then_some(&panel.data.approval_config);
+            let mut content = v_flex().gap_2().w_full().debug_selector(|| "teams-approver-model-dialog".into());
+            let Some(model) = config.and_then(|config| config.approver_model.as_ref()) else {
+                return teams_dialog(dialog, window, 240., &scroll, content.child("审批模型不可用"))
+                    .title("审批模型")
+                    .close_button(true);
+            };
+            let muted = cx.theme().muted_foreground;
+            content = content
+                .child(views::detail_row("有效模型", model.effective_model.clone(), muted))
+                .child(views::detail_row("来源", approver_model_source(model).into(), muted));
+            if model.editable {
+                content = content.child(Input::new(&input).w_full().accessibility_id("teams-approver-model"));
+                content = content.child(div().text_xs().child(if model.apply_timing == "next_start" {
+                    "下次启动审批服务时生效"
+                } else {
+                    "保存后立即生效"
+                }));
+            } else {
+                content = content.child(div().text_xs().child("由环境变量覆盖，当前为只读。"));
+            }
+            if panel.approval_saving {
+                content = content.child(div().text_xs().child("正在保存…"));
+            } else if let Some((success, feedback)) = &panel.settings_feedback {
+                let color = if *success { cx.theme().success } else { cx.theme().danger };
+                content = content.child(div().text_xs().text_color(color).child(feedback.clone()));
+            }
+            let value = input.read(cx).value().trim().to_owned();
+            let can_save = model.editable && !panel.approval_saving && panel.online
+                && !value.is_empty() && value.chars().count() <= 200 && value != model.effective_model;
+            let owner = owner.clone();
+            let project = project.clone();
+            let mut footer = DialogFooter::new().child(
+                Button::new("teams-approver-model-close").label("关闭")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            );
+            if model.editable {
+                footer = footer.child(
+                    Button::new("teams-approver-model-save").primary().label("保存")
+                        .disabled(!can_save)
+                        .on_click(move |_, _, cx| {
+                            if let Some(panel) = owner.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    if panel.generation == generation
+                                        && panel.data.project.as_ref().is_some_and(|current| current.id == project)
+                                        && panel.data.approval_config.approver_model.as_ref().is_some_and(|model| model.editable)
+                                    {
+                                        panel.save_approval_config(ApprovalConfigUpdate {
+                                            approver_model: Some(value.clone()),
+                                            ..Default::default()
+                                        }, cx);
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            teams_dialog(dialog, window, 320., &scroll, content)
+                .title("审批模型")
+                .footer(footer)
+        });
+    }
     /// One-line compact approval status bar with the `⚙ 设置` trigger.
     pub(super) fn render_overview_status_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -253,6 +361,9 @@ impl TeamsPanel {
                     )
                     .child(mode_buttons),
             );
+
+            let model_owner = owner.clone();
+            content = content.child(approver_model_button(&approval_config, model_owner));
 
             // 2. Approval timeout input + save
             let timeout_val = timeout_input.read(cx).value();

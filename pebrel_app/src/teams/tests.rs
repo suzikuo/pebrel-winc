@@ -46,6 +46,68 @@ impl Transport for MockTransport {
 }
 
 #[test]
+fn pending_projection_reads_only_and_resolves_explicit_members_and_batches() {
+    use super::{PendingAction, PendingTarget};
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"member_id":"member","batch_version":7,"held_total":2,
+            "messages":[{"id":"m","from_id":"human","thread_id":"old","thread_title":null,
+                "summary":"note","body":"note","status":"held","held":true}],
+            "page":{"next_cursor":"next"},"obligations":[],"current_turn":{"turn_epoch":2,"thread_id":"general"}}"#),
+        ok_json(r#"{"member_id":"member","batch_version":7,"held_total":1,"processed":1,
+            "changed":[{"message_id":"m","status":"queued"}]}"#),
+        Ok(HttpResponse { status: 409, body: br#"{"error":"stale_batch_version","current_batch_version":8}"#.to_vec() }),
+    ]);
+    let page = client.pending_messages("p/q", "member", Some("old+cursor")).unwrap();
+    assert_eq!(page.messages[0].thread_title, None);
+    assert_eq!(page.current_turn.unwrap().turn_epoch, 2);
+    let resolved = client.resolve_pending("p/q", "member", PendingAction::Resume,
+        PendingTarget::Item { batch_version: 7, item_ids: ["m".into()] }).unwrap();
+    assert_eq!(resolved.held_total, 1);
+    assert_eq!(resolved.changed[0].status, "queued");
+    assert_eq!(client.resolve_pending("p/q", "member", PendingAction::Skip,
+        PendingTarget::Batch { batch_version: 7 }).unwrap_err(),
+        HubError::Rejected { status: 409, message: "stale_batch_version".into() });
+    let requests = calls.requests();
+    assert_eq!(requests[0].0, "GET");
+    assert!(requests[0].1.ends_with("/api/projects/p%2Fq/messages/pending?member_id=member&cursor=old%2Bcursor"));
+    assert!(requests[0].2.is_none());
+    let payload = |i: usize| serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap();
+    assert_eq!(requests[1].0, "POST");
+    assert!(requests[1].1.ends_with("/messages/pending/resolve"));
+    assert_eq!(payload(1), serde_json::json!({"member_id":"member","action":"resume","batch_version":7,"item_ids":["m"]}));
+    assert_eq!(payload(2), serde_json::json!({"member_id":"member","action":"skip","batch_version":7}));
+}
+
+#[test]
+fn agent_settings_and_clear_use_the_server_projections() {
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"current_live":{"cli":"pi","model":"live","mode":"auto","effort":"high"},
+            "pending_next_start":{"cli":"qodercli","model":"next","mode":null,"effort":null}}"#),
+        ok_json(r#"{"applied":"next_start","approver_model":{"effective_model":"review",
+            "source":"config","editable":true,"apply_timing":"next_start"}}"#),
+        ok_json(r#"{"thread_id":"general","cleared_rowid":42,"read_cursor_rowid":43,"unread_count":1}"#),
+    ]);
+    let agent = client.stage_next_start_agent("p", "lead", "qodercli", "next").unwrap();
+    assert_eq!(agent.current_live.model.as_deref(), Some("live"));
+    assert_eq!(agent.pending_next_start.unwrap().model.as_deref(), Some("next"));
+    let config = client.set_approval_config("p", &ApprovalConfigUpdate {
+        approver_model: Some("review".into()), ..Default::default()
+    }).unwrap();
+    assert_eq!(config.approver_model.unwrap().apply_timing, "next_start");
+    let cleared = client.clear_thread("p", "general", 40).unwrap();
+    assert_eq!((cleared.cleared_rowid, cleared.read_cursor_rowid, cleared.unread_count), (42, 43, 1));
+    let requests = calls.requests();
+    assert!(requests[0].1.ends_with("/api/projects/p/members/lead/next-start-agent"));
+    assert!(requests[1].1.ends_with("/api/projects/p/approval/config"));
+    assert!(requests[2].1.ends_with("/api/projects/p/threads/general/clear"));
+    assert_eq!((&*requests[0].0, &*requests[1].0, &*requests[2].0), ("POST", "PUT", "POST"));
+    let payload = |i: usize| serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap();
+    assert_eq!(payload(0), serde_json::json!({"cli":"qodercli","model":"next"}));
+    assert_eq!(payload(1), serde_json::json!({"approver_model":"review"}));
+    assert_eq!(payload(2), serde_json::json!({"tail_rowid":40}));
+}
+
+#[test]
 fn mark_thread_read_posts_rendered_tail_and_parses_cursor() {
     let (client, calls) = scripted_client(vec![
         ok_json(r#"{"ok":true,"cursor":{"thread_id":"a/b","member_id":"human","last_rowid":42,"updated_at":"2026-12-18T10:00:00.000Z","unread_count":0}}"#),
@@ -1066,6 +1128,7 @@ fn approval_config_update_puts_mode_and_policy() {
                 mode: Some("auto-all".to_owned()),
                 timeout_sec: Some(90),
                 unattended_mode: Some(true),
+                ..Default::default()
             },
         )
         .expect("update");

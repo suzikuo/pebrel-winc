@@ -25,6 +25,7 @@ pub(super) const FALLBACK_HUB_URL: &str = "http://127.0.0.1:4318";
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub all_projects: Vec<ProjectSummary>,
+    pub pending_held: crate::teams::HeldSummary,
     pub project: Option<ProjectSummary>,
     pub approvals: Vec<Approval>,
     pub workspace_approvals: Vec<Approval>,
@@ -362,6 +363,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             .cloned()
             .collect();
         let (
+            pending_held,
             members,
             jobs,
             runs,
@@ -380,6 +382,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
         ) = match &project {
             Some(project) => match client.snapshot(&project.id) {
                 Ok(TeamSnapshot {
+                    pending_held,
                     members,
                     jobs,
                     runs,
@@ -397,6 +400,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     degraded,
                     degradation,
                 }) => (
+                    pending_held,
                     members,
                     jobs,
                     runs,
@@ -414,6 +418,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     degradation,
                 ),
                 Err(_) => (
+                    crate::teams::HeldSummary::default(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -432,6 +437,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                 ),
             },
             None => (
+                crate::teams::HeldSummary::default(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -488,6 +494,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             .unwrap_or_default();
         Ok(TeamsSnapshot {
             all_projects: projects,
+            pending_held,
             project,
             approvals,
             workspace_approvals,
@@ -902,7 +909,7 @@ pub(super) fn default_add_member(project_id: &str, member: NewTeamMember) -> Res
     default_hub_client().add_team_member(project_id, &member).map_err(|error| error.to_string())
 }
 
-fn default_hub_client() -> HubClient {
+pub(super) fn default_hub_client() -> HubClient {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });
     HubClient::new(endpoint)

@@ -16,6 +16,8 @@ mod ephemeral;
 pub use ephemeral::EphemeralPaneInput;
 mod cards;
 mod threads;
+mod polish;
+pub use polish::{ApproverModel, ClearThread, HeldMember, HeldSummary, NextStartAgent, PendingAction, PendingTarget, PendingPage};
 pub use cards::{
     CardAnswer, CardDraft, CardOption, CardQuestion, CardResponse, CardResult, CardResultAnswer,
     CardState, CardSubmitError, CardSubmitOutcome, CardValidationIssue, CardValidationKind,
@@ -404,6 +406,9 @@ impl HubClient {
         let mut payload = serde_json::Map::new();
         if let Some(mode) = update.mode.as_deref() {
             payload.insert("mode".to_owned(), serde_json::json!(mode));
+        }
+        if let Some(model) = update.approver_model.as_deref() {
+            payload.insert("approver_model".to_owned(), serde_json::json!(model));
         }
         let mut policy = serde_json::Map::new();
         if let Some(timeout_sec) = update.timeout_sec {
@@ -1362,6 +1367,8 @@ pub struct Approval {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct TeamSnapshot {
     #[serde(default)]
+    pub pending_held: HeldSummary,
+    #[serde(default)]
     pub members: Vec<Member>,
     #[serde(default)]
     pub jobs: Vec<Job>,
@@ -1416,6 +1423,7 @@ impl Default for TeamSnapshot {
             scripts_summary: ScriptsSummary::default(),
             permission_issues: Vec::new(),
             waiting_permissions: Vec::new(),
+            pending_held: HeldSummary::default(),
             source: String::new(),
             daemon_offline: false,
             daemon_status: String::new(),
@@ -1500,6 +1508,7 @@ pub struct ScriptItem {
 /// Partial update for `PUT /approval/config`; `None` fields stay untouched.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApprovalConfigUpdate {
+    pub approver_model: Option<String>,
     pub mode: Option<String>,
     pub timeout_sec: Option<u64>,
     pub unattended_mode: Option<bool>,
@@ -1527,6 +1536,12 @@ pub fn valid_member_id(id: &str) -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Member {
+    #[serde(default)]
+    pub pending_next_start: Option<NextStartAgent>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub last_input_tokens: Option<u64>,
     #[serde(default)]
@@ -1580,6 +1595,8 @@ impl Member {
 /// Effective approval settings returned by the hub (`GET /approval/config`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ApprovalConfig {
+    #[serde(default)]
+    pub approver_model: Option<ApproverModel>,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]

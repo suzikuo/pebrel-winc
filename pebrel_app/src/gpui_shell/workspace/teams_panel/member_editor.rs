@@ -24,10 +24,10 @@ fn apply_timing(
     if !online {
         return Err(Message::WorkspaceTeamsSettingsModelLockedOffline);
     }
-    if member.is_coordinator
-        || member.is_approver
-        || matches!(member.id.as_str(), "lead" | "approver")
-        || member.role.eq_ignore_ascii_case("ceo")
+    if is_coordinator(member) && !is_approver(member) {
+        return Ok(ApplyTiming::NextStart);
+    }
+    if is_approver(member) || member.role.eq_ignore_ascii_case("ceo")
         || member.role == "主控"
     {
         return Err(Message::WorkspaceTeamsWorkspaceAgentProtected);
@@ -54,6 +54,26 @@ fn apply_timing(
     }
 }
 
+fn is_coordinator(member: &Member) -> bool {
+    member.is_coordinator || member.id == "lead"
+}
+
+fn is_approver(member: &Member) -> bool {
+    member.is_approver || member.id == "approver"
+}
+
+fn editor_agent(member: &Member) -> (&str, &str) {
+    member.pending_next_start.as_ref().map_or(
+        (member.cli.trim(), model_value(member)),
+        |pending| (pending.cli.as_str(), pending.model.as_deref().unwrap_or("default")),
+    )
+}
+
+fn describe_agent(cli: &str, model: &str, mode: Option<&str>, effort: Option<&str>) -> String {
+    [Some(cli), Some(model), mode, effort].into_iter().flatten()
+        .filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 fn model_value(member: &Member) -> &str {
     let model = member.model.trim();
     if model.is_empty() { "default" } else { model }
@@ -78,6 +98,7 @@ fn channel_is_current(member: &Member, channel: &str) -> bool {
 impl TeamsPanel {
     pub(super) fn member_agent_button(
         member: &Member,
+        approval_model: Option<&crate::teams::ApproverModel>,
         owner: gpui::WeakEntity<Self>,
         cx: &App,
     ) -> Button {
@@ -86,7 +107,11 @@ impl TeamsPanel {
         let selector = format!("teams-agent-capsule-{id}");
         let cli = if member.cli.trim().is_empty() { "default" } else { member.cli.trim() };
         let model = model_value(member);
-        let label = format!("{cli} · {model}");
+        let approval = is_approver(member).then(|| {
+            approval_model.map(|model| model.effective_model.clone())
+                .unwrap_or_else(|| "审批模型".into())
+        });
+        let label = approval.clone().unwrap_or_else(|| format!("{cli} · {model}"));
         let edit = language.format(
             Message::WorkspaceTeamsWorkspaceEditAgentFor,
             &[("member", &format::member_name(member))],
@@ -97,7 +122,7 @@ impl TeamsPanel {
             .max_w(px(115.))
             .min_w_0()
             .flex_shrink_0()
-            .child(div().min_w_0().truncate().child(cli.to_owned()))
+            .child(div().min_w_0().truncate().child(approval.unwrap_or_else(|| cli.to_owned())))
             .child(div().flex_shrink_0().child("✎"))
             .aria_label(format!("{edit} · {label}"))
             .tooltip(format!("{edit} · {label}"))
@@ -119,10 +144,15 @@ impl TeamsPanel {
             return;
         };
         let Some(member) = self.data.members.iter().find(|member| member.id == id) else { return };
+        if is_approver(member) {
+            self.open_approver_model_editor(window, cx);
+            return;
+        }
         let name = format::member_name(member);
         let id = id.to_owned();
-        let cli = cx.new(|cx| InputState::new(window, cx).default_value(member.cli.trim()));
-        let model = cx.new(|cx| InputState::new(window, cx).default_value(model_value(member)));
+        let (edit_cli, edit_model) = editor_agent(member);
+        let cli = cx.new(|cx| InputState::new(window, cx).default_value(edit_cli));
+        let model = cx.new(|cx| InputState::new(window, cx).default_value(edit_model));
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         self.member_editor_feedback = None;
         self.member_editor_page = self.member_editor_page.wrapping_add(1);
@@ -158,7 +188,7 @@ impl TeamsPanel {
             let selected_cli = cli.read(cx).value().trim().to_owned();
             let typed_model = model.read(cx).value().trim().to_owned();
             let changed = member.is_some_and(|member| {
-                selected_cli != member.cli.trim() || typed_model != model_value(member)
+                (selected_cli.as_str(), typed_model.as_str()) != editor_agent(member)
             });
             let catalog = panel.cli_catalog.as_deref().unwrap_or_default();
             let mut body = v_flex()
@@ -175,6 +205,24 @@ impl TeamsPanel {
                     timing_label.to_owned(),
                     cx.theme().muted_foreground,
                 ));
+            if let Some(member) = member.filter(|member| is_coordinator(member)) {
+                let state = if panel.data.daemon_offline || matches!(member.state.as_str(), "offline" | "stopped" | "exited") {
+                    "当前配置（离线）"
+                } else {
+                    "当前运行"
+                };
+                let muted = cx.theme().muted_foreground;
+                body = body.child(views::detail_row(state, describe_agent(
+                    &member.cli, model_value(member), member.mode.as_deref(), member.effort.as_deref(),
+                ), muted));
+                if let Some(pending) = &member.pending_next_start {
+                    body = body.child(views::detail_row("待生效", describe_agent(
+                        &pending.cli, pending.model.as_deref().unwrap_or("default"),
+                        pending.mode.as_deref(), pending.effort.as_deref(),
+                    ), muted));
+                }
+                body = body.child(div().text_xs().child("重启主控或团队后生效。"));
+            }
             if timing.is_ok() || busy {
                 body = body
                     .child(div().child(language.text(Message::WorkspaceTeamsWorkspaceAgentCli)))
@@ -221,7 +269,7 @@ impl TeamsPanel {
             }
             if timing.is_ok()
                 && !panel.data.daemon_offline
-                && let Some(member) = member
+                && let Some(member) = member.filter(|member| !is_coordinator(member))
             {
                 let mut channels = h_flex().gap_1();
                 for channel in ["pty", "acp", "rpc"]
@@ -337,7 +385,7 @@ impl TeamsPanel {
         if model.is_empty()
             || self
                 .member_editor_target(project, id)
-                .is_some_and(|member| cli == member.cli.trim() && model == model_value(member))
+                .is_some_and(|member| (cli.as_str(), model.as_str()) == editor_agent(member))
         {
             return;
         }
@@ -347,6 +395,8 @@ impl TeamsPanel {
         }
         self.member_editor_feedback = None;
         let request = self.switch_member_model_fn.clone();
+        let coordinator = self.member_editor_target(project, id).is_some_and(is_coordinator);
+        let endpoint = self.endpoint.clone();
         let generation = self.generation;
         let page = self.member_editor_page;
         let group = self.active_thread_id();
@@ -354,13 +404,15 @@ impl TeamsPanel {
         let submitted_cli = cli.clone();
         let submitted_model = model.clone();
         let task = cx.background_executor().spawn(async move {
-            request(
-                &lookup.0,
-                &lookup.1,
-                &submitted_cli,
-                &submitted_model,
-                timing == ApplyTiming::Live,
-            )
+            if coordinator {
+                let client = endpoint.map(crate::teams::HubClient::new)
+                    .unwrap_or_else(fetch::default_hub_client);
+                return client.stage_next_start_agent(&lookup.0, &lookup.1, &submitted_cli, &submitted_model)
+                    .map(|agent| (MemberModelUpdateOutcome::SavedNextStart, Some(agent)))
+                    .map_err(|error| error.to_string());
+            }
+            request(&lookup.0, &lookup.1, &submitted_cli, &submitted_model, timing == ApplyTiming::Live)
+                .map(|outcome| (outcome, None))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -373,7 +425,8 @@ impl TeamsPanel {
                 }
                 let current_editor = panel.member_editor_page == page && panel.active_thread_id() == group;
                 match result {
-                    Ok(outcome) => {
+                    Ok((outcome, staged)) => {
+                        let cancelled = staged.as_ref().is_some_and(|result| result.pending_next_start.is_none());
                         let effective_cli = panel
                             .member_editor_target(&key.0, &key.1)
                             .map(
@@ -389,13 +442,21 @@ impl TeamsPanel {
                         if let Some(member) =
                             panel.data.members.iter_mut().find(|member| member.id == key.1)
                         {
-                            if !cli.is_empty() && member.cli != cli {
-                                member.cli = cli;
-                                member.channel = None;
-                                member.rpc = false;
-                                member.supported_channels.clear();
+                            if let Some(staged) = staged {
+                                member.pending_next_start = staged.pending_next_start;
+                                member.cli = staged.current_live.cli;
+                                member.model = staged.current_live.model.unwrap_or_default();
+                                member.mode = staged.current_live.mode;
+                                member.effort = staged.current_live.effort;
+                            } else {
+                                if !cli.is_empty() && member.cli != cli {
+                                    member.cli = cli;
+                                    member.channel = None;
+                                    member.rpc = false;
+                                    member.supported_channels.clear();
+                                }
+                                member.model = model.clone();
                             }
-                            member.model = model.clone();
                         }
                         panel.reconcile_agent_stream(cx);
                         let agent = if effective_cli.is_empty() {
@@ -411,7 +472,11 @@ impl TeamsPanel {
                                 Message::WorkspaceTeamsWorkspaceAgentSaved
                             },
                         };
-                        let detail = language.format(detail, &[("name", &name), ("agent", &agent)]);
+                        let detail = if cancelled {
+                            "已取消主控待生效配置".to_owned()
+                        } else {
+                            language.format(detail, &[("name", &name), ("agent", &agent)])
+                        };
                         if current_editor {
                             panel.member_editor_feedback = Some(MemberEditorFeedback {
                                 target: key,
@@ -451,7 +516,7 @@ impl TeamsPanel {
         let Ok(timing) = self.member_editor_timing(project, id) else { return };
         if self.data.daemon_offline
             || self.member_editor_target(project, id).is_none_or(|member| {
-                !supports_channel(member, channel) || channel_is_current(member, channel)
+                is_coordinator(member) || !supports_channel(member, channel) || channel_is_current(member, channel)
             })
         {
             return;
@@ -546,7 +611,7 @@ mod tests {
                     ),
                     (
                         "one",
-                        Member { is_coordinator: true, ..worker.clone() },
+                        Member { is_approver: true, ..worker.clone() },
                         Message::WorkspaceTeamsWorkspaceAgentProtected,
                     ),
                     (

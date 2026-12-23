@@ -24,6 +24,8 @@ pub struct ThreadInfo {
     #[serde(default)]
     pub last_message_preview: Option<String>,
     #[serde(default)]
+    pub cleared_rowid: u64,
+    #[serde(default)]
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub unread_count: u64,
