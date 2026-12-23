@@ -164,6 +164,36 @@ mod hosted_attachment_tests {
     }
 
     #[test]
+    fn concurrent_holders_update_draft_refs_without_lost_updates() {
+        clear_draft_leases();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut expected = HashSet::new();
+        let handles: Vec<_> = (0..8)
+            .map(|idx| {
+                let name = format!("paste-{idx:016x}.png");
+                expected.insert(name.clone());
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    lease::register_draft_ref_for_holder(
+                        &root,
+                        &format!("holder-{idx}"),
+                        &format!(".agent-bus/attachments/{name}"),
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(draft_ref_names(&root), expected, "every concurrent holder must survive");
+        clear_draft_leases();
+    }
+
+    #[test]
     fn rejected_paste_does_not_create_files() {
         let project = tempfile::tempdir().unwrap();
         assert!(host_pasted_image(project.path(), b"not an image").is_err());
@@ -238,6 +268,8 @@ mod thumbnail_cache_tests {
         let second = load_thumbnail(&path).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!((second.width, second.height), (32, 24));
+        let second_size = second.image.size(0);
+        assert_eq!((second_size.width.0, second_size.height.0), (32, 24), "small images are not upscaled");
         clear_thumbnail_cache();
     }
 
@@ -275,14 +307,34 @@ mod thumbnail_cache_tests {
         for result in &results[1..] {
             assert!(Arc::ptr_eq(&results[0], result), "concurrent decodes share one result");
         }
-        for index in 0..(THUMBNAIL_CACHE_ITEMS + 12) {
+        // Fill remaining cache slots up to THUMBNAIL_CACHE_ITEMS.
+        for index in 0..(THUMBNAIL_CACHE_ITEMS - 1) {
             let file = dir.path().join(format!("many-{index}.png"));
             write_png(&file, 4, 4, [index as u8, 0, 0, 255]);
-            load_thumbnail(&file).unwrap();
+            load_thumbnail(&file).unwrap_or_else(|err| {
+                panic!(
+                    "many-{index} failed: {err} cache={:?} retired={:?}",
+                    thumbnail_cache_len(),
+                    retired_thumbnail_counts()
+                )
+            });
         }
         let (items, bytes) = thumbnail_cache_len();
-        assert!(items <= THUMBNAIL_CACHE_ITEMS, "items={items}");
+        assert_eq!(items, THUMBNAIL_CACHE_ITEMS);
         assert!(bytes <= THUMBNAIL_CACHE_BYTES, "bytes={bytes}");
+
+        // Under pressure (before atlas retirement runs), extra decodes move
+        // evicted entries into `retired`, keep retired pixels fully charged,
+        // never drop cleanup responsibility, and apply transient backpressure
+        // (not negative-cached as corrupt).
+        let overflow = dir.path().join("overflow.png");
+        write_png(&overflow, 4, 4, [250, 10, 10, 255]);
+        assert!(matches!(load_thumbnail(&overflow), Err(err) if err == CACHE_RECLAIMING_ERR));
+        let (cached_items, cached_bytes) = thumbnail_cache_len();
+        let (retired_items, retired_bytes) = retired_thumbnail_counts();
+        assert_eq!(cached_items + retired_items, THUMBNAIL_CACHE_ITEMS);
+        assert_eq!(retired_items, 1);
+        assert!(cached_bytes + retired_bytes <= THUMBNAIL_CACHE_BYTES);
         clear_thumbnail_cache();
     }
 

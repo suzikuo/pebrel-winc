@@ -147,12 +147,13 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
     let name = hosted_file_name(extension, &stored);
     let relative = format!("{ATTACHMENTS_REL_DIR}/{name}");
     let target = directory.join(&name);
+    // Hold the cross-process attachments lock across checking target.is_file(),
+    // publishing any missing file, and writing the draft lease: this serializes
+    // against `v2/gc.mjs` so GC can neither delete a reused expired orphan nor
+    // leave us returning a path to a file it just unlinked.
+    let _guard = lease::acquire_attachments_lock(root)?;
     if target.is_file() {
-        // A file that already existed is either another draft's paste, a
-        // message reference, or an expired orphan being re-pasted: never claim
-        // it as deletable for this draft, but register a draft lease right away
-        // so GC never deletes it out from under the new draft.
-        lease::register_draft_ref(root, &relative);
+        lease::register_draft_ref_locked(root, &relative);
         return Ok(relative);
     }
     let temp = directory.join(format!(".{name}.{}.tmp", unique_suffix()));
@@ -172,7 +173,7 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
             return Err(error.to_string());
         }
     }
-    lease::register_draft_ref(root, &relative);
+    lease::register_draft_ref_locked(root, &relative);
     Ok(relative)
 }
 
@@ -263,14 +264,26 @@ struct CacheEntry {
     bytes: usize,
 }
 
+struct RetiredImage {
+    image: Arc<gpui::RenderImage>,
+    /// Tracks whether any view/registry still holds the owning `Thumbnail`.
+    /// Once `owner.strong_count() == 0`, no view can render this texture again
+    /// and the production retirement callback removes its atlas entry across
+    /// all windows.
+    owner: std::sync::Weak<Thumbnail>,
+    bytes: usize,
+}
+
 struct CacheState {
     entries: VecDeque<CacheEntry>,
     bytes: usize,
     inflight: HashMap<ThumbKey, Arc<(Mutex<bool>, Condvar)>>,
-    retired: Vec<Arc<gpui::RenderImage>>,
+    retired: Vec<RetiredImage>,
+    retired_bytes: usize,
+    retirement_scheduled: bool,
 }
 
-const THUMBNAIL_RETIRED_CAP: usize = 128;
+const CACHE_RECLAIMING_ERR: &str = "缩略图缓存正在回收";
 
 fn cache_state() -> &'static Mutex<CacheState> {
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
@@ -280,49 +293,83 @@ fn cache_state() -> &'static Mutex<CacheState> {
             bytes: 0,
             inflight: HashMap::new(),
             retired: Vec::new(),
+            retired_bytes: 0,
+            retirement_scheduled: false,
         })
     })
 }
 
-fn retire_thumbnail(state: &mut CacheState, result: Result<Arc<Thumbnail>, String>) {
+fn retire_thumbnail(state: &mut CacheState, result: Result<Arc<Thumbnail>, String>, bytes: usize) {
     if let Ok(thumbnail) = result {
-        if state.retired.len() < THUMBNAIL_RETIRED_CAP {
-            state.retired.push(thumbnail.image.clone());
-        }
+        state.retired_bytes += bytes;
+        state.retired.push(RetiredImage {
+            image: thumbnail.image.clone(),
+            owner: Arc::downgrade(&thumbnail),
+            bytes,
+        });
     }
 }
 
+/// Remove unreferenced retired thumbnails from every window's sprite atlas.
+/// Must run via `cx.defer` outside `render()` so all windows are present in
+/// `App.windows`. Entries still pinned by a view stay in `retired` and remain
+/// charged to `retired_bytes` — atlas cleanup responsibility is never dropped.
 fn flush_retired_thumbnails(cx: &mut App) {
     let batch = {
         let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+        state.retirement_scheduled = false;
         if state.retired.is_empty() {
             return;
         }
+        state.retired_bytes = 0;
         std::mem::take(&mut state.retired)
     };
+    let mut dropped_any = false;
     let mut still_pinned = Vec::new();
-    for image in batch {
-        if Arc::strong_count(&image) == 1 {
-            cx.drop_image(image, None);
-        } else if still_pinned.len() < THUMBNAIL_RETIRED_CAP {
-            still_pinned.push(image);
+    let mut pinned_bytes = 0_usize;
+    for item in batch {
+        if item.owner.strong_count() == 0 {
+            cx.drop_image(item.image, None);
+            dropped_any = true;
+        } else {
+            pinned_bytes += item.bytes;
+            still_pinned.push(item);
         }
     }
     if !still_pinned.is_empty() {
         let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
-        for image in still_pinned {
-            if state.retired.len() < THUMBNAIL_RETIRED_CAP {
-                state.retired.push(image);
-            }
-        }
+        state.retired_bytes += pinned_bytes;
+        state.retired.extend(still_pinned);
+    }
+    if dropped_any {
+        cx.refresh_windows();
     }
 }
 
-fn store_entry(state: &mut CacheState, key: ThumbKey, result: Result<Arc<Thumbnail>, String>) {
+fn schedule_retirement_flush(cx: &mut App) {
+    let should_schedule = {
+        let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+        if state.retired.is_empty() || state.retirement_scheduled {
+            false
+        } else {
+            state.retirement_scheduled = true;
+            true
+        }
+    };
+    if should_schedule {
+        cx.defer(flush_retired_thumbnails);
+    }
+}
+
+fn store_entry(
+    state: &mut CacheState,
+    key: ThumbKey,
+    result: Result<Arc<Thumbnail>, String>,
+) -> Result<Arc<Thumbnail>, String> {
     if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
         if let Some(old) = state.entries.remove(index) {
             state.bytes = state.bytes.saturating_sub(old.bytes);
-            retire_thumbnail(state, old.result);
+            retire_thumbnail(state, old.result, old.bytes);
         }
     }
     let bytes = result
@@ -331,17 +378,26 @@ fn store_entry(state: &mut CacheState, key: ThumbKey, result: Result<Arc<Thumbna
         .and_then(|thumbnail| thumbnail.image.as_bytes(0))
         .map(<[u8]>::len)
         .unwrap_or(0);
-    state.bytes += bytes;
-    state.entries.push_back(CacheEntry { key, result, bytes });
-    while state.entries.len() > THUMBNAIL_CACHE_ITEMS || state.bytes > THUMBNAIL_CACHE_BYTES {
-        if state.entries.len() <= 1 {
-            break;
-        }
+    // Keep retired pixels fully charged against the same hard budget. Never
+    // silently drop an evicted image before `cx.drop_image` removes its atlas
+    // entry, and only retire one oldest entry per overflow so a single burst
+    // does not drain the whole cache into `retired`.
+    let over_items = state.entries.len() + state.retired.len() >= THUMBNAIL_CACHE_ITEMS;
+    let over_bytes = state.bytes + state.retired_bytes + bytes > THUMBNAIL_CACHE_BYTES
+        && !(state.entries.is_empty() && state.retired.is_empty());
+    if result.is_ok() && (over_items || over_bytes) {
         if let Some(old) = state.entries.pop_front() {
             state.bytes = state.bytes.saturating_sub(old.bytes);
-            retire_thumbnail(state, old.result);
+            retire_thumbnail(state, old.result, old.bytes);
         }
+        return Err(CACHE_RECLAIMING_ERR.to_owned());
     }
+    if result.is_err() && over_items {
+        return result;
+    }
+    state.bytes += bytes;
+    state.entries.push_back(CacheEntry { key, result: result.clone(), bytes });
+    result
 }
 
 fn decode_thumbnail(path: &Path) -> Result<Arc<Thumbnail>, String> {
@@ -363,7 +419,13 @@ fn decode_thumbnail(path: &Path) -> Result<Arc<Thumbnail>, String> {
     let original = reader.decode().map_err(|_| "无法解码图片".to_owned())?;
     let width = original.width();
     let height = original.height();
-    let mut rgba = original.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE).into_rgba8();
+    // Only downscale images larger than THUMBNAIL_MAX_EDGE; never upscale
+    // small icons/screenshots and waste GPU atlas memory.
+    let mut rgba = if width > THUMBNAIL_MAX_EDGE || height > THUMBNAIL_MAX_EDGE {
+        original.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE).into_rgba8()
+    } else {
+        original.into_rgba8()
+    };
     // GPUI RenderImage expects BGRA pixels; resize in RGBA first, swap last.
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -375,8 +437,7 @@ fn decode_thumbnail(path: &Path) -> Result<Arc<Thumbnail>, String> {
 fn decode_and_store(path: &Path, key: ThumbKey) -> Result<Arc<Thumbnail>, String> {
     let result = decode_thumbnail(path);
     let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
-    store_entry(&mut state, key, result.clone());
-    result
+    store_entry(&mut state, key, result)
 }
 
 /// Decode and scale one local image attachment off the UI thread. Results
@@ -439,6 +500,19 @@ pub(super) fn thumbnail_cache_len() -> (usize, usize) {
     (state.entries.len(), state.bytes)
 }
 
+/// Test seam: number of retired entries awaiting atlas cleanup and their charged bytes.
+#[cfg(test)]
+pub(super) fn retired_thumbnail_counts() -> (usize, usize) {
+    let state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+    (state.retired.len(), state.retired_bytes)
+}
+
+/// Test seam: trigger the production retirement flush callback.
+#[cfg(test)]
+pub(super) fn flush_retired_thumbnails_for_test(cx: &mut App) {
+    schedule_retirement_flush(cx);
+}
+
 /// Test seam: reset the shared thumbnail cache between cases.
 #[cfg(test)]
 pub(super) fn clear_thumbnail_cache() {
@@ -446,6 +520,8 @@ pub(super) fn clear_thumbnail_cache() {
     state.entries.clear();
     state.bytes = 0;
     state.retired.clear();
+    state.retired_bytes = 0;
+    state.retirement_scheduled = false;
 }
 
 /// Hard per-view budgets: at most this many decodes may be in flight and at
@@ -576,6 +652,12 @@ impl RegistryState {
         }
         let slot = match result {
             Ok(thumbnail) => ThumbSlot::Ready(thumbnail),
+            Err(error) if error == CACHE_RECLAIMING_ERR => {
+                // Transient backpressure: clear the pending slot so the next
+                // frame retries after retirement cleanup completes.
+                self.entries.remove(key);
+                return true;
+            }
             Err(_) => ThumbSlot::Failed,
         };
         self.entries.insert(key.to_owned(), SlotEntry { slot, identity, checked_at: Instant::now() });
@@ -599,8 +681,10 @@ impl ThumbnailRegistry {
         cx: &mut Context<T>,
     ) -> ThumbnailState {
         let Some(path) = attachment_path(raw, root) else {
+            schedule_retirement_flush(cx);
             return ThumbnailState::Failed;
         };
+        schedule_retirement_flush(cx);
         let key = path.to_string_lossy().into_owned();
         let admission = self
             .state
@@ -625,7 +709,7 @@ impl ThumbnailRegistry {
                         .unwrap_or_else(|error| error.into_inner())
                         .accept(&slot_key, generation, result, identity);
                     let _ = this.update(cx, |_, cx| {
-                        flush_retired_thumbnails(cx);
+                        schedule_retirement_flush(cx);
                         cx.notify();
                     });
                 })
@@ -648,7 +732,7 @@ impl ThumbnailRegistry {
                     cx.spawn(async move |this, cx| {
                         if task.await {
                             let _ = this.update(cx, |_, cx| {
-                                flush_retired_thumbnails(cx);
+                                schedule_retirement_flush(cx);
                                 cx.notify();
                             });
                         }
@@ -675,6 +759,10 @@ impl ThumbnailRegistry {
             return false;
         }
         let result = load_thumbnail(path);
+        if matches!(&result, Err(error) if error == CACHE_RECLAIMING_ERR) {
+            // Keep the existing settled slot intact and retry after cleanup.
+            return false;
+        }
         let identity = thumbnail_identity(path);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let Some(entry) = state.entries.get_mut(key) else { return false };

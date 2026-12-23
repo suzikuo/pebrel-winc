@@ -3,8 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawn } from "node:child_process";
 import { OrchStore } from "./db.mjs";
-import { runGc } from "./gc.mjs";
+import { runGc, withAttachmentsLock } from "./gc.mjs";
+
+const GC_MODULE_URL = new URL("./gc.mjs", import.meta.url).href;
 
 const HOUR = 3_600_000;
 
@@ -263,4 +266,110 @@ test("the hosted attachments directory is never treated as a legacy V1 run direc
   const result = runGc({ busDir: bus, store, policy: { offline: true }, dryRun: false });
   assert.deepEqual(result.v1_dirs_removed, []);
   assert.equal(fs.existsSync(attachments), true);
+});
+
+test("GC re-reads .draft-refs.json per candidate under lock so a lease published after an earlier file still protects later files", (t) => {
+  const { bus, attachments } = busFixture(t);
+  const first = writeAttachment(attachments, "paste-cccccccccccccccc.png", { ageHours: 72 });
+  const second = writeAttachment(attachments, "paste-dddddddddddddddd.png", { ageHours: 72 });
+  let reads = 0;
+  const interleavedStore = {
+    listRuns: () => [],
+    listMembers: () => [],
+    listAttachmentPaths: () => {
+      reads += 1;
+      // Call 1: Phase 1 planning snapshot.
+      // Call 2: Phase 3 candidate #1 inside lock (no lease yet).
+      // Simulate the real interleaving right after candidate #1's snapshot:
+      // a live holder atomically publishes a lease for candidate #2 BEFORE
+      // candidate #2 enters Phase 3 verification.
+      if (reads === 2) {
+        writeDraftRefs(attachments, {
+          "late-holder": {
+            updated_at: Date.now(),
+            files: [".agent-bus/attachments/paste-dddddddddddddddd.png"],
+          },
+        });
+      }
+      return [];
+    },
+  };
+  const result = runGc({ busDir: bus, store: interleavedStore, policy: { offline: true }, dryRun: false });
+  assert.equal(reads, 3);
+  assert.deepEqual(result.attachments.removed, ["attachments/paste-cccccccccccccccc.png"]);
+  assert.deepEqual(result.attachments.kept_recent, ["attachments/paste-dddddddddddddddd.png"]);
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(fs.existsSync(second), true, "late live lease must protect candidate #2");
+});
+
+test("GC skips deletion (fail-closed) when a fresh lock is held and reclaims a stale lock", (t) => {
+  const { bus, store, attachments } = busFixture(t);
+  const freshLocked = writeAttachment(attachments, "paste-eeeeeeeeeeeeeeee.png", { ageHours: 72 });
+  const lockPath = path.join(attachments, ".attachments.lock");
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 999999, created_at: Date.now() - 10_000, token: "fresh-other" }),
+  );
+  // Short-circuit test runtime by checking withAttachmentsLock directly for
+  // fresh busy vs stale reclaim semantics.
+  const busy = withAttachmentsLock(bus, () => "should-not-run", { timeoutMs: 80 });
+  assert.equal(busy.acquired, false);
+  assert.equal(fs.existsSync(lockPath), true, "fresh lock must never be stolen");
+  assert.equal(fs.existsSync(freshLocked), true);
+
+  // Now age the lock past STALE_LOCK_MS (30s) and confirm GC reclaims it and collects the orphan.
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 999999, created_at: Date.now() - 60_000, token: "stale-other" }),
+  );
+  const result = runGc({ busDir: bus, store, policy: { offline: true }, dryRun: false });
+  assert.deepEqual(result.attachments.removed, ["attachments/paste-eeeeeeeeeeeeeeee.png"]);
+  assert.equal(fs.existsSync(freshLocked), false);
+  assert.equal(fs.existsSync(lockPath), false, "GC releases the lock it reclaimed");
+});
+
+test("two independent processes updating .draft-refs.json under withAttachmentsLock lose zero holders", async (t) => {
+  const { bus, attachments } = busFixture(t);
+  const draftRefsPath = path.join(attachments, ".draft-refs.json");
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { withAttachmentsLock } from ${JSON.stringify(GC_MODULE_URL)};
+    const [busDir, prefix, countStr] = process.argv.slice(1);
+    const refsPath = path.join(busDir, "attachments", ".draft-refs.json");
+    const count = Number(countStr);
+    for (let i = 0; i < count; i += 1) {
+      const res = withAttachmentsLock(busDir, () => {
+        let data = { holders: {} };
+        try { data = JSON.parse(fs.readFileSync(refsPath, "utf8")); } catch {}
+        data.holders = data.holders || {};
+        data.holders[\`\${prefix}-\${i}\`] = {
+          updated_at: Date.now(),
+          files: [\`paste-\${String(i).padStart(16, prefix === "a" ? "a" : "b")}.png\`],
+        };
+        const tmp = path.join(busDir, "attachments", \`.draft-refs.\${prefix}-\${i}.tmp\`);
+        fs.writeFileSync(tmp, JSON.stringify(data));
+        fs.renameSync(tmp, refsPath);
+      });
+      if (!res.acquired) throw new Error("failed to acquire lock");
+    }
+  `;
+  const runWorker = (prefix) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, bus, prefix, "12"], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on("exit", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker ${prefix} exited ${code}: ${stderr}`));
+      });
+    });
+
+  await Promise.all([runWorker("a"), runWorker("b")]);
+  const final = JSON.parse(fs.readFileSync(draftRefsPath, "utf8"));
+  assert.equal(Object.keys(final.holders).length, 24, "all 24 updates from both processes must survive");
 });

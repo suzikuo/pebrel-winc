@@ -21,7 +21,11 @@ const SCRIPT_LOG_BACKUP_RE = /\.log\.[12]$/i;
 // never match and are never planned or deleted by GC.
 const HOSTED_ATTACHMENT_RE = /^paste-[0-9a-f]{16}\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const DRAFT_REFS_FILE = ".draft-refs.json";
+const ATTACHMENTS_LOCK_FILE = ".attachments.lock";
 const DRAFT_REFS_MAX_BYTES = 4 * 1024 * 1024;
+const ATTACHMENTS_LOCK_TIMEOUT_MS = 5_000;
+const ATTACHMENTS_LOCK_STALE_MS = 30_000;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export const DEFAULT_POLICY = Object.freeze({
   keep_runs: 8,
@@ -340,6 +344,81 @@ function readAttachmentPaths(store) {
 
 function isManagedAttachmentName(name) {
   return HOSTED_ATTACHMENT_RE.test(String(name ?? ""));
+}
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+function isAttachmentsLockStale(lockPath) {
+  const now = Date.now();
+  try {
+    const text = fs.readFileSync(lockPath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(text);
+    const createdAt = Number(parsed?.created_at);
+    if (Number.isFinite(createdAt)) {
+      return now - createdAt > ATTACHMENTS_LOCK_STALE_MS;
+    }
+  } catch {}
+  try {
+    return now - fs.statSync(lockPath).mtimeMs > ATTACHMENTS_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+// Cross-process lock shared with `chat_files_lease.rs` (atomic O_EXCL create,
+// ownership token release, snapshot-checked stale reclamation). Returns
+// `{ acquired: true, value }` or `{ acquired: false }` so callers fail closed.
+export function withAttachmentsLock(busDir, fn, { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS } = {}) {
+  const dir = path.join(busDir, "attachments");
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    return { acquired: false };
+  }
+  const lockPath = path.join(dir, ATTACHMENTS_LOCK_FILE);
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const deadline = Date.now() + timeoutMs;
+  let backoffMs = 2;
+  let fd = -1;
+  while (fd < 0) {
+    try {
+      fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, created_at: Date.now(), token }),
+        );
+      } finally {
+        fs.closeSync(fd);
+        fd = 0;
+      }
+    } catch (err) {
+      if (err?.code !== "EEXIST") return { acquired: false };
+      if (isAttachmentsLockStale(lockPath)) {
+        try {
+          const snapshot = fs.readFileSync(lockPath, "utf8");
+          if (isAttachmentsLockStale(lockPath) && fs.readFileSync(lockPath, "utf8") === snapshot) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {}
+      }
+      if (Date.now() >= deadline) return { acquired: false };
+      sleepSync(backoffMs);
+      backoffMs = Math.min(backoffMs * 2, 25);
+    }
+  }
+  try {
+    return { acquired: true, value: fn() };
+  } finally {
+    try {
+      const text = fs.readFileSync(lockPath, "utf8").replace(/^\uFEFF/, "");
+      const parsed = JSON.parse(text);
+      if (parsed?.token === token) fs.unlinkSync(lockPath);
+    } catch {}
+  }
 }
 
 // Active & stashed draft lease sidecar written by the desktop app under
@@ -841,14 +920,12 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
       fs.rmSync(item.real, { recursive: true, force: true });
     }
 
-    // Attachment deletions re-enforce the managed-filename boundary and
-    // re-check the retention cutoff, stored message references and live draft
-    // leases right before unlinking: a draft pasted/refreshed or a message
-    // stored while GC was planning can never lose its hosted file. If either
-    // reference source cannot be re-read, every planned deletion is skipped.
-    const finalRefsRaw = readAttachmentPaths(store);
-    const finalRefs = finalRefsRaw == null ? null : attachmentRefNames(finalRefsRaw);
-    const finalDraftRefs = readDraftAttachmentNames(bus, Date.now(), opts.attachments_min_age_hours);
+    // Attachment deletions serialize per candidate with `chat_files_lease.rs`
+    // via `.attachments.lock`: inside the lock we re-enforce the managed name
+    // boundary, re-stat mtime, re-read stored message references and re-read
+    // `.draft-refs.json` right before unlinking. A lease published/reused while
+    // GC is planning or deleting an earlier file is guaranteed to either block
+    // GC and be observed here, or run after unlink and re-publish the file.
     for (const item of plan.attachmentFiles) {
       if (item.skip) continue;
       const keep = (list) => {
@@ -856,37 +933,46 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
         list.push(item.rel);
         result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
       };
-      if (!isManagedAttachmentName(item.name) || !isManagedAttachmentName(path.basename(item.real))) {
+      const locked = withAttachmentsLock(bus.resolved, () => {
+        if (!isManagedAttachmentName(item.name) || !isManagedAttachmentName(path.basename(item.real))) {
+          return "unmanaged";
+        }
+        const finalRefsRaw = readAttachmentPaths(store);
+        const finalRefs = finalRefsRaw == null ? null : attachmentRefNames(finalRefsRaw);
+        const lower = item.name.toLowerCase();
+        if (!finalRefs || finalRefs.has(lower)) {
+          return "referenced";
+        }
+        const finalDraftRefs = readDraftAttachmentNames(bus, Date.now(), opts.attachments_min_age_hours);
+        if (!finalDraftRefs) {
+          return "busy";
+        }
+        let fresh = false;
+        try {
+          fresh = fs.statSync(item.real).mtimeMs > attachmentCutoff;
+        } catch {
+          return "busy";
+        }
+        if (finalDraftRefs.has(lower) || fresh) {
+          return "recent";
+        }
+        try {
+          fs.unlinkSync(item.real);
+          result.attachments.reclaimed_bytes += item.size;
+          return "removed";
+        } catch {
+          return "busy";
+        }
+      });
+      const outcome = locked.acquired ? locked.value : "busy";
+      if (outcome === "unmanaged") {
         result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
         result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
-        continue;
-      }
-      let fresh = false;
-      try {
-        fresh = fs.statSync(item.real).mtimeMs > attachmentCutoff;
-      } catch {
-        keep(result.attachments.skipped_busy);
-        continue;
-      }
-      const lower = item.name.toLowerCase();
-      if (!finalRefs || finalRefs.has(lower)) {
+      } else if (outcome === "referenced") {
         keep(result.attachments.kept_referenced);
-        continue;
-      }
-      if (!finalDraftRefs) {
-        keep(result.attachments.skipped_busy);
-        continue;
-      }
-      if (finalDraftRefs.has(lower) || fresh) {
+      } else if (outcome === "recent") {
         keep(result.attachments.kept_recent);
-        continue;
-      }
-      try {
-        fs.unlinkSync(item.real);
-        result.attachments.reclaimed_bytes += item.size;
-      } catch {
-        // ENOENT (already gone) or EBUSY/EPERM (still in use): leave it for
-        // the next pass instead of aborting the whole GC run.
+      } else if (outcome === "busy") {
         keep(result.attachments.skipped_busy);
       }
     }

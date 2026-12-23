@@ -278,3 +278,103 @@ fn thumbnail_render_image_bypasses_gpui_unbounded_asset_cache(cx: &mut TestAppCo
     });
     super::super::chat_files::clear_thumbnail_cache();
 }
+
+#[gpui::test]
+fn evicted_rendered_thumbnails_clear_real_window_atlas_entries_under_pressure(
+    cx: &mut TestAppContext,
+) {
+    struct Gallery {
+        images: Vec<Arc<gpui::RenderImage>>,
+    }
+    impl gpui::Render for Gallery {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let mut row = div().flex();
+            for image in &self.images {
+                row = row.child(gpui::img(image.clone()).w(gpui::px(8.0)).h(gpui::px(8.0)));
+            }
+            row
+        }
+    }
+
+    super::super::chat_files::clear_thumbnail_cache();
+    let dir = tempfile::tempdir().unwrap();
+    let mut owned = Vec::new();
+    let mut raw_images = Vec::new();
+    // Fill the full 64-entry cache with real decoded thumbnails.
+    for index in 0..64_u8 {
+        let path = dir.path().join(format!("tile-{index}.png"));
+        std::fs::write(&path, png(8, 8, [index, 120, 200, 255])).unwrap();
+        let thumb = super::super::chat_files::load_thumbnail(&path).unwrap_or_else(|err| {
+            panic!(
+                "tile-{index} failed: {err} cache={:?} retired={:?}",
+                super::super::chat_files::thumbnail_cache_len(),
+                super::super::chat_files::retired_thumbnail_counts()
+            )
+        });
+        raw_images.push(thumb.image.clone());
+        owned.push(thumb);
+    }
+
+    let window_handle = cx.add_window(|_, _| Gallery { images: raw_images.clone() });
+    let root_view = window_handle.root(cx).unwrap();
+    let handle = gpui::AnyWindowHandle::from(window_handle);
+    handle
+        .update(cx, |_, window, cx| {
+            let _ = window.draw(cx);
+            for image in &raw_images {
+                assert!(
+                    window.has_image_atlas_entry(image),
+                    "rendered thumbnail must enter the window atlas"
+                );
+            }
+        })
+        .unwrap();
+
+    // Pressure the cache by loading one more image after all 64 slots are full.
+    // The evicted entry moves to `retired` (charged against budget, never
+    // dropped) and backpressure rejects the overflow before atlas cleanup.
+    let extra_path = dir.path().join("tile-overflow.png");
+    std::fs::write(&extra_path, png(8, 8, [250, 20, 20, 255])).unwrap();
+    assert!(super::super::chat_files::load_thumbnail(&extra_path).is_err());
+    let (retired_before_release, _) = super::super::chat_files::retired_thumbnail_counts();
+    assert_eq!(retired_before_release, 1);
+
+    // While the view still holds Arc<Thumbnail>, flush MUST keep the atlas entry
+    // and retain the entry in `retired`.
+    cx.update(super::super::chat_files::flush_retired_thumbnails_for_test);
+    cx.run_until_parked();
+    let (retired_while_pinned, _) = super::super::chat_files::retired_thumbnail_counts();
+    assert_eq!(retired_while_pinned, 1, "pinned thumbnail stays charged in retired");
+    handle
+        .update(cx, |_, window, _| {
+            assert!(window.has_image_atlas_entry(&raw_images[0]));
+        })
+        .unwrap();
+
+    // Release all owned Arc<Thumbnail> handles (simulating scrolling away /
+    // clearing the gallery) and run the production retirement callback.
+    // Note: `raw_images` still holds bare Arc<RenderImage> to query the atlas.
+    root_view.update(cx, |view, cx| {
+        view.images.clear();
+        cx.notify();
+    });
+    drop(owned);
+    cx.update(super::super::chat_files::flush_retired_thumbnails_for_test);
+    cx.run_until_parked();
+
+    let (retired_after, retired_bytes_after) = super::super::chat_files::retired_thumbnail_counts();
+    assert_eq!((retired_after, retired_bytes_after), (0, 0));
+    handle
+        .update(cx, |_, window, _| {
+            assert!(
+                !window.has_image_atlas_entry(&raw_images[0]),
+                "production retirement callback must remove evicted thumbnail from window atlas"
+            );
+        })
+        .unwrap();
+
+    // After cleanup, the previously backpressured overflow image loads cleanly.
+    let loaded_extra = super::super::chat_files::load_thumbnail(&extra_path);
+    assert!(loaded_extra.is_ok(), "overflow image must succeed after retirement cleanup");
+    super::super::chat_files::clear_thumbnail_cache();
+}
