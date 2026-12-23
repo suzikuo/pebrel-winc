@@ -199,9 +199,6 @@ impl TeamsPanel {
             .as_ref()
             .map(|search| search.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
-        let theme = cx.theme();
-        let group_bg = theme.secondary.opacity(0.5);
-        let group_border = theme.border;
         let mut rows = v_flex().gap_2();
         let bound_missing =
             self.data.project.as_ref().filter(|bound| {
@@ -231,23 +228,24 @@ impl TeamsPanel {
             let row = self.workspace_team_row(project, selected, expanded, root_label, cx);
             rows = rows.child(
                 v_flex().w_full().min_w_0().gap_1()
-                    .when(selected, |group| group.p_1().rounded_md()
-                        .bg(group_bg).border_1().border_color(group_border)
-                        .debug_selector(|| "teams-workspace-active-group".into()))
+                    .when(selected, |group| group.debug_selector(|| "teams-workspace-active-group".into()))
                     .child(row)
                     .when(expanded, |group| group.child(
-                        div().pl_3().min_w_0().child(self.render_discussions(project, cx)),
+                        div().pl_4().min_w_0().child(self.render_discussions(project, cx)),
                     )),
             );
         }
+        let theme = cx.theme();
         v_flex()
             .size_full()
             .p_2()
             .gap_2()
-            .bg(if overlay { cx.theme().popover } else { cx.theme().background })
-            .when(overlay, |surface| surface.text_color(cx.theme().popover_foreground))
-            .border_r_1()
-            .border_color(cx.theme().border)
+            .when_else(overlay, |surface| {
+                surface.bg(theme.popover).text_color(theme.popover_foreground)
+            }, |surface| {
+                surface.bg(theme.muted).text_color(theme.foreground)
+                    .border_r_1().border_color(theme.border)
+            })
             .debug_selector(|| "teams-workspace-list".into())
             .child(self.command_center_button(cx))
             .when_some(search, |list, search| {
@@ -321,7 +319,9 @@ impl TeamsPanel {
                     })),
             )
             .child(
-                selectors::selectable_chip(selector.clone(), selected)
+                discussion_sidebar::sidebar_row(&selector, selected, cx)
+                    .h_auto()
+                    .py_1()
                     .flex_1()
                     .min_w_0()
                     .debug_selector(move || selector.clone())
@@ -333,10 +333,11 @@ impl TeamsPanel {
                     .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(state_color))
                     .child(v_flex().flex_1().min_w_0()
                         .child(div().truncate().child(name))
-                        .when_some(root_label, |label, path| {
-                            label.child(div().truncate().text_xs()
-                                .text_color(cx.theme().muted_foreground).child(path))
-                        }))
+                        .child(div().truncate()
+                            .text_size(cx.theme().font_size * (12. / 14.))
+                            .line_height(cx.theme().font_size * (16. / 14.))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(root_label.map_or_else(|| status.to_owned(), |path| format!("{status} · {path}")))))
                     .when(count > 0, |button| {
                         button.child(
                             div()

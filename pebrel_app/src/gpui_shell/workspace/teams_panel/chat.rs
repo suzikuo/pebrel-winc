@@ -829,11 +829,12 @@ impl TeamsPanel {
         project: &ProjectSummary,
         cx: &mut Context<'_, Self>,
     ) -> gpui::AnyElement {
-        use super::discussion_sidebar::{DiscussionList, discussion_daemon_available};
+        use super::discussion_sidebar::{DiscussionList, discussion_daemon_available, sidebar_row};
 
         let language = crate::gpui_shell::config::ui_language(cx);
         let bound = self.data.project.as_ref().is_some_and(|active| active.id == project.id);
-        let mut list = v_flex().w_full().gap_2().pr_2();
+        let font = cx.theme().font_size;
+        let mut list = v_flex().w_full().gap_1().text_size(font * (12. / 14.)).line_height(font * (16. / 14.));
         let threads = match self.discussion_list(project) {
             DiscussionList::Ready(threads) if threads.is_empty() => {
                 list = list.child(language.text(Message::CommonNoResults));
@@ -909,6 +910,7 @@ impl TeamsPanel {
                 format!("teams-chat-thread-{project_id}-{tid}")
             };
             let selected = bound && tid == self.selected_thread_id;
+            let selected_selector = format!("{selector}-selected");
             let menu_id = tid.clone();
             list = list.child(
                 div()
@@ -920,38 +922,42 @@ impl TeamsPanel {
                         }),
                     ))
                     .child(
-                        selectors::selectable_chip(selector.clone(), selected)
+                        sidebar_row(&selector, selected, cx)
                             .w_full()
-                            .h(px(58.))
+                            .h_auto()
+                            .py_1()
                             .overflow_hidden()
                             .debug_selector(move || selector.clone())
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
                                     .child(
                                         h_flex()
                                             .gap_1()
-                                            .child(div().flex_1().truncate().child(title))
+                                            .child(div().flex_1().min_w_0().truncate()
+                                                .when(selected, |label| label.debug_selector(move || selected_selector.clone()))
+                                                .child(title))
                                             .when(thread.unread_count > 0, |row| {
                                                 row.child(
                                                     div()
                                                         .rounded_full()
                                                         .px_1()
-                                                        .text_xs()
+                                                        .text_size(font * (12. / 14.))
                                                         .bg(cx.theme().danger)
-                                                        .text_color(cx.theme().primary_foreground)
+                                                        .text_color(cx.theme().danger_foreground)
                                                         .child(thread.unread_count.to_string()),
                                                 )
                                             })
                                             .when_some(badge, |row, b| {
-                                                row.child(div().text_xs().child(b))
+                                                row.child(div().text_size(font * (12. / 14.)).child(b))
                                             }),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(font * (12. / 14.))
+                                            .line_height(font * (16. / 14.))
+                                            .font_weight(gpui::FontWeight::NORMAL)
                                             .truncate()
                                             .child(single_line_preview(&preview)),
                                     ),
@@ -978,6 +984,7 @@ impl TeamsPanel {
             .child(
                 Button::new(SharedString::from(new_selector.clone()))
                     .small()
+                    .ghost()
                     .icon(IconName::Plus)
                     .label(language.text(Message::WorkspaceTeamsChatNewThread))
                     .debug_selector(move || new_selector.clone())
@@ -994,36 +1001,74 @@ impl TeamsPanel {
             .into_any_element()
     }
 
-    pub(super) fn processing_label(&self) -> Option<String> {
+    pub(super) fn collaborating_members(&self) -> Vec<(&Member, bool)> {
         let thread = self.active_thread_id();
-        let mut busy = vec![];
-        let mut working = vec![];
-        for member in self.chat_targets().filter(|m| m.state == "running" && !m.on_leave) {
-            let latest = self.messages(&thread).rev().find_map(|m| {
-                if m.to_id == member.id {
-                    return Some(m.status.clone());
-                }
-                if m.to_id != "all" {
-                    return None;
-                }
-                let receipts: serde_json::Value =
-                    serde_json::from_str(m.receipts_json.as_deref()?).ok()?;
-                receipts.get(&member.id)?.as_str().map(str::to_owned)
-            });
-            if latest.as_deref() == Some("queued") {
-                busy.push(member.id.as_str());
-            } else {
-                working.push(member.id.as_str());
-            }
+        self.chat_targets()
+            .filter(|member| member.state == "running" && !member.on_leave)
+            .map(|member| {
+                let latest = self.messages(&thread).rev().find_map(|message| {
+                    if message.to_id == member.id {
+                        return Some(message.status == "queued");
+                    }
+                    // Agent mentions may add receipts even on a direct message.
+                    let receipts: serde_json::Value =
+                        serde_json::from_str(message.receipts_json.as_deref()?).ok()?;
+                    Some(receipts.get(&member.id)?.as_str()? == "queued")
+                });
+                (member, latest.unwrap_or(false))
+            })
+            .collect()
+    }
+
+    fn collaboration_capsule(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let collaborators = self.collaborating_members();
+        if collaborators.is_empty() {
+            return None;
         }
-        let mut labels = vec![];
-        if !busy.is_empty() {
-            labels.push(format!("【{}】忙碌中（新消息已排队，空闲后自动送达）", busy.join("、")));
-        }
-        if !working.is_empty() {
-            labels.push(format!("【{}】正在处理中...", working.join("、")));
-        }
-        (!labels.is_empty()).then(|| labels.join(" · "))
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let font = theme.font_size;
+        let names: Vec<_> = collaborators
+            .iter()
+            .map(|(member, _)| participant_label(language, &self.data.members, &member.id))
+            .collect();
+        let count = format!("{} 个协作进行中", collaborators.len());
+        let label = format!("{count} · {}", names.join("、"));
+        let status = names.iter().zip(&collaborators).map(|(name, (_, queued))| {
+            let state = if *queued { "新消息已排队" } else { "正在处理" };
+            format!("{name} · {state}")
+        }).collect::<Vec<_>>().join("\n");
+        let avatars = h_flex().flex_shrink_0().children(
+            collaborators.iter().take(3).enumerate().map(|(index, (member, _))| {
+                member_identity::avatar(&member.id, 24.)
+                    .when(index > 0, |avatar| avatar.ml(px(-6.)))
+                    .border_1()
+                    .border_color(theme.secondary)
+            }),
+        );
+        Some(Button::new("teams-chat-collaboration")
+            .small()
+            .h_auto()
+            .py_1()
+            .min_w_0()
+            .max_w(gpui::relative(1.))
+            .rounded(px(20.))
+            .custom(gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(theme.secondary)
+                .foreground(theme.secondary_foreground)
+                .hover(theme.list_hover)
+                .active(theme.list_active))
+            .tooltip(status)
+            .aria_label(label.clone())
+            .debug_selector(|| "teams-chat-processing".into())
+            .child(avatars)
+            .child(div().min_w_0().truncate()
+                .text_size(font * (13. / 14.))
+                .line_height(font * (20. / 14.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(label))
+            .child(Icon::new(IconName::ChevronDown).xsmall().flex_shrink_0())
+            .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))))
     }
 
     pub(super) fn render_conversation_header(
@@ -1129,7 +1174,6 @@ impl TeamsPanel {
             feed.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
         let theme = cx.theme();
         let theme_secondary = theme.secondary;
-        let theme_muted = theme.muted_foreground;
         let active_protocol = self.protocol_for_thread(&self.active_thread_id()).cloned();
         self.prepare_chat_scroll(latest.clone(), &feed, cx);
         let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
@@ -1159,17 +1203,8 @@ impl TeamsPanel {
             .gap_2()
             .debug_selector(|| "teams-view-messages".to_owned())
             .child(stream)
-            .when_some(self.processing_label(), |view, label| {
-                view.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme_muted)
-                        .debug_selector(|| "teams-chat-processing".to_owned())
-                        .child(label),
-                )
+            .when_some(self.collaboration_capsule(cx), |view, capsule| {
+                view.child(h_flex().w_full().min_w_0().flex_shrink_0().child(capsule))
             })
             .child(self.render_group_chat_composer(active_protocol.as_ref(), composer_width, cx))
             .into_any_element();
@@ -1205,13 +1240,19 @@ impl TeamsPanel {
             .cloned();
 
         let mut composer = v_flex()
+            .id("teams-chat-composer")
+            .focusable()
             .gap_1()
             .px_2()
             .pb_2()
             .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .in_focus(|style| style.border_color(theme.ring))
+            .bg(theme.group_box)
+            .text_color(theme.group_box_foreground)
+            .text_size(theme.font_size)
+            .line_height(theme.font_size * (22. / 14.))
             // submit_on_enter emits PressEnter and bubbles the action. Consume it
             // here so the host cannot also insert a newline into a mention or draft.
             .on_action(|_: &gpui_component::input::Enter, _, cx| cx.stop_propagation())
@@ -1223,8 +1264,7 @@ impl TeamsPanel {
                     .debug_selector(|| "teams-chat-resize".into())
                     .cursor_row_resize().rounded_md()
                     .hover(|s| s.bg(theme.secondary))
-                    .active(|s| s.bg(theme.primary.opacity(0.15)))
-                    .child(div().w(px(36.)).h(px(3.)).rounded_full().bg(theme.border))
+                    .active(|s| s.bg(theme.list_active))
                     .on_drag(ResizeComposer(Default::default()), |_, _, _, cx| {
                         cx.new(|_| ResizeComposer(Default::default()))
                     })
@@ -1387,10 +1427,9 @@ impl TeamsPanel {
             let mut list = v_flex()
                 .p_1()
                 .gap_1()
-                .bg(theme.secondary)
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border);
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .rounded_md();
             if candidates.is_empty() {
                 list = list.child(
                     div()
@@ -1534,6 +1573,7 @@ impl TeamsPanel {
                         .children(picker)
                         .child(
                             Input::new(input)
+                                .appearance(false)
                                 .h(px(self.chat_height))
                                 .w_full()
                                 .accessibility_id("teams-chat-message"),

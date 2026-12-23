@@ -183,8 +183,11 @@ fn chat_message_card(
         .then(|| member.and_then(format::short_model_badge))
         .flatten();
     let avatar_badge = member_identity::avatar(&message.from_id, 26.0);
-    let fg = theme.foreground;
-    let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
+    let fg = if own { theme.foreground } else { theme.secondary_foreground };
+    let bubble = if own { theme.list_active } else { theme.secondary };
+    let font = theme.font_size;
+    let meta_size = font * (12. / 14.);
+    let meta_line = font * (16. / 14.);
     // Only tiny plain replies can use the header's intrinsic width. Never
     // give Markdown a preferred width larger than its padded content box.
     let card_message = message.card.is_some();
@@ -202,6 +205,9 @@ fn chat_message_card(
         .when(!compact, |card| card.flex_1())
         .min_w_0()
         .bg(bubble)
+        .text_color(fg)
+        .text_size(font)
+        .line_height(font * (22. / 14.))
         .on_mouse_down(
             MouseButton::Right,
             chat_listener(panel, {
@@ -214,10 +220,9 @@ fn chat_message_card(
         )
         .when_some(message.reply_to.as_deref(), |card, id| {
             let line = model.replies.get(id).cloned().unwrap_or_else(|| format!("↩ 回复 {id}"));
-            card.child(div().text_xs().truncate().text_color(theme.muted_foreground).child(line))
+            card.child(div().border_l_2().border_color(theme.border).pl_2()
+                .text_size(meta_size).line_height(meta_line).truncate().child(line))
         })
-        .border_1()
-        .border_color(if own { theme.primary.opacity(0.28) } else { theme.border.opacity(0.45) })
         .debug_selector({
             let id = message.id.clone();
             move || format!("teams-message-{}", id)
@@ -226,8 +231,11 @@ fn chat_message_card(
             h_flex()
                 .w_full()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .min_w_0()
+                .flex_wrap()
+                .text_size(meta_size)
+                .line_height(meta_line)
                 .child(
                     h_flex()
                         .items_center()
@@ -237,10 +245,11 @@ fn chat_message_card(
                         .min_w_0()
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_xs()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(font * (13. / 14.))
+                                .line_height(font * (20. / 14.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(fg)
                                 .child(from),
                         )
                         .children(targets.into_iter().enumerate().map(|(index, target)| {
@@ -253,11 +262,9 @@ fn chat_message_card(
                             let label = format!("@{}", participant_label(language, &model.members, target));
                             if member.is_none() {
                                 return div()
-                                    .text_xs()
                                     .px_1()
                                     .rounded_full()
                                     .bg(theme.primary.opacity(0.14))
-                                    .text_color(theme.primary)
                                     .debug_selector(move || selector.clone())
                                     .child(label)
                                     .into_any_element();
@@ -266,16 +273,18 @@ fn chat_message_card(
                             let project_id = model.project_id.clone();
                             Button::new(SharedString::from(selector.clone()))
                                 .xsmall()
+                                .max_w(gpui::relative(1.))
+                                .text_size(meta_size)
                                 .rounded(px(12.))
                                 .custom(
                                     ButtonCustomVariant::new(cx)
                                         .color(theme.primary.opacity(0.14))
-                                        .foreground(theme.primary)
+                                        .foreground(fg)
                                         .hover(theme.primary.opacity(0.23))
                                         .active(theme.primary.opacity(0.32)),
                                 )
                                 .debug_selector(move || selector.clone())
-                                .label(label)
+                                .child(div().min_w_0().truncate().child(label))
                                 .on_click(chat_listener(panel, move |panel, _, window, cx| {
                                     panel.open_chat_message_member(project_id.as_deref(), &member_id, window, cx);
                                 }))
@@ -285,11 +294,9 @@ fn chat_message_card(
                             row.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
                                     .px_1()
                                     .rounded_full()
                                     .bg(kind_color.opacity(0.15))
-                                    .text_color(if own { fg } else { kind_color })
                                     .debug_selector({
                                         let id = message.id.clone();
                                         move || format!("teams-message-kind-{}", id)
@@ -303,6 +310,8 @@ fn chat_message_card(
                         .items_center()
                         .gap_1()
                         .min_w_0()
+                        .max_w(gpui::relative(1.))
+                        .flex_wrap()
                         .flex_shrink(1.0)
                         .justify_end()
                         .when_some(model_badge, |row, (short_label, full_label)| {
@@ -315,8 +324,6 @@ fn chat_message_card(
                                     .max_w(px(140.))
                                     .truncate()
                                     .whitespace_nowrap()
-                                    .text_size(px(10.))
-                                    .text_color(theme.muted_foreground)
                                     .tooltip(move |window, cx| {
                                         gpui_component::tooltip::Tooltip::new(full_label.clone())
                                             .build(window, cx)
@@ -336,8 +343,6 @@ fn chat_message_card(
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_size(px(10.))
-                                    .text_color(theme.muted_foreground)
                                     .debug_selector(move || format!("teams-message-ctx-{id}"))
                                     .child(label),
                             )
@@ -347,8 +352,6 @@ fn chat_message_card(
                                 .id(SharedString::from(format!("teams-message-time-{}", message.id)))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
                                 .when(!time_tooltip.is_empty(), |el| {
                                     el.tooltip(move |window, cx| {
                                         gpui_component::tooltip::Tooltip::new(time_tooltip.clone())
@@ -384,8 +387,6 @@ fn chat_message_card(
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .text_sm()
-                .text_color(fg)
                 .id(SharedString::from(format!("chat-body-{id}")))
                 .debug_selector(move || format!("teams-message-full-{id}"))
                 .child(cards::render_card_body(
@@ -539,11 +540,11 @@ fn chat_message_card(
 
     if own {
         let id = message.id.clone();
-        let mut footer = h_flex().justify_end().gap_1().items_center();
+        let mut footer = h_flex().justify_end().gap_1().items_center().flex_wrap()
+            .text_size(meta_size).line_height(meta_line);
         if chat_undo::is_revoked(message) {
             footer = footer.child(
                 div()
-                    .text_xs()
                     .px_1()
                     .rounded_md()
                     .bg(theme.muted_foreground.opacity(0.18))
@@ -557,8 +558,6 @@ fn chat_message_card(
             if let Some(summary) = chat_undo::revoke_summary(message) {
                 footer = footer.child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
                         .debug_selector({
                             let id = id.clone();
                             move || format!("teams-message-revoke-summary-{id}")
@@ -590,8 +589,6 @@ fn chat_message_card(
                         let id = id.clone();
                         move || format!("teams-message-receipt-{id}")
                     })
-                    .text_xs()
-                    .text_color(fg.opacity(0.85))
                     .when(read, |mark| {
                         mark.px_1().rounded_md().bg(theme.primary).text_color(theme.primary_foreground)
                     })
@@ -685,9 +682,10 @@ fn joint_review_block(
         .gap_1()
         .p_2()
         .rounded_md()
-        .border_1()
-        .border_color(theme.border.opacity(0.8))
-        .bg(theme.background.opacity(0.65))
+        .text_size(theme.font_size * (12. / 14.))
+        .line_height(theme.font_size * (16. / 14.))
+        .bg(theme.group_box)
+        .text_color(theme.group_box_foreground)
         .debug_selector(move || format!("teams-joint-review-{id}"))
         .child(
             h_flex()
@@ -696,33 +694,26 @@ fn joint_review_block(
                 .flex_wrap()
                 .child(
                     div()
-                        .text_xs()
                         .px_1()
                         .rounded_full()
-                        .bg(theme.primary.opacity(0.15))
-                        .text_color(theme.primary)
+                        .bg(theme.list_active)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .child("联合处理"),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
                         .debug_selector(move || format!("teams-joint-review-state-{state_id}"))
                         .child(chat_joint::state_label(review)),
                 ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(theme.foreground)
                 .debug_selector(move || format!("teams-joint-review-people-{people_id}"))
                 .child(chat_joint::people_line(review, members)),
         );
     if let Some(waiting) = chat_joint::waiting_line(review, members) {
         block = block.child(
             div()
-                .text_xs()
-                .text_color(theme.warning)
                 .debug_selector(move || format!("teams-joint-review-waiting-{waiting_id}"))
                 .child(waiting),
         );
@@ -730,8 +721,6 @@ fn joint_review_block(
     if let Some(dissent) = chat_joint::dissent_line(review, members) {
         block = block.child(
             div()
-                .text_xs()
-                .text_color(theme.danger)
                 .debug_selector(move || format!("teams-joint-review-dissent-{dissent_id}"))
                 .child(dissent),
         );
@@ -739,8 +728,6 @@ fn joint_review_block(
     if let Some(enqueued) = chat_joint::enqueued_line(review) {
         block = block.child(
             div()
-                .text_xs()
-                .text_color(theme.success)
                 .debug_selector(move || format!("teams-joint-review-enqueued-{enqueued_id}"))
                 .child(enqueued),
         );
@@ -761,7 +748,6 @@ fn render_markdown_body(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .text_sm()
         .text_color(fg)
         .id(SharedString::from(format!("chat-body-{id}")))
         .debug_selector(move || selector.clone())

@@ -4,6 +4,26 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::teams::{HubClient, HubError, ThreadInfo};
+use gpui_component::button::ButtonCustomVariant;
+
+pub(super) fn sidebar_row(id: &str, selected: bool, cx: &App) -> Button {
+    let theme = cx.theme();
+    let background = if selected { theme.list_active } else { gpui::transparent_black() };
+    let hover = if selected { theme.list_active } else { theme.list_hover };
+    Button::new(SharedString::from(id.to_owned()))
+        .small()
+        .px_2()
+        .justify_start()
+        .text_size(theme.font_size * (13. / 14.))
+        .line_height(theme.font_size * (20. / 14.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .custom(ButtonCustomVariant::new(cx)
+            .color(background)
+            .foreground(theme.foreground)
+            .hover(hover)
+            .active(theme.list_active))
+        .toggled(selected)
+}
 
 pub(super) type ListDiscussions =
     Arc<dyn Fn(HubEndpoint, &str) -> Result<Vec<ThreadInfo>, HubError> + Send + Sync>;

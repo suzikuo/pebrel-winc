@@ -236,7 +236,7 @@ fn chat_reply_menu_mentions_queue_and_global_approval(cx: &mut TestAppContext) {
     draw(window);
     assert!(window.debug_bounds("teams-workspace-approval-strip").is_some());
     panel.update(window, |panel, cx| {
-        assert!(panel.processing_label().unwrap().contains("新消息已排队"));
+        assert!(panel.collaborating_members().iter().any(|(member, queued)| member.id == "pm" && *queued));
         panel.data.approvals.clear();
         cx.notify();
     });
@@ -558,7 +558,8 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
             state: "running".into(),
             ..Default::default()
         });
-        assert_eq!(panel.processing_label().as_deref(), Some("【pm、qa】正在处理中..."));
+        let active = panel.collaborating_members();
+        assert!(active.iter().map(|(member, queued)| (member.id.as_str(), *queued)).eq([("pm", false), ("qa", false)]));
         cx.notify();
     });
     draw(window);
@@ -590,9 +591,10 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
             state: "running".into(),
             ..Default::default()
         });
-        assert_eq!(panel.processing_label().as_deref(), Some("【pm】正在处理中..."));
+        let active = panel.collaborating_members();
+        assert!(active.iter().map(|(member, queued)| (member.id.as_str(), *queued)).eq([("pm", false)]));
         panel.data.members[0].state = "idle".into();
-        assert_eq!(panel.processing_label(), None);
+        assert!(panel.collaborating_members().is_empty());
         cx.notify();
     });
     draw(window);
@@ -636,7 +638,7 @@ fn group_chat_switches_threads_creates_discussion_and_filters_noise(cx: &mut Tes
     click_control(window, "teams-chat-back");
     draw(window);
     assert!(window.debug_bounds("teams-chat-composer").is_none());
-    assert!(window.debug_bounds("teams-chat-thread-topic-2-checked").is_some());
+    assert!(window.debug_bounds("teams-chat-thread-topic-2-selected").is_some());
 }
 
 #[gpui::test]
