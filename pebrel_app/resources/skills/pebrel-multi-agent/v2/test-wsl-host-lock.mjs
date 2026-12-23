@@ -63,8 +63,18 @@ async function postJson(url, body) {
 }
 
 test("WSL host lock stale threshold strictly covers longest legitimate startup sequence", () => {
-  const { healthTimeoutMs, retireTimeoutMs, startTimeoutMs, staleGraceMs, ensureOverheadMs } = WSL_HOST_TIMINGS;
-  assert.equal(WSL_HOST_MAX_HOLD_MS, healthTimeoutMs + retireTimeoutMs + startTimeoutMs);
+  const {
+    healthTimeoutMs,
+    retireTimeoutMs,
+    startTimeoutMs,
+    cleanupTimeoutMs,
+    staleGraceMs,
+    ensureOverheadMs,
+  } = WSL_HOST_TIMINGS;
+  assert.equal(
+    WSL_HOST_MAX_HOLD_MS,
+    healthTimeoutMs + retireTimeoutMs + startTimeoutMs + cleanupTimeoutMs,
+  );
   assert.ok(WSL_HOST_LOCK_STALE_MS >= WSL_HOST_MAX_HOLD_MS + staleGraceMs);
   assert.ok(WSL_HOST_LOCK_STALE_MS > WSL_HOST_MAX_HOLD_MS);
   assert.equal(WSL_HOST_LOCK_WAIT_MS, WSL_HOST_LOCK_STALE_MS + WSL_HOST_TIMINGS.pollMs * 2);
@@ -505,6 +515,191 @@ test("ensureHost finishes full wait + retire + start cleanly even when total exc
   });
 });
 
+test("ensureHost reaps slow unready child on timeout before releasing lock and fences stale publish on retry", async (t) => {
+  await withTempDir("orch-wsl-slow-retry-", async (dir) => {
+    const lockPath = path.join(dir, "start.lock");
+    const metadata = path.join(dir, "host.json");
+    const firstPublishMarker = path.join(dir, "first-published");
+    const spawned = [];
+    t.after(() => {
+      for (const proc of spawned) {
+        try { process.kill(proc.pid, "SIGKILL"); } catch {}
+      }
+    });
+
+    const slowChildCode = `
+      import fs from "node:fs";
+      import http from "node:http";
+      const [metadata, marker, delayMs] = process.argv.slice(1);
+      setTimeout(() => {
+        const server = http.createServer((req, res) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, pid: process.pid }));
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const url = "http://127.0.0.1:" + server.address().port;
+          fs.writeFileSync(metadata, JSON.stringify({ url, token: "t".repeat(48), pid: process.pid }));
+          if (marker) fs.writeFileSync(marker, String(process.pid));
+        });
+      }, Number(delayMs));
+    `;
+    const spawnWorker = (marker, delayMs) => {
+      const child = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", slowChildCode, metadata, marker, String(delayMs)],
+        { detached: true, stdio: "ignore" },
+      );
+      spawned.push(child);
+      return child;
+    };
+    const readFakeHost = async () => {
+      try {
+        const record = JSON.parse(await readFile(metadata, "utf8"));
+        const res = await fetch(`${record.url}/host`, { signal: AbortSignal.timeout(100) });
+        if (!res.ok) return null;
+        return { record, current: true };
+      } catch {
+        return null;
+      }
+    };
+
+    // Attempt 1 times out while child #1 is still slow-starting; child #1 must be reaped under the lock.
+    let attempt = 0;
+    const t0 = Date.now();
+    await assert.rejects(() => ensureHost(KEY, path.join(dir, "claims"), {
+      dir,
+      healthTimeoutMs: 40,
+      retireTimeoutMs: 80,
+      startTimeoutMs: 140,
+      cleanupTimeoutMs: 600,
+      pollMs: 15,
+      readHost: readFakeHost,
+      spawnHost: () => {
+        attempt += 1;
+        return spawnWorker(firstPublishMarker, 320);
+      },
+    }), { message: "wsl_host_start_failed" });
+    const failElapsed = Date.now() - t0;
+    assert.ok(failElapsed < 140 + 600 + 250, `cleanup exceeded budget: ${failElapsed}ms`);
+    assert.equal(attempt, 1);
+    assert.equal(inspectLock(lockPath), null);
+    assert.equal(fs.existsSync(metadata), false);
+    assert.equal(fs.existsSync(firstPublishMarker), false);
+    // Child #1 must already be gone (ESRCH) before attempt 1 returned.
+    assert.throws(() => process.kill(spawned[0].pid, 0), { code: "ESRCH" });
+
+    // Immediate retry spawns child #2; waiting past child #1's delayed publish window keeps child #2's host.json.
+    const second = await ensureHost(KEY, path.join(dir, "claims"), {
+      dir,
+      healthTimeoutMs: 60,
+      retireTimeoutMs: 80,
+      startTimeoutMs: 1500,
+      cleanupTimeoutMs: 600,
+      pollMs: 15,
+      readHost: readFakeHost,
+      spawnHost: () => {
+        attempt += 1;
+        return spawnWorker("", 20);
+      },
+    });
+    assert.equal(attempt, 2);
+    assert.equal(second.pid, spawned[1].pid);
+    await delay(400);
+    assert.equal(fs.existsSync(firstPublishMarker), false);
+    assert.equal(JSON.parse(await readFile(metadata, "utf8")).pid, second.pid);
+    assert.equal(inspectLock(lockPath), null);
+  });
+});
+
+test("ensureHost escalates SIGTERM to SIGKILL and keeps lock held when child exit is unconfirmed", async () => {
+  await withTempDir("orch-wsl-kill-escalate-", async (dir) => {
+    const lockPath = path.join(dir, "start.lock");
+
+    // 1. Child ignoring SIGTERM exits on SIGKILL -> lock is released cleanly.
+    const signalsA = [];
+    const childA = fakeChild(71111);
+    childA.kill = (sig) => {
+      signalsA.push(sig);
+      if (sig === "SIGKILL") setTimeout(() => childA.emit("exit", null, sig), 10);
+      return true;
+    };
+    await assert.rejects(() => ensureHost(KEY, path.join(dir, "claims"), {
+      dir,
+      healthTimeoutMs: 20,
+      retireTimeoutMs: 20,
+      startTimeoutMs: 50,
+      cleanupTimeoutMs: 180,
+      pollMs: 10,
+      readHost: async () => null,
+      spawnHost: () => childA,
+    }), { message: "wsl_host_start_failed" });
+    assert.deepEqual(signalsA, ["SIGTERM", "SIGKILL"]);
+    assert.equal(inspectLock(lockPath), null);
+
+    // 2. Child ignoring both SIGTERM and SIGKILL keeps lock held so retry cannot spawn in parallel.
+    const signalsB = [];
+    const childB = fakeChild(71112);
+    childB.kill = (sig) => { signalsB.push(sig); return true; };
+    await assert.rejects(() => ensureHost(KEY, path.join(dir, "claims"), {
+      dir,
+      healthTimeoutMs: 20,
+      retireTimeoutMs: 20,
+      startTimeoutMs: 50,
+      cleanupTimeoutMs: 120,
+      pollMs: 10,
+      readHost: async () => null,
+      spawnHost: () => childB,
+    }), { message: "wsl_host_start_failed" });
+    assert.deepEqual(signalsB, ["SIGTERM", "SIGKILL"]);
+    assert.ok(inspectLock(lockPath), "lock must remain held while child exit is unconfirmed");
+
+    let secondSpawns = 0;
+    await assert.rejects(() => ensureHost(KEY, path.join(dir, "claims"), {
+      dir,
+      healthTimeoutMs: 20,
+      retireTimeoutMs: 20,
+      startTimeoutMs: 50,
+      cleanupTimeoutMs: 80,
+      staleMs: 5000,
+      waitTimeoutMs: 80,
+      pollMs: 10,
+      readHost: async () => null,
+      spawnHost: () => { secondSpawns += 1; return fakeChild(71113); },
+    }), { message: "wsl_host_start_timeout" });
+    assert.equal(secondSpawns, 0);
+  });
+});
+
+test("wsl-host serve refuses to publish host.json when lock generation or token was superseded", { skip: process.platform !== "linux" }, async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "orch-wsl-fence-"));
+  const hostDir = path.join(home, ".cache", "pebrel-orch", "hosts", KEY);
+  const metadata = path.join(hostDir, "host.json");
+  const lockPath = path.join(hostDir, "start.lock");
+  const skill = path.join(home, "skill");
+  const script = path.join(skill, "v2", "wsl-host.mjs");
+  await mkdir(hostDir, { recursive: true });
+  await cp(new URL("../", import.meta.url), skill, { recursive: true });
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const sentinel = JSON.stringify({ url: "http://127.0.0.1:49999", token: "s".repeat(48), pid: 99999 });
+  await writeFile(metadata, sentinel);
+  const holder = tryAcquireStartLock(lockPath, { staleMs: 60_000 });
+  assert.ok(holder);
+  const code = await new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [script, "serve", metadata, path.join(home, "claims"), lockPath, holder.gen, "wrong-token"],
+      { env: orchFixture.childEnv({ home }), stdio: "ignore" },
+    );
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  assert.equal(code, 1);
+  assert.equal(await readFile(metadata, "utf8"), sentinel);
+  assert.equal(holder.release(), true);
+  assert.equal(fs.readdirSync(hostDir).some((name) => name.startsWith("host.json.")), false);
+});
+
 test("multi-process contention on a dead start.lock maintains strict mutual exclusion", async () => {
   await withTempDir("orch-wsl-mp-", async (dir) => {
     const lockPath = path.join(dir, "start.lock");
@@ -671,7 +866,10 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
   const dir = await mkdtemp(path.join(os.tmpdir(), "orch-wsl-disband-"));
   const registryPath = path.join(dir, "registry.json");
   let hub;
-  const healthyProjects = new Set(["unreachable", "timeout", "retryable", "retryable-recovered", "other-err", "unmount-err"]);
+  const healthyProjects = new Set([
+    "unreachable", "timeout", "retryable", "retryable-recovered",
+    "other-err", "unmount-err", "panes-closed-ok",
+  ]);
   const mockServer = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     const match = /^\/project\/([^/]+)\/(health|members|team)$/.exec(req.url || "");
@@ -726,6 +924,7 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
     makeProject("other-err"),
     makeProject("unmount-err"),
     makeProject("no-daemon-entry"),
+    makeProject("panes-closed-ok"),
   ]);
   const daemons = projects
     .filter((p) => p.id !== "no-daemon-entry")
@@ -740,8 +939,9 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
   await writeFile(registryPath, JSON.stringify({ version: 1, projects, daemons }));
 
   const unmountOutcomes = new Map([
-    ["unreachable", () => { throw new Error("wsl_host_unreachable"); }],
+    ["unreachable", () => { healthyProjects.delete("unreachable"); throw new Error("wsl_host_unreachable"); }],
     ["timeout", () => {
+      healthyProjects.delete("timeout");
       throw Object.assign(new Error("Command failed: wsl.exe"), { code: 1, stderr: "warn\nwsl_host_start_timeout\n" });
     }],
     ["retryable", () => { healthyProjects.delete("retryable"); throw new Error("wsl_host_unreachable"); }],
@@ -749,6 +949,7 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
     ["other-err", () => { throw new Error("wsl_host_user_conflict"); }],
     ["unmount-err", () => { throw new Error("wsl_host_unreachable"); }],
     ["no-daemon-entry", () => { throw new Error("wsl_host_unreachable"); }],
+    ["panes-closed-ok", () => { healthyProjects.delete("panes-closed-ok"); throw new Error("wsl_host_unreachable"); }],
   ]);
   const unmountCalls = new Map();
   let paneCloseShouldFail = true;
@@ -797,32 +998,61 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
     ...extra,
   });
 
-  // A. wsl_host_unreachable degrades cleanly, skips delete_bus, sets orphan_risk, clears registry & daemon entry.
-  const resA = await disband("unreachable", { close_panes: false, delete_bus: true });
-  assert.equal(resA.status, 200);
-  assert.equal(resA.data.ok, true);
-  assert.equal(resA.data.disbanded, true);
-  assert.equal(resA.data.orphan_risk, true);
+  // A. wsl_host_unreachable (no panes) returns retryable 502, keeps project/mounted/daemon/bus,
+  //    retries unmount on repeat, and removes registration + invokes delete_bus only after recovery.
+  const resA = await disband("unreachable", { close_panes: false, archive_team: false, delete_bus: true });
+  assert.equal(resA.status, 502);
+  assert.equal(resA.data.ok, false);
+  assert.equal(resA.data.partial, true);
+  assert.equal(resA.data.retryable, true);
+  assert.equal(resA.data.error, "wsl_host_unreachable");
   assert.deepEqual(resA.data.steps.daemon, { status: "degraded", stopped: false, reason: "wsl_host_unreachable" });
-  assert.equal(resA.data.steps.delete_bus.status, "skipped");
-  assert.equal(resA.data.steps.delete_bus.reason, "daemon_stop_unconfirmed");
-  assert.ok(resA.data.warnings.includes("daemon_stop_failed: wsl_host_unreachable"));
-  assert.ok(resA.data.warnings.includes("delete_bus_skipped: daemon_stop_unconfirmed"));
+  assert.equal(resA.data.steps.delete_bus, undefined);
+  assert.equal(fs.existsSync(projects.find((p) => p.id === "unreachable").bus), true);
   let reg = await savedRegistry();
+  assert.equal(reg.projects.find((p) => p.id === "unreachable")?.control_plane, "mounted");
+  assert.equal(reg.daemons.find((d) => d.project_id === "unreachable")?.status, "degraded");
+  assert.equal(reg.daemons.find((d) => d.project_id === "unreachable")?.offline_reason, "wsl_host_unreachable");
+  // Repeat while WSL is still down must retry unmount instead of returning already: true.
+  const repeatADown = await disband("unreachable", { close_panes: false, archive_team: false, delete_bus: true });
+  assert.equal(repeatADown.status, 502);
+  assert.equal(repeatADown.data.error, "wsl_host_unreachable");
+  assert.equal(repeatADown.data.already, undefined);
+  assert.equal(unmountCalls.get("unreachable"), 2);
+  // Once WSL recovers, retry confirms unmount, removes registration, and proceeds to delete_bus.
+  unmountOutcomes.set("unreachable", async () => ({ ok: true, stopped: true }));
+  const resARecovered = await disband("unreachable", { close_panes: false, archive_team: false, delete_bus: true });
+  assert.equal(resARecovered.status, 200);
+  assert.equal(resARecovered.data.ok, true);
+  assert.equal(resARecovered.data.disbanded, true);
+  assert.deepEqual(resARecovered.data.steps.daemon, { status: "done", stopped: true });
+  assert.ok(resARecovered.data.steps.delete_bus);
+  assert.equal(unmountCalls.get("unreachable"), 3);
+  reg = await savedRegistry();
   assert.equal(reg.projects.some((p) => p.id === "unreachable"), false);
   assert.equal(reg.daemons.some((d) => d.project_id === "unreachable"), false);
-  // Repeat call is idempotent.
-  const repeatA = await disband("unreachable", { close_panes: false });
+  // Repeat after confirmed disband is idempotent.
+  const repeatA = await disband("unreachable", { close_panes: false, archive_team: false });
   assert.equal(repeatA.status, 200);
   assert.equal(repeatA.data.already, true);
 
-  // B. execFile-shaped wsl_host_start_timeout degrades cleanly as well.
-  const resB = await disband("timeout", { close_panes: false });
-  assert.equal(resB.status, 200);
-  assert.equal(resB.data.disbanded, true);
-  assert.equal(resB.data.orphan_risk, true);
+  // B. execFile-shaped wsl_host_start_timeout (no panes) returns retryable 502 and recovers on retry.
+  const resB = await disband("timeout", { close_panes: false, archive_team: false });
+  assert.equal(resB.status, 502);
+  assert.equal(resB.data.ok, false);
+  assert.equal(resB.data.partial, true);
+  assert.equal(resB.data.retryable, true);
+  assert.equal(resB.data.error, "wsl_host_start_timeout");
   assert.deepEqual(resB.data.steps.daemon, { status: "degraded", stopped: false, reason: "wsl_host_start_timeout" });
-  assert.ok(resB.data.warnings.includes("daemon_stop_failed: wsl_host_start_timeout"));
+  reg = await savedRegistry();
+  assert.equal(reg.projects.find((p) => p.id === "timeout")?.control_plane, "mounted");
+  assert.equal(reg.daemons.find((d) => d.project_id === "timeout")?.offline_reason, "wsl_host_start_timeout");
+  unmountOutcomes.set("timeout", async () => ({ ok: true, stopped: true }));
+  const resBRecovered = await disband("timeout", { close_panes: false, archive_team: false });
+  assert.equal(resBRecovered.status, 200);
+  assert.equal(resBRecovered.data.disbanded, true);
+  assert.deepEqual(resBRecovered.data.steps.daemon, { status: "done", stopped: true });
+  assert.equal(unmountCalls.get("timeout"), 2);
 
   // C1. Partial disband (pane_close_failed) preserves control_plane + degraded daemon entry and retries cleanly.
   const resC1 = await disband("retryable", { close_panes: true });
@@ -906,15 +1136,47 @@ test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves re
   assert.equal(reg.projects.find((p) => p.id === "unmount-err")?.control_plane, undefined);
   assert.equal(reg.daemons.some((d) => d.project_id === "unmount-err"), false);
 
-  // F. Tolerated failure without a pre-existing daemon entry does not invent a fake entry.
+  // F. Tolerated failure without a pre-existing daemon entry returns retryable 502 and does not invent one.
+  // Persist the cleared daemon list because Hub startup auto-mounts every control_plane:"mounted" project.
   hub.registry.daemons = hub.registry.daemons.filter((d) => d.project_id !== "no-daemon-entry");
+  await writeFile(registryPath, JSON.stringify(hub.registry));
   assert.equal(hub.registry.projects.find((p) => p.id === "no-daemon-entry")?.control_plane, "mounted");
-  const resF = await disband("no-daemon-entry", { close_panes: true });
-  assert.equal(resF.status, 200);
-  assert.equal(resF.data.disbanded, true);
-  assert.equal(resF.data.orphan_risk, true);
+  const resF = await disband("no-daemon-entry", { close_panes: true, archive_team: false });
+  assert.equal(resF.status, 502);
+  assert.equal(resF.data.partial, true);
+  assert.equal(resF.data.retryable, true);
+  assert.equal(resF.data.error, "wsl_host_unreachable");
   assert.deepEqual(resF.data.steps.daemon, { status: "degraded", stopped: false, reason: "wsl_host_unreachable" });
+  assert.deepEqual(resF.data.steps.panes.errors, []);
+  assert.equal(hub.registry.daemons.some((d) => d.project_id === "no-daemon-entry"), false);
   reg = await savedRegistry();
-  assert.equal(reg.projects.some((p) => p.id === "no-daemon-entry"), false);
+  assert.equal(reg.projects.find((p) => p.id === "no-daemon-entry")?.control_plane, "mounted");
   assert.equal(reg.daemons.some((d) => d.project_id === "no-daemon-entry"), false);
+  unmountOutcomes.set("no-daemon-entry", async () => ({ ok: true, stopped: true }));
+  const resFRecovered = await disband("no-daemon-entry", { close_panes: true, archive_team: false });
+  assert.equal(resFRecovered.status, 200);
+  assert.equal(resFRecovered.data.disbanded, true);
+  assert.equal(unmountCalls.get("no-daemon-entry"), 2);
+
+  // G. Even when panes close with zero errors, unconfirmed WSL unmount keeps project/mounted/daemon for retry.
+  paneCloseShouldFail = false;
+  const resG = await disband("panes-closed-ok", { close_panes: true, archive_team: false });
+  assert.equal(resG.status, 502);
+  assert.equal(resG.data.partial, true);
+  assert.equal(resG.data.retryable, true);
+  assert.equal(resG.data.error, "wsl_host_unreachable");
+  assert.equal(resG.data.steps.panes.status, "done");
+  assert.deepEqual(resG.data.steps.panes.closed, [99]);
+  assert.deepEqual(resG.data.steps.panes.errors, []);
+  reg = await savedRegistry();
+  assert.equal(reg.projects.find((p) => p.id === "panes-closed-ok")?.control_plane, "mounted");
+  assert.equal(reg.daemons.find((d) => d.project_id === "panes-closed-ok")?.status, "degraded");
+  unmountOutcomes.set("panes-closed-ok", async () => ({ ok: true, stopped: true }));
+  const resGRecovered = await disband("panes-closed-ok", { close_panes: true, archive_team: false });
+  assert.equal(resGRecovered.status, 200);
+  assert.equal(resGRecovered.data.disbanded, true);
+  assert.equal(unmountCalls.get("panes-closed-ok"), 2);
+  reg = await savedRegistry();
+  assert.equal(reg.projects.some((p) => p.id === "panes-closed-ok"), false);
+  assert.equal(reg.daemons.some((d) => d.project_id === "panes-closed-ok"), false);
 });

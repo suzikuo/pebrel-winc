@@ -204,8 +204,8 @@
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "541adf1e2dc7d2ba2e65dcb8e31a52337711b1e9bdafc4e88b662332a9095b44",
-          "len": 223557
+          "sha256": "957ccfc518363309175e4d28440f5e0ee75fda5538f453f1af8938accf6c36be",
+          "len": 223975
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",
@@ -320,16 +320,16 @@
           "len": 23070
         },
         "v2/wsl-env.mjs": {
-          "sha256": "54a047b12eeb3bb6cb8a5d230d51a6c90f4eb57e808000e74213b94baaadd963",
-          "len": 13884
+          "sha256": "99e98f3aa47c0e507f6d655627883358904b9c2c85f487811e646227dbfbd15c",
+          "len": 13956
         },
         "v2/wsl-host-client.mjs": {
           "sha256": "06f76cdecc5c71807a037e0d98d7008bdcebcc91f4deb10956debfe515c4d9b9",
           "len": 5019
         },
         "v2/wsl-host.mjs": {
-          "sha256": "a9f23bb6e4c11622b27bfbe4c69e0641937b5d98adf49de7692b89d25564c673",
-          "len": 19956
+          "sha256": "5fe5ada4941ab5d55c701ee7cf0130b5e11bfb4c631032cfd1cc4ae5fb5864c3",
+          "len": 23989
         }
       }
     }

@@ -3641,6 +3641,21 @@ export async function startHub({
       };
     }
 
+    // Keep project, mounted flag, and any existing daemon entry until WSL unmount is confirmed.
+    if (steps.daemon.status === "degraded" && !force) {
+      return {
+        status: 502,
+        payload: {
+          ok: false,
+          partial: true,
+          retryable: true,
+          project_id: id,
+          error: steps.daemon.reason || "daemon_stop_unconfirmed",
+          steps,
+        },
+      };
+    }
+
     steps.worktrees = await reclaimDisbandWorktrees(project, collected.members, cleanupWorktrees);
     steps.worktrees.daemon_offline = collected.offline === true;
 

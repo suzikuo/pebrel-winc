@@ -449,6 +449,67 @@ async function retireHost(pid, metadata, { timeoutMs = WSL_HOST_TIMINGS.retireTi
   throw new Error("wsl_host_stop_timeout");
 }
 
+async function stopUnreadyChild(
+  child,
+  {
+    hasExited = () => false,
+    timeoutMs = WSL_HOST_TIMINGS.cleanupTimeoutMs,
+    isPidAlive = defaultIsPidAlive,
+  } = {},
+) {
+  const isChildGone = () => hasExited() || child.exitCode != null || child.signalCode != null;
+  if (!child || !child.pid || isChildGone()) return true;
+  const waitForExit = async (ms) => {
+    if (isChildGone()) return true;
+    if (ms <= 0) return isChildGone();
+    return await new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        child.off?.("exit", done);
+        child.off?.("close", done);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        child.off?.("exit", done);
+        child.off?.("close", done);
+        resolve(isChildGone());
+      }, ms);
+      child.once?.("exit", done);
+      child.once?.("close", done);
+      if (isChildGone()) done();
+    });
+  };
+  const sendSignal = (signal) => {
+    try {
+      if (typeof child.kill === "function") {
+        child.kill(signal);
+        return "sent";
+      }
+      if (!isPidAlive(child.pid)) return "gone";
+      process.kill(child.pid, signal);
+      return "sent";
+    } catch (error) {
+      return error?.code === "ESRCH" ? "gone" : "failed";
+    }
+  };
+  const budget = Math.max(0, timeoutMs);
+  const deadline = Date.now() + budget;
+  const sigtermMs = Math.floor(budget / 2);
+  if (sendSignal("SIGTERM") === "gone") return true;
+  if (await waitForExit(sigtermMs)) return true;
+  if (sendSignal("SIGKILL") === "gone") return true;
+  return await waitForExit(Math.max(0, deadline - Date.now()));
+}
+
+function removeMetadataIfPid(metadata, pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  try { fs.rmSync(`${metadata}.${pid}`, { force: true }); } catch {}
+  try {
+    const record = JSON.parse(fs.readFileSync(metadata, "utf8"));
+    if (record?.pid === pid) fs.rmSync(metadata, { force: true });
+  } catch {}
+}
+
 export async function ensureHost(key, claimsDir, options = {}) {
   if (!/^[a-f0-9]{16}$/.test(key)) throw new Error("invalid_wsl_host_key");
   const dir = options.dir ?? path.join(os.homedir(), ".cache", "pebrel-orch", "hosts", key);
@@ -458,15 +519,16 @@ export async function ensureHost(key, claimsDir, options = {}) {
   const healthTimeoutMs = options.healthTimeoutMs ?? WSL_HOST_TIMINGS.healthTimeoutMs;
   const retireTimeoutMs = options.retireTimeoutMs ?? WSL_HOST_TIMINGS.retireTimeoutMs;
   const startTimeoutMs = options.startTimeoutMs ?? WSL_HOST_TIMINGS.startTimeoutMs;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? WSL_HOST_TIMINGS.cleanupTimeoutMs;
   const pollMs = options.pollMs ?? WSL_HOST_TIMINGS.pollMs;
   const read = options.readHost ?? ((timeoutMs) => readHost(metadata, { timeoutMs }));
   const retire = options.retireHost ?? ((pid) => retireHost(pid, metadata, { timeoutMs: retireTimeoutMs, pollMs }));
-  const spawnHost = options.spawnHost ?? (() => spawn(
+  const spawnHost = options.spawnHost ?? (({ gen, token }) => spawn(
     process.execPath,
-    [fileURLToPath(import.meta.url), "serve", metadata, claimsDir],
+    [fileURLToPath(import.meta.url), "serve", metadata, claimsDir, lockPath, gen, token],
     { detached: true, stdio: "ignore" },
   ));
-  const maxHoldMs = healthTimeoutMs + retireTimeoutMs + startTimeoutMs;
+  const maxHoldMs = healthTimeoutMs + retireTimeoutMs + startTimeoutMs + cleanupTimeoutMs;
   const staleMs = options.staleMs ?? (maxHoldMs + WSL_HOST_TIMINGS.staleGraceMs);
   const waitTimeoutMs = options.waitTimeoutMs ?? (staleMs + pollMs * 2);
 
@@ -481,6 +543,7 @@ export async function ensureHost(key, claimsDir, options = {}) {
     now: options.now,
     isPidAlive: options.isPidAlive,
   });
+  let keepLockHeld = false;
   try {
     // Re-check under the lock so concurrent callers never spawn duplicate hosts.
     const existing = await read(healthTimeoutMs);
@@ -489,26 +552,46 @@ export async function ensureHost(key, claimsDir, options = {}) {
       await retire(existing.record.pid);
       fs.rmSync(metadata, { force: true });
     }
-    const child = spawnHost();
+    const child = spawnHost({ metadata, claimsDir, lockPath, gen: lock.gen, token: lock.token });
     let spawnError = null;
     let childExited = false;
+    let accepted = false;
     child.on("error", (error) => { spawnError = error; });
     child.on("exit", () => { childExited = true; });
     child.unref?.();
-    if (!child.pid && spawnError) throw new Error("wsl_host_start_failed", { cause: spawnError });
-    const deadline = Date.now() + startTimeoutMs;
-    while (Date.now() < deadline) {
-      if (spawnError) throw new Error("wsl_host_start_failed", { cause: spawnError });
-      const remaining = Math.max(1, deadline - Date.now());
-      const started = await read(Math.min(healthTimeoutMs, remaining));
-      if (started?.current && started.record.pid === child.pid) return started.record;
-      if (childExited) throw new Error("wsl_host_start_failed");
-      const pause = Math.min(pollMs, Math.max(0, deadline - Date.now()));
-      if (pause > 0) await delay(pause);
+    try {
+      if (!child.pid && spawnError) throw new Error("wsl_host_start_failed", { cause: spawnError });
+      const deadline = Date.now() + startTimeoutMs;
+      while (Date.now() < deadline) {
+        if (spawnError) throw new Error("wsl_host_start_failed", { cause: spawnError });
+        const remaining = Math.max(1, deadline - Date.now());
+        const started = await read(Math.min(healthTimeoutMs, remaining));
+        if (started?.current && started.record.pid === child.pid) {
+          accepted = true;
+          return started.record;
+        }
+        if (childExited) throw new Error("wsl_host_start_failed");
+        const pause = Math.min(pollMs, Math.max(0, deadline - Date.now()));
+        if (pause > 0) await delay(pause);
+      }
+      throw new Error("wsl_host_start_failed");
+    } finally {
+      if (!accepted) {
+        // Reap unready child under the lock so it cannot publish host.json after a retry starts.
+        const stopped = await stopUnreadyChild(child, {
+          hasExited: () => childExited,
+          timeoutMs: cleanupTimeoutMs,
+          isPidAlive: options.isPidAlive,
+        });
+        if (stopped) {
+          removeMetadataIfPid(metadata, child.pid);
+        } else {
+          keepLockHeld = true;
+        }
+      }
     }
-    throw new Error("wsl_host_start_failed");
   } finally {
-    lock.release();
+    if (!keepLockHeld) lock.release();
   }
 }
 
@@ -518,14 +601,54 @@ if (isMain(import.meta.url)) {
     if (command === "ensure") {
       console.log(`ORCH_WSL_HOST=${JSON.stringify(await ensureHost(arg, args[0]))}`);
     } else if (command === "serve") {
-      const host = await startWslHost({ claimsDir: args[0], runtimeHostDir: path.join(path.dirname(arg), "pi-runtime") });
-      const temp = `${arg}.${process.pid}`;
-      fs.writeFileSync(temp, JSON.stringify(host.meta), { mode: 0o600 });
-      fs.renameSync(temp, arg);
-      for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, async () => {
-        await host.stop();
+      const [claimsDir, lockPath, expectedGen, expectedToken] = args;
+      let stopping = false;
+      let published = false;
+      let tempPath = null;
+      let host = null;
+      const stopAndExit = async () => {
+        if (stopping) return;
+        stopping = true;
+        if (!published && tempPath) {
+          try { fs.unlinkSync(tempPath); } catch {}
+        }
+        if (host) {
+          try { await host.stop(); } catch {}
+        }
         process.exit(0);
-      });
+      };
+      for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, stopAndExit);
+      const canPublish = () => {
+        if (stopping) return false;
+        if (!lockPath || !expectedGen || !expectedToken) return true;
+        const current = inspectLock(lockPath);
+        return Boolean(current && current.gen === expectedGen && current.token === expectedToken);
+      };
+      if (!canPublish()) {
+        process.exitCode = 1;
+      } else {
+        host = await startWslHost({ claimsDir, runtimeHostDir: path.join(path.dirname(arg), "pi-runtime") });
+        if (!canPublish()) {
+          await host.stop();
+          process.exitCode = 1;
+        } else {
+          tempPath = `${arg}.${process.pid}`;
+          try {
+            fs.writeFileSync(tempPath, JSON.stringify(host.meta), { mode: 0o600 });
+            if (!canPublish()) {
+              await host.stop();
+              process.exitCode = 1;
+            } else {
+              fs.renameSync(tempPath, arg);
+              published = true;
+            }
+          } finally {
+            if (!published && tempPath) {
+              try { fs.unlinkSync(tempPath); } catch {}
+            }
+          }
+        }
+      }
     } else if (command === "launch") {
       const child = launchGuestCli([arg, ...args]);
       child.on("error", (error) => { console.error(error.message); process.exitCode = 1; });
