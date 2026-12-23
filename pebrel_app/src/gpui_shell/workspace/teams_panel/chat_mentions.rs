@@ -8,19 +8,12 @@ use super::format;
 use crate::teams::{Member, Message as TeamMessage};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use markdown::mdast::Node;
-use regex::Regex;
-use std::{borrow::Cow, ops::Range, sync::LazyLock};
+use std::{borrow::Cow, ops::Range};
+
+mod protected;
 
 const BROADCAST_ALIASES: [&str; 3] = ["all", "全员", "所有人"];
 const MEMBER_LINK_PREFIX: &str = "pebrel-member://";
-
-static PROTECTED_TEXT: LazyLock<[Regex; 3]> = LazyLock::new(|| {
-    [
-        Regex::new(r#"(?i)(?-u:\b)(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)[^\s<>"'`]+"#).unwrap(),
-        Regex::new(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+").unwrap(),
-        Regex::new(r"\\[^\r\n]").unwrap(),
-    ]
-});
 
 /// The `@term` token under the caret, as byte offsets into the draft.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,7 +150,7 @@ fn ascii_id_byte(byte: u8) -> bool {
 
 /// Resolve whole known IDs in source order, keeping byte offsets into the
 /// original Markdown. The ASCII suffix rule matches runtime routing while
-/// allowing adjacent CJK prose. Markdown supplies the structural boundaries.
+/// allowing adjacent CJK prose. The routing mask follows the runtime.
 pub(super) fn scan_mentions<'a>(text: &str, targets: &'a [Member]) -> Vec<Mention<'a>> {
     if !text.contains('@') {
         return Vec::new();
@@ -172,19 +165,7 @@ pub(super) fn scan_mentions<'a>(text: &str, targets: &'a [Member]) -> Vec<Mentio
         .collect();
     candidates.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.len()));
 
-    let mut protected = vec![false; text.len()];
-    if let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        protect_markdown(&root, &mut protected);
-    }
-    for regex in PROTECTED_TEXT.iter() {
-        for span in regex.find_iter(text) {
-            protected[span.range()].fill(true);
-        }
-    }
-    for path in super::chat_files::bare_path_tokens(text) {
-        let start = path.as_ptr() as usize - text.as_ptr() as usize;
-        protected[start..start + path.len()].fill(true);
-    }
+    let protected = protected::routing_mask(text);
 
     let mut mentions = Vec::new();
     let mut next = 0;
@@ -235,11 +216,35 @@ pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) ->
     if mentions.is_empty() {
         return Cow::Borrowed(body);
     }
+    // Routing accepts known handles in ordinary Markdown labels or paths.
+    // Keep existing markup and file navigation when rendering those handles.
+    let mut protected = vec![false; body.len()];
+    if let Ok(root) = markdown::to_mdast(body, &markdown::ParseOptions::gfm()) {
+        protect_markdown(&root, &mut protected);
+    }
+    for path in super::chat_files::bare_path_tokens(body) {
+        let start = path.as_ptr() as usize - body.as_ptr() as usize;
+        protected[start..start + path.len()].fill(true);
+    }
     let mut output = String::with_capacity(body.len());
     let mut copied = 0;
     for mention in mentions {
-        output.push_str(&body[copied..mention.span.start]);
+        if protected[mention.span.clone()].iter().any(|&byte| byte) {
+            continue;
+        }
+        let prefix = &body[copied..mention.span.start];
         let label = &body[mention.span.clone()];
+        // A literal ! immediately before a link would create an image.
+        // An already escaped ! is safe to copy as-is.
+        if !mention.broadcast
+            && let Some(before_bang) = prefix.strip_suffix('!')
+            && before_bang.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 0
+        {
+            output.push_str(before_bang);
+            output.push_str(r"\!");
+        } else {
+            output.push_str(prefix);
+        }
         if mention.broadcast {
             output.push_str("**");
             output.push_str(label);
@@ -258,6 +263,9 @@ pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) ->
             output.push(')');
         }
         copied = mention.span.end;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(body);
     }
     output.push_str(&body[copied..]);
     Cow::Owned(output)
@@ -442,8 +450,6 @@ mod tests {
             (r"\@pm @qa", &["qa"]),
             ("https://x.test/@pm @qa", &["qa"]),
             ("pm@example.com @qa", &["qa"]),
-            ("[@pm](a.md) [@dev][ref] @qa\n\n[ref]: /@pm", &["qa"]),
-            ("pebrel_app/@pm/file.rs @qa", &["qa"]),
         ] {
             let mentions = scan_mentions(body, &targets);
             assert_eq!(mentions.iter().map(|m| m.id).collect::<Vec<_>>(), expected, "{body:?}");
@@ -455,12 +461,56 @@ mod tests {
     }
 
     #[test]
+    fn shared_mention_fixtures_match_composer_routing_and_joint_mode() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            body: String,
+            ids: Vec<String>,
+            #[serde(default)]
+            broadcast: bool,
+            joint: bool,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/teams-mention-routing.json"
+        ))).unwrap();
+        let members = ["pm", "qa", "dev"].map(|id| member(id, ""));
+        for Case { body, ids, broadcast, joint } in cases {
+            let mentioned = mention_tokens(&body, &members, true);
+            let expected = if broadcast { vec!["all".to_owned()] } else { ids };
+            assert_eq!(mentioned, expected, "{body:?}");
+            assert_eq!(
+                super::super::chat_joint::sends_joint(
+                    pebrel_settings::MultiMentionDefault::Joint,
+                    None,
+                    &mentioned,
+                ),
+                joint,
+                "{body:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn exclamation_before_a_mention_stays_text_and_keeps_the_member_link() {
+        let targets = [member("pm", "")];
+        for body in ["!@pm", r"\!@pm", r"\\!@pm", "请!@pm在吗"] {
+            let rendered = mentioned_markdown(body, &scan_mentions(body, &targets));
+            let root = markdown::to_mdast(&rendered, &markdown::ParseOptions::gfm()).unwrap();
+            let children = root.children().unwrap()[0].children().unwrap();
+            assert!(children[0].to_string().ends_with('!'), "{rendered}");
+            let Node::Link(link) = &children[1] else { panic!("{rendered}") };
+            assert_eq!(member_link_id(&link.url).as_deref(), Some("pm"));
+        }
+    }
+
+    #[test]
     fn rendered_mentions_preserve_links_paths_and_markdown_structure() {
         let targets = [member("pm", "Role [a](b)"), member("张三", "QA"), member("a_b", "Dev")];
-        let body = "请@pm在吗 @张三 @a_b @所有人在吗 @ghost `@pm` [@pm](file:///tmp/x.md)";
+        let body = "请@pm在吗 @张三 @a_b @所有人在吗 @ghost `@pm` [@pm](file:///tmp/x.md) pebrel_app/@pm/file.rs";
         let mentions = scan_mentions(body, &targets);
         let rendered = mentioned_markdown(body, &mentions);
-        assert!(rendered.ends_with("@ghost `@pm` [@pm](file:///tmp/x.md)"));
+        assert!(rendered.ends_with("@ghost `@pm` [@pm](file:///tmp/x.md) pebrel_app/@pm/file.rs"));
         let root = markdown::to_mdast(&rendered, &markdown::ParseOptions::gfm()).unwrap();
         let children = root.children().unwrap()[0].children().unwrap();
         let links: Vec<_> = children.iter().filter_map(|node| {

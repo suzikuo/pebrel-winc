@@ -149,7 +149,7 @@ impl TeamsPanel {
         let Some(key) = self.draft_key() else { return };
         self.update_revoked_reply();
         let submitted = self.draft_snapshot(cx);
-        let body = submitted.text.trim().to_owned();
+        let body = submitted.text.trim_end().to_owned();
         let attachments = submitted.files.clone();
         if body.is_empty() && attachments.is_empty() {
             return;

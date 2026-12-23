@@ -1113,14 +1113,17 @@ fn wsl_unc_bus_paths_convert_back_to_guest_paths() {
 #[test]
 fn mentions_and_reply_share_one_thread_message() {
     let (client, recorded) = client_with(ok_json(r#"{"ok":true}"#));
-    client.send_thread_message("p", "review", "all", "@pm @dev 同步", "chat", Some("m1"), &["图.png".into()]).unwrap();
+    let message = "    @pm\n\n@dev 同步";
+    client.send_thread_message_with_options(
+        "p", "review", "all", message, "chat", Some("m1"), &["图.png".into()], false,
+    ).unwrap();
     let requests = recorded.requests();
     assert_eq!(requests.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(requests[0].2.as_ref().unwrap()).unwrap();
     assert_eq!(body["attachments"], serde_json::json!(["图.png"]));
     assert_eq!(body["reply_to"], "m1");
     assert_eq!(body["to_id"], "all");
-    assert_eq!(body["body"], "@pm @dev 同步");
+    assert_eq!(body["body"], message);
 }
 
 #[test]

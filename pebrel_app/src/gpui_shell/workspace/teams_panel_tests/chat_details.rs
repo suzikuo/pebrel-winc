@@ -73,7 +73,7 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
                 from_id: "human".into(),
                 to_id: "all".into(),
                 kind: "chat".into(),
-                body: "@m1在吗".into(),
+                body: "!@m1在吗".into(),
                 receipts_json: Some(r#"{"m1":"seen","removed":"queued"}"#.into()),
                 ..Default::default()
             },
@@ -125,7 +125,8 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
             ("teams-message-full-group-mention", true),
         ] {
             let body = window.debug_bounds(selector).unwrap();
-            let first_character = gpui::point(body.left() + px(5.), body.top() + px(9.));
+            let x = if opens { 14. } else { 5. };
+            let first_character = gpui::point(body.left() + px(x), body.top() + px(9.));
             window.simulate_click(first_character, Modifiers::default());
             if opens {
                 assert_drawer(window);

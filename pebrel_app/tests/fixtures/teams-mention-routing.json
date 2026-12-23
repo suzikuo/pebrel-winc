@@ -1,0 +1,100 @@
+[
+  {
+    "body": "!@pm @qa",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  },
+  {
+    "body": "[@pm](docs.md) @qa",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  },
+  {
+    "body": "[@pm][docs] @qa\n\n[docs]: /help",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  },
+  {
+    "body": "pebrel_app/@pm/file.rs @qa",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  },
+  {
+    "body": "note\n    @pm\n@qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "    @pm\n\n@qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "note\n   \t@全员\n@qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "note\n   @pm\n@qa",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  },
+  {
+    "body": "[@所有人](docs.md) @qa",
+    "ids": [
+      "qa"
+    ],
+    "broadcast": true,
+    "joint": false
+  },
+  {
+    "body": "[file](https://example.test/@pm) @qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "> ~~~\n> @pm\n\n@qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "- note\n\n\t  @pm\n\n@qa",
+    "ids": [
+      "qa"
+    ],
+    "joint": false
+  },
+  {
+    "body": "- note\n\n\t@pm\n\n@qa",
+    "ids": [
+      "pm",
+      "qa"
+    ],
+    "joint": true
+  }
+]

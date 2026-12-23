@@ -140,7 +140,7 @@ impl TeamsPanel {
         let allow_all = self.allows_all_mention(&targets);
         let mut draft = DraftState {
             has_text: !text.trim().is_empty(),
-            mentioned: chat_mentions::mention_tokens(&text, &targets, allow_all),
+            mentioned: chat_mentions::mention_tokens(text.trim_end(), &targets, allow_all),
             ..Default::default()
         };
         if let Some(query) = chat_mentions::mention_query(&text, state.cursor()) {

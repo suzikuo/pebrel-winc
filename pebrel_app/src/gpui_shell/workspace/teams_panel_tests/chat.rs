@@ -1867,6 +1867,18 @@ fn joint_switch_follows_saved_default_and_temporary_choice_never_changes_it(cx: 
     window.run_until_parked();
     draw(window);
     assert_eq!(sent.lock().unwrap()[1].1, true);
+
+    for (body, joint) in [("    @pm\n\n@dev", false), ("[@pm](docs.md) @dev", true)] {
+        window.update(|window, cx| {
+            let input = panel.read(cx).chat_input.clone().unwrap();
+            input.update(cx, |state, cx| state.set_value(body, window, cx));
+        });
+        draw(window);
+        assert_eq!(window.debug_bounds("teams-joint-switch").is_some(), joint);
+        click_control(window, "teams-chat-send");
+        wait_draws(window, |_| sent.lock().unwrap().last().is_some_and(|sent| sent.0 == body));
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &(body.to_owned(), joint));
+    }
 }
 
 #[gpui::test]

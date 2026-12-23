@@ -20,10 +20,13 @@ eligible members, including for messages whose body addresses nobody.
 ## Decision
 
 The Teams [mention scanner](../../../../../pebrel_app/src/gpui_shell/workspace/teams_panel/chat_mentions.rs)
-returns byte ranges for both the composer and the transcript. It uses Markdown
-source positions to protect code and links, and normalizes broadcast aliases
-for composer routing. The transcript converts matched IDs to internal links
-and keeps the displayed handle from the message. Both those links and the
+returns byte ranges for both the composer and the transcript using the
+runtime's lexical exclusions. The composer sends the same source it scans,
+including leading indentation. Known handles in Markdown links and file
+paths can continue to address a recipient. Only the body rewrite consults
+Markdown source positions and recognized attachment paths to preserve
+existing formatting and link destinations. Otherwise, the transcript converts
+matched IDs to internal links and keeps the displayed handle. Both those links and the
 header buttons validate the project and current roster before opening the
 existing member drawer.
 
@@ -42,10 +45,9 @@ still leave old messages to interpret.
 ## Consequences
 
 Attachments and ordinary links continue through the existing transcript paths.
-A stale member action is scoped to the project that rendered it. The frontend
-and runtime use shared regression vectors for routing boundaries. The
-frontend also protects existing Markdown links and recognized attachment paths
-to preserve transcript rendering.
+A stale member action is scoped to the project that rendered it. The frontend and runtime use a shared fixture for routing, joint review,
+and persisted receipts. Using the rendering parser to determine recipients
+would change how paragraph indentation and existing link labels affect delivery.
 
 ## Validation
 

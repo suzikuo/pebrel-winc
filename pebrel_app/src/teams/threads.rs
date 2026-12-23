@@ -521,7 +521,7 @@ impl HubClient {
             project_id,
             thread_id,
             to_id,
-            body,
+            body.trim(),
             kind,
             reply_to,
             attachments,
@@ -544,8 +544,9 @@ impl HubClient {
         let thread_id = thread_id.trim();
         let thread_id = if thread_id.is_empty() { "general" } else { thread_id };
         let to_id = to_id.trim();
-        let body = body.trim();
-        if to_id.is_empty() || body.is_empty() {
+        // The Teams composer scans this same body. Leading whitespace can
+        // make the first line code, so only trim when checking emptiness.
+        if to_id.is_empty() || body.trim().is_empty() {
             return Err(HubError::Rejected {
                 status: 400,
                 message: "recipient and message body are required".to_owned(),
