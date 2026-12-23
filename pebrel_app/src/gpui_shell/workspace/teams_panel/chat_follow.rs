@@ -159,15 +159,11 @@ impl TeamsPanel {
         let Some(key) = self.draft_key() else { return };
         let draft = self.draft_snapshot(cx);
         if draft.has_content() {
-            // An active draft keeps its hosted pastes inside the GC retention
-            // window even when the user switches channels/teams for a while.
-            if let Some(project) = &self.data.project {
-                chat_files::touch_draft_attachments(Path::new(&project.root), &draft.files);
-            }
             self.drafts.insert(key, draft);
         } else {
             self.drafts.remove(&key);
         }
+        self.sync_draft_refs(cx);
     }
 
     pub(super) fn load_current_draft(&mut self) {
@@ -177,9 +173,6 @@ impl TeamsPanel {
             .draft_key()
             .and_then(|key| self.drafts.remove(&key))
             .unwrap_or_default();
-        if let Some(project) = &self.data.project {
-            chat_files::touch_draft_attachments(Path::new(&project.root), &draft.files);
-        }
         self.apply_draft(draft);
     }
 
@@ -207,6 +200,7 @@ impl TeamsPanel {
         } else if self.drafts.get(key) == Some(sent) {
             self.drafts.remove(key);
         }
+        self.sync_draft_refs(cx);
     }
 
     pub(super) fn update_revoked_reply(&mut self) {
@@ -277,6 +271,7 @@ impl TeamsPanel {
             self.selected_thread_id = "general".to_owned();
             self.load_current_draft();
         }
+        self.sync_draft_refs(cx);
     }
 
     /// Stop pinning the manual team and follow the terminal's project again.

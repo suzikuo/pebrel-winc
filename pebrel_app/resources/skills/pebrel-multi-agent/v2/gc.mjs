@@ -16,6 +16,12 @@ const ACTIVE_MERGE_STATUSES = new Set(["queued", "pending", "rebasing", "verifyi
 const RESERVED_TOP_DIRS = new Set(["v2", "memory", ".build-locks", "archive", "scripts", "attachments"]);
 // Only rotated script-log backups (.log.1 / .log.2) may ever be pruned; active *.log never is.
 const SCRIPT_LOG_BACKUP_RE = /\.log\.[12]$/i;
+// Hosted clipboard image layout created by `chat_files.rs::hosted_file_name`.
+// Ordinary user files placed under `.agent-bus/attachments/` (e.g. notes.txt)
+// never match and are never planned or deleted by GC.
+const HOSTED_ATTACHMENT_RE = /^paste-[0-9a-f]{16}\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const DRAFT_REFS_FILE = ".draft-refs.json";
+const DRAFT_REFS_MAX_BYTES = 4 * 1024 * 1024;
 
 export const DEFAULT_POLICY = Object.freeze({
   keep_runs: 8,
@@ -332,6 +338,67 @@ function readAttachmentPaths(store) {
   }
 }
 
+function isManagedAttachmentName(name) {
+  return HOSTED_ATTACHMENT_RE.test(String(name ?? ""));
+}
+
+// Active & stashed draft lease sidecar written by the desktop app under
+// `<bus>/attachments/.draft-refs.json`. Format:
+// `{ holders: { "<id>": { updated_at: <epoch_ms>, files: ["paste-....png"] } } }`
+// Missing file means no active draft leases; corrupt/unreadable file returns
+// null so GC fails closed and deletes nothing.
+function readDraftAttachmentNames(bus, now, minAgeHours) {
+  const file = path.join(bus.resolved, "attachments", DRAFT_REFS_FILE);
+  let lst;
+  try {
+    lst = fs.lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return new Set();
+    return null;
+  }
+  if (!lst.isFile() || lst.isSymbolicLink() || lst.size > DRAFT_REFS_MAX_BYTES) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const holders = parsed.holders;
+  if (holders === undefined || holders === null) return new Set();
+  if (typeof holders !== "object" || Array.isArray(holders)) return null;
+  const ttlMs = minAgeHours > 0 ? minAgeHours * 3_600_000 : 60_000;
+  const cutoff = now - ttlMs;
+  const names = new Set();
+  for (const holder of Object.values(holders)) {
+    if (!holder || typeof holder !== "object" || Array.isArray(holder)) return null;
+    const updatedAt = Number(holder.updated_at);
+    if (!Number.isFinite(updatedAt) || updatedAt < cutoff) continue;
+    if (!Array.isArray(holder.files)) continue;
+    for (const raw of holder.files) {
+      const norm = String(raw ?? "").trim().replace(/\\/g, "/");
+      if (!norm) continue;
+      if (!norm.includes("/")) {
+        if (isManagedAttachmentName(norm)) names.add(norm.toLowerCase());
+        continue;
+      }
+      const base = norm.split("/").pop();
+      const dir = norm.slice(0, norm.lastIndexOf("/"));
+      const dirBase = dir.split("/").pop().toLowerCase();
+      if (
+        base &&
+        isManagedAttachmentName(base) &&
+        (dirBase === "attachments" || norm.toLowerCase().includes(".agent-bus/attachments/"))
+      ) {
+        names.add(base.toLowerCase());
+      }
+    }
+  }
+  return names;
+}
+
 // Any stored attachment string that points into an `attachments/` directory
 // protects that basename, whether it was saved project-relative
 // (`.agent-bus/attachments/x.png`), bare (`attachments/x.png`) or absolute.
@@ -644,14 +711,18 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     result.script_logs_pruned.push(relPosix(bus.resolved, full));
   }
 
-  // Hosted chat attachments (.agent-bus/attachments/). References come from
-  // stored messages; unsent drafts are protected by the retention window
-  // because the app writes/touches them while the draft is alive. Dotfiles are
-  // atomic-write temp files and are never collected.
+  // Hosted chat attachments (.agent-bus/attachments/paste-<16hex>.<ext>).
+  // References come from stored messages and the app's `.draft-refs.json`
+  // lease sidecar (protecting live & recoverable stashed drafts even past the
+  // mtime window and on same-content reuse). Ordinary user files and dotfiles
+  // are never planned or deleted.
   const attachmentCutoff = now - opts.attachments_min_age_hours * 3_600_000;
   const attachmentRefsRaw = readAttachmentPaths(store);
+  const draftRefs = readDraftAttachmentNames(bus, now, opts.attachments_min_age_hours);
   if (attachmentRefsRaw == null) {
     result.attachments.skipped_reason = "references_unavailable";
+  } else if (draftRefs == null) {
+    result.attachments.skipped_reason = "draft_refs_unavailable";
   } else {
     const attachmentsDir = path.join(bus.resolved, "attachments");
     let entries = [];
@@ -664,6 +735,7 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     for (const entry of entries) {
       if (!entry.isFile() || entry.isSymbolicLink()) continue;
       if (entry.name.startsWith(".")) continue;
+      if (!isManagedAttachmentName(entry.name)) continue;
       const full = path.join(attachmentsDir, entry.name);
       const rel = relPosix(bus.resolved, full);
       const stat = (() => {
@@ -674,11 +746,12 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
         }
       })();
       if (!stat) continue;
-      if (refs.has(entry.name.toLowerCase())) {
+      const lower = entry.name.toLowerCase();
+      if (refs.has(lower)) {
         result.attachments.kept_referenced.push(rel);
         continue;
       }
-      if (stat.mtimeMs > attachmentCutoff) {
+      if (draftRefs.has(lower) || stat.mtimeMs > attachmentCutoff) {
         result.attachments.kept_recent.push(rel);
         continue;
       }
@@ -768,12 +841,14 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
       fs.rmSync(item.real, { recursive: true, force: true });
     }
 
-    // Attachment deletions re-check the retention cutoff and the stored message
-    // references right before unlinking: a draft touched or a message stored
-    // while GC was planning can never lose its hosted file. If references
-    // cannot be re-read, every planned deletion is skipped (fail-closed).
+    // Attachment deletions re-enforce the managed-filename boundary and
+    // re-check the retention cutoff, stored message references and live draft
+    // leases right before unlinking: a draft pasted/refreshed or a message
+    // stored while GC was planning can never lose its hosted file. If either
+    // reference source cannot be re-read, every planned deletion is skipped.
     const finalRefsRaw = readAttachmentPaths(store);
     const finalRefs = finalRefsRaw == null ? null : attachmentRefNames(finalRefsRaw);
+    const finalDraftRefs = readDraftAttachmentNames(bus, Date.now(), opts.attachments_min_age_hours);
     for (const item of plan.attachmentFiles) {
       if (item.skip) continue;
       const keep = (list) => {
@@ -781,6 +856,11 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
         list.push(item.rel);
         result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
       };
+      if (!isManagedAttachmentName(item.name) || !isManagedAttachmentName(path.basename(item.real))) {
+        result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+        result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
+        continue;
+      }
       let fresh = false;
       try {
         fresh = fs.statSync(item.real).mtimeMs > attachmentCutoff;
@@ -788,12 +868,17 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
         keep(result.attachments.skipped_busy);
         continue;
       }
-      if (fresh) {
-        keep(result.attachments.kept_recent);
+      const lower = item.name.toLowerCase();
+      if (!finalRefs || finalRefs.has(lower)) {
+        keep(result.attachments.kept_referenced);
         continue;
       }
-      if (!finalRefs || finalRefs.has(item.name.toLowerCase())) {
-        keep(result.attachments.kept_referenced);
+      if (!finalDraftRefs) {
+        keep(result.attachments.skipped_busy);
+        continue;
+      }
+      if (finalDraftRefs.has(lower) || fresh) {
+        keep(result.attachments.kept_recent);
         continue;
       }
       try {

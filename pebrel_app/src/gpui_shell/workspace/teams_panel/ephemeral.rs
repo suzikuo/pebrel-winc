@@ -311,6 +311,7 @@ impl TeamsPanel {
                         panel.reset_chat_input();
                         panel.reply = None;
                         panel.chat_files.clear();
+                        panel.sync_draft_refs(cx);
                         panel.selected_thread_id = "general".into();
                         panel.start_fetch(cx);
                         panel.feedback_success_detail("临时团队已解散，窗格已保留".into(), cx);

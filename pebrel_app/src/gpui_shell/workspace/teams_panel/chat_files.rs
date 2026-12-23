@@ -1,11 +1,14 @@
 //! Local chat attachments, hosted clipboard images, bounded thumbnail cache and
 //! links that reuse the existing wide chat and report preview.
 use super::*;
-use gpui::{ClipboardEntry, Image, ImageFormat};
+use gpui::ClipboardEntry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+#[path = "chat_files_lease.rs"]
+mod lease;
 
 /// Project-relative directory that hosts pasted chat images. The same layout is
 /// reclaimed by `v2/gc.mjs` (`bus_gc`), so keep the two in sync.
@@ -87,21 +90,27 @@ pub(super) fn bare_paths(body: &str) -> Vec<String> {
 /// are already compact keep their original bytes.
 fn encode_hosted_image(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
     let format = image::guess_format(bytes).map_err(|_| "无法识别图片".to_owned())?;
-    let extension = format.extensions_str().first().ok_or_else(|| "无法识别图片".to_owned())?;
-    if format == image::ImageFormat::Bmp {
-        let mut reader = image::ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|_| "无法识别图片".to_owned())?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(THUMBNAIL_MAX_DECODE_BYTES);
-        reader.limits(limits);
-        let decoded = reader.decode().map_err(|_| "无法识别图片".to_owned())?;
-        let mut png = Cursor::new(Vec::new());
-        decoded
-            .write_to(&mut png, image::ImageFormat::Png)
-            .map_err(|_| "无法转存图片".to_owned())?;
-        return Ok(("png", png.into_inner()));
-    }
+    let extension = match format {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::WebP => "webp",
+        image::ImageFormat::Gif => "gif",
+        image::ImageFormat::Bmp => {
+            let mut reader = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|_| "无法识别图片".to_owned())?;
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(THUMBNAIL_MAX_DECODE_BYTES);
+            reader.limits(limits);
+            let decoded = reader.decode().map_err(|_| "无法识别图片".to_owned())?;
+            let mut png = Cursor::new(Vec::new());
+            decoded
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|_| "无法转存图片".to_owned())?;
+            return Ok(("png", png.into_inner()));
+        }
+        _ => return Err("无法识别图片".into()),
+    };
     Ok((extension, bytes.to_vec()))
 }
 
@@ -139,8 +148,11 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
     let relative = format!("{ATTACHMENTS_REL_DIR}/{name}");
     let target = directory.join(&name);
     if target.is_file() {
-        // A file that already existed is either another draft's paste or a
-        // message reference: never claim it as deletable for this draft.
+        // A file that already existed is either another draft's paste, a
+        // message reference, or an expired orphan being re-pasted: never claim
+        // it as deletable for this draft, but register a draft lease right away
+        // so GC never deletes it out from under the new draft.
+        lease::register_draft_ref(root, &relative);
         return Ok(relative);
     }
     let temp = directory.join(format!(".{name}.{}.tmp", unique_suffix()));
@@ -149,7 +161,9 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
         return Err(error.to_string());
     }
     match std::fs::rename(&temp, &target) {
-        Ok(()) => {}
+        Ok(()) => {
+            mark_unsent(&normalized_key(&target));
+        }
         Err(_) if target.is_file() => {
             let _ = std::fs::remove_file(&temp);
         }
@@ -158,7 +172,7 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
             return Err(error.to_string());
         }
     }
-    mark_unsent(&normalized_key(&target));
+    lease::register_draft_ref(root, &relative);
     Ok(relative)
 }
 
@@ -189,10 +203,14 @@ pub(super) fn commit_sent_attachments(root: &Path, files: &[String]) {
     }
 }
 
-/// Drop one attachment from an unsent draft. Only a hosted paste created by
-/// this session and not referenced by any other draft or message is deleted;
-/// user-picked files, restored sent attachments and legacy Temp paths are kept.
+/// Drop one attachment from an unsent draft. Releases its draft lease when no
+/// other draft in the same project references it. Only a hosted paste created
+/// by this session is deleted immediately from disk; user-picked files,
+/// restored sent attachments and legacy Temp paths are kept.
 pub(super) fn release_draft_attachment(root: &Path, file: &str, still_referenced: bool) {
+    if !still_referenced {
+        lease::unregister_draft_ref(root, file);
+    }
     let Some(path) = attachment_path(file, root) else { return };
     let key = normalized_key(&path);
     let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
@@ -204,19 +222,14 @@ pub(super) fn release_draft_attachment(root: &Path, file: &str, still_referenced
     let _ = std::fs::remove_file(&path);
 }
 
-/// Refresh the retention window of hosted files still sitting in a stashed
-/// draft so a long-lived session's active draft is never collected as orphan.
-pub(super) fn touch_draft_attachments(root: &Path, files: &[String]) {
-    let now = SystemTime::now();
-    for file in files {
-        if !file.trim_start().starts_with(ATTACHMENTS_REL_DIR) {
-            continue;
-        }
-        let Some(path) = attachment_path(file, root) else { continue };
-        if let Ok(handle) = std::fs::OpenOptions::new().write(true).open(&path) {
-            let _ = handle.set_modified(now);
-        }
-    }
+#[cfg(test)]
+pub(super) fn clear_draft_leases() {
+    lease::clear_draft_leases();
+}
+
+#[cfg(test)]
+pub(super) fn draft_ref_names(root: &Path) -> HashSet<String> {
+    lease::draft_ref_names(root)
 }
 
 /// Test seam: forget all session-local unsent ownership.
@@ -234,10 +247,12 @@ struct ThumbKey {
     length: u64,
 }
 
-/// Decoded thumbnail ready for `img(...)`: PNG bytes scaled to
-/// [`THUMBNAIL_MAX_EDGE`] plus the original pixel dimensions.
+/// Decoded thumbnail ready for `img(...)`: BGRA [`gpui::RenderImage`] scaled to
+/// [`THUMBNAIL_MAX_EDGE`] plus the original pixel dimensions. Using
+/// `RenderImage` keeps thumbnails strictly inside this module's bounded LRU
+/// instead of GPUI's unbounded app asset cache.
 pub(super) struct Thumbnail {
-    pub(super) image: Arc<Image>,
+    pub(super) image: Arc<gpui::RenderImage>,
     pub(super) width: u32,
     pub(super) height: u32,
 }
@@ -252,7 +267,10 @@ struct CacheState {
     entries: VecDeque<CacheEntry>,
     bytes: usize,
     inflight: HashMap<ThumbKey, Arc<(Mutex<bool>, Condvar)>>,
+    retired: Vec<Arc<gpui::RenderImage>>,
 }
+
+const THUMBNAIL_RETIRED_CAP: usize = 128;
 
 fn cache_state() -> &'static Mutex<CacheState> {
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
@@ -261,17 +279,58 @@ fn cache_state() -> &'static Mutex<CacheState> {
             entries: VecDeque::new(),
             bytes: 0,
             inflight: HashMap::new(),
+            retired: Vec::new(),
         })
     })
+}
+
+fn retire_thumbnail(state: &mut CacheState, result: Result<Arc<Thumbnail>, String>) {
+    if let Ok(thumbnail) = result {
+        if state.retired.len() < THUMBNAIL_RETIRED_CAP {
+            state.retired.push(thumbnail.image.clone());
+        }
+    }
+}
+
+fn flush_retired_thumbnails(cx: &mut App) {
+    let batch = {
+        let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+        if state.retired.is_empty() {
+            return;
+        }
+        std::mem::take(&mut state.retired)
+    };
+    let mut still_pinned = Vec::new();
+    for image in batch {
+        if Arc::strong_count(&image) == 1 {
+            cx.drop_image(image, None);
+        } else if still_pinned.len() < THUMBNAIL_RETIRED_CAP {
+            still_pinned.push(image);
+        }
+    }
+    if !still_pinned.is_empty() {
+        let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+        for image in still_pinned {
+            if state.retired.len() < THUMBNAIL_RETIRED_CAP {
+                state.retired.push(image);
+            }
+        }
+    }
 }
 
 fn store_entry(state: &mut CacheState, key: ThumbKey, result: Result<Arc<Thumbnail>, String>) {
     if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
         if let Some(old) = state.entries.remove(index) {
             state.bytes = state.bytes.saturating_sub(old.bytes);
+            retire_thumbnail(state, old.result);
         }
     }
-    let bytes = result.as_ref().map(|thumbnail| thumbnail.image.bytes.len()).unwrap_or(0);
+    let bytes = result
+        .as_ref()
+        .ok()
+        .and_then(|thumbnail| thumbnail.image.as_bytes(0))
+        .map(<[u8]>::len)
+        .unwrap_or(0);
     state.bytes += bytes;
     state.entries.push_back(CacheEntry { key, result, bytes });
     while state.entries.len() > THUMBNAIL_CACHE_ITEMS || state.bytes > THUMBNAIL_CACHE_BYTES {
@@ -280,6 +339,7 @@ fn store_entry(state: &mut CacheState, key: ThumbKey, result: Result<Arc<Thumbna
         }
         if let Some(old) = state.entries.pop_front() {
             state.bytes = state.bytes.saturating_sub(old.bytes);
+            retire_thumbnail(state, old.result);
         }
     }
 }
@@ -303,10 +363,12 @@ fn decode_thumbnail(path: &Path) -> Result<Arc<Thumbnail>, String> {
     let original = reader.decode().map_err(|_| "无法解码图片".to_owned())?;
     let width = original.width();
     let height = original.height();
-    let reduced = original.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE);
-    let mut png = Cursor::new(Vec::new());
-    reduced.write_to(&mut png, image::ImageFormat::Png).map_err(|_| "无法缩放图片".to_owned())?;
-    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner()));
+    let mut rgba = original.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE).into_rgba8();
+    // GPUI RenderImage expects BGRA pixels; resize in RGBA first, swap last.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = Arc::new(gpui::RenderImage::new([image::Frame::new(rgba)]));
     Ok(Arc::new(Thumbnail { image, width, height }))
 }
 
@@ -383,9 +445,32 @@ pub(super) fn clear_thumbnail_cache() {
     let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
     state.entries.clear();
     state.bytes = 0;
+    state.retired.clear();
 }
 
-const THUMBNAIL_REGISTRY_SLOTS: usize = 128;
+/// Hard per-view budgets: at most this many decodes may be in flight and at
+/// most this many settled (Ready/Failed) thumbnails are remembered. A render
+/// pass with more unique images than the view capacity degrades the overflow
+/// to the chip fallback without evicting settled entries, so nothing re-queues
+/// on every frame; [`ThumbnailRegistry::retain`] recycles slots when the
+/// visible window changes.
+const THUMBNAIL_REGISTRY_PENDING: usize = 48;
+const THUMBNAIL_REGISTRY_SETTLED: usize = 128;
+/// Settled slots are revalidated against the file identity on this interval so
+/// a replaced, deleted or restored image refreshes without blocking the UI.
+const THUMBNAIL_REVALIDATE_AFTER: Duration = Duration::from_secs(3);
+
+fn thumbnail_identity(path: &Path) -> Option<ThumbKey> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > THUMBNAIL_MAX_FILE_BYTES {
+        return None;
+    }
+    Some(ThumbKey {
+        path: path.to_path_buf(),
+        modified: metadata.modified().ok(),
+        length: metadata.len(),
+    })
+}
 
 #[derive(Clone)]
 enum ThumbSlot {
@@ -403,37 +488,29 @@ pub(super) enum ThumbnailState {
 #[derive(Clone)]
 struct SlotEntry {
     slot: ThumbSlot,
-    seq: u64,
+    identity: Option<ThumbKey>,
+    checked_at: Instant,
+}
+
+enum Admission {
+    Cached(ThumbnailState),
+    Start(u64),
+    Degraded,
 }
 
 #[derive(Default)]
 struct RegistryState {
     entries: HashMap<String, SlotEntry>,
     next_generation: u64,
-    next_seq: u64,
 }
 
 impl RegistryState {
-    fn insert(&mut self, key: String, slot: ThumbSlot) {
-        self.next_seq += 1;
-        self.entries.insert(key, SlotEntry { slot, seq: self.next_seq });
-        // Bound per-registry observations so a long-lived view never pins more
-        // thumbnails than the shared LRU budget can retire. In-flight slots
-        // are kept until their request lands.
-        while self.entries.len() > THUMBNAIL_REGISTRY_SLOTS {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| !matches!(entry.slot, ThumbSlot::Pending(_)))
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(key, _)| key.clone());
-            match oldest {
-                Some(key) => {
-                    self.entries.remove(&key);
-                }
-                None => break,
-            }
-        }
+    fn pending_count(&self) -> usize {
+        self.entries.values().filter(|entry| matches!(entry.slot, ThumbSlot::Pending(_))).count()
+    }
+
+    fn settled_count(&self) -> usize {
+        self.entries.len() - self.pending_count()
     }
 
     fn state_for(&self, key: &str) -> ThumbnailState {
@@ -445,20 +522,51 @@ impl RegistryState {
         }
     }
 
-    fn begin(&mut self, key: &str) -> Option<u64> {
+    fn admit(&mut self, key: &str) -> Admission {
         if self.entries.contains_key(key) {
-            return None;
+            return Admission::Cached(self.state_for(key));
+        }
+        // Never evict a settled entry to admit a new one: re-queuing images
+        // that are still on screen would thrash every frame. Candidates beyond
+        // the capacity degrade to `Failed` (chip fallback) without being
+        // recorded, so a later frame admits them once slots are released.
+        if self.pending_count() >= THUMBNAIL_REGISTRY_PENDING
+            || self.settled_count() >= THUMBNAIL_REGISTRY_SETTLED
+        {
+            return Admission::Degraded;
         }
         self.next_generation += 1;
         let generation = self.next_generation;
-        self.insert(key.to_owned(), ThumbSlot::Pending(generation));
-        Some(generation)
+        self.entries.insert(
+            key.to_owned(),
+            SlotEntry {
+                slot: ThumbSlot::Pending(generation),
+                identity: None,
+                checked_at: Instant::now(),
+            },
+        );
+        Admission::Start(generation)
     }
 
-    /// Store a background result only when it belongs to the still-pending
-    /// request generation: a `forget`/`clear` followed by a new request must
-    /// not accept the stale task's answer.
-    fn accept(&mut self, key: &str, generation: u64, result: Result<Arc<Thumbnail>, String>) -> bool {
+    fn due_for_recheck(&mut self, key: &str) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else { return false };
+        if matches!(entry.slot, ThumbSlot::Pending(_)) {
+            return false;
+        }
+        if entry.checked_at.elapsed() < THUMBNAIL_REVALIDATE_AFTER {
+            return false;
+        }
+        entry.checked_at = Instant::now();
+        true
+    }
+
+    fn accept(
+        &mut self,
+        key: &str,
+        generation: u64,
+        result: Result<Arc<Thumbnail>, String>,
+        identity: Option<ThumbKey>,
+    ) -> bool {
         let current = matches!(
             self.entries.get(key).map(|entry| &entry.slot),
             Some(ThumbSlot::Pending(current)) if *current == generation
@@ -470,7 +578,7 @@ impl RegistryState {
             Ok(thumbnail) => ThumbSlot::Ready(thumbnail),
             Err(_) => ThumbSlot::Failed,
         };
-        self.insert(key.to_owned(), slot);
+        self.entries.insert(key.to_owned(), SlotEntry { slot, identity, checked_at: Instant::now() });
         true
     }
 }
@@ -494,31 +602,107 @@ impl ThumbnailRegistry {
             return ThumbnailState::Failed;
         };
         let key = path.to_string_lossy().into_owned();
-        let generation = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.entries.contains_key(&key) {
-                return state.state_for(&key);
+        let admission = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .admit(&key);
+        match admission {
+            Admission::Degraded => ThumbnailState::Failed,
+            Admission::Start(generation) => {
+                let registry = self.clone();
+                let slot_key = key;
+                let load_path = path;
+                let task = cx.background_executor().spawn(async move {
+                    let result = load_thumbnail(&load_path);
+                    (result, thumbnail_identity(&load_path))
+                });
+                cx.spawn(async move |this, cx| {
+                    let (result, identity) = task.await;
+                    registry
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .accept(&slot_key, generation, result, identity);
+                    let _ = this.update(cx, |_, cx| {
+                        flush_retired_thumbnails(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                ThumbnailState::Loading
             }
-            match state.begin(&key) {
-                Some(generation) => generation,
-                None => return state.state_for(&key),
+            Admission::Cached(cached) => {
+                let due = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .due_for_recheck(&key);
+                if due {
+                    let registry = self.clone();
+                    let slot_key = key;
+                    let check_path = path;
+                    let task = cx
+                        .background_executor()
+                        .spawn(async move { registry.revalidate(&slot_key, &check_path) });
+                    cx.spawn(async move |this, cx| {
+                        if task.await {
+                            let _ = this.update(cx, |_, cx| {
+                                flush_retired_thumbnails(cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                cached
+            }
+        }
+    }
+
+    fn revalidate(&self, key: &str, path: &Path) -> bool {
+        let stored_identity = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match state.entries.get(key) {
+                Some(entry) if !matches!(entry.slot, ThumbSlot::Pending(_)) => {
+                    entry.identity.clone()
+                }
+                _ => return false,
             }
         };
-        let registry = self.clone();
-        let slot_key = key;
-        let load_path = path;
-        let task = cx.background_executor().spawn(async move { load_thumbnail(&load_path) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .accept(&slot_key, generation, result);
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        ThumbnailState::Loading
+        let current = thumbnail_identity(path);
+        if current == stored_identity {
+            return false;
+        }
+        let result = load_thumbnail(path);
+        let identity = thumbnail_identity(path);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = state.entries.get_mut(key) else { return false };
+        if matches!(entry.slot, ThumbSlot::Pending(_)) {
+            return false;
+        }
+        entry.slot = match result {
+            Ok(thumbnail) => ThumbSlot::Ready(thumbnail),
+            Err(_) => ThumbSlot::Failed,
+        };
+        entry.identity = identity;
+        entry.checked_at = Instant::now();
+        true
+    }
+
+    /// Recycle settled slots that are no longer part of the rendered window so
+    /// a long transcript can admit newly visible images. In-flight requests
+    /// and every path in `raws` are kept.
+    pub(super) fn retain(&self, raws: &[String], root: &Path) {
+        let keep: HashSet<String> = raws
+            .iter()
+            .filter_map(|raw| attachment_path(raw, root))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .entries
+            .retain(|key, entry| keep.contains(key) || matches!(entry.slot, ThumbSlot::Pending(_)));
     }
 
     /// Drop one slot so the next render retries (for example after the file
@@ -576,7 +760,47 @@ fn bare_paths_stop_at_inline_code_end_and_trailing_punctuation() {
     assert!(bare_paths("详见 [报告](pebrel_app/src/main.rs)。").is_empty());
 }
 
+fn same_attachment(left: &str, right: &str, root: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (attachment_path(left, root), attachment_path(right, root)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl TeamsPanel {
+    /// Synchronize active and recoverable stashed draft attachments to each
+    /// project's `.draft-refs.json` lease sidecar. Called on draft changes and
+    /// throttled polls so live drafts survive past the GC mtime window without
+    /// touching image mtimes.
+    pub(super) fn sync_draft_refs(&self, cx: &Context<Self>) {
+        let mut known_roots: Vec<(String, PathBuf)> = self
+            .data
+            .all_projects
+            .iter()
+            .filter(|project| !project.root.is_empty())
+            .map(|project| (project.id.clone(), PathBuf::from(&project.root)))
+            .collect();
+        let current_root = self.data.project.as_ref().map(|project| {
+            let root = PathBuf::from(&project.root);
+            if !project.root.is_empty() {
+                known_roots.push((project.id.clone(), root.clone()));
+            }
+            root
+        });
+        lease::sync_panel_draft_refs(
+            cx.entity_id(),
+            current_root.as_deref(),
+            &self.chat_files,
+            &known_roots,
+            self.drafts.iter().map(|((project_id, _), draft)| {
+                (project_id.as_str(), draft.files.as_slice())
+            }),
+        );
+    }
+
     fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             let file = path.to_string_lossy().into_owned();
@@ -584,6 +808,7 @@ impl TeamsPanel {
                 self.chat_files.push(file);
             }
         }
+        self.sync_draft_refs(cx);
         cx.notify();
     }
 
@@ -615,16 +840,25 @@ impl TeamsPanel {
     }
 
     /// Remove one attachment from the visible draft. Hosted pastes owned by
-    /// this unsent draft are deleted at once; anything still referenced by
-    /// another draft, a sent message or a legacy Temp path only leaves the
-    /// draft list.
+    /// this unsent draft are deleted at once unless another draft in the *same*
+    /// project still references them; drafts in other projects sharing the same
+    /// content-addressed relative path never block cleanup.
     pub(super) fn remove_draft_file(&mut self, file: &str, cx: &mut Context<Self>) {
         self.chat_files.retain(|item| item != file);
-        let still_referenced = self.chat_files.iter().any(|item| item == file)
-            || self.drafts.values().any(|draft| draft.files.iter().any(|item| item == file));
         if let Some(project) = &self.data.project {
-            release_draft_attachment(Path::new(&project.root), file, still_referenced);
+            let root = Path::new(&project.root);
+            let current_project_id = project.id.as_str();
+            let still_referenced = self
+                .chat_files
+                .iter()
+                .any(|item| same_attachment(item, file, root))
+                || self.drafts.iter().any(|((draft_project_id, _), draft)| {
+                    draft_project_id == current_project_id
+                        && draft.files.iter().any(|item| same_attachment(item, file, root))
+                });
+            release_draft_attachment(root, file, still_referenced);
         }
+        self.sync_draft_refs(cx);
         if self.release_deferred_follow(cx) {
             self.start_fetch(cx);
         }

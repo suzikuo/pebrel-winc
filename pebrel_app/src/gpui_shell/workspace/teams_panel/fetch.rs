@@ -226,6 +226,7 @@ impl TeamsPanel {
     pub(super) fn start_polling(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        self.sync_draft_refs(cx);
         self.poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
@@ -234,6 +235,7 @@ impl TeamsPanel {
                         if !panel.active || panel.generation != generation {
                             return false;
                         }
+                        panel.sync_draft_refs(cx);
                         panel.refresh_expanded_discussions(cx);
                         if !panel.loading {
                             panel.start_fetch(cx);
