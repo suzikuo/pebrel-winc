@@ -106,11 +106,12 @@ impl Render for ChatFeed {
                     .child(language.text(Message::WorkspaceTeamsChatEmptyStream)),
             );
         } else {
-            let last_index = self.model.messages.len().saturating_sub(1);
-            for (index, message) in self.model.messages.iter().enumerate() {
+            let latest_plain_id = chat_fold::latest_plain_message_id(&self.model.messages);
+            for message in &self.model.messages {
+                let is_latest_plain = latest_plain_id == Some(message.id.as_str());
                 stream = stream.child(chat_message_card(
                     message,
-                    index == last_index,
+                    is_latest_plain,
                     &self.model,
                     &self.panel,
                     language,

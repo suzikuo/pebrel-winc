@@ -283,9 +283,9 @@ fn card_result_receipts_use_same_fold_state_even_when_latest_and_cards_stay_full
     let (panel, window) = open(cx);
     window.simulate_resize(size(px(1000.), px(700.)));
     let mut data = sample_snapshot();
-    let card_msg = TeamMessage {
-        seq: 1,
-        id: "msg-card-q".to_owned(),
+    let make_card = |seq: u64, id: &str, title: &str| TeamMessage {
+        seq,
+        id: id.to_owned(),
         thread_id: "general".to_owned(),
         from_id: "dev".to_owned(),
         to_id: "human".to_owned(),
@@ -293,7 +293,7 @@ fn card_result_receipts_use_same_fold_state_even_when_latest_and_cards_stay_full
         body: long_text("卡片正文", 20),
         card: Some(MessageCard {
             version: 1,
-            title: "选择方案".to_owned(),
+            title: title.to_owned(),
             visibility: "shared".to_owned(),
             questions: vec![CardQuestion {
                 id: "q1".to_owned(),
@@ -312,9 +312,11 @@ fn card_result_receipts_use_same_fold_state_even_when_latest_and_cards_stay_full
         card_state: Some(CardState { status: "open".to_owned(), ..Default::default() }),
         ..Default::default()
     };
-    let long_msg = plain_msg("m-long", "general", "dev", &long_text("长消息", 20), 2);
+    let card_msg = make_card(1, "msg-card-q", "选择方案");
+    let old_long_msg = plain_msg("m-long-history", "general", "dev", &long_text("历史长消息", 20), 2);
+    let long_msg = plain_msg("m-long", "general", "dev", &long_text("最新长消息", 20), 3);
     let receipt_msg = TeamMessage {
-        seq: 3,
+        seq: 4,
         id: "msg_card_result_1234567890abcdef".to_owned(),
         thread_id: "general".to_owned(),
         from_id: "human".to_owned(),
@@ -324,7 +326,9 @@ fn card_result_receipts_use_same_fold_state_even_when_latest_and_cards_stay_full
         created_at: Some("2026-12-07T23:30:05Z".to_owned()),
         ..Default::default()
     };
-    data.recent_messages = vec![card_msg, long_msg, receipt_msg];
+    let trailing_card_msg = make_card(5, "msg-card-tail", "尾部交互卡");
+    data.recent_messages =
+        vec![card_msg, old_long_msg, long_msg, receipt_msg, trailing_card_msg];
 
     let state = Arc::new(std::sync::Mutex::new(data));
     panel.update(window, |panel, cx| {
@@ -334,39 +338,94 @@ fn card_result_receipts_use_same_fold_state_even_when_latest_and_cards_stay_full
     });
     draw(window);
 
-    // Interactive card is always full and interactive.
+    // Interactive cards (including trailing card) are always full and interactive.
     assert!(window.debug_bounds("teams-message-full-msg-card-q").is_some());
     assert!(window.debug_bounds("teams-message-fold-toggle-msg-card-q").is_none());
     assert!(window.debug_bounds("teams-card-option-msg-card-q-q1-a").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-card-tail").is_some());
+    assert!(window.debug_bounds("teams-message-fold-toggle-msg-card-tail").is_none());
+    assert!(window.debug_bounds("teams-card-option-msg-card-tail-q1-a").is_some());
 
-    // Long historical message and latest card-result receipt both default collapsed.
-    assert!(window.debug_bounds("teams-message-collapsed-m-long").is_some());
+    // Historical plain long message defaults collapsed.
+    assert!(window.debug_bounds("teams-message-collapsed-m-long-history").is_some());
+    // Latest plain long message stays expanded despite trailing receipt and card.
+    assert!(window.debug_bounds("teams-message-full-m-long").is_some());
+    assert!(window.debug_bounds("teams-message-collapsed-m-long").is_none());
+    // Card-result receipt defaults collapsed even when newer than the latest plain message.
     assert!(window.debug_bounds("teams-message-collapsed-msg_card_result_1234567890abcdef").is_some());
     assert!(window.debug_bounds("teams-message-full-msg_card_result_1234567890abcdef").is_none());
 
-    // Expand both via the unified toggle control.
-    click_control(window, "teams-message-fold-toggle-m-long");
+    // Scroll to the historical message before clicking its fold toggle (stream opens pinned to bottom).
+    panel.update(window, |panel, cx| {
+        panel.pending_chat_bottom = false;
+        panel.chat_scroll.scroll_to_top_of_item(1);
+        if let Some(feed) = &panel.chat_feed {
+            feed.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    });
+    draw(window);
+    click_control(window, "teams-message-fold-toggle-m-long-history");
+    draw(window);
+    assert!(window.debug_bounds("teams-message-full-m-long-history").is_some());
+
+    // Scroll back to the tail receipt before toggling it.
+    panel.update(window, |panel, cx| {
+        panel.pending_chat_bottom = false;
+        panel.chat_scroll.scroll_to_bottom();
+        if let Some(feed) = &panel.chat_feed {
+            feed.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    });
     draw(window);
     click_control(window, "teams-message-fold-toggle-msg_card_result_1234567890abcdef");
     draw(window);
+    assert!(window.debug_bounds("teams-message-full-m-long-history").is_some());
     assert!(window.debug_bounds("teams-message-full-m-long").is_some());
     assert!(window.debug_bounds("teams-message-full-msg_card_result_1234567890abcdef").is_some());
 
-    // Polling refresh retains both manual states.
+    // Polling refresh retains manual overrides and leaves latest plain & cards intact.
     panel.update(window, |panel, cx| {
         panel.data = state.lock().unwrap().clone();
         panel.sync_chat_feed(cx);
         cx.notify();
     });
     draw(window);
+    assert!(window.debug_bounds("teams-message-full-m-long-history").is_some());
     assert!(window.debug_bounds("teams-message-full-m-long").is_some());
     assert!(window.debug_bounds("teams-message-full-msg_card_result_1234567890abcdef").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-card-tail").is_some());
 
     // Collapse receipt back to compact row.
     click_control(window, "teams-message-fold-toggle-msg_card_result_1234567890abcdef");
     draw(window);
     assert!(window.debug_bounds("teams-message-collapsed-msg_card_result_1234567890abcdef").is_some());
     assert!(window.debug_bounds("teams-message-full-m-long").is_some());
+
+    // When the next plain message arrives, m-long becomes history and auto-collapses
+    // while manual expand on m-long-history survives and the next long message opens.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.recent_messages.push(plain_msg(
+            "m-next-long",
+            "general",
+            "dev",
+            &long_text("下一条长消息", 20),
+            6,
+        ));
+    }
+    panel.update(window, |panel, cx| {
+        panel.data = state.lock().unwrap().clone();
+        panel.sync_chat_feed(cx);
+        cx.notify();
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-message-full-m-long-history").is_some());
+    assert!(window.debug_bounds("teams-message-collapsed-m-long").is_some());
+    assert!(window.debug_bounds("teams-message-full-m-next-long").is_some());
+    assert!(window.debug_bounds("teams-message-collapsed-msg_card_result_1234567890abcdef").is_some());
+    assert!(window.debug_bounds("teams-message-full-msg-card-tail").is_some());
 }
 
 #[gpui::test]

@@ -12,10 +12,11 @@ use unicode_width::UnicodeWidthChar;
 pub(super) const FOLD_LINE_THRESHOLD: usize = 14;
 pub(super) const FOLD_CHAR_THRESHOLD: usize = 800;
 pub(super) const PREVIEW_MAX_LINES: usize = 9;
-pub(super) const PREVIEW_MAX_CHARS: usize = 540;
-/// Approximate display columns per wrapped bubble line used to estimate hidden
-/// lines when a preview truncates a super-long single line or dense paragraph.
+/// Approximate display columns per wrapped bubble line used for both preview
+/// truncation and remaining-line estimation.
 pub(super) const WRAP_COLS: usize = 60;
+/// Total wrapped display-column budget matching `PREVIEW_MAX_LINES * WRAP_COLS`.
+pub(super) const PREVIEW_MAX_DISPLAY_COLS: usize = PREVIEW_MAX_LINES * WRAP_COLS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FoldKey {
@@ -116,6 +117,20 @@ pub(super) fn is_card_result(message: &TeamMessage) -> bool {
         && (message.id.starts_with("msg_card_result_") || message.card_result.is_some())
 }
 
+pub(super) fn is_plain_message(message: &TeamMessage) -> bool {
+    message.card.is_none() && !is_card_result(message)
+}
+
+/// Returns the ID of the newest plain message (ignoring trailing interactive
+/// cards and card-result receipts).
+pub(super) fn latest_plain_message_id(messages: &[TeamMessage]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| is_plain_message(message))
+        .map(|message| message.id.as_str())
+}
+
 pub(super) fn should_fold_text(body: &str) -> bool {
     body.lines().count() > FOLD_LINE_THRESHOLD || body.chars().count() > FOLD_CHAR_THRESHOLD
 }
@@ -194,22 +209,26 @@ fn update_fence_state(line: &str, open_fence: &mut Option<(char, usize)>) {
     }
 }
 
-/// Build a safe preview prefix for `body` capped at `PREVIEW_MAX_LINES` logical
-/// lines and `PREVIEW_MAX_CHARS` Unicode scalar values.
+/// Build a safe preview prefix for `body` capped at `PREVIEW_MAX_LINES` wrapped
+/// visual lines (at `WRAP_COLS` display columns per line).
 ///
-/// Remaining lines calculation:
-/// - Every complete hidden logical line contributes `max(1, ceil(display_width / WRAP_COLS))`
-///   lines (so normal short lines <= 60 display cols count as exactly 1 line each).
-/// - When truncation cuts inside a line (super-long single line or dense paragraph),
-///   the hidden suffix of that line contributes `ceil(hidden_display_width / WRAP_COLS)` lines.
-/// - Result is clamped to at least `1` so a folded message never reads "余 0 行".
+/// Both preview truncation and remaining-line counting share the same
+/// `unicode-width` wrapping model:
+/// - Every complete logical line consumes `max(1, ceil(display_width / WRAP_COLS))`
+///   visual lines (so normal short lines <= 60 display cols count as 1 line each).
+/// - When a logical line would exceed the remaining visual-line budget, it is cut
+///   on a UTF-8 character boundary within `line_budget * WRAP_COLS` display columns
+///   (and pulled back before any split `@member` mention span).
+/// - The hidden suffix of a cut line contributes `ceil(hidden_display_width / WRAP_COLS)`
+///   lines; total remaining lines is clamped to at least `1` so a folded message
+///   never reads "余 0 行".
 pub(super) fn truncate_preview(
     body: &str,
     mentions: &[chat_mentions::Mention<'_>],
 ) -> (usize, String, usize) {
     let lines: Vec<&str> = body.lines().collect();
     let mut open_fence: Option<(char, usize)> = None;
-    let mut chars_used = 0usize;
+    let mut visual_lines_used = 0usize;
     let mut cut_end = 0usize;
     let mut cut_mid_line = false;
     let mut stopped_at_line = lines.len();
@@ -217,29 +236,27 @@ pub(super) fn truncate_preview(
 
     for (index, line) in lines.iter().enumerate() {
         let line_start = line.as_ptr() as usize - body.as_ptr() as usize;
-        let sep_chars = if index > 0 { 1 } else { 0 };
-        let line_chars = line.chars().count();
-
-        if index >= PREVIEW_MAX_LINES {
+        let line_budget = PREVIEW_MAX_LINES.saturating_sub(visual_lines_used);
+        if line_budget == 0 {
             stopped_at_line = index;
             break;
         }
-        if chars_used + sep_chars + line_chars > PREVIEW_MAX_CHARS {
-            let budget = PREVIEW_MAX_CHARS.saturating_sub(chars_used + sep_chars);
-            if budget == 0 && index > 0 {
-                stopped_at_line = index;
-                break;
-            }
+
+        let line_cols = display_width(line);
+        let line_visual_lines = wrapped_lines(line_cols);
+        if line_visual_lines > line_budget {
+            let col_budget = line_budget * WRAP_COLS;
             let mut local_end = line_start;
-            let mut taken = 0usize;
+            let mut used_cols = 0usize;
             for (byte_offset, ch) in line.char_indices() {
-                if taken >= budget {
+                let ch_width = ch.width().unwrap_or(0);
+                if used_cols + ch_width > col_budget {
                     break;
                 }
                 local_end = line_start + byte_offset + ch.len_utf8();
-                taken += 1;
+                used_cols += ch_width;
             }
-            // Pull back if a mid-line char cut landed inside an `@member` span.
+            // Pull back if a mid-line cut landed inside an `@member` span.
             for mention in mentions {
                 if mention.span.start < local_end && local_end < mention.span.end {
                     local_end = mention.span.start;
@@ -259,7 +276,7 @@ pub(super) fn truncate_preview(
             } else {
                 // Single mention wider than budget: keep at least the first line start.
                 cut_end = line_start;
-                remaining_partial_cols = display_width(line);
+                remaining_partial_cols = line_cols;
                 cut_mid_line = true;
                 stopped_at_line = index + 1;
             }
@@ -268,7 +285,7 @@ pub(super) fn truncate_preview(
 
         update_fence_state(line, &mut open_fence);
         cut_end = line_start + line.len();
-        chars_used += sep_chars + line_chars;
+        visual_lines_used += line_visual_lines;
     }
 
     let mut remaining_lines = if remaining_partial_cols > 0 {
@@ -308,6 +325,10 @@ mod tests {
         }
     }
 
+    fn visual_line_count(text: &str) -> usize {
+        text.lines().map(|line| wrapped_lines(display_width(line))).sum()
+    }
+
     #[test]
     fn exact_line_and_char_thresholds() {
         let fourteen = (1..=14).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
@@ -340,7 +361,7 @@ mod tests {
         match plan_message_fold(&m801, &chars_801, &[], false, None) {
             FoldPlan::LongText { expanded, cut_end, suffix, remaining_lines } => {
                 assert!(!expanded);
-                assert_eq!(chars_801[..cut_end].chars().count(), PREVIEW_MAX_CHARS);
+                assert_eq!(chars_801[..cut_end].chars().count(), PREVIEW_MAX_DISPLAY_COLS);
                 assert_eq!(suffix, "…");
                 // 801 - 540 = 261 ASCII cols -> ceil(261 / 60) = 5.
                 assert_eq!(remaining_lines, 5);
@@ -350,17 +371,21 @@ mod tests {
     }
 
     #[test]
-    fn unicode_single_line_truncates_on_char_boundary() {
+    fn unicode_single_line_truncates_on_display_width_budget() {
         let cjk = "汉".repeat(1000);
         let msg = plain_message("cjk", &cjk);
         match plan_message_fold(&msg, &cjk, &[], false, None) {
             FoldPlan::LongText { expanded, cut_end, suffix, remaining_lines } => {
                 assert!(!expanded);
                 assert!(cjk.is_char_boundary(cut_end));
-                assert_eq!(cjk[..cut_end].chars().count(), PREVIEW_MAX_CHARS);
+                let preview = &cjk[..cut_end];
+                assert_eq!(preview.chars().count(), 270);
+                assert_eq!(display_width(preview), PREVIEW_MAX_DISPLAY_COLS);
+                assert_eq!(visual_line_count(preview), PREVIEW_MAX_LINES);
                 assert_eq!(suffix, "…");
-                // 460 CJK chars = 920 display cols -> ceil(920 / 60) = 16.
-                assert_eq!(remaining_lines, 16);
+                // 730 remaining CJK chars = 1460 display cols -> ceil(1460 / 60) = 25.
+                assert_eq!(remaining_lines, 25);
+                assert_eq!(visual_line_count(preview) + remaining_lines, visual_line_count(&cjk));
             },
             other => panic!("expected folded LongText, got {other:?}"),
         }
@@ -371,11 +396,119 @@ mod tests {
             FoldPlan::LongText { expanded, cut_end, remaining_lines, .. } => {
                 assert!(!expanded);
                 assert!(emoji.is_char_boundary(cut_end));
-                assert_eq!(emoji[..cut_end].chars().count(), PREVIEW_MAX_CHARS);
-                assert!(remaining_lines >= 1);
+                let preview = &emoji[..cut_end];
+                assert!(display_width(preview) <= PREVIEW_MAX_DISPLAY_COLS);
+                assert_eq!(visual_line_count(preview), PREVIEW_MAX_LINES);
+                assert_eq!(
+                    visual_line_count(preview) + remaining_lines,
+                    visual_line_count(&emoji)
+                );
             },
             other => panic!("expected folded LongText, got {other:?}"),
         }
+
+        // Mixed ASCII + CJK so a 2-col character straddles the 540-col edge.
+        let mixed = format!("a{}", "汉".repeat(900));
+        let mixed_msg = plain_message("mixed", &mixed);
+        match plan_message_fold(&mixed_msg, &mixed, &[], false, None) {
+            FoldPlan::LongText { expanded, cut_end, remaining_lines, .. } => {
+                assert!(!expanded);
+                assert!(mixed.is_char_boundary(cut_end));
+                let preview = &mixed[..cut_end];
+                assert_eq!(display_width(preview), 539);
+                assert_eq!(visual_line_count(preview), PREVIEW_MAX_LINES);
+                assert_eq!(remaining_lines, visual_line_count(&mixed) - PREVIEW_MAX_LINES);
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dense_multiline_respects_wrapped_line_budget() {
+        // 10 logical lines * 100 CJK chars (200 cols = 4 wrapped lines each, 40 total).
+        let dense_cjk = (0..10).map(|_| "汉".repeat(100)).collect::<Vec<_>>().join("\n");
+        let cjk_msg = plain_message("dense-cjk", &dense_cjk);
+        match plan_message_fold(&cjk_msg, &dense_cjk, &[], false, None) {
+            FoldPlan::LongText { expanded, cut_end, suffix, remaining_lines } => {
+                assert!(!expanded);
+                assert!(dense_cjk.is_char_boundary(cut_end));
+                let preview = &dense_cjk[..cut_end];
+                assert_eq!(visual_line_count(preview), PREVIEW_MAX_LINES);
+                assert_eq!(preview.lines().count(), 3);
+                assert_eq!(preview.lines().nth(2).unwrap().chars().count(), 30);
+                assert_eq!(suffix, "…");
+                // Remaining: 70 CJK chars on line 2 (140 cols -> 3 lines) + 7 full lines (28).
+                assert_eq!(remaining_lines, 31);
+                assert_eq!(
+                    visual_line_count(preview) + remaining_lines,
+                    visual_line_count(&dense_cjk)
+                );
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+
+        // 15 logical lines * 61 ASCII chars (2 wrapped lines each, 30 total).
+        let dense_ascii = (0..15).map(|_| "b".repeat(61)).collect::<Vec<_>>().join("\n");
+        let ascii_msg = plain_message("dense-ascii", &dense_ascii);
+        match plan_message_fold(&ascii_msg, &dense_ascii, &[], false, None) {
+            FoldPlan::LongText { expanded, cut_end, suffix, remaining_lines } => {
+                assert!(!expanded);
+                let preview = &dense_ascii[..cut_end];
+                assert_eq!(visual_line_count(preview), PREVIEW_MAX_LINES);
+                assert_eq!(preview.lines().count(), 5);
+                assert_eq!(preview.lines().nth(4).unwrap().len(), 60);
+                assert_eq!(suffix, "…");
+                // Remaining: 1 col on line 4 (1 line) + 10 full lines (20 lines).
+                assert_eq!(remaining_lines, 21);
+                assert_eq!(
+                    visual_line_count(preview) + remaining_lines,
+                    visual_line_count(&dense_ascii)
+                );
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+
+        // Dense lines where a mention straddles the wrapped-line column budget.
+        let members = vec![Member {
+            id: "developer".to_owned(),
+            role: "dev".to_owned(),
+            ..Default::default()
+        }];
+        let line_prefix = format!("{} ", "x".repeat(54));
+        let mut lines = vec!["汉".repeat(100), "汉".repeat(100)];
+        lines.push(format!("{line_prefix}@developer {}", "z".repeat(40)));
+        for _ in 0..13 {
+            lines.push("short".to_owned());
+        }
+        let body = lines.join("\n");
+        let mentions = chat_mentions::scan_mentions(&body, &members);
+        assert_eq!(mentions.len(), 1);
+        let (cut_end, suffix, remaining) = truncate_preview(&body, &mentions);
+        let preview = &body[..cut_end];
+        assert!(visual_line_count(preview) <= PREVIEW_MAX_LINES);
+        assert_eq!(preview.lines().count(), 3);
+        assert_eq!(preview.lines().nth(2), Some(line_prefix.as_str()));
+        assert!(!preview.contains("@dev"));
+        assert_eq!(suffix, "…");
+        assert_eq!(visual_line_count(preview) + remaining, visual_line_count(&body));
+    }
+
+    #[test]
+    fn latest_plain_message_ignores_trailing_cards_and_receipts() {
+        let plain = plain_message("m-plain", "hello");
+        let receipt = TeamMessage {
+            id: "msg_card_result_1".to_owned(),
+            body: "【卡片答复】".to_owned(),
+            ..Default::default()
+        };
+        let card = TeamMessage {
+            id: "msg-card-1".to_owned(),
+            card: Some(crate::teams::MessageCard::default()),
+            ..Default::default()
+        };
+        let messages = vec![plain, receipt, card];
+        assert_eq!(latest_plain_message_id(&messages), Some("m-plain"));
+        assert_eq!(latest_plain_message_id(&messages[1..]), None);
     }
 
     #[test]
@@ -408,7 +541,7 @@ mod tests {
 
     #[test]
     fn mid_line_truncation_keeps_mentions_intact() {
-        let prefix = format!("{} ", "x".repeat(PREVIEW_MAX_CHARS - 3));
+        let prefix = format!("{} ", "x".repeat(PREVIEW_MAX_DISPLAY_COLS - 3));
         let body = format!("{prefix}@developer {}", "y".repeat(400));
         let members = vec![Member { id: "developer".to_owned(), role: "dev".to_owned(), ..Default::default() }];
         let mentions = chat_mentions::scan_mentions(&body, &members);
