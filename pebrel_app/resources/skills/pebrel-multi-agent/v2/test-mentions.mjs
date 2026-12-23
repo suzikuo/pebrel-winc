@@ -45,6 +45,13 @@ test("mention scanner preserves ids, Chinese adjacency, longest match and protec
   assert.deepEqual(mentionTargets("~~~\n@pm\n~~~\n@qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("    @pm", ids), { broadcast: false, ids: [] });
   assert.deepEqual(mentionTargets("    @pm @全员", ids), { broadcast: false, ids: [] });
+  // Mixed space/tab indentation reaches four columns by tab stops.
+  assert.deepEqual(mentionTargets("   \t@全员\n\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets(" \t@pm\n\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets(">   \t@pm\n\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  // Tab stops are measured from the container content column, not column zero.
+  assert.deepEqual(mentionTargets("> \t@pm", ids), { broadcast: false, ids: ["pm"] });
+  assert.deepEqual(mentionTargets("- \t@pm", ids), { broadcast: false, ids: ["pm"] });
   assert.deepEqual(mentionTargets("说明\n    @pm @全员\n结束 @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("> ~~~js\n> @pm\n> ~~~\n@qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("> ~~~\n> @全员\n> ~~~", ids), { broadcast: false, ids: [] });
@@ -83,6 +90,9 @@ test("human group delivery uses one scanner for ordinary, broadcast and unknown 
   // Indented code and fenced code inside a quote produce no recipients.
   assert.equal(receipts(store, send("    @pm")), null);
   assert.equal(receipts(store, send("    @pm @全员")), null);
+  assert.deepEqual(receipts(store, send("   \t@全员\n\n@qa")), { qa: "queued" });
+  assert.deepEqual(receipts(store, send(" \t@pm\n\n@qa")), { qa: "queued" });
+  assert.deepEqual(receipts(store, send(">   \t@pm\n\n@qa")), { qa: "queued" });
   assert.deepEqual(receipts(store, send("说明\n    @pm @全员\n结束 @qa")), { qa: "queued" });
   assert.equal(receipts(store, send("> ~~~js\n> @pm\n> @全员\n> ~~~")), null);
   // Container boundaries: a quote closes its fence, a list item keeps its own.
@@ -114,6 +124,8 @@ test("group protocol delivery limits recipients and checks mentioned protocol me
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "@所有人在吗" }).thread_id, "group");
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "`@outside` @unknown" }).thread_id, "group");
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "    @outside" }).thread_id, "group");
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "   \t@outside" }).thread_id, "group");
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: ">   \t@outside" }).thread_id, "group");
   assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "> ~~~\n> @outside\n> ~~~" }).thread_id, "group");
 });
 

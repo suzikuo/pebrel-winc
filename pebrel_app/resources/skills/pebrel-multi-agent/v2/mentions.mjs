@@ -7,7 +7,6 @@ export const BROADCAST_ALIASES = ["all", "全员", "所有人"];
 const BROADCAST_SET = new Set(BROADCAST_ALIASES);
 const ASCII_RUN_CHAR = /[A-Za-z0-9_-]/;
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})/;
-const INDENTED_CODE = /^(?: {4}|\t)/;
 const URL_RE = /\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:)[^\s<>"'`]+/gi;
 const EMAIL_RE = /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+/g;
 
@@ -18,22 +17,26 @@ function markRange(mask, start, end) {
 const QUOTE_PREFIX = /^ {0,3}> ?/;
 const LIST_MARKER = /^ {0,3}([-+*]|\d{1,9}[.)])([ \t]+|$)/;
 
-function columnWidth(text) {
-  let cols = 0;
-  for (const ch of text) cols += ch === "\t" ? 4 - (cols % 4) : 1;
-  return cols;
+// Tab stops are 4-column aligned and measured from the absolute line column,
+// so a tab inside a blockquote or list item expands relative to the column
+// where the container content actually starts.
+function columnWidth(text, startCol = 0) {
+  let cols = startCol;
+  for (const ch of text) cols = ch === "\t" ? cols + 4 - (cols % 4) : cols + 1;
+  return cols - startCol;
 }
 
-function consumeColumns(text, columns) {
-  let cols = 0;
+function consumeColumns(text, startCol, columns) {
+  const target = startCol + columns;
+  let cols = startCol;
   let i = 0;
-  while (i < text.length && cols < columns) {
+  while (i < text.length && cols < target) {
     if (text[i] === " ") cols += 1;
     else if (text[i] === "\t") cols += 4 - (cols % 4);
     else break;
     i += 1;
   }
-  return i;
+  return { index: i, col: cols };
 }
 
 // Container prefixes (blockquotes and list items) decide where a line's content
@@ -42,48 +45,54 @@ function consumeColumns(text, columns) {
 // them, so a fence inside a quote or list item can never swallow following text.
 function matchContainers(line, containers) {
   let pos = 0;
+  let col = 0;
   const kept = [];
   for (const container of containers) {
     const rest = line.slice(pos);
     if (container.type === "quote") {
       const quote = QUOTE_PREFIX.exec(rest);
-      if (!quote) return { ok: false, kept, pos };
+      if (!quote) return { ok: false, kept, pos, col };
       pos += quote[0].length;
+      col += quote[0].length;
       kept.push(container);
     } else if (/^[ \t]*$/.test(rest)) {
       kept.push(container);
       pos = line.length;
-    } else if (columnWidth(/^[ \t]*/.exec(rest)[0]) >= container.indent) {
-      pos += consumeColumns(rest, container.indent);
+    } else if (columnWidth(/^[ \t]*/.exec(rest)[0], col) >= container.indent) {
+      const consumed = consumeColumns(rest, col, container.indent);
+      pos += consumed.index;
+      col = consumed.col;
       kept.push(container);
     } else {
-      return { ok: false, kept, pos };
+      return { ok: false, kept, pos, col };
     }
   }
-  return { ok: true, kept, pos };
+  return { ok: true, kept, pos, col };
 }
 
-function openContainers(line, pos, containers) {
+function openContainers(line, pos, col, containers) {
   while (true) {
     const rest = line.slice(pos);
     const quote = QUOTE_PREFIX.exec(rest);
     if (quote) {
       containers.push({ type: "quote" });
       pos += quote[0].length;
+      col += quote[0].length;
       continue;
     }
     const list = LIST_MARKER.exec(rest);
     if (!list) break;
-    const width = columnWidth(list[0]);
+    const width = columnWidth(list[0], col);
     containers.push({ type: "list", indent: list[2].length === 0 ? width + 1 : width });
     pos += list[0].length;
+    col += width;
   }
-  return pos;
+  return { pos, col };
 }
 
 function protectedMask(text) {
   const mask = new Uint8Array(text.length);
-  // Fenced code blocks (backtick or tilde) and four-space/tab indented code
+  // Fenced code blocks (backtick or tilde) and column-width indented code
   // blocks are protected line-wise, honouring blockquote and list containers.
   let offset = 0;
   let fence = null;
@@ -110,14 +119,20 @@ function protectedMask(text) {
       fence = null;
     }
     containers = matched.kept;
-    const contentStart = openContainers(line, matched.pos, containers);
-    const content = line.slice(contentStart);
+    const opened = openContainers(line, matched.pos, matched.col, containers);
+    const content = line.slice(opened.pos);
     const open = FENCE_LINE.exec(content);
     if (open) {
       fence = { char: open[1][0], length: open[1].length };
       fenceStart = offset;
-    } else if (INDENTED_CODE.test(content)) {
-      markRange(mask, offset, lineEnd);
+    } else {
+      // Indented code is decided by column width, so mixed space/tab
+      // indentation (`   \t`, ` \t`, ...) reaching four columns counts.
+      const leading = /^[ \t]+/.exec(content);
+      if (leading && content.length > leading[0].length
+        && columnWidth(leading[0], opened.col) >= 4) {
+        markRange(mask, offset, lineEnd);
+      }
     }
     offset = newline === -1 ? text.length : newline + 1;
   }
