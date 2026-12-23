@@ -1486,7 +1486,7 @@ export class OrchStore {
       .prepare(
         `SELECT m.*, COALESCE(r.value, m.status) AS inbox_status FROM messages m
          LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
-         WHERE (m.to_id = ? OR (r.key IS NOT NULL AND (m.acked_at IS NULL OR r.value = 'acked')))
+         WHERE (m.to_id = ? OR (r.key IS NOT NULL AND r.key <> m.to_id AND (m.to_id <> 'all' OR m.acked_at IS NULL OR r.value = 'acked')))
          AND COALESCE(r.value, m.status) IN (${placeholders})
          ${currentJointOnly ? `AND (
            NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
@@ -1501,7 +1501,7 @@ export class OrchStore {
   skipOldBroadcasts(now, starts = new Map()) {
     const cutoff = new Date(now - 30 * 60_000).toISOString();
     const rows = this.db.prepare(`SELECT m.id, m.created_at, r.key FROM messages m, json_each(m.receipts_json) r
-      WHERE m.acked_at IS NULL AND r.value IN ('queued','delivered') AND r.key <> m.to_id
+      WHERE r.value IN ('queued','delivered') AND r.key <> m.to_id
         AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)`).all();
     const skip = this.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'skipped')) WHERE id = ?`);
     for (const row of rows) {
@@ -2477,14 +2477,11 @@ export class OrchStore {
     }).result;
   }
 
-  /// Settles the truthful delivery state of one recipient whose running-turn
-  /// injection was already in flight when the recall claim was recorded. The
-  /// recall tombstone (revoked_at) stays; only the actual receipt/status changes.
   settleInflightDelivery(msgId, memberId, { delivered, ts = this._nowIso() } = {}) {
     const message = this.getMessage(msgId);
     if (!message) return null;
-    if (message.to_id === 'all' && message.receipts_json) {
-      const receipts = safeJsonParse(message.receipts_json, {});
+    const receipts = message.receipts_json ? safeJsonParse(message.receipts_json, {}) : null, side = Boolean(receipts && memberId !== message.to_id && Object.hasOwn(receipts, memberId));
+    if (message.to_id === 'all' && receipts) {
       if (delivered) receipts[memberId] = 'delivered';
       const anyDelivered = Object.values(receipts).some((state) => ['delivered', 'seen', 'acked'].includes(state));
       const allWithdrawn = Object.values(receipts).every((state) => ['revoked', 'skipped'].includes(state));
@@ -2492,6 +2489,9 @@ export class OrchStore {
       this.db.prepare(`UPDATE messages SET receipts_json = ?, status = ?,
         delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
         .run(JSON.stringify(receipts), status, delivered ? 1 : 0, ts, String(msgId));
+    } else if (side) {
+      receipts[memberId] = delivered ? 'delivered' : 'revoked';
+      this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?').run(JSON.stringify(receipts), String(msgId));
     } else {
       this.db.prepare(`UPDATE messages SET status = ?,
         delivered_at = CASE WHEN ? THEN COALESCE(delivered_at, ?) ELSE delivered_at END WHERE id = ?`)
@@ -2974,7 +2974,7 @@ export class OrchStore {
         const allSeen = message.to_id === 'all' && Object.values(receipts).every(s => ['seen', 'acked', 'skipped'].includes(s));
         this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'seen' ELSE status END WHERE id = ?`)
           .run(JSON.stringify(receipts), Number(allSeen), message.id);
-        return { ...message, receipts_json: JSON.stringify(receipts), status: allSeen ? 'seen' : message.status };
+        return { ...message, receipts_json: JSON.stringify(receipts), status: 'seen' };
       }
       const saved = this.db.prepare("UPDATE messages SET status = 'seen' WHERE id = ? AND status IN ('queued','delivered')")
         .run(message.id);
