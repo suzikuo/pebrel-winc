@@ -15,6 +15,31 @@ const execFileAsync = promisify(execFile);
 export const NODE_MIN_MAJOR = 24;
 export const WSL_UNC_PREFIX = "\\\\wsl.localhost\\";
 
+export const WSL_HOST_TIMINGS = Object.freeze({
+  healthTimeoutMs: 500,
+  retireTimeoutMs: 3000,
+  startTimeoutMs: 3000,
+  cleanupTimeoutMs: 1000,
+  pollMs: 50,
+  staleGraceMs: 1000,
+  ensureOverheadMs: 2400,
+});
+export const WSL_HOST_MAX_HOLD_MS =
+  WSL_HOST_TIMINGS.healthTimeoutMs +
+  WSL_HOST_TIMINGS.retireTimeoutMs +
+  WSL_HOST_TIMINGS.startTimeoutMs +
+  WSL_HOST_TIMINGS.cleanupTimeoutMs;
+export const WSL_HOST_LOCK_STALE_MS =
+  WSL_HOST_MAX_HOLD_MS + WSL_HOST_TIMINGS.staleGraceMs;
+export const WSL_HOST_LOCK_WAIT_MS =
+  WSL_HOST_LOCK_STALE_MS + WSL_HOST_TIMINGS.pollMs * 2;
+// Covers fast-path probe + max lock wait + own retire/start/cleanup hold + CLI/WSL startup slack.
+export const WSL_HOST_ENSURE_TIMEOUT_MS =
+  WSL_HOST_TIMINGS.healthTimeoutMs +
+  WSL_HOST_LOCK_WAIT_MS +
+  WSL_HOST_MAX_HOLD_MS +
+  WSL_HOST_TIMINGS.ensureOverheadMs;
+
 // Login-shell wrapper: restores nvm/fnm/volta hand-installed bins for CLIs whose
 // PATH bootstrap lives in interactive ~/.bashrc, publishes OSC 7 so Pebrel learns
 // view.cwd, then execs the real command with positional args (zero escaping).

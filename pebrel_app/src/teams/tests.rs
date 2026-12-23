@@ -1050,6 +1050,38 @@ fn disband_project_parses_already_and_partial_502_body() {
     assert_eq!(report.close_errors.len(), 1);
     assert_eq!(report.close_errors[0].pane_id, 42);
     assert_eq!(report.close_errors[0].error, "window gone");
+
+    // A 502 without pane errors (e.g. unconfirmed WSL unmount) surfaces the real error via Err
+    // so the existing UI error branch keeps the project visible and retryable.
+    for (body, expected) in [
+        (
+            br#"{"ok":false,"partial":true,"retryable":true,"project_id":"p",
+                "error":"wsl_host_unreachable",
+                "steps":{"daemon":{"status":"degraded","stopped":false,"reason":"wsl_host_unreachable"},
+                         "panes":{"status":"skipped","errors":[]}}}"#
+                .as_slice(),
+            "wsl_host_unreachable",
+        ),
+        (
+            br#"{"ok":false,"partial":true,"retryable":true,"project_id":"p",
+                "error":"wsl_host_start_timeout",
+                "steps":{"daemon":{"status":"degraded","stopped":false,"reason":"wsl_host_start_timeout"}}}"#
+                .as_slice(),
+            "wsl_host_start_timeout",
+        ),
+        (
+            br#"{"ok":false,"partial":true,"project_id":"p",
+                "steps":{"daemon":{"status":"degraded","stopped":false,"reason":"wsl_host_unreachable"}}}"#
+                .as_slice(),
+            "wsl_host_unreachable",
+        ),
+    ] {
+        let (client, _) = client_with(Ok(HttpResponse { status: 502, body: body.to_vec() }));
+        assert_eq!(
+            client.disband_project("p", DisbandOptions::default()),
+            Err(HubError::Rejected { status: 502, message: expected.to_owned() })
+        );
+    }
 }
 
 #[test]

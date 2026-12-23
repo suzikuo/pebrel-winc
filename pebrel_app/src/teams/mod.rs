@@ -790,7 +790,39 @@ impl HubClient {
         if !(200..300).contains(&response.status) && response.status != 502 {
             return Err(HubError::Http(response.status));
         }
-        serde_json::from_slice(&response.body).map_err(|error| HubError::Decode(error.to_string()))
+        let report: DisbandResult = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if response.status == 502
+            && !report.ok
+            && report.close_errors.is_empty()
+            && report.steps.panes.as_ref().is_none_or(|panes| panes.errors.is_empty())
+        {
+            #[derive(serde::Deserialize)]
+            struct FailureCode {
+                #[serde(default)]
+                error: Option<String>,
+            }
+            let message = serde_json::from_slice::<FailureCode>(&response.body)
+                .ok()
+                .and_then(|body| body.error)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    report
+                        .steps
+                        .daemon
+                        .as_ref()
+                        .filter(|daemon| daemon.status == "degraded")
+                        .and_then(|daemon| daemon.reason.as_deref())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                });
+            if let Some(message) = message {
+                return Err(HubError::Rejected { status: response.status, message });
+            }
+        }
+        Ok(report)
     }
 
     /// Ask the hub to map one active-pane cwd to registered projects

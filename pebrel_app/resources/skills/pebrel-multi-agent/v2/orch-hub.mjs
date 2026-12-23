@@ -783,13 +783,14 @@ export async function startHub({
   notifyFetch = globalThis.fetch,
   pebrelRunner = null,
   unified = true,
+  wslHosts: injectedWslHosts = null,
   projectOptions = {},
 } = {}) {
   const registryFile = path.resolve(registryPath || defaultRegistryPath());
   const registryDir = path.dirname(registryFile);
   const claimsDir = path.join(registryDir, "pane-owners");
   const mounts = new ProjectMounts({ claimsDir });
-  const wslHosts = new WslHosts({ registryFile, claimsDir, script: path.join(SCRIPT_DIR, "wsl-host.mjs") });
+  const wslHosts = injectedWslHosts ?? new WslHosts({ registryFile, claimsDir, script: path.join(SCRIPT_DIR, "wsl-host.mjs") });
   fs.mkdirSync(registryDir, { recursive: true });
   const notify = notifyFetch || globalThis.fetch;
   const runCli = typeof pebrelRunner === "function" ? pebrelRunner : runPebrelJson;
@@ -3083,11 +3084,48 @@ export async function startHub({
     return { stopped: true, runtime: "wsl" };
   }
 
-  async function stopProjectDaemon(project) {
+  const WSL_HOST_TOLERATED_STOP_ERRORS = new Set([
+    "wsl_host_unreachable",
+    "wsl_host_start_timeout",
+  ]);
+
+  function wslHostStopErrorCode(error) {
+    if (typeof error?.code === "string" && WSL_HOST_TOLERATED_STOP_ERRORS.has(error.code)) {
+      return error.code;
+    }
+    if (typeof error?.message === "string" && WSL_HOST_TOLERATED_STOP_ERRORS.has(error.message)) {
+      return error.message;
+    }
+    if (typeof error?.code === "number" && error.code !== 0) {
+      const last = String(error?.stderr ?? "").trim().split(/\r?\n/).at(-1)?.trim();
+      if (last && WSL_HOST_TOLERATED_STOP_ERRORS.has(last)) return last;
+    }
+    return null;
+  }
+
+  async function stopProjectDaemon(project, { allowWslHostFailure = false } = {}) {
     if (mounts.get(project.id) || project.control_plane === "mounted") {
       dropUpstream(project.id);
-      if (isWslProject(project)) await wslHosts.unmount(project);
-      else await mounts.unmount(project.id);
+      if (isWslProject(project)) {
+        try {
+          await wslHosts.unmount(project);
+        } catch (error) {
+          const reason = wslHostStopErrorCode(error);
+          if (!allowWslHostFailure || !reason) throw error;
+          if (findDaemonEntry(project.id)) {
+            upsertDaemonEntry({
+              project_id: project.id,
+              status: "degraded",
+              offline_reason: reason,
+            });
+          }
+          summaryCache.delete(project.id);
+          scheduleProjectsPush();
+          return { stopped: false, mounted: true, runtime: "wsl", degraded: true, reason };
+        }
+      } else {
+        await mounts.unmount(project.id);
+      }
       delete project.control_plane;
       registry.daemons = registry.daemons.filter((entry) => entry.project_id !== project.id);
       saveRegistry();
@@ -3567,8 +3605,11 @@ export async function startHub({
       steps.archive = { status: "skipped", reason: "disabled" };
     }
 
-    const stopRes = await stopProjectDaemon(project);
-    steps.daemon = { status: "done", stopped: Boolean(stopRes?.stopped) };
+    const stopRes = await stopProjectDaemon(project, { allowWslHostFailure: true });
+    steps.daemon = {
+      status: stopRes?.degraded ? "degraded" : "done",
+      stopped: Boolean(stopRes?.stopped),
+    };
     if (stopRes?.reason) steps.daemon.reason = stopRes.reason;
 
     let paneResult = { closed: [], alreadyClosed: [], errors: [] };
@@ -3600,6 +3641,21 @@ export async function startHub({
       };
     }
 
+    // Keep project, mounted flag, and any existing daemon entry until WSL unmount is confirmed.
+    if (steps.daemon.status === "degraded" && !force) {
+      return {
+        status: 502,
+        payload: {
+          ok: false,
+          partial: true,
+          retryable: true,
+          project_id: id,
+          error: steps.daemon.reason || "daemon_stop_unconfirmed",
+          steps,
+        },
+      };
+    }
+
     steps.worktrees = await reclaimDisbandWorktrees(project, collected.members, cleanupWorktrees);
     steps.worktrees.daemon_offline = collected.offline === true;
 
@@ -3607,16 +3663,19 @@ export async function startHub({
     steps.registry = { status: "done" };
 
     if (body.delete_bus === true) {
-      // Never delete the bus out from under fresh worktree backups.
+      // Never delete the bus out from under fresh worktree backups or an unconfirmed WSL mount.
       steps.delete_bus = steps.worktrees.backups.length
         ? { status: "skipped", reason: "worktree_backups_present", path: project.bus }
-        : isWslProject(project)
-          ? deleteWslProjectBus(project)
-          : deleteProjectBus(project);
+        : steps.daemon.status === "degraded"
+          ? { status: "skipped", reason: "daemon_stop_unconfirmed", path: project.bus }
+          : isWslProject(project)
+            ? deleteWslProjectBus(project)
+            : deleteProjectBus(project);
     }
 
     const warnings = [];
     if (steps.archive.status === "error") warnings.push(`archive_failed: ${steps.archive.error}`);
+    if (steps.daemon.status === "degraded") warnings.push(`daemon_stop_failed: ${steps.daemon.reason}`);
     if (steps.worktrees.preserved.length) warnings.push(`worktrees_preserved: ${steps.worktrees.preserved.length}`);
     if (steps.worktrees.errors.length) warnings.push(`worktree_reclaim_failed: ${steps.worktrees.errors.length}`);
     if (steps.delete_bus?.status === "skipped") warnings.push(`delete_bus_skipped: ${steps.delete_bus.reason}`);
@@ -3627,7 +3686,7 @@ export async function startHub({
       project_id: id,
       disbanded: true,
       steps,
-      orphan_risk: Boolean(closePanes && collected.offline),
+      orphan_risk: Boolean((closePanes && collected.offline) || steps.daemon.status === "degraded"),
     };
     if (warnings.length) payload.warnings = warnings;
     return { status: 200, payload };

@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.25",
+      "version": "2.8.26",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -204,8 +204,8 @@
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "a6472a7d7e4e7dff1ad5d39483d16001f07a88ce7a50ffb6057ad91e480c72e3",
-          "len": 221826
+          "sha256": "957ccfc518363309175e4d28440f5e0ee75fda5538f453f1af8938accf6c36be",
+          "len": 223975
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",
@@ -320,16 +320,16 @@
           "len": 23070
         },
         "v2/wsl-env.mjs": {
-          "sha256": "9bec6205388104669f3dd5faf56ba108168fac5b8d6b54fdbacacc4a74b8fe1a",
-          "len": 13106
+          "sha256": "99e98f3aa47c0e507f6d655627883358904b9c2c85f487811e646227dbfbd15c",
+          "len": 13956
         },
         "v2/wsl-host-client.mjs": {
-          "sha256": "af84303528e4bac3e7da543dae8213c14845c16553e2d584a6cdbe5f6f10c5e5",
-          "len": 4521
+          "sha256": "06f76cdecc5c71807a037e0d98d7008bdcebcc91f4deb10956debfe515c4d9b9",
+          "len": 5019
         },
         "v2/wsl-host.mjs": {
-          "sha256": "2f31fd8a803e2df3f159ee6cddb228a1f83aedb3e7c5e713aa8dab9686db4ae5",
-          "len": 8445
+          "sha256": "355c5c9041ba0ca58437f4cb1a9c6d8bf797ad2fc0136837a2b7e16aa0cce70b",
+          "len": 31715
         }
       }
     }
