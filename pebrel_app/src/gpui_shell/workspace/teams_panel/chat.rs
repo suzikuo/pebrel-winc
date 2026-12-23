@@ -585,6 +585,7 @@ impl TeamsPanel {
             }
         }
         super::chat_feed::ChatFeedModel {
+            project_id: self.data.project.as_ref().map(|project| project.id.clone()),
             members: self.data.members.clone(),
             messages,
             replies,

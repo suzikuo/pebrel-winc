@@ -8,10 +8,12 @@
 use super::*;
 use crate::i18n::UiLanguage;
 use crate::teams::{JointReview, Member};
+use gpui_component::button::ButtonCustomVariant;
 use std::collections::HashMap;
 
 #[derive(Default, PartialEq)]
 pub(super) struct ChatFeedModel {
+    pub(super) project_id: Option<String>,
     pub(super) members: Vec<Member>,
     /// Visible messages in render order (oldest first).
     pub(super) messages: Vec<TeamMessage>,
@@ -130,18 +132,13 @@ fn chat_message_card(
 ) -> gpui::AnyElement {
     let theme = cx.theme().clone();
     let from = participant_label(language, &model.members, &message.from_id);
-    let to_trimmed = message.to_id.trim();
-    let target_tag = (!matches!(to_trimmed, "" | "all" | "human" | "user")).then(|| {
-        format!(
-            "@{}",
-            model
-                .members
-                .iter()
-                .find(|m| m.id == to_trimmed)
-                .map(format::member_name)
-                .unwrap_or_else(|| participant_label(language, &model.members, to_trimmed))
-        )
-    });
+    let body = sanitize_message_body(&message.body, language);
+    let mentions = chat_mentions::scan_mentions(&message.body, &model.members);
+    let targets = match message.to_id.trim() {
+        "" | "human" | "user" => Vec::new(),
+        "all" => chat_mentions::group_target_ids(message, &mentions),
+        id => vec![id],
+    };
     let kind_lower = message.kind.trim().to_ascii_lowercase();
     let show_kind = !matches!(kind_lower.as_str(), "" | "chat" | "reply");
     let kind_label = message_kind_label(language, &message.kind);
@@ -150,7 +147,6 @@ fn chat_message_card(
     } else {
         super::views::message_kind_color(&theme, &message.kind)
     };
-    let body = sanitize_message_body(&message.body, language);
     let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
     let own = matches!(message.from_id.as_str(), "human" | "user");
     let member = model.members.iter().find(|m| m.id == message.from_id);
@@ -205,19 +201,44 @@ fn chat_message_card(
                         .text_color(fg)
                         .child(from),
                 )
-                .when_some(target_tag, |row, tag| {
-                    let id = message.id.clone();
-                    row.child(
-                        div()
+                .children(targets.into_iter().enumerate().map(|(index, target)| {
+                    let selector = if index == 0 {
+                        format!("teams-message-target-{}", message.id)
+                    } else {
+                        format!("teams-message-target-{}-{index}", message.id)
+                    };
+                    let member = model.members.iter().find(|member| member.id == target);
+                    let label = format!("@{}", participant_label(language, &model.members, target));
+                    if member.is_none() {
+                        return div()
                             .text_xs()
                             .px_1()
                             .rounded_full()
                             .bg(theme.primary.opacity(0.14))
                             .text_color(theme.primary)
-                            .debug_selector(move || format!("teams-message-target-{id}"))
-                            .child(tag),
-                    )
-                })
+                            .debug_selector(move || selector.clone())
+                            .child(label)
+                            .into_any_element();
+                    }
+                    let member_id = target.to_owned();
+                    let project_id = model.project_id.clone();
+                    Button::new(SharedString::from(selector.clone()))
+                        .xsmall()
+                        .rounded(px(12.))
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(theme.primary.opacity(0.14))
+                                .foreground(theme.primary)
+                                .hover(theme.primary.opacity(0.23))
+                                .active(theme.primary.opacity(0.32)),
+                        )
+                        .debug_selector(move || selector.clone())
+                        .label(label)
+                        .on_click(chat_listener(panel, move |panel, _, window, cx| {
+                            panel.open_chat_message_member(project_id.as_deref(), &member_id, window, cx);
+                        }))
+                        .into_any_element()
+                }))
                 .when(show_kind, |row| {
                     row.child(
                         div()
@@ -289,6 +310,13 @@ fn chat_message_card(
                 )),
         );
     } else {
+        let project_id = model.project_id.clone();
+        let displayed_mentions = if body == message.body {
+            mentions
+        } else {
+            chat_mentions::scan_mentions(&body, &model.members)
+        };
+        let markdown = chat_mentions::mentioned_markdown(&body, &displayed_mentions).into_owned();
         card = card.child(
             div()
                 .w_full()
@@ -301,13 +329,17 @@ fn chat_message_card(
                 .child(
                     gpui_component::text::TextView::markdown(
                         SharedString::from(format!("chat-markdown-{}", message.id)),
-                        body,
+                        markdown,
                     )
                     .selectable(true)
                     .w_full()
                     .min_w_0()
-                    .on_link_click(move |url, _, _, cx| {
-                        if url.starts_with("https://")
+                    .on_link_click(move |url, _, window, cx| {
+                        if let Some(id) = chat_mentions::member_link_id(url) {
+                            let _ = owner.update(cx, |panel, cx| {
+                                panel.open_chat_message_member(project_id.as_deref(), &id, window, cx);
+                            });
+                        } else if url.starts_with("https://")
                             || url.starts_with("http://")
                             || url.starts_with("mailto:")
                         {

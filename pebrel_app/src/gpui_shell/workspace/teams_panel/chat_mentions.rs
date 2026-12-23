@@ -5,7 +5,22 @@
 //! the keyboard/IME priority rules can be unit tested directly.
 
 use super::format;
-use crate::teams::Member;
+use crate::teams::{Member, Message as TeamMessage};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use markdown::mdast::Node;
+use regex::Regex;
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
+
+const BROADCAST_ALIASES: [&str; 3] = ["all", "全员", "所有人"];
+const MEMBER_LINK_PREFIX: &str = "pebrel-member://";
+
+static PROTECTED_TEXT: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    [
+        Regex::new(r#"(?i)(?-u:\b)(?:[a-z][a-z0-9+.-]*://|www\.|mailto:)[^\s<>"'`]+"#).unwrap(),
+        Regex::new(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+").unwrap(),
+        Regex::new(r"\\[^\r\n]").unwrap(),
+    ]
+});
 
 /// The `@term` token under the caret, as byte offsets into the draft.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +101,7 @@ pub(super) fn mention_candidates(
     let mut rows = Vec::new();
     if allow_all
         && (needle.is_empty()
-            || ["all", "所有人", "全员"].iter().any(|alias| alias.contains(&needle)))
+            || BROADCAST_ALIASES.iter().any(|alias| alias.contains(&needle)))
     {
         rows.push(MentionCandidate {
             id: "all".to_owned(),
@@ -112,22 +127,180 @@ pub(super) fn mention_candidates(
     rows
 }
 
-/// Member ids (and `all`) that the draft currently mentions. Repeated
-/// mentions collapse to one entry while keeping the first-seen order.
-pub(super) fn mention_tokens(text: &str, targets: &[Member], allow_all: bool) -> Vec<String> {
-    let mut mentioned = Vec::new();
-    for word in text.split_whitespace() {
-        let Some(id) = word.strip_prefix('@') else { continue };
-        let id = id.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        if id.is_empty() || mentioned.iter().any(|seen| seen == id) {
+pub(super) struct Mention<'a> {
+    pub(super) span: Range<usize>,
+    pub(super) id: &'a str,
+    pub(super) broadcast: bool,
+}
+
+fn protect_markdown(node: &Node, protected: &mut [bool]) {
+    match node {
+        Node::Code(_) | Node::InlineCode(_) | Node::Link(_) | Node::LinkReference(_)
+        | Node::Image(_) | Node::ImageReference(_) | Node::Definition(_) | Node::Html(_) => {
+            if let Some(position) = node.position() {
+                protected[position.start.offset..position.end.offset].fill(true);
+            }
+        }
+        _ => {
+            if let Some(children) = node.children() {
+                for child in children {
+                    protect_markdown(child, protected);
+                }
+            }
+        }
+    }
+}
+
+fn ascii_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Resolve whole known IDs in source order, keeping byte offsets into the
+/// original Markdown. The ASCII suffix rule matches runtime routing while
+/// allowing adjacent CJK prose. Markdown supplies the structural boundaries.
+pub(super) fn scan_mentions<'a>(text: &str, targets: &'a [Member]) -> Vec<Mention<'a>> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(&str, bool)> = targets
+        .iter()
+        .map(|member| member.id.as_str())
+        .filter(|id| !id.is_empty() && !BROADCAST_ALIASES.contains(id))
+        .map(|id| (id, false))
+        .chain(BROADCAST_ALIASES.into_iter().map(|alias| (alias, true)))
+        .collect();
+    candidates.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(id.len()));
+
+    let mut protected = vec![false; text.len()];
+    if let Ok(root) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
+        protect_markdown(&root, &mut protected);
+    }
+    for regex in PROTECTED_TEXT.iter() {
+        for span in regex.find_iter(text) {
+            protected[span.range()].fill(true);
+        }
+    }
+    for path in super::chat_files::bare_path_tokens(text) {
+        let start = path.as_ptr() as usize - text.as_ptr() as usize;
+        protected[start..start + path.len()].fill(true);
+    }
+
+    let mut mentions = Vec::new();
+    let mut next = 0;
+    for (start, _) in text.match_indices('@') {
+        if start < next || protected[start] {
             continue;
         }
-        let known = targets.iter().any(|member| member.id == id) || (allow_all && id == "all");
-        if known {
+        let tail = &text[start + 1..];
+        for &(id, broadcast) in &candidates {
+            let Some(rest) = tail.strip_prefix(id) else { continue };
+            if id.bytes().last().is_some_and(ascii_id_byte)
+                && rest.bytes().next().is_some_and(ascii_id_byte)
+            {
+                continue;
+            }
+            let end = start + 1 + id.len();
+            if protected[start..end].iter().any(|&byte| byte) {
+                continue;
+            }
+            mentions.push(Mention { span: start..end, id, broadcast });
+            next = end;
+            break;
+        }
+    }
+    mentions
+}
+
+/// Member IDs in first-seen order, with all broadcast spellings normalized
+/// for the composer's existing routing and review controls.
+pub(super) fn mention_tokens(text: &str, targets: &[Member], allow_all: bool) -> Vec<String> {
+    let mut mentioned = Vec::new();
+    for mention in scan_mentions(text, targets) {
+        if mention.broadcast {
+            if allow_all {
+                return vec!["all".to_owned()];
+            }
+            continue;
+        }
+        let id = mention.id;
+        if !mentioned.iter().any(|seen| seen == id) {
             mentioned.push(id.to_owned());
         }
     }
     mentioned
+}
+
+pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) -> Cow<'a, str> {
+    if mentions.is_empty() {
+        return Cow::Borrowed(body);
+    }
+    let mut output = String::with_capacity(body.len());
+    let mut copied = 0;
+    for mention in mentions {
+        output.push_str(&body[copied..mention.span.start]);
+        let label = &body[mention.span.clone()];
+        if mention.broadcast {
+            output.push_str("**");
+            output.push_str(label);
+            output.push_str("**");
+        } else {
+            output.push('[');
+            for ch in label.chars() {
+                if ch.is_ascii_punctuation() && ch != '@' {
+                    output.push('\\');
+                }
+                output.push(ch);
+            }
+            output.push_str("](");
+            output.push_str(MEMBER_LINK_PREFIX);
+            URL_SAFE_NO_PAD.encode_string(mention.id, &mut output);
+            output.push(')');
+        }
+        copied = mention.span.end;
+    }
+    output.push_str(&body[copied..]);
+    Cow::Owned(output)
+}
+
+pub(super) fn member_link_id(url: &str) -> Option<String> {
+    let encoded = url.strip_prefix(MEMBER_LINK_PREFIX)?;
+    String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()
+}
+
+/// Resolve group targets from explicit body mentions and their delivery
+/// records. Missing records are common on historical messages.
+pub(super) fn group_target_ids<'a>(
+    message: &TeamMessage,
+    mentions: &[Mention<'a>],
+) -> Vec<&'a str> {
+    if mentions.iter().any(|mention| mention.broadcast)
+        || message.card.is_some()
+        || !matches!(message.kind.trim(), "" | "chat" | "reply")
+    {
+        return Vec::new();
+    }
+    let receipts = match message.receipts_json.as_deref() {
+        None | Some("" | "null") => None,
+        Some(raw) => match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+            Ok(receipts) => Some(receipts),
+            Err(_) => return Vec::new(),
+        },
+    };
+    let mut targets: Vec<_> = mentions
+        .iter()
+        .map(|mention| mention.id)
+        .filter(|id| {
+            !matches!(*id, "human" | "user" | "approver")
+                && receipts.as_ref().is_none_or(|receipts| {
+                    receipts.get(*id).and_then(serde_json::Value::as_str)
+                        .is_some_and(|status| !status.is_empty())
+                })
+        })
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
 }
 
 /// Replaces the active `@term` token with `@id ` and leaves surrounding text
@@ -228,10 +401,105 @@ mod tests {
     fn tokens_deduplicate_and_only_keep_known_recipients() {
         let targets = [member("pm", "产研主管"), member("dev", "研发")];
         assert_eq!(
-            mention_tokens("@dev 请看 @pm 和 @dev @all @ghost", &targets, true),
-            ["dev", "pm", "all"]
+            mention_tokens("@dev 请看 @pm 和 @dev @ghost", &targets, true),
+            ["dev", "pm"]
         );
         assert_eq!(mention_tokens("@all 通知", &targets, false), Vec::<String>::new());
-        assert!(mention_tokens("a@b", &targets, true).is_empty());
+        assert!(mention_tokens("pm@dev.example", &targets, true).is_empty());
+        assert_eq!(mention_tokens("@dev @所有人在吗 @pm", &targets, true), ["all"]);
+        assert_eq!(mention_tokens("@dev @全员 @pm", &targets, false), ["dev", "pm"]);
+    }
+
+    #[test]
+    fn scan_matches_runtime_vectors_with_original_utf8_offsets() {
+        let targets = ["pm", "dev", "qa", "dev-long", "pm2", "张三", "张三丰"]
+            .map(|id| member(id, ""));
+        for (body, expected) in [
+            ("请@pm在吗 @qa", &["pm", "qa"][..]),
+            ("@pm@qa 同行相邻", &["pm", "qa"]),
+            ("@pm2 hi @dev-long hi", &["pm2", "dev-long"]),
+            ("🧪@张三在吗 @张三丰在吗", &["张三", "张三丰"]),
+            ("> @pm", &["pm"]),
+            ("> \t@pm", &["pm"]),
+            ("- \t@pm", &["pm"]),
+            ("- note\n\n\t@pm", &["pm"]),
+            ("@所有人在吗 @全员 同步 @all 同步", &["所有人", "全员", "all"]),
+            ("@pm-long @dev-longx @pm2x @unknown @all2", &[]),
+            ("@PM @All @qa", &["qa"]),
+            ("`@pm` @qa", &["qa"]),
+            ("```\n@pm @全员\n```", &[]),
+            ("~~~\n@pm @全员\n~~~", &[]),
+            ("    @pm @全员", &[]),
+            ("   \t@全员\n\n@qa", &["qa"]),
+            (" \t@pm\n\n@qa", &["qa"]),
+            (">   \t@pm\n\n@qa", &["qa"]),
+            ("- note\n\n\t  @全员\n\n@qa", &["qa"]),
+            ("- note\n\n      @全员\n\n@qa", &["qa"]),
+            ("> ~~~js\n> @pm\n> ~~~", &[]),
+            (">     @pm", &[]),
+            ("> ~~~\n> @pm\n\n@qa", &["qa"]),
+            ("- ~~~\n  @pm\n  ~~~\n\n@qa", &["qa"]),
+            (r"\@pm @qa", &["qa"]),
+            ("https://x.test/@pm @qa", &["qa"]),
+            ("pm@example.com @qa", &["qa"]),
+            ("[@pm](a.md) [@dev][ref] @qa\n\n[ref]: /@pm", &["qa"]),
+            ("pebrel_app/@pm/file.rs @qa", &["qa"]),
+        ] {
+            let mentions = scan_mentions(body, &targets);
+            assert_eq!(mentions.iter().map(|m| m.id).collect::<Vec<_>>(), expected, "{body:?}");
+            for mention in mentions {
+                assert_eq!(&body[mention.span], format!("@{}", mention.id), "{body:?}");
+                assert_eq!(mention.broadcast, BROADCAST_ALIASES.contains(&mention.id));
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_mentions_preserve_links_paths_and_markdown_structure() {
+        let targets = [member("pm", "Role [a](b)"), member("张三", "QA"), member("a_b", "Dev")];
+        let body = "请@pm在吗 @张三 @a_b @所有人在吗 @ghost `@pm` [@pm](file:///tmp/x.md)";
+        let mentions = scan_mentions(body, &targets);
+        let rendered = mentioned_markdown(body, &mentions);
+        assert!(rendered.ends_with("@ghost `@pm` [@pm](file:///tmp/x.md)"));
+        let root = markdown::to_mdast(&rendered, &markdown::ParseOptions::gfm()).unwrap();
+        let children = root.children().unwrap()[0].children().unwrap();
+        let links: Vec<_> = children.iter().filter_map(|node| {
+            let Node::Link(link) = node else { return None };
+            Some((link.children[0].to_string(), member_link_id(&link.url)))
+        }).collect();
+        assert_eq!(links, [
+            ("@pm".into(), Some("pm".into())),
+            ("@张三".into(), Some("张三".into())),
+            ("@a_b".into(), Some("a_b".into())),
+            ("@pm".into(), None),
+        ]);
+        assert!(children.iter().any(|node| matches!(node, Node::Strong(_)) && node.to_string() == "@所有人"));
+    }
+
+    #[test]
+    fn group_chips_require_explicit_mentions_and_respect_available_receipts() {
+        let members = [member("pm", ""), member("dev", ""), member("qa", "")];
+        let mut message = TeamMessage {
+            kind: "chat".into(),
+            to_id: "all".into(),
+            ..Default::default()
+        };
+        let targets = |message: &TeamMessage, body: &str| {
+            group_target_ids(message, &scan_mentions(body, &members))
+        };
+        let body = "@pm @dev @pm @removed";
+        assert_eq!(targets(&message, body), ["dev", "pm"]);
+        message.receipts_json = Some(r#"{"pm":"seen","dev":null,"qa":"delivered","removed":"queued"}"#.into());
+        assert_eq!(targets(&message, body), ["pm"]);
+        assert!(targets(&message, "@所有人在吗 @pm").is_empty());
+        assert!(targets(&message, "No mention").is_empty());
+        message.receipts_json = Some("{}".into());
+        assert!(targets(&message, body).is_empty());
+        message.receipts_json = Some("malformed".into());
+        assert!(targets(&message, body).is_empty());
+        message.receipts_json = Some("null".into());
+        assert_eq!(targets(&message, body), ["dev", "pm"]);
+        message.kind = "decision".into();
+        assert!(targets(&message, body).is_empty());
     }
 }

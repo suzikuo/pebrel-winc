@@ -53,6 +53,91 @@ fn open_conversation(cx: &mut TestAppContext) -> (Entity<TeamsPanel>, &mut Visua
 }
 
 #[gpui::test]
+fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    panel.update(window, |panel, cx| {
+        let mut data = chat_with_details();
+        data.recent_messages = vec![
+            TeamMessage {
+                id: "direct-mention".into(),
+                thread_id: "general".into(),
+                from_id: "human".into(),
+                to_id: "m1".into(),
+                kind: "chat".into(),
+                body: "Hello".into(),
+                ..Default::default()
+            },
+            TeamMessage {
+                id: "group-mention".into(),
+                thread_id: "general".into(),
+                from_id: "human".into(),
+                to_id: "all".into(),
+                kind: "chat".into(),
+                body: "@m1在吗".into(),
+                receipts_json: Some(r#"{"m1":"seen","removed":"queued"}"#.into()),
+                ..Default::default()
+            },
+            TeamMessage {
+                id: "broadcast-mention".into(),
+                thread_id: "general".into(),
+                from_id: "human".into(),
+                to_id: "all".into(),
+                kind: "chat".into(),
+                body: "@全员 @m1".into(),
+                receipts_json: Some(r#"{"m1":"seen"}"#.into()),
+                ..Default::default()
+            },
+        ];
+        panel.fetch = snapshot_fetch(data);
+        panel.start_fetch(cx);
+    });
+    wait_draws(window, |window| window.debug_bounds("teams-message-full-group-mention").is_some());
+
+    for (width, wide) in [(1200., true), (760., false)] {
+        window.simulate_resize(size(px(width), px(900.)));
+        panel.update(window, |panel, cx| {
+            panel.wide_chat = wide;
+            cx.notify();
+        });
+        draw(window);
+        assert!(window.debug_bounds("teams-message-target-broadcast-mention").is_none());
+        assert!(window.debug_bounds("teams-message-target-group-mention-1").is_none());
+
+        let assert_drawer = |window: &mut VisualTestContext| {
+            draw(window);
+            assert!(window.debug_bounds("teams-detail-member").is_some());
+            window.update(|window, cx| {
+                let panel = panel.read(cx);
+                assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
+                assert!(panel.detail_focus.contains_focused(window, cx));
+            });
+            click_control(window, "teams-detail-back");
+            draw(window);
+            panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
+        };
+        click_control(window, "teams-message-target-direct-mention");
+        assert_drawer(window);
+        click_control(window, "teams-message-target-group-mention");
+        assert_drawer(window);
+
+        for (selector, opens) in [
+            ("teams-message-full-broadcast-mention", false),
+            ("teams-message-full-group-mention", true),
+        ] {
+            let body = window.debug_bounds(selector).unwrap();
+            let first_character = gpui::point(body.left() + px(5.), body.top() + px(9.));
+            window.simulate_click(first_character, Modifiers::default());
+            if opens {
+                assert_drawer(window);
+            } else {
+                draw(window);
+                panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn held_entry_opens_the_member_pending_section_and_releases_it_on_back(cx: &mut TestAppContext) {
     let (panel, window) = open_conversation(cx);
     assert!(window.debug_bounds("teams-held-entry").is_none());

@@ -119,6 +119,20 @@ impl TeamsPanel {
         }
     }
 
+    pub(super) fn open_chat_message_member(
+        &mut self,
+        project_id: Option<&str>,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.project.as_ref().is_some_and(|project| Some(project.id.as_str()) == project_id)
+            && self.data.members.iter().any(|member| member.id == id)
+        {
+            self.open_chat_member(id.to_owned(), window, cx);
+        }
+    }
+
     pub(super) fn open_chat_member(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.push_chat_detail(ChatDetailView::Member(id.clone()), window, cx);
         self.start_member_stream(&id, window, cx);

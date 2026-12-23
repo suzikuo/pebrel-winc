@@ -24,7 +24,7 @@ fn local_path(raw: &str, root: &Path) -> Option<PathBuf> {
     Some(root.join(path))
 }
 
-pub(super) fn bare_paths(body: &str) -> Vec<String> {
+pub(super) fn bare_path_tokens(body: &str) -> impl Iterator<Item = &str> {
     body.split_whitespace()
         .map(|s| s.trim_matches(['`', '"', '(', ')', ',', '，', '。', ';', '；']))
         .filter(|s| {
@@ -34,9 +34,10 @@ pub(super) fn bare_paths(body: &str) -> Vec<String> {
                 || Path::new(s).is_absolute())
                 && Path::new(s).extension().is_some()
         })
-        .take(12)
-        .map(str::to_owned)
-        .collect()
+}
+
+pub(super) fn bare_paths(body: &str) -> Vec<String> {
+    bare_path_tokens(body).take(12).map(str::to_owned).collect()
 }
 
 #[test]
