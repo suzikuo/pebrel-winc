@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -496,8 +497,18 @@ test("B1/B2/B3 daemon HTTP contracts: startup hold gate, pending API, lead next-
   res = await seeded.request("/members", { id: "lead", role: "CEO", cli: "pi", model: "old-lead", is_coordinator: true });
   assert.equal(res.status, 200);
   assert.equal(pendingAgentOf(JSON.parse(fs.readFileSync(path.join(seeded.bus, "team.json"), "utf8")).members.find((m) => m.id === "lead")).model, "next-lead");
+  // Bind the live lead pane, then attempt a same-pane rebind carrying pending fields:
+  // the reused session keeps its actual running config and pending stays staged.
+  res = await seeded.request("/members", { id: "lead", role: "CEO", cli: "pi", model: "old-lead", pane_id: 13, is_coordinator: true });
+  assert.equal(res.status, 200);
+  res = await seeded.request("/members", { id: "lead", role: "CEO", cli: "qodercli", model: "next-lead", pane_id: 13, launch_kind: "reuse", is_coordinator: true });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.member.cli, "pi", "reused pane keeps live cli");
+  assert.equal(res.data.member.model, "old-lead", "reused pane keeps live model");
+  assert.equal(seeded.daemon.store.getMember("lead").model, "old-lead");
+  assert.equal(pendingAgentOf(JSON.parse(fs.readFileSync(path.join(seeded.bus, "team.json"), "utf8")).members.find((m) => m.id === "lead")).model, "next-lead");
   // A fresh launch actually using the new config commits pending -> live.
-  res = await seeded.request("/members", { id: "lead", role: "CEO", cli: "qodercli", model: "next-lead", pane_id: 12, is_coordinator: true });
+  res = await seeded.request("/members", { id: "lead", role: "CEO", cli: "qodercli", model: "next-lead", pane_id: 14, is_coordinator: true });
   assert.equal(res.status, 200);
   teamDisk = JSON.parse(fs.readFileSync(path.join(seeded.bus, "team.json"), "utf8"));
   leadSeed = teamDisk.members.find((m) => m.id === "lead");
@@ -604,4 +615,249 @@ test("B2 hub offline/online lead next-start staging and approval model offline",
   team = JSON.parse(fs.readFileSync(teamPath, "utf8"));
   assert.equal(team.members.find((m) => m.id === "lead").pending_agent.model, "online-next");
   assert.ok(daemon.store.listAudit(20).some((row) => row.action === "member.next_start_agent_saved"));
+});
+
+test("B1 independent cold starts resample the cutpoint while reconnects keep holds and batches", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-coldstart-"));
+  const dbPath = path.join(dir, "state.sqlite");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let store = new OrchStore(dbPath);
+  store.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  const first = store.applyStartupDeliveryGate({});
+  assert.equal(first.created, true);
+  assert.equal(first.cutpoint_rowid, 0, "empty first boot samples rowid 0");
+  store.close();
+
+  // A never-attempted message inserted while the daemon is down must be held by
+  // the next independent abnormal cold start (not masked by the old cutpoint).
+  store = new OrchStore(dbPath);
+  const queued = store.sendMessage(direct("dev", "arrived between cold starts"));
+  const queuedRowid = store.db.prepare("SELECT rowid AS r FROM messages WHERE id = ?").get(queued.id).r;
+  store.close();
+
+  store = new OrchStore(dbPath);
+  const second = store.applyStartupDeliveryGate({});
+  assert.equal(second.created, false);
+  assert.equal(second.reason, "cold_start");
+  assert.equal(second.cutpoint_rowid, queuedRowid, "subsequent cold start resamples the current tail");
+  assert.equal(second.total_added, 1);
+  assert.equal(store.getMessage(queued.id).status, "held");
+  assert.equal(store.heldBatchVersion("dev"), 1);
+  store.close();
+
+  // Ordinary reconnect without new unattempted work keeps holds and batch version.
+  store = new OrchStore(dbPath);
+  const reconnect = store.applyStartupDeliveryGate({});
+  assert.equal(reconnect.total_added, 0);
+  assert.equal(store.getMessage(queued.id).status, "held");
+  assert.equal(store.heldBatchVersion("dev"), 1);
+  // Resuming then reconnecting keeps the resumed item queued (never re-held).
+  store.resolveHeldMessages({ memberId: "dev", action: "resume", batchVersion: 1 });
+  store.close();
+  store = new OrchStore(dbPath);
+  const afterResume = store.applyStartupDeliveryGate({});
+  assert.equal(afterResume.total_added, 0);
+  assert.equal(store.getMessage(queued.id).status, "queued");
+  assert.equal(store.heldBatchVersion("dev"), 1);
+  store.close();
+});
+
+test("B1 stop-team cutpoint serves only the next real daemon start; later cold restarts resample", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-restart-"));
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+  fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({
+    team_name: "restart",
+    members: [{ id: "dev", role: "dev", cli: "pi", model: "old-dev" }],
+  }, null, 2));
+  const dbPath = path.join(bus, "v2", "state.sqlite");
+  const setup = new OrchStore(dbPath);
+  setup.upsertMember({ id: "dev", role: "dev", cli: "pi", model: "old-dev" });
+  setup.close();
+  const started = [];
+  const startDaemon = async () => {
+    const daemon = await orchFixture.standalone({
+      projectRoot: root,
+      busDir: bus,
+      enablePebrel: true,
+      keepaliveEnabled: false,
+      pebrelListFn: () => ({ ok: true, result: { panes: [] } }),
+      pebrelSendFn: () => ({ ok: true }),
+      pebrelReadFn: () => ({ ok: true }),
+      pebrelWaitFn: () => ({ ok: true }),
+    });
+    started.push(daemon);
+    const request = async (route, body) => {
+      const res = await fetch(`${daemon.meta.url}${route}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, data: await res.json() };
+    };
+    return { daemon, request };
+  };
+  t.after(async () => {
+    for (const daemon of started.reverse()) await daemon.stop().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const first = await startDaemon();
+  assert.equal(first.daemon.startupHoldGate.reason, "cold_start");
+  const beforeStop = first.daemon.store.sendMessage(direct("dev", "before stop"));
+  const beforeStopRowid = first.daemon.store.db.prepare("SELECT rowid AS r FROM messages WHERE id = ?").get(beforeStop.id).r;
+  const stopped = await first.request("/members/stop-team", { closed_pane_ids: [] });
+  assert.equal(stopped.status, 200);
+  assert.ok(stopped.data.cutpoint_rowid >= beforeStopRowid);
+  assert.equal(first.daemon.store.db.prepare("SELECT consumed_at FROM delivery_cutpoint WHERE id = 1").get().consumed_at, null);
+  const afterStop = first.daemon.store.sendMessage(direct("dev", "after stop"));
+  await first.daemon.stop();
+
+  const second = await startDaemon();
+  assert.equal(second.daemon.startupHoldGate.reason, "stop_team");
+  assert.equal(second.daemon.startupHoldGate.cutpoint_rowid, stopped.data.cutpoint_rowid);
+  assert.equal(second.daemon.store.getMessage(beforeStop.id).status, "held");
+  assert.equal(second.daemon.store.getMessage(afterStop.id).status, "queued");
+  assert.ok(second.daemon.store.db.prepare("SELECT consumed_at FROM delivery_cutpoint WHERE id = 1").get().consumed_at);
+  await second.daemon.stop();
+
+  // Independent abnormal cold start: the old stop-team cutpoint is spent and a
+  // message queued while down (plus the post-stop item) are held now.
+  const offline = new OrchStore(dbPath);
+  const whileDown = offline.sendMessage(direct("dev", "while down"));
+  const whileDownRowid = offline.db.prepare("SELECT rowid AS r FROM messages WHERE id = ?").get(whileDown.id).r;
+  offline.close();
+  const third = await startDaemon();
+  assert.equal(third.daemon.startupHoldGate.reason, "cold_start");
+  assert.equal(third.daemon.startupHoldGate.cutpoint_rowid, whileDownRowid);
+  assert.equal(third.daemon.store.getMessage(beforeStop.id).status, "held");
+  assert.equal(third.daemon.store.getMessage(afterStop.id).status, "held");
+  assert.equal(third.daemon.store.getMessage(whileDown.id).status, "held");
+  assert.equal(third.daemon.store.heldCount("dev"), 3);
+  await third.daemon.stop();
+});
+
+test("B1 startup gate failure blocks daemon startup instead of dispatching", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-gatefail-"));
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+  fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({
+    team_name: "gate-fail",
+    members: [{ id: "dev", role: "dev", cli: "pi" }],
+  }, null, 2));
+  const dbPath = path.join(bus, "v2", "state.sqlite");
+  const setup = new OrchStore(dbPath);
+  setup.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  const queued = setup.sendMessage(direct("dev", "must not dispatch without gate"));
+  setup.db.exec("CREATE TRIGGER block_delivery_holds BEFORE INSERT ON delivery_holds BEGIN SELECT RAISE(ABORT, 'gate_forced_failure'); END;");
+  setup.close();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  await assert.rejects(
+    () => orchFixture.standalone({ projectRoot: root, busDir: bus, enablePebrel: false }),
+    /startup delivery gate failed|gate_forced_failure/,
+  );
+  assert.equal(fs.existsSync(path.join(bus, "v2", "daemon.json")), false, "failed gate never publishes a daemon endpoint");
+  const verify = new OrchStore(dbPath);
+  try {
+    assert.equal(verify.getMessage(queued.id).status, "queued");
+    assert.equal(verify.db.prepare("SELECT COUNT(*) AS n FROM delivery_holds").get().n, 0);
+    assert.equal(verify.db.prepare("SELECT COUNT(*) AS n FROM delivery_cutpoint").get().n, 0, "failed gate transaction rolls back");
+  } finally {
+    verify.close();
+  }
+});
+
+test("B2 hub launch keeps live agent config when reusing a pane and uses pending config only for a fresh spawn", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-hub-bind-"));
+  const root = path.join(dir, "mock-project");
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+  const liveTeamMember = {
+    id: "dev", role: "dev", cli: "pi", model: "live-dev", mode: null, effort: null,
+    pending_agent: { cli: "qodercli", model: "next-dev", mode: null, effort: null, saved_at: "2026-12-23T00:00:00.000Z" },
+  };
+  const writeTeam = () => fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({ team_name: "mock", members: [liveTeamMember] }, null, 2));
+  writeTeam();
+  let members = [{
+    id: "dev", role: "dev", cli: "pi", model: "live-dev", mode: null, effort: null,
+    pane_id: 7, window_id: 1, pebrel_process_id: 123, pebrel_generation: "gen", state: "offline",
+  }];
+  const recorded = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch {}
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    const reply = (status, data) => { res.statusCode = status; res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(data)); };
+    if (pathname === "/health") return reply(200, { ok: true });
+    if (req.method === "GET" && pathname === "/members") return reply(200, { ok: true, members });
+    if (req.method === "POST" && /^\/members\/[^/]+\/spawn$/.test(pathname)) return reply(200, { ok: true, pane_id: 9, window_id: 2 });
+    if (req.method === "POST" && pathname === "/members") {
+      recorded.push(body);
+      return reply(200, { ok: true, member: {
+        id: body.id, role: body.role, cli: body.cli, model: body.model, mode: body.mode ?? null, effort: body.effort ?? null,
+        pane_id: body.pane_id ?? null, window_id: body.window_id ?? null, state: body.state ?? "idle",
+        is_coordinator: Boolean(body.is_coordinator), pebrel_process_id: body.pebrel_process_id, pebrel_generation: body.pebrel_generation,
+      } });
+    }
+    if (pathname.startsWith("/recovery/")) return reply(404, { ok: false, error: "not_found" });
+    return reply(200, { ok: true });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const snapshotResult = {
+    process_id: 123, instance_generation: "gen",
+    windows: [{ id: 1, tabs: [{ active: true, panes: [{ id: 7, pane_id: 7, window_id: 1, cwd: root, agent: { kind: "pi" }, task_state: "running" }] }] }],
+  };
+  const registryPath = path.join(dir, "registry.json");
+  fs.writeFileSync(registryPath, JSON.stringify({
+    version: 1,
+    projects: [{ id: "mock", name: "Mock", group: "mock-group", root, bus, runtime: "wsl",
+      wsl: { distro: "MockDistro", linux_root: "/workspace", linux_bus: "/workspace/.agent-bus" } }],
+    daemons: [{ project_id: "mock", runtime: "wsl", status: "online", token: "mock-token",
+      url: `http://127.0.0.1:${server.address().port}`, last_seen_at: new Date().toISOString() }],
+  }));
+  const hub = await orchFixture.hub({
+    port: 0, quiet: true, registryPath, unified: false, mockServers: [server],
+    pebrelRunner: () => ({ ok: true, result: snapshotResult }),
+  });
+  t.after(async () => {
+    await hub.stop();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  const start = async () => {
+    const res = await fetch(`${hub.meta.url}/api/projects/mock/start`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ spawn_coordinator: false }),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  // Reuse branch: a detected live pane with an offline bound member must send the
+  // real running config (never the staged pending_agent) and mark launch_kind reuse.
+  let res = await start();
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.members[0].pane_id, 7);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].pane_id, 7);
+  assert.equal(recorded[0].launch_kind, "reuse");
+  assert.equal(recorded[0].cli, "pi");
+  assert.equal(recorded[0].model, "live-dev");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(bus, "team.json"), "utf8")).members[0].pending_agent.model, "next-dev");
+
+  // Fresh spawn branch: no reusable pane, spawn returns a new pane; the pending
+  // config is sent with launch_kind fresh so the daemon may promote it.
+  members = [{ id: "dev", role: "dev", cli: "pi", model: "live-dev", mode: null, effort: null, pane_id: null, window_id: null, state: "offline" }];
+  res = await start();
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.members[0].pane_id, 9);
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[1].pane_id, 9);
+  assert.equal(recorded[1].launch_kind, "fresh");
+  assert.equal(recorded[1].cli, "qodercli");
+  assert.equal(recorded[1].model, "next-dev");
 });

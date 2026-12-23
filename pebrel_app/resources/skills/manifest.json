@@ -120,12 +120,12 @@
           "len": 895
         },
         "v2/db.mjs": {
-          "sha256": "fa22c51af967bb0c24e29fe6d470a236a19dbffda04bf446d72bc78070a9518d",
-          "len": 213777
+          "sha256": "c9bbab0205d3bd2fecd00cde425f779d84308a6acb87ca57310308b5774c1147",
+          "len": 215045
         },
         "v2/delivery.mjs": {
-          "sha256": "9d78806c00bc91c4fcefda69ee7bba1dc2bc6845ef655705bd3ee452407a5e92",
-          "len": 19455
+          "sha256": "ff37f2e412ef2cbb3f11b52864f33942c74030a053c037290eb5ad91878c62ad",
+          "len": 19475
         },
         "v2/ephemeral-chat.mjs": {
           "sha256": "5e6e85a59844b8ddce9280cbf405390558a4a47c3ec0c381ec192ec11854dba9",
@@ -192,16 +192,16 @@
           "len": 14466
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "4c28e990cc0dacee645d7758fd141d4e0b85fb1d172748782197d0c7ba87376b",
-          "len": 329724
+          "sha256": "7e3f0ea7f11e40da070f559141c0a04117811470cc1d86ae0d252434c6fdf05a",
+          "len": 330690
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "beeabe64f0c6426302ad1937d483248bd8f18f1c88967195de447b2bff5f1342",
-          "len": 221139
+          "sha256": "456a4b48518f0c0c9c13153b9ddc5d17adbb28abc60fcb0a8900d3abc8282316",
+          "len": 221561
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",

@@ -2484,16 +2484,17 @@ export async function startHub({
     return item;
   }
 
-  async function bindMember(project, m, item, { isCoordinator = null } = {}) {
-    const desired = applyPendingAgent(m);
+  async function bindMember(project, m, item, { isCoordinator = null, reuse = false } = {}) {
+    const desired = reuse ? (item.live_member || m) : applyPendingAgent(m);
     try {
       const body = {
         id: m.id,
         role: m.role,
-        cli: desired.cli,
+        cli: desired.cli ?? m.cli,
         model: desired.model || "default",
         mode: desired.mode ?? null,
         effort: desired.effort ?? null,
+        launch_kind: reuse ? "reuse" : "fresh",
         adapter_host: item.adapter_host === true,
         pane_id: item.pane_id,
         window_id: item.window_id,
@@ -2587,7 +2588,10 @@ export async function startHub({
       let item;
       let spawned = false;
       if (pane) {
-        item = { ...candidate, ...pane, id: member.id, error: undefined, current_job_id: registered?.current_job_id };
+        // Reused panes keep the real live Agent config from the daemon/roster.
+        const liveMember = registered || member;
+        item = { ...candidate, ...pane, id: member.id, error: undefined, current_job_id: registered?.current_job_id,
+          live_member: { cli: liveMember.cli, model: liveMember.model, mode: liveMember.mode ?? null, effort: liveMember.effort ?? null } };
       } else {
         if (isCoordinator && !spawnCoordinator && !headless) {
           if (!allowImplicitCoordinator && coordinatorPaneId == null) {
@@ -2612,7 +2616,8 @@ export async function startHub({
           spawned = item.pane_id != null || item.adapter_host === true;
         }
       }
-      const saved = item.member || ((item.pane_id != null || item.adapter_host) && await bindMember(project, member, item, { isCoordinator }));
+      const saved = item.member || ((item.pane_id != null || item.adapter_host) &&
+        await bindMember(project, member, item, { isCoordinator, reuse: Boolean(pane) }));
       if (saved) pending.delete(item.pane_id);
       else if (item.pane_id != null && item.status !== 409) pending.set(item.pane_id, { ...item, is_coordinator: isCoordinator });
       rememberTeamPanes(project.id, pending);
@@ -2761,7 +2766,7 @@ export async function startHub({
           body: { ok: false, error: "restart_failed", detail: String(item.error || "spawn_failed").slice(0, 300) },
         };
       }
-      const saved = item.member || await bindMember(project, target, item);
+      const saved = item.member || await bindMember(project, target, item, { reuse: false });
       if (!saved && item.adapter_host) return { status: 502, body: { ok: false, error: item.error || 'adapter_start_failed' } };
       const member = saved || { ...target, pane_id: item.pane_id, window_id: item.window_id, state: "idle" };
       return {

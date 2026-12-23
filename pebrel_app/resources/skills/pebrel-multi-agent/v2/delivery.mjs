@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS delivery_cutpoint (
   cutpoint_rowid INTEGER NOT NULL,
   reason TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  consumed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS delivery_holds (
   message_id TEXT NOT NULL,

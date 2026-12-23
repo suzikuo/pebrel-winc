@@ -498,7 +498,12 @@ export async function startDaemon({
     try {
       startupHoldGate = store.applyStartupDeliveryGate({ skipMembers: [approverId()] });
     } catch (err) {
-      console.warn(`[orch-daemon] startup delivery gate failed: ${err?.message || err}`);
+      // Never let dispatch start without a successful hold gate: fail startup explicitly.
+      try { store.close(); } catch {}
+      throw Object.assign(new Error(`startup delivery gate failed: ${err?.message || err}`), {
+        code: "startup_delivery_gate_failed",
+        cause: err,
+      });
     }
   }
   const sendEphemeral = ephemeral && ephemeralChat(store, config.team.max_rounds);
@@ -4905,12 +4910,22 @@ export async function startDaemon({
         const headless = body.adapter_host === true;
         if (headless && before?.pane_id != null && before.state !== 'offline') throw memberOperationError('pane_already_bound');
         if (headless && (body.pane_id != null || !rpcSessions?.wantsRpc(body.id))) throw memberOperationError('invalid_adapter_binding', 400);
+        const reusedPane = Boolean(before && body.pane_id != null && samePaneBinding(before, body));
+        const launchKind = String(body.launch_kind || "").trim().toLowerCase();
+        const reusedBinding = reusedPane || launchKind === "reuse";
+        // Rebinding the same session keeps the actually running Agent config;
+        // staged next-start edits must never leak into a live binding.
+        if (reusedBinding && before) {
+          body = { ...body, cli: before.cli, model: before.model, mode: before.mode ?? null, effort: before.effort ?? null };
+        }
         let member = store.upsertMember(headless ? { ...body, pane_id: null, window_id: null, state: 'offline' } : body, { verifiedPane });
         if (before && body.pane_id != null && !samePaneBinding(before, member)) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
         if (body.pane_id != null || headless) memberManagement.changed(member.id);
         if (headless) member = await startHeadless(member);
-        if (body.pane_id != null || headless) commitStagedAgent(member.id, member);
+        // Only a fresh binding / freshly started headless session may promote
+        // pending_agent; a same-session reuse or explicit reuse keeps it staged.
+        if ((body.pane_id != null || headless) && !reusedBinding) commitStagedAgent(member.id, member);
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {

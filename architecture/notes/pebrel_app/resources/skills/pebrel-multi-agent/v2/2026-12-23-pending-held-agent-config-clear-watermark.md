@@ -14,9 +14,9 @@ Teams IM 需要在停队重启后避免旧聊天积压误触成员，同时让�
 
 ## Decision
 
-- **截点与逐接收人 hold**：`delivery_cutpoint` 在明确停队（`POST /members/stop-team`）时记录当前最大消息 `rowid`；无截点的异常启动在调度前写入 `cold_start` 兜底。启动门在首个 reconcile 前运行一次，只把截点内从未尝试投递的普通 `chat/reply/steer` 按接收人持久化为 `held`。直达写 `messages.status='held'`，广播只把该接收人的回执改为 `held`。已有的投递尝试（`delivery_wakes`）、已进入 turn（`turn_wake_messages`）与已投递回执全部排除。持有记录存于 `delivery_holds` / `delivery_hold_state`，批次版本只在新增 hold 时递增；重跑或重连不会重置已恢复项。`delivery_work` 视图、调度提交前复核、运行中注入判断与 `recordWakeAttempt` 共同过滤 `held`。恢复/跳过在一个事务内按批次版本或明确项 ID 条件更新，前者回到队列，后者只跳过该接收人回执并保留历史，同时写审计与事件。
+- **截点与逐接收人 hold**：`delivery_cutpoint` 在明确停队（`POST /members/stop-team`）时记录当前最大消息 `rowid` 并标记为待本次启动消费；该 `stop_team` 截点只服务下一次启动门，之后独立异常冷启重新采样当前尾部作为 `cold_start` 兜底。普通重连不重置既有 `held`/已恢复项与批次版本。启动门在首个 reconcile 前运行一次，若门控事务失败则明确令启动失败而不是继续放行调度。只把截点内从未尝试投递的普通 `chat/reply/steer` 按接收人持久化为 `held`。直达写 `messages.status='held'`，广播只把该接收人的回执改为 `held`。已有的投递尝试（`delivery_wakes`）、已进入 turn（`turn_wake_messages`）与已投递回执全部排除。持有记录存于 `delivery_holds` / `delivery_hold_state`，批次版本只在新增 hold 时递增；重跑或重连不会重置已恢复项。`delivery_work` 视图、调度提交前复核、运行中注入判断与 `recordWakeAttempt` 共同过滤 `held`。恢复/跳过在一个事务内按批次版本或明确项 ID 条件更新，前者回到队列，后者只跳过该接收人回执并保留历史，同时写审计与事件。
 - **审批员模型**：`approver.mjs` 的 `resolveApproverModel` 是唯一投影来源：`ORCH_APPROVER_MODEL` 只读覆盖，其次 `v2/approver.json` 的 `model`，最后沿用旧部署默认值。旧成员模型与 `llm_guard` 不再参与解析。在线保存写入 `approver.json` 后热重载审批引擎并返回 `approver_model_apply`；离线保存由 Hub 写同一文件并标明 `next_start`。
-- **主控待生效 Agent**：`member-agent-pending.mjs` 在 `team.json` 的成员上保存 `pending_agent`，实时 `members` 行与实时 roster 字段保持不变。`PUT /team` 对主控的 Agent 改动也只暂存为 `pending_agent`，不再借 `syncTeamMembers` 覆盖运行投影。`resolveTeamRole` 在下一次真实启动时使用待生效配置；仅当启动后的配置与待生效一致才迁移为 live，重绑同一会话保持待生效。
+- **主控待生效 Agent**：`member-agent-pending.mjs` 在 `team.json` 的成员上保存 `pending_agent`，实时 `members` 行与实时 roster 字段保持不变。`PUT /team` 对主控的 Agent 改动也只暂存为 `pending_agent`，不再借 `syncTeamMembers` 覆盖运行投影。`resolveTeamRole` 在下一次真实启动时使用待生效配置；Hub 复用已有窗格时只发送真实运行配置并标记 `launch_kind=reuse`，只有确实以新配置新建或绑定新会话的路径（`fresh`/`bindSpawnedSeat`/新 headless 会话）才把待生效配置迁移为 live，重绑同一会话保持待生效。
 - **清空水位**：`thread_visibility_watermarks` 按 `(thread_id, viewer='human')` 持久化单调推进的 `cleared_rowid`。清空接口必须携带确认时锁定的同群 `tail_rowid`，同时单调推进人类已读游标；所有人类分页、全局消息页、回复、线程摘要、未读与快照路径统一加水位过滤，其他查看者与 Agent 视图、原始消息及投递队列不受影响。
 
 ## Rejected alternatives

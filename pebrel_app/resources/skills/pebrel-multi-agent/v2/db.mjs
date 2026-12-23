@@ -700,6 +700,8 @@ export class OrchStore {
     this.db.exec(PROTOCOL_SCHEMA);
     this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
+    const cutpointCols = new Set(this.db.prepare("PRAGMA table_info(delivery_cutpoint)").all().map((c) => c.name));
+    if (!cutpointCols.has("consumed_at")) this.db.exec("ALTER TABLE delivery_cutpoint ADD COLUMN consumed_at TEXT");
     this.db.exec(`CREATE TABLE IF NOT EXISTS thread_visibility_watermarks (
       thread_id TEXT NOT NULL,
       viewer TEXT NOT NULL,
@@ -1515,9 +1517,10 @@ export class OrchStore {
       const existing = this.db.prepare("SELECT * FROM delivery_cutpoint WHERE id = 1").get();
       const rowid = Math.max(Number(existing?.cutpoint_rowid ?? 0), maxRowid);
       if (existing) {
-        this.db.prepare("UPDATE delivery_cutpoint SET cutpoint_rowid = ?, reason = ?, updated_at = ? WHERE id = 1").run(rowid, reason, at);
+        // A stop-team cutpoint is pending until the very next startup gate consumes it.
+        this.db.prepare("UPDATE delivery_cutpoint SET cutpoint_rowid = ?, reason = ?, updated_at = ?, consumed_at = NULL WHERE id = 1").run(rowid, reason, at);
       } else {
-        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at) VALUES (1, ?, ?, ?, ?)").run(rowid, reason, at, at);
+        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at, consumed_at) VALUES (1, ?, ?, ?, ?, NULL)").run(rowid, reason, at, at);
       }
       const saved = { cutpoint_rowid: rowid, previous_rowid: Number(existing?.cutpoint_rowid ?? 0), reason, updated_at: at };
       emit("delivery.cutpoint", "project", "delivery_cutpoint", saved);
@@ -1550,26 +1553,41 @@ export class OrchStore {
     };
   }
 
-  // Runs before the first reconcile of a daemon start: persist a fallback
-  // cutpoint when none exists, then hold only never-attempted ordinary chats
-  // inside that cutpoint per recipient. Already attempted/started/delivered or
-  // previously resolved items are never re-held.
+  // Runs before the first reconcile of a daemon start: a pending stop-team
+  // cutpoint serves only this startup, otherwise every independent cold start
+  // samples a fresh fallback cutpoint at the current tail. Then hold only
+  // never-attempted ordinary chats inside that cutpoint per recipient. Already
+  // attempted/started/delivered or previously resolved items are never re-held,
+  // so ordinary reconnects keep existing holds/batches untouched.
   applyStartupDeliveryGate({ skipMembers = [], now = null } = {}) {
     const ts = now || this._nowIso();
     const skip = new Set((skipMembers || []).map(String));
     return this.withTx((emit) => {
       const existing = this.db.prepare("SELECT * FROM delivery_cutpoint WHERE id = 1").get();
+      const pendingStop = Boolean(existing && existing.reason === "stop_team" && !existing.consumed_at);
       let cutpoint;
       let reason;
       let created = false;
-      if (existing) {
+      if (pendingStop) {
         cutpoint = Number(existing.cutpoint_rowid);
-        reason = existing.reason;
+        reason = "stop_team";
       } else {
         cutpoint = Number(this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m);
         reason = "cold_start";
-        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at) VALUES (1, ?, ?, ?, ?)").run(cutpoint, reason, ts, ts);
+      }
+      const previousRowid = Number(existing?.cutpoint_rowid ?? 0);
+      if (existing) {
+        this.db.prepare("UPDATE delivery_cutpoint SET cutpoint_rowid = ?, reason = ?, updated_at = ?, consumed_at = ? WHERE id = 1")
+          .run(cutpoint, reason, ts, ts);
+      } else {
         created = true;
+        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at, consumed_at) VALUES (1, ?, ?, ?, ?, ?)")
+          .run(cutpoint, reason, ts, ts, ts);
+      }
+      if (created || previousRowid !== cutpoint || existing?.reason !== reason || existing?.consumed_at == null) {
+        emit("delivery.cutpoint", "project", "delivery_cutpoint", {
+          cutpoint_rowid: cutpoint, previous_rowid: previousRowid, reason, updated_at: ts, consumed: true,
+        });
       }
       const members = new Set(this.db.prepare("SELECT id FROM members").all().map((row) => row.id));
       const priorHistory = (messageId, memberId) => {
