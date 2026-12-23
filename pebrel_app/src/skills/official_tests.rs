@@ -111,6 +111,70 @@ fn embedded_runtime_is_lf_and_matches_manifest() {
     }));
 }
 
+fn relative_import_targets(source: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for marker in ["from ", "import(", "import "] {
+        let mut rest = source;
+        while let Some(position) = rest.find(marker) {
+            let after = rest[position + marker.len()..].trim_start();
+            let quote = after.chars().next().filter(|value| *value == '"' || *value == '\'');
+            if let Some(quote) = quote {
+                if let Some(end) = after[1..].find(quote) {
+                    let value = &after[1..1 + end];
+                    if value.starts_with("./") || value.starts_with("../") {
+                        targets.push(value.to_owned());
+                    }
+                }
+            }
+            rest = &rest[position + marker.len()..];
+        }
+    }
+    targets
+}
+
+fn normalized_import_path(source_file: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = Path::new(source_file)
+        .parent()
+        .map(|parent| parent.to_str().unwrap_or("").split('/').filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+#[test]
+fn manifest_relative_imports_are_also_managed() {
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST_JSON).expect("manifest");
+    let mut checked = 0usize;
+    for skill in manifest["skills"].as_array().expect("skills") {
+        let name = skill["name"].as_str().expect("name");
+        let files = skill["files"].as_object().expect("files");
+        for relative in files.keys().filter(|path| path.ends_with(".mjs")) {
+            let content = EMBEDDED
+                .iter()
+                .find(|(skill_name, path, _)| *skill_name == name && *path == relative)
+                .map(|(_, _, content)| std::str::from_utf8(*content).expect("utf8"))
+                .unwrap_or_else(|| panic!("{name}/{relative} is missing from EMBEDDED"));
+            for target in relative_import_targets(content) {
+                let normalized = normalized_import_path(relative, &target);
+                assert!(
+                    files.contains_key(&normalized),
+                    "{name}/{relative} imports {target}, but {normalized} is missing from manifest"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "expected managed .mjs files to contain relative imports");
+}
+
 #[test]
 fn same_version_is_up_to_date_and_does_not_touch_disk() {
     let temp = tempfile::tempdir().expect("temp");
