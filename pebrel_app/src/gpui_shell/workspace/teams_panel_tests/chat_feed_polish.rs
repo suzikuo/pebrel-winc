@@ -524,9 +524,14 @@ fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut T
     let second = window.debug_bounds("teams-attachment-thumbnail-media-4").unwrap();
     assert!(first.size.width <= px(144.) && second.size.height <= px(96.));
     assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_some());
-    for index in [1, 2, 3, 5] {
-        assert!(window.debug_bounds(&format!("teams-attachment-file-media-{index}")).is_some());
-        assert!(window.debug_bounds(&format!("teams-attachment-thumbnail-media-{index}")).is_none());
+    for (file, thumbnail) in [
+        ("teams-attachment-file-media-1", "teams-attachment-thumbnail-media-1"),
+        ("teams-attachment-file-media-2", "teams-attachment-thumbnail-media-2"),
+        ("teams-attachment-file-media-3", "teams-attachment-thumbnail-media-3"),
+        ("teams-attachment-file-media-5", "teams-attachment-thumbnail-media-5"),
+    ] {
+        assert!(window.debug_bounds(file).is_some());
+        assert!(window.debug_bounds(thumbnail).is_none());
     }
 
     click_control(window, "remove-file-0");
