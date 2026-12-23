@@ -59,7 +59,7 @@ fn is_coordinator(member: &Member) -> bool {
 }
 
 fn is_approver(member: &Member) -> bool {
-    member.is_approver || member.id == "approver"
+    format::is_approver(member)
 }
 
 fn editor_agent(member: &Member) -> (&str, &str) {
@@ -102,15 +102,31 @@ impl TeamsPanel {
         owner: gpui::WeakEntity<Self>,
         cx: &App,
     ) -> Button {
+        Self::member_agent_button_sized(member, approval_model, 128.0, owner, cx)
+    }
+
+    pub(super) fn member_agent_button_sized(
+        member: &Member,
+        approval_model: Option<&crate::teams::ApproverModel>,
+        width: f32,
+        owner: gpui::WeakEntity<Self>,
+        cx: &App,
+    ) -> Button {
         let language = crate::gpui_shell::config::ui_language(cx);
         let id = member.id.clone();
         let selector = format!("teams-agent-capsule-{id}");
         let cli = if member.cli.trim().is_empty() { "default" } else { member.cli.trim() };
-        let model = model_value(member);
-        let approval = is_approver(member)
-            .then(|| super::settings_dialog::approver_model_capsule_label(approval_model));
-        let label = approval.clone().unwrap_or_else(|| format!("{cli} · {model}"));
-        let max_width = if approval.is_some() { 190.0 } else { 115.0 };
+        let full_model = model_value(member);
+        let short_model = format::short_model_name(full_model);
+        let approver = is_approver(member);
+        let (capsule_label, full_label) = if approver {
+            (
+                super::settings_dialog::approver_model_short_label(approval_model),
+                super::settings_dialog::approver_model_capsule_label(approval_model),
+            )
+        } else {
+            (format!("{cli} · {short_model}"), format!("{cli} · {full_model}"))
+        };
         let edit = language.format(
             Message::WorkspaceTeamsWorkspaceEditAgentFor,
             &[("member", &format::member_name(member))],
@@ -118,15 +134,17 @@ impl TeamsPanel {
         Button::new(SharedString::from(selector.clone()))
             .small()
             .outline()
-            .max_w(px(max_width))
+            .w(px(width))
+            .h(px(28.0))
             .min_w_0()
             .flex_shrink_0()
-            .child(div().min_w_0().truncate().child(approval.unwrap_or_else(|| cli.to_owned())))
-            .child(div().flex_shrink_0().child("✎"))
-            .aria_label(format!("{edit} · {label}"))
-            .tooltip(format!("{edit} · {label}"))
+            .child(div().flex_1().min_w_0().truncate().text_xs().child(capsule_label))
+            .child(div().flex_shrink_0().text_xs().child("✎"))
+            .aria_label(format!("{edit} · {full_label}"))
+            .tooltip(format!("{edit} · {full_label}"))
             .debug_selector(move || selector.clone())
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 if let Some(panel) = owner.upgrade() {
                     panel.update(cx, |panel, cx| panel.open_member_agent_editor(&id, window, cx));
                 }
@@ -160,6 +178,7 @@ impl TeamsPanel {
         self.ensure_cli_catalog(cx);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
+        let picker = selectors::DialogPickerState::new(cx);
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let title =
@@ -223,36 +242,138 @@ impl TeamsPanel {
                 body = body.child(div().text_xs().child("重启主控或团队后生效。"));
             }
             if timing.is_ok() || busy {
+                let cli_choices = selectors::clis(catalog);
+                let cli_label = cli_choices
+                    .iter()
+                    .find(|(value, _)| value == &selected_cli)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| selected_cli.clone());
+                let cli_input = cli.clone();
+                let model_reset = model.clone();
+                let on_cli_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                    if &*cli_input.read(cx).value() != value.as_str() {
+                        cli_input.update(cx, |state, cx| {
+                            state.set_value(value, window, cx);
+                        });
+                        model_reset.update(cx, |state, cx| {
+                            state.set_value("default", window, cx);
+                        });
+                        window.refresh();
+                    }
+                });
+                let cli_option_sel: selectors::OptionSelectorFn =
+                    Rc::new(|value| format!("teams-member-agent-cli-option-{value}"));
+
+                let model_choices = selectors::models(catalog, &selected_cli, language);
+                let model_input_sel = model.clone();
+                let on_model_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                    if &*model_input_sel.read(cx).value() != value.as_str() {
+                        model_input_sel.update(cx, |state, cx| {
+                            state.set_value(value, window, cx);
+                        });
+                        window.refresh();
+                    }
+                });
+                let model_option_sel: selectors::OptionSelectorFn =
+                    Rc::new(|value| format!("teams-member-agent-model-option-{value}"));
+                let model_open = picker.is_open("teams-member-agent-model");
+                let model_toggle_focus = picker.trigger_focus("teams-member-agent-model", cx);
+                let model_picker = picker.clone();
+                let model_ime = model.clone();
+                let theme = cx.theme();
+                let model_field_border = if model_open { theme.ring } else { theme.input };
+                let model_field_bg = theme.background;
+                let model_ring = theme.ring;
+                let model_hover = theme.secondary.opacity(0.6);
+                let model_icon_color = theme.muted_foreground;
+                let model_toggle_enabled = !model_choices.is_empty();
+                let model_current = typed_model.clone();
+                let model_field = selectors::measure_field(
+                    "teams-member-agent-model".into(),
+                    &picker,
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(32.0))
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(model_field_border)
+                        .bg(model_field_bg)
+                        .in_focus(move |style| style.border_color(model_ring))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "teams-member-agent-model-input".into())
+                                .child(Input::new(&model).appearance(false).w_full()),
+                        )
+                        .child(
+                            h_flex()
+                                .id("teams-member-agent-model")
+                                .track_focus(&model_toggle_focus)
+                                .tab_index(0)
+                                .role(gpui::Role::Button)
+                                .aria_label(language.text(Message::WorkspaceTeamsWorkspaceAgentModel))
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(
+                                        language.text(Message::WorkspaceTeamsWorkspaceAgentModel),
+                                    )
+                                    .build(window, cx)
+                                })
+                                .debug_selector(|| "teams-member-agent-model".into())
+                                .h_full()
+                                .w(px(28.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded_r_md()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .when(model_toggle_enabled, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(move |style| style.bg(model_hover))
+                                        .on_click(move |_, window, cx| {
+                                            model_picker.toggle(
+                                                "teams-member-agent-model".into(),
+                                                model_choices.clone(),
+                                                model_current.clone(),
+                                                on_model_select.clone(),
+                                                model_option_sel.clone(),
+                                                Some(model_toggle_focus.clone()),
+                                                Some(model_ime.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                })
+                                .child(
+                                    Icon::new(if model_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .xsmall()
+                                    .text_color(model_icon_color),
+                                ),
+                        ),
+                );
                 body = body
                     .child(div().child(language.text(Message::WorkspaceTeamsWorkspaceAgentCli)))
-                    .child(selectors::picker(
+                    .child(selectors::field_picker(
                         "teams-member-agent-cli".into(),
-                        &cli,
-                        selectors::clis(catalog),
-                        Some(&model),
+                        &picker,
+                        selected_cli.clone(),
+                        cli_label,
+                        cli_choices,
                         false,
+                        on_cli_select,
+                        cli_option_sel,
+                        None,
                         cx,
                     ))
                     .child(div().child(language.text(Message::WorkspaceTeamsWorkspaceAgentModel)))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .debug_selector(|| "teams-member-agent-model-input".into())
-                                    .child(Input::new(&model).w_full()),
-                            )
-                            .child(selectors::picker(
-                                "teams-member-agent-model".into(),
-                                &model,
-                                selectors::models(catalog, &selected_cli, language),
-                                None,
-                                true,
-                                cx,
-                            )),
-                    );
+                    .child(model_field);
             } else if let Some(member) = member {
                 body = body
                     .child(views::detail_row(
@@ -319,10 +440,9 @@ impl TeamsPanel {
             let id = id.clone();
             let cli = cli.clone();
             let model = model.clone();
-            teams_dialog(dialog, window, 360., &scroll, body)
+            dialog::teams_dialog_with_picker(dialog, window, cx, 360., &scroll, Some(&picker), body)
                 .title(title)
                 .overlay_closable(true)
-                .on_ok(|_, _, _| false)
                 .footer(
                     DialogFooter::new().child(div().flex_1()).child(
                         Button::new("teams-member-agent-apply")

@@ -14,13 +14,27 @@ pub(super) struct PendingView {
 }
 
 impl TeamsPanel {
+    pub(super) fn is_approver_id(&self, id: &str) -> bool {
+        id == "approver"
+            || self.data.members.iter().any(|member| member.id == id && format::is_approver(member))
+    }
+
+    fn visible_held_members(&self) -> Vec<&HeldMember> {
+        self.data
+            .pending_held
+            .members
+            .iter()
+            .filter(|held| !self.is_approver_id(&held.member_id))
+            .collect()
+    }
+
     pub(super) fn pending_held_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let held = &self.data.pending_held;
-        (held.total > 0).then(|| {
+        let total: u64 = self.visible_held_members().into_iter().map(|item| item.held_total).sum();
+        (total > 0).then(|| {
             Button::new("teams-held-entry")
                 .small()
                 .ghost()
-                .label(format!("暂缓投递 ({})", held.total))
+                .label(format!("暂缓投递 ({total})"))
                 .debug_selector(|| "teams-held-entry".into())
                 .on_click(cx.listener(|panel, _, window, cx| {
                     panel.open_chat_detail(ChatDetailView::HeldMembers, window, cx);
@@ -29,8 +43,10 @@ impl TeamsPanel {
     }
 
     pub(super) fn render_held_members(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut list = v_flex().gap_1();
-        for held in &self.data.pending_held.members {
+        let visible = self.visible_held_members();
+        let empty = visible.is_empty();
+        let mut list = v_flex().w_full().gap_1();
+        for held in visible {
             let id = held.member_id.clone();
             let name = self
                 .data
@@ -48,21 +64,31 @@ impl TeamsPanel {
                     })
                     .label(format!("{name} ({})", held.held_total))
                     .on_click(cx.listener(move |panel, _, window, cx| {
+                        if panel.is_approver_id(&id) {
+                            return;
+                        }
                         panel.push_chat_detail(ChatDetailView::Member(id.clone()), window, cx);
                         panel.open_pending(&id, cx);
                     })),
             );
         }
-        list.when(self.data.pending_held.total == 0, |list| list.child("当前没有暂缓投递"))
+        list.when(empty, |list| list.child("当前没有暂缓投递"))
             .into_any_element()
     }
 
     fn open_pending(&mut self, member: &str, cx: &mut Context<Self>) {
+        if self.is_approver_id(member) {
+            self.chat_detail.pending = None;
+            return;
+        }
         self.chat_detail.pending = Some(PendingView::default());
         self.load_pending(member, None, cx);
     }
 
     fn pending_target(&self, member: &str) -> Option<(u64, String)> {
+        if self.is_approver_id(member) {
+            return None;
+        }
         if !matches!(self.chat_detail.top(), Some(ChatDetailView::Member(id)) if id == member) {
             return None;
         }
@@ -285,35 +311,68 @@ impl TeamsPanel {
         member: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if self.is_approver_id(member) {
+            return div().into_any_element();
+        }
         let Some(view) = &self.chat_detail.pending else {
             let member = member.to_owned();
-            return Button::new("teams-member-pending")
-                .small()
-                .ghost()
-                .label("待处理")
+            let theme = cx.theme();
+            let hover_bg = theme.secondary;
+            let muted = theme.muted_foreground;
+            let ring = theme.ring;
+            return h_flex()
+                .id("teams-member-pending")
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_start()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .tab_index(0)
+                .aria_label("待处理")
+                .hover(move |style| style.bg(hover_bg))
+                .focus(move |style| style.border_color(ring))
                 .debug_selector(|| "teams-member-pending".into())
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.detail_focus.focus(window, cx);
                     panel.open_pending(&member, cx);
                 }))
+                .child(div().flex_shrink_0().text_xs().text_color(muted).child("▸"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child("待处理"),
+                )
                 .into_any_element();
         };
         let busy = view.task.is_some();
         let member = member.to_owned();
         let refresh_member = member.clone();
         let mut section =
-            v_flex().gap_2().w_full().debug_selector(|| "teams-pending-section".into()).child(
-                h_flex().gap_2().child(div().flex_1().child("待处理")).child(
-                    Button::new("teams-pending-refresh")
-                        .small()
-                        .ghost()
-                        .debug_selector(|| "teams-pending-refresh".into())
-                        .label(if view.error.is_some() { "重试" } else { "刷新" })
-                        .disabled(busy)
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            panel.load_pending(&refresh_member, None, cx);
-                        })),
-                ),
+            v_flex().gap_2().w_full().min_w_0().debug_selector(|| "teams-pending-section".into()).child(
+                h_flex().w_full().min_w_0().items_center().gap_2()
+                    .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("▾"))
+                    .child(div().flex_1().min_w_0().text_xs().font_weight(gpui::FontWeight::MEDIUM).child("待处理"))
+                    .child(
+                        Button::new("teams-pending-refresh")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "teams-pending-refresh".into())
+                            .label(if view.error.is_some() { "重试" } else { "刷新" })
+                            .disabled(busy)
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.load_pending(&refresh_member, None, cx);
+                            })),
+                    ),
             );
         if busy {
             section = section.child(

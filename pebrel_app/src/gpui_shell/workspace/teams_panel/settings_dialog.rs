@@ -48,6 +48,18 @@ pub(super) fn approver_model_capsule_label(
     }
 }
 
+/// Concise capsule label for member rows: effective HTTP short model name or
+/// plain "规则审批". Reasons stay in tooltip/aria-label/editor.
+pub(super) fn approver_model_short_label(model: Option<&crate::teams::ApproverModel>) -> String {
+    let Some(model) = model else {
+        return "审批模型".into();
+    };
+    match model.effective_runtime_model() {
+        Some(effective) if !model.rules_only() => format::short_model_name(effective).to_owned(),
+        _ => "规则审批".into(),
+    }
+}
+
 fn approver_model_status_label(model: &crate::teams::ApproverModel) -> String {
     match model.effective_runtime_model() {
         Some(effective) if !model.rules_only() => {
@@ -165,8 +177,19 @@ impl TeamsPanel {
                 .footer(footer)
         });
     }
-    /// One-line compact approval status bar with the `⚙ 设置` trigger.
+    /// One-line compact approval status bar with the settings trigger.
     pub(super) fn render_overview_status_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.render_team_status_controls(None, cx)
+    }
+
+    /// Approval mode + engine summary paired with settings (and an optional
+    /// team-management button in the detail drawer). Long summaries wrap at `·`
+    /// and actions move cleanly together to the next line when width is tight.
+    pub(super) fn render_team_status_controls(
+        &self,
+        extra_action: Option<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
         let config = &self.data.approval_config;
@@ -190,47 +213,67 @@ impl TeamsPanel {
         } else {
             super::views::approval_engine_state_label(language, &engine.state)
         };
-        let status_summary = if mode.is_empty() {
-            engine_label.to_owned()
-        } else {
-            format!("{mode_label} · {engine_label}")
-        };
         let can_open = self.data.project.is_some();
+        let in_drawer = extra_action.is_some();
 
-        h_flex()
+        let summary = h_flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_2()
-            .px_2()
-            .py_1()
-            .min_w_0()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.6))
-            .debug_selector(|| "teams-overview-status-bar".to_owned())
             .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_1()
                     .text_xs()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .debug_selector(|| "teams-approval-mode".to_owned())
-                    .child(status_summary),
-            )
-            .child(
-                Button::new("teams-settings-button")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::Settings)
-                    .label(language.text(Message::WorkspaceTeamsSettingsButton))
-                    .debug_selector(|| "teams-settings-button".to_owned())
-                    .disabled(!can_open)
-                    .on_click(cx.listener(|panel, _, window, cx| {
-                        panel.open_team_settings_dialog(window, cx);
-                    })),
-            )
+                    .when(!mode.is_empty(), |row| {
+                        row.child(div().child(mode_label))
+                            .child(div().text_color(theme.muted_foreground).child("·"))
+                    })
+                    .child(div().child(engine_label)),
+            );
+
+        let settings_btn = Button::new("teams-settings-button")
+            .small()
+            .outline()
+            .label(language.text(Message::WorkspaceTeamsSettingsButton))
+            .debug_selector(|| "teams-settings-button".to_owned())
+            .disabled(!can_open)
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.open_team_settings_dialog(window, cx);
+            }));
+
+        let actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(settings_btn)
+            .children(extra_action);
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .min_w_0()
+            .when(!in_drawer, |bar| {
+                bar.px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.6))
+            })
+            .debug_selector(|| "teams-overview-status-bar".to_owned())
+            .child(summary)
+            .child(actions)
             .into_any_element()
     }
 

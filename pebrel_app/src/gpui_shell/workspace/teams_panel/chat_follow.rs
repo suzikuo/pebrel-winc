@@ -379,7 +379,7 @@ impl TeamsPanel {
         self.settings_feedback = None;
         self.report_run_toggled.clear();
         self.approvals_expanded = false;
-        self.watchers_toggled = false;
+        self.watchers_fold.reset();
         self.feedback = None;
         self.sync_chat_feed(cx);
     }

@@ -17,17 +17,14 @@ fn member_row(
     panel: &TeamsPanel,
     owner: gpui::WeakEntity<TeamsPanel>,
     disabled: bool,
+    extra_action: Option<gpui::AnyElement>,
     cx: &App,
 ) -> gpui::Div {
+    let language = crate::gpui_shell::config::ui_language(cx);
     let theme = cx.theme();
     let state = station_state(member, &panel.data.approval_config);
     let offline = matches!(state, StationState::OfflineOrLeave);
-    let status = match state {
-        StationState::OfflineOrLeave => "离线",
-        StationState::Working => "忙碌",
-        StationState::Pending => "待处理",
-        StationState::Idle => "在线",
-    };
+    let status = format::member_status_label(language, member, &panel.data.approval_config);
     let (usage, color) = member
         .last_input_tokens
         .map(|n| agent_stream::context_badge(n, member.context_limit_tokens, theme))
@@ -44,61 +41,22 @@ fn member_row(
     let id = member.id.clone();
     let busy = panel.restarting.contains(&id) || panel.stopping.contains(&id);
     let key = format!("teams-group-toggle-{id}");
-    let details = format!(
-        "{} · {}",
-        if member.cli.is_empty() { "默认 CLI" } else { &member.cli },
-        if member.model.is_empty() { "默认模型" } else { &member.model }
-    );
-    h_flex()
-        .w_full()
+    let hover_bg = theme.secondary;
+    let ring = theme.ring;
+    let actions = h_flex()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
         .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
-        .p_1()
-        .child(
-            h_flex()
-                .id(SharedString::from(stream_key.clone()))
-                .gap_2()
-                .flex_1()
-                .min_w_0()
-                .debug_selector(move || stream_key.clone())
-                .child(avatar)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .child(h_flex().gap_1().child(div().truncate().child(name)).child(
-                            div().text_xs().text_color(theme.muted_foreground).child(status),
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(div().truncate().child(details))
-                                .child(div().flex_shrink_0().text_color(color).child(usage)),
-                        ),
-                )
-                .child(div().text_color(theme.muted_foreground).child("›"))
-                .when(!disabled, |card| {
-                    card.cursor_pointer()
-                        .hover(|s| s.bg(theme.secondary))
-                        .active(|s| s.bg(theme.border))
-                        .on_click(move |_, window, cx| {
-                            if let Some(panel) = stream_owner.upgrade() {
-                                window.close_dialog(cx);
-                                panel.update(cx, |p, cx| {
-                                    p.open_member_output(&stream_member, window, cx)
-                                });
-                            }
-                        })
-                }),
-        )
-        .child(TeamsPanel::member_agent_button(member, panel.data.approval_config.approver_model.as_ref(), owner.clone(), cx))
+        .child(TeamsPanel::member_agent_button(
+            member,
+            panel.data.approval_config.approver_model.as_ref(),
+            owner.clone(),
+            cx,
+        ))
         .child(
             Button::new(SharedString::from(key.clone()))
-                .xsmall()
+                .small()
                 .ghost()
                 .debug_selector(move || key.clone())
                 .label(if busy {
@@ -125,6 +83,71 @@ fn member_row(
                     }
                 }),
         )
+        .children(extra_action);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .hover(move |style| style.bg(hover_bg))
+        .child(
+            h_flex()
+                .id(SharedString::from(stream_key.clone()))
+                .gap_2()
+                .flex_1()
+                .min_w(px(160.0))
+                .items_center()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .focus(move |style| style.border_color(ring))
+                .debug_selector(move || stream_key.clone())
+                .child(avatar)
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .min_w_0()
+                                .child(div().min_w_0().truncate().child(name))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(color)
+                                .child(usage),
+                        ),
+                )
+                .child(div().flex_shrink_0().text_color(theme.muted_foreground).child("›"))
+                .when(!disabled, |card| {
+                    card.tab_index(0)
+                        .cursor_pointer()
+                        .active(|s| s.bg(theme.border))
+                        .on_click(move |_, window, cx| {
+                            if let Some(panel) = stream_owner.upgrade() {
+                                window.close_dialog(cx);
+                                panel.update(cx, |p, cx| {
+                                    p.open_member_output(&stream_member, window, cx)
+                                });
+                            }
+                        })
+                }),
+        )
+        .child(actions)
 }
 
 impl TeamsPanel {
@@ -220,6 +243,7 @@ impl TeamsPanel {
         let project = self.data.project.as_ref().map(|p| p.id.clone());
         self.decide_dialog_error = None;
         let scroll = gpui::ScrollHandle::new();
+        let picker = selectors::DialogPickerState::new(cx);
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm = confirming.get();
             let mut body = v_flex().gap_2().debug_selector(|| "teams-group-dialog".into());
@@ -238,7 +262,7 @@ impl TeamsPanel {
             let roster: Vec<_> = panel
                 .into_iter()
                 .flat_map(|p| &p.data.members)
-                .filter(|m| !m.is_approver && m.id != "approver" && !m.id.is_empty())
+                .filter(|m| !format::is_approver(m) && !m.id.is_empty())
                 .cloned()
                 .collect();
             let draft = title.read(cx).value().trim().to_owned();
@@ -266,51 +290,72 @@ impl TeamsPanel {
                     );
                 }
                 let members = || roster.iter().filter(|m| general || ids.contains(&m.id));
-                let mut choices = h_flex().gap_1().flex_wrap().child("默认对接人");
-                for choice in std::iter::once(None).chain(members().map(Some)) {
-                    let value = choice.map(|m| m.id.clone());
-                    let label = choice
-                        .map(format::member_name)
-                        .unwrap_or_else(|| "自动（跟随最近发言）".into());
-                    let key = value.as_ref().map(|id| format!("teams-group-pin-member-{id}"))
-                        .unwrap_or_else(|| "teams-group-pin-auto".into());
-                    let pin = pin.clone();
-                    let checked = *pin.borrow() == value;
-                    choices = choices.child(
-                        selectors::selectable_chip(key.clone(), checked)
-                            .debug_selector(move || key.clone())
-                            .label(label)
-                            .disabled(disabled)
-                            .on_click(move |_, window, _| {
-                                *pin.borrow_mut() = value.clone();
-                                window.refresh();
-                            }),
-                    );
-                }
-                body = body.child(choices).child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("群成员（{}）  {status}", members().count())),
-                );
+                let auto_label = "自动（跟随最近发言）".to_owned();
+                let mut pin_choices = vec![(String::new(), auto_label.clone())];
                 for member in members() {
-                    let mut row = member_row(member, panel.unwrap(), owner.clone(), disabled, cx);
-                    if editable {
+                    pin_choices.push((member.id.clone(), format::member_name(member)));
+                }
+                let current_pin = pin.borrow().clone().unwrap_or_default();
+                let pin_label = pin_choices
+                    .iter()
+                    .find(|(value, _)| value == &current_pin)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or(auto_label);
+                let pin_for_select = pin.clone();
+                let on_pin_select: selectors::SelectFn = Rc::new(move |value, window, _| {
+                    *pin_for_select.borrow_mut() = (!value.is_empty()).then_some(value);
+                    window.refresh();
+                });
+                let pin_option_sel: selectors::OptionSelectorFn = Rc::new(|value| {
+                    if value.is_empty() {
+                        "teams-group-pin-auto".to_owned()
+                    } else {
+                        format!("teams-group-pin-member-{value}")
+                    }
+                });
+                body = body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("默认对接人"))
+                            .child(selectors::field_picker(
+                                "teams-group-pin-select".into(),
+                                &picker,
+                                current_pin,
+                                pin_label,
+                                pin_choices,
+                                disabled,
+                                on_pin_select,
+                                pin_option_sel,
+                                None,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("群成员（{}）  {status}", members().count())),
+                    );
+                for member in members() {
+                    let remove_btn = editable.then(|| {
                         let mid = member.id.clone();
                         let selection = selected.clone();
                         let stop = stop_removed.clone();
                         let pin = pin.clone();
-                        row = row.child(roster_button(&mid, "移出", disabled).on_click(
-                            move |_, window, _| {
+                        roster_button(&mid, "移出", disabled)
+                            .on_click(move |_, window, _| {
                                 stop.set(false);
                                 selection.borrow_mut().retain(|id| id != &mid);
                                 if pin.borrow().as_ref() == Some(&mid) {
                                     *pin.borrow_mut() = None;
                                 }
                                 window.refresh();
-                            },
-                        ));
-                    }
+                            })
+                            .into_any_element()
+                    });
+                    let row = member_row(member, panel.unwrap(), owner.clone(), disabled, remove_btn, cx);
                     body = body.child(row);
                 }
                 if editable && roster.iter().any(|m| !ids.contains(&m.id)) {
@@ -452,7 +497,15 @@ impl TeamsPanel {
                     }
                 }));
             }
-            teams_dialog(dialog, window, if confirm { 220. } else { 580. }, &scroll, body)
+            dialog::teams_dialog_with_picker(
+                dialog,
+                window,
+                cx,
+                if confirm { 220. } else { 580. },
+                &scroll,
+                (!confirm).then_some(&picker),
+                body,
+            )
                 .overlay_closable(!busy)
                 .title(language.text(if confirm {
                     Message::WorkspaceTeamsChatDissolve
@@ -460,7 +513,7 @@ impl TeamsPanel {
                     Message::WorkspaceTeamsChatManage
                 }))
                 .footer(footer)
-                .on_ok(|_, _, _| false)
+                .when(confirm, |dialog| dialog.on_ok(|_, _, _| false))
         });
     }
 }

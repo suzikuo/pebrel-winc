@@ -529,7 +529,7 @@ impl Render for NebulaWorkspace {
                 gpui::deferred(layer).with_priority(10)
             }))
             .children(crate::gpui_shell::toast::render_layer(window, cx).map(|layer| {
-                gpui::deferred(layer).with_priority(11)
+                gpui::deferred(layer).with_priority(12)
             }))
             .children(theme_transition)
     }

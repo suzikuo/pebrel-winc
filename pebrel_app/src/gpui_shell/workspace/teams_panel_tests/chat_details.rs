@@ -6,6 +6,8 @@ use gpui::Focusable as _;
 
 #[path = "polish_interactions.rs"]
 mod polish_interactions;
+#[path = "drawer_polish.rs"]
+mod drawer_polish;
 
 fn chat_with_details() -> TeamsSnapshot {
     let mut data = snapshot();
@@ -122,7 +124,8 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
                 assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
                 assert!(panel.detail_focus.contains_focused(window, cx));
             });
-            click_control(window, "teams-detail-back");
+            assert!(window.debug_bounds("teams-detail-back").is_none());
+            click_control(window, "teams-detail-close");
             draw(window);
             panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
         };
@@ -242,7 +245,11 @@ fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
     click_control(window, "teams-detail-back");
     draw(window);
     assert!(window.debug_bounds("teams-chat-detail").is_some());
-    click_control(window, "teams-detail-back");
+    assert!(
+        window.debug_bounds("teams-detail-back").is_none(),
+        "drawer home page must not show a back arrow"
+    );
+    click_control(window, "teams-detail-close");
     draw(window);
     assert!(window.debug_bounds("teams-chat-detail").is_none());
     panel.read_with(window, |panel, _| {
@@ -370,7 +377,8 @@ fn report_detail_is_a_level_between_the_task_and_back_to_chat(cx: &mut TestAppCo
     click_control(window, "teams-detail-back");
     draw(window);
     panel.read_with(window, |panel, _| assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members)));
-    click_control(window, "teams-detail-back");
+    assert!(window.debug_bounds("teams-detail-back").is_none());
+    click_control(window, "teams-detail-close");
     draw(window);
     panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
     assert!(window.debug_bounds("teams-chat-composer").is_some());

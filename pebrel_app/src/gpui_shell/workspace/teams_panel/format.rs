@@ -46,10 +46,55 @@ pub(super) fn script_toggle_action(script: &ScriptItem) -> ScriptAction {
     }
 }
 
-/// Watcher strip expansion: scripts or an alert open it by default, and one
-/// click flips exactly that default (same XOR shape as report runs).
-pub(super) fn watchers_expanded(has_scripts: bool, has_alert: bool, toggled: bool) -> bool {
-    (has_scripts || has_alert) ^ toggled
+/// Explicit per-team fold state for the scripts & self-healing section.
+/// Default is collapsed when empty & healthy, expanded when scripts exist, and
+/// auto-expanded once on a circuit-open alert rising edge. Manual collapse
+/// survives subsequent polls until a new alert edge or team switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WatchersFoldState {
+    project_id: Option<String>,
+    manual: Option<bool>,
+    last_alert: bool,
+    alert_opened: bool,
+}
+
+impl WatchersFoldState {
+    pub(super) fn sync(&mut self, project_id: Option<&str>, has_alert: bool) {
+        if self.project_id.as_deref() != project_id {
+            self.project_id = project_id.map(str::to_owned);
+            self.manual = None;
+            self.last_alert = has_alert;
+            self.alert_opened = has_alert;
+            return;
+        }
+        if has_alert && !self.last_alert {
+            self.alert_opened = true;
+            self.manual = None;
+        } else if !has_alert && self.last_alert {
+            self.alert_opened = false;
+        }
+        self.last_alert = has_alert;
+    }
+
+    pub(super) fn is_expanded(&self, has_scripts: bool, has_alert: bool) -> bool {
+        if let Some(manual) = self.manual {
+            return manual;
+        }
+        has_scripts || has_alert || self.alert_opened
+    }
+
+    pub(super) fn toggle(&mut self, has_scripts: bool, has_alert: bool) {
+        let current = self.is_expanded(has_scripts, has_alert);
+        self.manual = Some(!current);
+    }
+
+    pub(super) fn force_open(&mut self) {
+        self.manual = Some(true);
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub(super) fn is_active_state(state: &str) -> bool {
@@ -254,12 +299,30 @@ impl StationState {
     }
 }
 
+pub(super) fn is_approver(member: &Member) -> bool {
+    member.is_approver || member.id == "approver"
+}
+
+pub(super) fn short_model_name(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        return "默认";
+    }
+    trimmed.rsplit('/').next().filter(|tail| !tail.is_empty()).unwrap_or(trimmed)
+}
+
 pub(super) fn station_state(member: &Member, config: &ApprovalConfig) -> StationState {
-    if member.is_approver || member.id == "approver" {
+    if is_approver(member) {
+        if matches!(
+            member.state.to_ascii_lowercase().as_str(),
+            "running" | "working" | "busy" | "in_progress"
+        ) || member.current_job_id.is_some()
+        {
+            return StationState::Working;
+        }
         return match config.approval_engine.state.as_str() {
-            "online" => StationState::Working,
+            "online" => StationState::Idle,
             "unavailable" => StationState::Pending,
-            "" if member.state == "running" => StationState::Working,
             _ => StationState::OfflineOrLeave,
         };
     }
@@ -281,6 +344,42 @@ pub(super) fn station_state(member: &Member, config: &ApprovalConfig) -> Station
 
 pub(super) fn station_state_label(language: UiLanguage, state: StationState) -> &'static str {
     language.text(state.message())
+}
+
+/// Shared human-readable and accessibility status label for member rows,
+/// member details, tooltips and group management.
+pub(super) fn member_status_label(
+    language: UiLanguage,
+    member: &Member,
+    config: &ApprovalConfig,
+) -> String {
+    let station = station_state(member, config);
+    if is_approver(member) {
+        return match station {
+            StationState::Working => station_state_label(language, station).to_owned(),
+            StationState::Idle => language.pick("引擎在线", "Engine online").to_owned(),
+            StationState::Pending => language.pick("引擎不可用", "Engine unavailable").to_owned(),
+            StationState::OfflineOrLeave => {
+                language.pick("引擎离线", "Engine offline").to_owned()
+            },
+        };
+    }
+    if member.on_leave {
+        return language.pick("休假中", "On leave").to_owned();
+    }
+    match station {
+        StationState::Working => {
+            if member.pane_id.is_none() && matches!(member_channel(member), "rpc" | "acp") {
+                let channel = member_channel_label(language, member);
+                format!("{} · {channel}", station_state_label(language, station))
+            } else {
+                station_state_label(language, station).to_owned()
+            }
+        },
+        StationState::Pending => station_state_label(language, station).to_owned(),
+        StationState::Idle => language.pick("在线空闲", "Online · idle").to_owned(),
+        StationState::OfflineOrLeave => language.pick("离线", "Offline").to_owned(),
+    }
 }
 
 /// Which transport the seat uses: pi speaks RPC, ACP-capable CLIs speak ACP,

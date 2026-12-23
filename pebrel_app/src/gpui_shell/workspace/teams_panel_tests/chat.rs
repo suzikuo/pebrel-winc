@@ -683,10 +683,9 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
     window.simulate_keystrokes("ctrl-a");
     window.simulate_input("新名称");
     draw(window);
-    click_control(window, "teams-group-pin-member-pm");
-    draw(window);
-    click_control(window, "teams-group-save");
-    draw(window);
+    for sel in ["teams-group-pin-select", "teams-group-pin-member-pm", "teams-group-save"] {
+        click_control(window, sel); draw(window);
+    }
     panel.read_with(window, |p, _| {
         let thread = p.data.threads.iter().find(|t| t.id == "review-arch").unwrap();
         assert_eq!(
@@ -706,10 +705,9 @@ fn group_details_rename_pin_and_resume_automatic_routing(cx: &mut TestAppContext
     click_control(window, "teams-group-toggle-pm");
     draw(window);
     panel.read_with(window, |p, _| assert!(p.chat_placeholder().contains("已固定")));
-    click_control(window, "teams-group-pin-auto");
-    draw(window);
-    click_control(window, "teams-group-save");
-    draw(window);
+    for sel in ["teams-group-pin-select", "teams-group-pin-auto", "teams-group-save"] {
+        click_control(window, sel); draw(window);
+    }
     panel.read_with(window, |p, _| assert!(!p.chat_placeholder().contains("已固定")));
 }
 

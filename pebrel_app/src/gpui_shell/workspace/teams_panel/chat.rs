@@ -1105,6 +1105,8 @@ impl TeamsPanel {
             .children(status_bar)
             .children(self.pending_held_button(cx))
             .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
+                .icon(IconName::PanelRight)
+                .selected(self.chat_detail.is_open())
                 .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
                 .aria_label(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))
                 .tooltip(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))

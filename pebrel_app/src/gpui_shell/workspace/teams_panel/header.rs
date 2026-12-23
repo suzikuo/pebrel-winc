@@ -1176,12 +1176,13 @@ impl TeamsPanel {
             };
             let composer_width = if self.wide_chat { width - sidebar - px(34.) } else { px(0.) };
             let chat = self.render_group_chat_view(composer_width, cx);
+            let drawer_width = (width - sidebar - px(16.)).clamp(px(0.), px(440.));
             let body = div().relative().size_full().child(chat)
                 .when(self.chat_detail.is_open(), |body| {
                     body.child(div().absolute().top_0().right_0().bottom_0()
-                        .w((width - sidebar - px(16.)).clamp(px(0.), px(360.)))
+                        .w(drawer_width)
                         .max_w_full().occlude()
-                        .child(self.render_chat_detail(window, cx)))
+                        .child(self.render_chat_detail(drawer_width, window, cx)))
                 });
             return v_flex()
                 .size_full()

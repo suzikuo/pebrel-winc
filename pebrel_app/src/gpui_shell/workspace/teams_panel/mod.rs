@@ -106,7 +106,7 @@ use format::{
     is_active_state, is_terminal_state, member_channel_label, message_kind_label,
     participant_label, progress_summary, risk_state, sanitize_message_body, script_state_key,
     script_toggle_action, select_active_run, short_time, state_color, station_state,
-    station_state_label, watchers_expanded,
+    station_state_label,
 };
 
 /// Load the saved per-user "多人 @ 时默认" preference.
@@ -257,8 +257,8 @@ pub(super) struct TeamsPanel {
     pub(super) expanded_job: Option<String>,
     /// Report runs the user flipped away from the default (first run open).
     pub(super) report_run_toggled: std::collections::HashSet<String>,
-    /// Overview watcher strip flipped away from its default expansion.
-    pub(super) watchers_toggled: bool,
+    /// Explicit per-team fold state for the scripts & self-healing section.
+    pub(super) watchers_fold: format::WatchersFoldState,
     /// Script ids whose lifecycle request is in flight (re-entry guard).
     pub(super) toggling_scripts: std::collections::HashSet<String>,
     /// Self-healing toggle/reset request in flight.
@@ -463,7 +463,7 @@ impl TeamsPanel {
             pending_approval_focus: None,
             expanded_job: None,
             report_run_toggled: std::collections::HashSet::new(),
-            watchers_toggled: false,
+            watchers_fold: format::WatchersFoldState::default(),
             toggling_scripts: std::collections::HashSet::new(),
             recovery_busy: false,
             reports: Vec::new(),
@@ -733,11 +733,12 @@ impl TeamsPanel {
                     self.settings_feedback = None;
                     self.report_run_toggled.clear();
                     self.approvals_expanded = false;
-                    self.watchers_toggled = false;
+                    self.watchers_fold.reset();
                     self.finish_team_switch(next.is_some(), None, cx);
                     changed = true;
                 }
                 changed |= self.reconcile_agent_stream(cx);
+                self.sync_watchers_fold();
                 if self.resolve_pending_reminder_jump(cx) {
                     changed = true;
                 }
@@ -782,6 +783,7 @@ impl TeamsPanel {
                 changed |= !self.data.project_snapshot_unavailable;
                 self.data.project_snapshot_unavailable = true;
                 changed |= self.reconcile_agent_stream(cx);
+                self.sync_watchers_fold();
                 // Keep the previous lists so a transient outage does not erase
                 // approvals or members the user was looking at.
                 if !self.online {
@@ -1552,11 +1554,6 @@ impl TeamsPanel {
         if !self.report_run_toggled.remove(&run_key) {
             self.report_run_toggled.insert(run_key);
         }
-        cx.notify();
-    }
-
-    fn toggle_watchers_section(&mut self, cx: &mut Context<Self>) {
-        self.watchers_toggled = !self.watchers_toggled;
         cx.notify();
     }
 
