@@ -63,6 +63,15 @@ export class MemberQuota {
   frozen(id) { const row = this.get(id); return Boolean(row && row.phase !== "active"); }
   view(member) { return quotaView(member, this.get(member.id)); }
 
+  // A stopped seat has no live session left to pause. Closing an RPC member can
+  // still emit the turn's trailing provider error after the row was cancelled.
+  closedSeat(id) {
+    if (typeof this.store.getMember !== "function") return false;
+    const member = this.store.getMember(id);
+    if (!member) return true;
+    return String(member.state || "").toLowerCase() === "offline" && member.pane_id == null && !this.store.headless?.has?.(id);
+  }
+
   save(id, patch, kind) {
     const row = { generation: 0, attempts: 0, phase: "active", paused_at: null, resume_at: null, last_resume_at: null,
       signal_key: null, identity: null, active_key: null, candidate_json: null, handoff_thread: null,
@@ -79,7 +88,7 @@ export class MemberQuota {
   }
 
   signal(member, identity, key, signal) {
-    if (this.stopping || !identity || !signal || !key) return false;
+    if (this.stopping || !identity || !signal || !key || this.closedSeat(member?.id)) return false;
     const previous = this.get(member.id);
     if (previous?.signal_key) {
       const incoming = key.lastIndexOf(":");
@@ -104,6 +113,7 @@ export class MemberQuota {
   }
 
   async observe(member, pane, runtimeInstance) {
+    if (!member || this.closedSeat(member.id)) return;
     const identity = paneIdentity(pane);
     if (!identity || !this.runtime.currentPane(member, pane, runtimeInstance)) return;
     const native = pane.rpc_session ? pane.provider_quota : pane.provider_failure;
