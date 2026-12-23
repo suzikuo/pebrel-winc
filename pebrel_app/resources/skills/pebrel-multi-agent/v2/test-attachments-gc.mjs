@@ -302,30 +302,143 @@ test("GC re-reads .draft-refs.json per candidate under lock so a lease published
   assert.equal(fs.existsSync(second), true, "late live lease must protect candidate #2");
 });
 
-test("GC skips deletion (fail-closed) when a fresh lock is held and reclaims a stale lock", (t) => {
-  const { bus, store, attachments } = busFixture(t);
-  const freshLocked = writeAttachment(attachments, "paste-eeeeeeeeeeeeeeee.png", { ageHours: 72 });
-  const lockPath = path.join(attachments, ".attachments.lock");
-  fs.writeFileSync(
-    lockPath,
-    JSON.stringify({ pid: 999999, created_at: Date.now() - 10_000, token: "fresh-other" }),
-  );
-  // Short-circuit test runtime by checking withAttachmentsLock directly for
-  // fresh busy vs stale reclaim semantics.
-  const busy = withAttachmentsLock(bus, () => "should-not-run", { timeoutMs: 80 });
-  assert.equal(busy.acquired, false);
-  assert.equal(fs.existsSync(lockPath), true, "fresh lock must never be stolen");
-  assert.equal(fs.existsSync(freshLocked), true);
+function spawnExitedPid() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    child.on("error", reject);
+    child.on("exit", () => resolve(child.pid));
+  });
+}
 
-  // Now age the lock past STALE_LOCK_MS (30s) and confirm GC reclaims it and collects the orphan.
+test("GC skips deletion (fail-closed) when a slow live holder or unverified lock exists, and reclaims a dead same-host lock", async (t) => {
+  const { bus, store, attachments } = busFixture(t);
+  const lockedFile = writeAttachment(attachments, "paste-eeeeeeeeeeeeeeee.png", { ageHours: 72 });
+  const g1 = path.join(attachments, ".attachments.lock.g.1");
+  const g1Rel = path.join(attachments, ".attachments.lock.g.1.rel");
+
+  // 1. Live slow holder aged 120s (> old 30s cutoff) MUST NOT be stolen.
   fs.writeFileSync(
-    lockPath,
-    JSON.stringify({ pid: 999999, created_at: Date.now() - 60_000, token: "stale-other" }),
+    g1,
+    JSON.stringify({
+      pid: process.pid,
+      host: os.hostname().toLowerCase(),
+      platform: process.platform,
+      token: "slow-live-holder",
+      created_at: Date.now() - 120_000,
+      gen: "1",
+    }),
+  );
+  const busyLive = withAttachmentsLock(bus, () => "should-not-run", { timeoutMs: 80 });
+  assert.equal(busyLive.acquired, false, "slow live holder must never be reclaimed by age");
+  assert.equal(fs.existsSync(g1), true);
+  assert.equal(fs.existsSync(g1Rel), false);
+  assert.equal(fs.existsSync(lockedFile), true);
+
+  // 2. Cross-host, cross-platform, and empty/corrupt lock payloads fail closed.
+  const otherPlatform = process.platform === "win32" ? "linux" : "win32";
+  for (const [label, body] of [
+    [
+      "cross-host",
+      JSON.stringify({
+        pid: 999999,
+        host: "other-machine.local",
+        platform: process.platform,
+        token: "remote",
+        created_at: Date.now() - 120_000,
+        gen: "1",
+      }),
+    ],
+    [
+      "cross-platform",
+      JSON.stringify({
+        pid: 999999,
+        host: os.hostname().toLowerCase(),
+        platform: otherPlatform,
+        token: "other-os",
+        created_at: Date.now() - 120_000,
+        gen: "1",
+      }),
+    ],
+    ["empty", ""],
+    ["corrupt", "{broken"],
+  ]) {
+    fs.writeFileSync(g1, body);
+    const busy = withAttachmentsLock(bus, () => "should-not-run", { timeoutMs: 60 });
+    assert.equal(busy.acquired, false, `${label} lock must fail closed`);
+    assert.equal(fs.existsSync(g1), true, `${label} lock file must not be unlinked`);
+  }
+
+  // 3. Definitively dead holder on this same host + platform is reclaimed via g.2.
+  const deadPid = await spawnExitedPid();
+  fs.writeFileSync(
+    g1,
+    JSON.stringify({
+      pid: deadPid,
+      host: os.hostname().toLowerCase(),
+      platform: process.platform,
+      token: "dead-holder",
+      created_at: Date.now() - 120_000,
+      gen: "1",
+    }),
   );
   const result = runGc({ busDir: bus, store, policy: { offline: true }, dryRun: false });
   assert.deepEqual(result.attachments.removed, ["attachments/paste-eeeeeeeeeeeeeeee.png"]);
-  assert.equal(fs.existsSync(freshLocked), false);
-  assert.equal(fs.existsSync(lockPath), false, "GC releases the lock it reclaimed");
+  assert.equal(fs.existsSync(lockedFile), false);
+  assert.equal(fs.existsSync(path.join(attachments, ".attachments.lock.g.2")), true);
+  assert.equal(fs.existsSync(path.join(attachments, ".attachments.lock.g.2.rel")), true);
+});
+
+test("reclaimer yields without touching disk when a newer generation fences its stale create", async (t) => {
+  const { bus, attachments } = busFixture(t);
+  const deadPid = await spawnExitedPid();
+  const g1 = path.join(attachments, ".attachments.lock.g.1");
+  const g2Rel = path.join(attachments, ".attachments.lock.g.2.rel");
+  const g3 = path.join(attachments, ".attachments.lock.g.3");
+  fs.writeFileSync(
+    g1,
+    JSON.stringify({
+      pid: deadPid,
+      host: os.hostname().toLowerCase(),
+      platform: process.platform,
+      token: "dead-g1",
+      created_at: Date.now() - 120_000,
+      gen: "1",
+    }),
+  );
+
+  let entered = false;
+  let injected = false;
+  const res = withAttachmentsLock(
+    bus,
+    () => {
+      entered = true;
+    },
+    {
+      timeoutMs: 80,
+      afterCreate: (gen) => {
+        if (!injected) {
+          injected = true;
+          assert.equal(gen, 2n);
+          // Simulate a second reclaimer fencing ahead with a live g.3 generation.
+          fs.writeFileSync(
+            g3,
+            JSON.stringify({
+              pid: process.pid,
+              host: os.hostname().toLowerCase(),
+              platform: process.platform,
+              token: "winner-g3",
+              created_at: Date.now(),
+              gen: "3",
+            }),
+          );
+        }
+      },
+    },
+  );
+  assert.equal(res.acquired, false, "fenced reclaimer must yield");
+  assert.equal(entered, false, "fenced reclaimer must never enter critical section");
+  assert.equal(fs.existsSync(g2Rel), false, "fenced reclaimer must not mark g.2 released");
+  assert.equal(fs.existsSync(g3), true, "newer generation g.3 must remain untouched");
 });
 
 test("two independent processes updating .draft-refs.json under withAttachmentsLock lose zero holders", async (t) => {

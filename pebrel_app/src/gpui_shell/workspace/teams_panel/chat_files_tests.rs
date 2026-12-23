@@ -164,6 +164,141 @@ mod hosted_attachment_tests {
     }
 
     #[test]
+    fn cross_holder_lease_and_corrupt_sidecar_prevent_immediate_deletion() {
+        clear_unsent_attachments();
+        clear_draft_leases();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let relative = host_pasted_image(root, &png_bytes(8, 8, [33, 44, 55, 255])).unwrap();
+        let hosted = attachment_path(&relative, root).unwrap();
+        let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
+
+        // Simulate process B pasting identical content and holding its own lease.
+        lease::register_draft_ref_for_holder(root, "process-b", &relative);
+        release_draft_attachment(root, &relative, false);
+        assert!(hosted.exists(), "process B's active lease must block process A's immediate delete");
+        assert!(draft_ref_names(root).contains(&name), "process B's lease must survive");
+
+        // Corrupt sidecar: release must fail closed and leave the file on disk.
+        let other = host_pasted_image(root, &png_bytes(8, 8, [66, 77, 88, 255])).unwrap();
+        let other_path = attachment_path(&other, root).unwrap();
+        std::fs::write(attachments_dir(root).join(lease::DRAFT_REFS_FILE), "{corrupt").unwrap();
+        release_draft_attachment(root, &other, false);
+        assert!(other_path.exists(), "corrupt sidecar must prevent immediate deletion");
+        clear_draft_leases();
+        clear_unsent_attachments();
+    }
+
+    #[test]
+    fn host_pasted_image_and_refresh_surface_lease_errors() {
+        clear_unsent_attachments();
+        clear_draft_leases();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let dir = attachments_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Corrupt sidecar makes lease write fail on a brand-new paste: must
+        // return Err and leave no unprotected image file on disk.
+        std::fs::write(dir.join(lease::DRAFT_REFS_FILE), "{not-json").unwrap();
+        let fresh_png = png_bytes(8, 8, [12, 34, 56, 255]);
+        assert!(host_pasted_image(root, &fresh_png).is_err());
+        let visible_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        assert!(visible_files.is_empty(), "failed publish must clean new unprotected file: {visible_files:?}");
+
+        // Reusing an existing file when lease write fails returns Err without
+        // deleting the pre-existing file.
+        std::fs::remove_file(dir.join(lease::DRAFT_REFS_FILE)).unwrap();
+        let existing = host_pasted_image(root, &fresh_png).unwrap();
+        let existing_path = attachment_path(&existing, root).unwrap();
+        std::fs::write(dir.join(lease::DRAFT_REFS_FILE), "{still-corrupt").unwrap();
+        assert!(host_pasted_image(root, &fresh_png).is_err());
+        assert!(existing_path.exists(), "failed reuse must not delete existing file");
+
+        // sync_panel_draft_refs must not advance last_refreshed when write fails.
+        let panel_id = gpui::EntityId::from(1_u64);
+        let stale_ts = Instant::now() - Duration::from_secs(600);
+        lease::test_set_last_refreshed(root, stale_ts);
+        let empty: [(&str, &[String]); 0] = [];
+        lease::sync_panel_draft_refs(
+            panel_id,
+            Some(root),
+            std::slice::from_ref(&existing),
+            &[("p".into(), root.to_path_buf())],
+            empty.into_iter(),
+        );
+        assert_eq!(lease::test_last_refreshed(root), Some(stale_ts));
+        clear_draft_leases();
+        clear_unsent_attachments();
+    }
+
+    #[test]
+    fn generation_fenced_lock_protects_slow_live_holders_and_fences_stale_reclaimers() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let dir = attachments_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (host, platform) = lease::test_host_and_platform();
+        let g1 = dir.join(".attachments.lock.g.1");
+
+        // Aged live holder (current PID, 120s old): must never be reclaimed.
+        std::fs::write(&g1, lease::test_lock_payload(std::process::id(), &host, platform, 1)).unwrap();
+        assert!(lease::acquire_lock_with_hook_for_test(root, Duration::from_millis(60), &|_| {}).is_err());
+        assert!(g1.exists());
+
+        // Cross-host and cross-platform locks fail closed.
+        let other_platform = if platform == "win32" { "linux" } else { "win32" };
+        for payload in [
+            lease::test_lock_payload(999_999, "other-host", platform, 1),
+            lease::test_lock_payload(999_999, &host, other_platform, 1),
+            String::new(),
+            "{bad".into(),
+        ] {
+            std::fs::write(&g1, payload).unwrap();
+            assert!(lease::acquire_lock_with_hook_for_test(root, Duration::from_millis(50), &|_| {}).is_err());
+            assert!(g1.exists());
+        }
+
+        // Definitively dead holder on this host + platform: race with a newer g.3.
+        let dead_pid = {
+            #[cfg(unix)]
+            {
+                let mut child = std::process::Command::new("true").spawn().unwrap();
+                let pid = child.id();
+                let _ = child.wait();
+                pid
+            }
+            #[cfg(windows)]
+            {
+                let mut child = std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+                let pid = child.id();
+                let _ = child.wait();
+                pid
+            }
+        };
+        std::fs::write(&g1, lease::test_lock_payload(dead_pid, &host, platform, 1)).unwrap();
+        let injected = std::cell::Cell::new(false);
+        let res = lease::acquire_lock_with_hook_for_test(root, Duration::from_millis(60), &|generation| {
+            if !injected.replace(true) {
+                assert_eq!(generation, 2);
+                std::fs::write(
+                    dir.join(".attachments.lock.g.3"),
+                    lease::test_lock_payload(std::process::id(), &host, platform, 3),
+                )
+                .unwrap();
+            }
+        });
+        assert!(res.is_err(), "fenced reclaimer must yield when g.3 appears");
+        assert!(!dir.join(".attachments.lock.g.2.rel").exists());
+        assert!(dir.join(".attachments.lock.g.3").exists());
+    }
+
+    #[test]
     fn concurrent_holders_update_draft_refs_without_lost_updates() {
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
@@ -344,33 +479,64 @@ mod thumbnail_cache_tests {
         let mut generations = Vec::new();
         for index in 0..THUMBNAIL_REGISTRY_PENDING {
             let key = format!("p-{index}");
-            match state.admit(&key) {
+            match state.admit(&key, 0) {
                 Admission::Start(generation) => generations.push((key, generation)),
                 _ => panic!("expected start for {index}"),
             }
         }
-        assert!(matches!(state.admit("overflow-pending"), Admission::Degraded));
+        assert!(matches!(state.admit("overflow-pending", 0), Admission::Degraded));
         assert_eq!(state.entries.len(), THUMBNAIL_REGISTRY_PENDING);
-        assert!(matches!(state.admit("p-0"), Admission::Cached(ThumbnailState::Loading)));
+        assert!(matches!(state.admit("p-0", 0), Admission::Cached(ThumbnailState::Loading)));
         for (key, generation) in generations {
-            assert!(state.accept(&key, generation, Ok(thumb(2, 2)), None));
+            assert!(state.accept(&key, generation, Ok(thumb(2, 2)), None, 0));
         }
         let mut settled = THUMBNAIL_REGISTRY_PENDING;
         let mut index = 0;
         while settled < THUMBNAIL_REGISTRY_SETTLED {
             let key = format!("s-{index}");
-            match state.admit(&key) {
+            match state.admit(&key, 0) {
                 Admission::Start(generation) => {
-                    assert!(state.accept(&key, generation, Ok(thumb(2, 2)), None));
+                    assert!(state.accept(&key, generation, Ok(thumb(2, 2)), None, 0));
                     settled += 1;
                     index += 1;
                 }
                 _ => panic!("expected start for {key}"),
             }
         }
-        assert!(matches!(state.admit("overflow-settled"), Admission::Degraded));
+        assert!(matches!(state.admit("overflow-settled", 0), Admission::Degraded));
         assert!(matches!(state.state_for("p-0"), ThumbnailState::Ready(_)));
         assert_eq!(state.settled_count(), THUMBNAIL_REGISTRY_SETTLED);
+    }
+
+    #[test]
+    fn registry_suppresses_backpressure_retries_until_retirement_epoch_advances() {
+        let mut state = RegistryState::default();
+        let generation = match state.admit("blocked.png", 5) {
+            Admission::Start(generation) => generation,
+            _ => panic!("expected initial start"),
+        };
+        assert!(state.accept(
+            "blocked.png",
+            generation,
+            Err(CACHE_RECLAIMING_ERR.to_owned()),
+            None,
+            5,
+        ));
+        assert!(matches!(state.state_for("blocked.png"), ThumbnailState::Failed));
+        assert_eq!(state.pending_count(), 0);
+        // Same retirement epoch (pinned retired entries could not be freed):
+        // stay degraded with zero decode retry and zero revalidation schedule.
+        assert!(matches!(state.admit("blocked.png", 5), Admission::Degraded));
+        assert!(!state.due_for_recheck("blocked.png"));
+        // Once atlas cleanup actually drops something and increments the epoch,
+        // the slot promotes back to Pending and retries once.
+        let retry_gen = match state.admit("blocked.png", 6) {
+            Admission::Start(generation) => generation,
+            _ => panic!("expected retry after retirement epoch advanced"),
+        };
+        assert_ne!(retry_gen, generation);
+        assert!(state.accept("blocked.png", retry_gen, Ok(thumb(4, 4)), None, 6));
+        assert!(matches!(state.state_for("blocked.png"), ThumbnailState::Ready(_)));
     }
 
     #[test]
@@ -381,7 +547,7 @@ mod thumbnail_cache_tests {
         write_png(&path, 16, 12, [10, 20, 30, 255]);
         let key = path.to_string_lossy().into_owned();
         let registry = ThumbnailRegistry::default();
-        let generation = match registry.state.lock().unwrap().admit(&key) {
+        let generation = match registry.state.lock().unwrap().admit(&key, 0) {
             Admission::Start(generation) => generation,
             _ => panic!("expected start"),
         };
@@ -389,12 +555,12 @@ mod thumbnail_cache_tests {
         let identity = thumbnail_identity(&path);
         // forget + re-request: the stale task's answer must be ignored.
         registry.forget(&key, dir.path());
-        let newer = match registry.state.lock().unwrap().admit(&key) {
+        let newer = match registry.state.lock().unwrap().admit(&key, 0) {
             Admission::Start(generation) => generation,
             _ => panic!("expected restart"),
         };
-        assert!(!registry.state.lock().unwrap().accept(&key, generation, Err("stale".into()), None));
-        assert!(registry.state.lock().unwrap().accept(&key, newer, Ok(first.clone()), identity));
+        assert!(!registry.state.lock().unwrap().accept(&key, generation, Err("stale".into()), None, 0));
+        assert!(registry.state.lock().unwrap().accept(&key, newer, Ok(first.clone()), identity, 0));
         assert!(matches!(registry.state.lock().unwrap().state_for(&key), ThumbnailState::Ready(_)));
 
         // Unchanged file: revalidation is a no-op.

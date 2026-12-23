@@ -339,15 +339,41 @@ fn evicted_rendered_thumbnails_clear_real_window_atlas_entries_under_pressure(
     let (retired_before_release, _) = super::super::chat_files::retired_thumbnail_counts();
     assert_eq!(retired_before_release, 1);
 
-    // While the view still holds Arc<Thumbnail>, flush MUST keep the atlas entry
-    // and retain the entry in `retired`.
-    cx.update(super::super::chat_files::flush_retired_thumbnails_for_test);
-    cx.run_until_parked();
+    // While the view still holds Arc<Thumbnail>, flush MUST keep the atlas entry,
+    // retain the entry in `retired`, AND keep its count/bytes continuously
+    // charged in `flushing_*` while executing outside the mutex so concurrent
+    // decodes cannot exceed the global budget.
+    let hook_saw_flushing = std::cell::Cell::new(false);
+    let hook_rejected_overflow = std::cell::Cell::new(false);
+    cx.update(|cx| {
+        super::super::chat_files::flush_retired_thumbnails_with_hook_for_test(cx, &|| {
+            let (flushing_items, flushing_bytes) =
+                super::super::chat_files::flushing_thumbnail_counts();
+            assert_eq!(flushing_items, 1, "retired item must remain charged during flush");
+            assert!(flushing_bytes > 0, "retired bytes must remain charged during flush");
+            hook_saw_flushing.set(true);
+            hook_rejected_overflow
+                .set(super::super::chat_files::load_thumbnail(&extra_path).is_err());
+            let (entries_after, _) = super::super::chat_files::thumbnail_cache_len();
+            let (retired_after, _) = super::super::chat_files::retired_thumbnail_counts();
+            assert_eq!(
+                entries_after + retired_after + flushing_items,
+                64,
+                "concurrent decode during flush must never exceed the 64-item global budget"
+            );
+        });
+    });
+    assert!(hook_saw_flushing.get());
+    assert!(hook_rejected_overflow.get(), "concurrent decode must stay backpressured during flush");
+    assert_eq!(super::super::chat_files::flushing_thumbnail_counts(), (0, 0));
+    let (cached_while_pinned, _) = super::super::chat_files::thumbnail_cache_len();
     let (retired_while_pinned, _) = super::super::chat_files::retired_thumbnail_counts();
-    assert_eq!(retired_while_pinned, 1, "pinned thumbnail stays charged in retired");
+    assert_eq!(retired_while_pinned, 2, "both pinned evicted thumbnails stay charged in retired");
+    assert_eq!(cached_while_pinned + retired_while_pinned, 64);
     handle
         .update(cx, |_, window, _| {
             assert!(window.has_image_atlas_entry(&raw_images[0]));
+            assert!(window.has_image_atlas_entry(&raw_images[1]));
         })
         .unwrap();
 
@@ -369,6 +395,10 @@ fn evicted_rendered_thumbnails_clear_real_window_atlas_entries_under_pressure(
             assert!(
                 !window.has_image_atlas_entry(&raw_images[0]),
                 "production retirement callback must remove evicted thumbnail from window atlas"
+            );
+            assert!(
+                !window.has_image_atlas_entry(&raw_images[1]),
+                "production retirement callback must remove second evicted thumbnail from window atlas"
             );
         })
         .unwrap();

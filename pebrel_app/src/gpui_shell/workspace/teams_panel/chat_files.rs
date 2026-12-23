@@ -153,7 +153,7 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
     // leave us returning a path to a file it just unlinked.
     let _guard = lease::acquire_attachments_lock(root)?;
     if target.is_file() {
-        lease::register_draft_ref_locked(root, &relative);
+        lease::register_draft_ref_locked(root, &relative)?;
         return Ok(relative);
     }
     let temp = directory.join(format!(".{name}.{}.tmp", unique_suffix()));
@@ -161,19 +161,26 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
         let _ = std::fs::remove_file(&temp);
         return Err(error.to_string());
     }
-    match std::fs::rename(&temp, &target) {
-        Ok(()) => {
-            mark_unsent(&normalized_key(&target));
-        }
+    let created_new = match std::fs::rename(&temp, &target) {
+        Ok(()) => true,
         Err(_) if target.is_file() => {
             let _ = std::fs::remove_file(&temp);
+            false
         }
         Err(error) => {
             let _ = std::fs::remove_file(&temp);
             return Err(error.to_string());
         }
+    };
+    if let Err(error) = lease::register_draft_ref_locked(root, &relative) {
+        if created_new {
+            let _ = std::fs::remove_file(&target);
+        }
+        return Err(error);
     }
-    lease::register_draft_ref_locked(root, &relative);
+    if created_new {
+        mark_unsent(&normalized_key(&target));
+    }
     Ok(relative)
 }
 
@@ -204,23 +211,34 @@ pub(super) fn commit_sent_attachments(root: &Path, files: &[String]) {
     }
 }
 
-/// Drop one attachment from an unsent draft. Releases its draft lease when no
-/// other draft in the same project references it. Only a hosted paste created
-/// by this session is deleted immediately from disk; user-picked files,
-/// restored sent attachments and legacy Temp paths are kept.
+/// Drop one attachment from an unsent draft. Acquires the cross-process
+/// attachments lock before releasing the draft lease and only unlinks a hosted
+/// paste owned by this session when no other in-process panel or external
+/// holder references it and the lease sidecar is readable. User-picked files,
+/// restored sent attachments, legacy Temp paths, and contested files are kept.
 pub(super) fn release_draft_attachment(root: &Path, file: &str, still_referenced: bool) {
-    if !still_referenced {
-        lease::unregister_draft_ref(root, file);
+    release_draft_attachment_for_panel(root, file, still_referenced, None);
+}
+
+fn release_draft_attachment_for_panel(
+    root: &Path,
+    file: &str,
+    still_referenced: bool,
+    exclude_panel: Option<gpui::EntityId>,
+) {
+    if still_referenced {
+        return;
     }
     let Some(path) = attachment_path(file, root) else { return };
     let key = normalized_key(&path);
-    let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
-    if still_referenced || !unsent.contains(&key) {
-        return;
-    }
-    unsent.remove(&key);
-    drop(unsent);
-    let _ = std::fs::remove_file(&path);
+    lease::release_draft_ref_and_maybe_delete(root, file, exclude_panel, || {
+        let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
+        if !unsent.remove(&key) {
+            return;
+        }
+        drop(unsent);
+        let _ = std::fs::remove_file(&path);
+    });
 }
 
 #[cfg(test)]
@@ -280,7 +298,27 @@ struct CacheState {
     inflight: HashMap<ThumbKey, Arc<(Mutex<bool>, Condvar)>>,
     retired: Vec<RetiredImage>,
     retired_bytes: usize,
+    /// Items and bytes temporarily moved out of `retired` while
+    /// `flush_retired_thumbnails` calls `cx.drop_image` outside the mutex.
+    /// Kept charged until atlas cleanup completes so concurrent background
+    /// decodes can never exceed the global budget.
+    flushing_items: usize,
+    flushing_bytes: usize,
+    /// Monotonically incremented only when at least one retired image is
+    /// actually dropped from window atlases, waking `ThumbSlot::Backpressured`
+    /// slots without idle retry thrash.
+    retirement_epoch: u64,
     retirement_scheduled: bool,
+}
+
+impl CacheState {
+    fn charged_items(&self) -> usize {
+        self.entries.len() + self.retired.len() + self.flushing_items
+    }
+
+    fn charged_bytes(&self) -> usize {
+        self.bytes + self.retired_bytes + self.flushing_bytes
+    }
 }
 
 const CACHE_RECLAIMING_ERR: &str = "缩略图缓存正在回收";
@@ -294,9 +332,16 @@ fn cache_state() -> &'static Mutex<CacheState> {
             inflight: HashMap::new(),
             retired: Vec::new(),
             retired_bytes: 0,
+            flushing_items: 0,
+            flushing_bytes: 0,
+            retirement_epoch: 0,
             retirement_scheduled: false,
         })
     })
+}
+
+fn current_retirement_epoch() -> u64 {
+    cache_state().lock().unwrap_or_else(|error| error.into_inner()).retirement_epoch
 }
 
 fn retire_thumbnail(state: &mut CacheState, result: Result<Arc<Thumbnail>, String>, bytes: usize) {
@@ -312,18 +357,30 @@ fn retire_thumbnail(state: &mut CacheState, result: Result<Arc<Thumbnail>, Strin
 
 /// Remove unreferenced retired thumbnails from every window's sprite atlas.
 /// Must run via `cx.defer` outside `render()` so all windows are present in
-/// `App.windows`. Entries still pinned by a view stay in `retired` and remain
-/// charged to `retired_bytes` — atlas cleanup responsibility is never dropped.
+/// `App.windows`. Entries stay charged in `flushing_items` / `flushing_bytes`
+/// throughout the unlocked `cx.drop_image` calls, and pinned entries return
+/// to `retired` without advancing `retirement_epoch`.
 fn flush_retired_thumbnails(cx: &mut App) {
-    let batch = {
+    flush_retired_thumbnails_inner(cx, None);
+}
+
+fn flush_retired_thumbnails_inner(cx: &mut App, on_batch_taken: Option<&dyn Fn()>) {
+    let (batch, batch_bytes) = {
         let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
         state.retirement_scheduled = false;
         if state.retired.is_empty() {
             return;
         }
-        state.retired_bytes = 0;
-        std::mem::take(&mut state.retired)
+        let batch = std::mem::take(&mut state.retired);
+        let batch_bytes = std::mem::replace(&mut state.retired_bytes, 0);
+        state.flushing_items += batch.len();
+        state.flushing_bytes += batch_bytes;
+        (batch, batch_bytes)
     };
+    if let Some(hook) = on_batch_taken {
+        hook();
+    }
+    let batch_len = batch.len();
     let mut dropped_any = false;
     let mut still_pinned = Vec::new();
     let mut pinned_bytes = 0_usize;
@@ -336,10 +393,17 @@ fn flush_retired_thumbnails(cx: &mut App) {
             still_pinned.push(item);
         }
     }
-    if !still_pinned.is_empty() {
+    {
         let mut state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
-        state.retired_bytes += pinned_bytes;
-        state.retired.extend(still_pinned);
+        state.flushing_items = state.flushing_items.saturating_sub(batch_len);
+        state.flushing_bytes = state.flushing_bytes.saturating_sub(batch_bytes);
+        if !still_pinned.is_empty() {
+            state.retired_bytes += pinned_bytes;
+            state.retired.extend(still_pinned);
+        }
+        if dropped_any {
+            state.retirement_epoch = state.retirement_epoch.wrapping_add(1);
+        }
     }
     if dropped_any {
         cx.refresh_windows();
@@ -382,9 +446,9 @@ fn store_entry(
     // silently drop an evicted image before `cx.drop_image` removes its atlas
     // entry, and only retire one oldest entry per overflow so a single burst
     // does not drain the whole cache into `retired`.
-    let over_items = state.entries.len() + state.retired.len() >= THUMBNAIL_CACHE_ITEMS;
-    let over_bytes = state.bytes + state.retired_bytes + bytes > THUMBNAIL_CACHE_BYTES
-        && !(state.entries.is_empty() && state.retired.is_empty());
+    let over_items = state.charged_items() >= THUMBNAIL_CACHE_ITEMS;
+    let over_bytes = state.charged_bytes() + bytes > THUMBNAIL_CACHE_BYTES
+        && state.charged_items() > 0;
     if result.is_ok() && (over_items || over_bytes) {
         if let Some(old) = state.entries.pop_front() {
             state.bytes = state.bytes.saturating_sub(old.bytes);
@@ -507,10 +571,24 @@ pub(super) fn retired_thumbnail_counts() -> (usize, usize) {
     (state.retired.len(), state.retired_bytes)
 }
 
+/// Test seam: number of flushing entries currently outside the mutex and their charged bytes.
+#[cfg(test)]
+pub(super) fn flushing_thumbnail_counts() -> (usize, usize) {
+    let state = cache_state().lock().unwrap_or_else(|error| error.into_inner());
+    (state.flushing_items, state.flushing_bytes)
+}
+
 /// Test seam: trigger the production retirement flush callback.
 #[cfg(test)]
 pub(super) fn flush_retired_thumbnails_for_test(cx: &mut App) {
     schedule_retirement_flush(cx);
+}
+
+/// Test seam: run retirement flush synchronously with a hook invoked after
+/// moving retired items into `flushing_*` and releasing the cache mutex.
+#[cfg(test)]
+pub(super) fn flush_retired_thumbnails_with_hook_for_test(cx: &mut App, hook: &dyn Fn()) {
+    flush_retired_thumbnails_inner(cx, Some(hook));
 }
 
 /// Test seam: reset the shared thumbnail cache between cases.
@@ -521,6 +599,9 @@ pub(super) fn clear_thumbnail_cache() {
     state.bytes = 0;
     state.retired.clear();
     state.retired_bytes = 0;
+    state.flushing_items = 0;
+    state.flushing_bytes = 0;
+    state.retirement_epoch = 0;
     state.retirement_scheduled = false;
 }
 
@@ -553,6 +634,9 @@ enum ThumbSlot {
     Pending(u64),
     Ready(Arc<Thumbnail>),
     Failed,
+    /// Deferred after `CACHE_RECLAIMING_ERR` observed at `retirement_epoch`.
+    /// Stays degraded (no idle decode retries) until `retirement_epoch` advances.
+    Backpressured(u64),
 }
 
 pub(super) enum ThumbnailState {
@@ -592,15 +676,35 @@ impl RegistryState {
     fn state_for(&self, key: &str) -> ThumbnailState {
         match self.entries.get(key).map(|entry| &entry.slot) {
             Some(ThumbSlot::Ready(thumbnail)) => ThumbnailState::Ready(thumbnail.clone()),
-            Some(ThumbSlot::Failed) => ThumbnailState::Failed,
+            Some(ThumbSlot::Failed | ThumbSlot::Backpressured(_)) => ThumbnailState::Failed,
             Some(ThumbSlot::Pending(_)) => ThumbnailState::Loading,
             None => ThumbnailState::Failed,
         }
     }
 
-    fn admit(&mut self, key: &str) -> Admission {
-        if self.entries.contains_key(key) {
-            return Admission::Cached(self.state_for(key));
+    fn admit(&mut self, key: &str, retirement_epoch: u64) -> Admission {
+        if let Some(entry) = self.entries.get(key) {
+            match entry.slot {
+                ThumbSlot::Backpressured(seen_epoch) if seen_epoch != retirement_epoch => {
+                    // Atlas cleanup reclaimed memory; fall through to retry once.
+                    if self.pending_count() >= THUMBNAIL_REGISTRY_PENDING {
+                        return Admission::Degraded;
+                    }
+                    self.next_generation += 1;
+                    let generation = self.next_generation;
+                    self.entries.insert(
+                        key.to_owned(),
+                        SlotEntry {
+                            slot: ThumbSlot::Pending(generation),
+                            identity: None,
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    return Admission::Start(generation);
+                }
+                ThumbSlot::Backpressured(_) => return Admission::Degraded,
+                _ => return Admission::Cached(self.state_for(key)),
+            }
         }
         // Never evict a settled entry to admit a new one: re-queuing images
         // that are still on screen would thrash every frame. Candidates beyond
@@ -626,7 +730,7 @@ impl RegistryState {
 
     fn due_for_recheck(&mut self, key: &str) -> bool {
         let Some(entry) = self.entries.get_mut(key) else { return false };
-        if matches!(entry.slot, ThumbSlot::Pending(_)) {
+        if matches!(entry.slot, ThumbSlot::Pending(_) | ThumbSlot::Backpressured(_)) {
             return false;
         }
         if entry.checked_at.elapsed() < THUMBNAIL_REVALIDATE_AFTER {
@@ -642,6 +746,7 @@ impl RegistryState {
         generation: u64,
         result: Result<Arc<Thumbnail>, String>,
         identity: Option<ThumbKey>,
+        observed_epoch: u64,
     ) -> bool {
         let current = matches!(
             self.entries.get(key).map(|entry| &entry.slot),
@@ -653,10 +758,9 @@ impl RegistryState {
         let slot = match result {
             Ok(thumbnail) => ThumbSlot::Ready(thumbnail),
             Err(error) if error == CACHE_RECLAIMING_ERR => {
-                // Transient backpressure: clear the pending slot so the next
-                // frame retries after retirement cleanup completes.
-                self.entries.remove(key);
-                return true;
+                // Transient backpressure: stay degraded with zero decode retry
+                // until `retirement_epoch` advances after actual atlas cleanup.
+                ThumbSlot::Backpressured(observed_epoch)
             }
             Err(_) => ThumbSlot::Failed,
         };
@@ -686,11 +790,12 @@ impl ThumbnailRegistry {
         };
         schedule_retirement_flush(cx);
         let key = path.to_string_lossy().into_owned();
+        let retirement_epoch = current_retirement_epoch();
         let admission = self
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .admit(&key);
+            .admit(&key, retirement_epoch);
         match admission {
             Admission::Degraded => ThumbnailState::Failed,
             Admission::Start(generation) => {
@@ -698,16 +803,17 @@ impl ThumbnailRegistry {
                 let slot_key = key;
                 let load_path = path;
                 let task = cx.background_executor().spawn(async move {
+                    let before_epoch = current_retirement_epoch();
                     let result = load_thumbnail(&load_path);
-                    (result, thumbnail_identity(&load_path))
+                    (result, thumbnail_identity(&load_path), before_epoch)
                 });
                 cx.spawn(async move |this, cx| {
-                    let (result, identity) = task.await;
+                    let (result, identity, before_epoch) = task.await;
                     registry
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .accept(&slot_key, generation, result, identity);
+                        .accept(&slot_key, generation, result, identity, before_epoch);
                     let _ = this.update(cx, |_, cx| {
                         schedule_retirement_flush(cx);
                         cx.notify();
@@ -944,7 +1050,7 @@ impl TeamsPanel {
                     draft_project_id == current_project_id
                         && draft.files.iter().any(|item| same_attachment(item, file, root))
                 });
-            release_draft_attachment(root, file, still_referenced);
+            release_draft_attachment_for_panel(root, file, still_referenced, Some(cx.entity_id()));
         }
         self.sync_draft_refs(cx);
         if self.release_deferred_follow(cx) {

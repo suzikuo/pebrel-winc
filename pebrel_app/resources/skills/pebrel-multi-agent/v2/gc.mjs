@@ -6,6 +6,7 @@
 // Zero external dependencies — node:fs / node:path / node:zlib only.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { execFile } from "node:child_process";
@@ -21,10 +22,10 @@ const SCRIPT_LOG_BACKUP_RE = /\.log\.[12]$/i;
 // never match and are never planned or deleted by GC.
 const HOSTED_ATTACHMENT_RE = /^paste-[0-9a-f]{16}\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const DRAFT_REFS_FILE = ".draft-refs.json";
-const ATTACHMENTS_LOCK_FILE = ".attachments.lock";
+const ATTACHMENTS_LOCK_PREFIX = ".attachments.lock";
+const ATTACHMENTS_LOCK_GEN_RE = /^\.attachments\.lock\.g\.([1-9][0-9]*)(\.rel)?$/;
 const DRAFT_REFS_MAX_BYTES = 4 * 1024 * 1024;
 const ATTACHMENTS_LOCK_TIMEOUT_MS = 5_000;
-const ATTACHMENTS_LOCK_STALE_MS = 30_000;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export const DEFAULT_POLICY = Object.freeze({
@@ -350,73 +351,171 @@ function sleepSync(ms) {
   Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
 }
 
-function isAttachmentsLockStale(lockPath) {
-  const now = Date.now();
+function currentHostName() {
   try {
-    const text = fs.readFileSync(lockPath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(text);
-    const createdAt = Number(parsed?.created_at);
-    if (Number.isFinite(createdAt)) {
-      return now - createdAt > ATTACHMENTS_LOCK_STALE_MS;
-    }
-  } catch {}
-  try {
-    return now - fs.statSync(lockPath).mtimeMs > ATTACHMENTS_LOCK_STALE_MS;
+    return String(os.hostname() || "").toLowerCase();
   } catch {
-    return false;
+    return "";
   }
 }
 
-// Cross-process lock shared with `chat_files_lease.rs` (atomic O_EXCL create,
-// ownership token release, snapshot-checked stale reclamation). Returns
-// `{ acquired: true, value }` or `{ acquired: false }` so callers fail closed.
-export function withAttachmentsLock(busDir, fn, { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS } = {}) {
+function isPidDefinitivelyDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === "ESRCH";
+  }
+}
+
+function lockGenPath(dir, gen) {
+  return path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.g.${gen}`);
+}
+
+function lockRelPath(dir, gen) {
+  return path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.g.${gen}.rel`);
+}
+
+function listAttachmentLockGenerations(dir) {
+  let maxGen = 0n;
+  let maxSeen = 0n;
+  const released = new Set();
+  const entries = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const match = ATTACHMENTS_LOCK_GEN_RE.exec(name);
+    if (!match) continue;
+    const gen = BigInt(match[1]);
+    if (gen > maxSeen) maxSeen = gen;
+    if (match[2]) {
+      released.add(gen);
+    } else if (gen > maxGen) {
+      maxGen = gen;
+    }
+    entries.push({ name, gen, isRel: Boolean(match[2]) });
+  }
+  return { maxGen, maxSeen, released, entries };
+}
+
+function isLockGenerationReclaimable(dir, gen) {
+  let parsed;
+  try {
+    const text = fs.readFileSync(lockGenPath(dir, gen), "utf8").replace(/^\uFEFF/, "");
+    parsed = JSON.parse(text);
+  } catch {
+    // Missing, empty (writer mid-publish), or corrupt payload: never reclaim.
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const host = currentHostName();
+  if (!host || typeof parsed.host !== "string" || parsed.host.toLowerCase() !== host) {
+    return false;
+  }
+  if (typeof parsed.platform !== "string" || parsed.platform !== process.platform) {
+    return false;
+  }
+  const pid = parsed.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  // Never reclaim solely by age: a slow live holder remains protected until it
+  // releases or its process definitively exits on this same host + platform.
+  return isPidDefinitivelyDead(pid);
+}
+
+function gcOldAttachmentLockGenerations(dir, state, myGen) {
+  const keepFrom = myGen > 1n ? myGen - 1n : 0n;
+  for (const entry of state.entries) {
+    if (entry.gen >= keepFrom) continue;
+    try {
+      fs.unlinkSync(path.join(dir, entry.name));
+    } catch {}
+  }
+}
+
+// Generation-fenced cross-process lock shared with `chat_files_lease.rs`.
+// Uses immutable `.attachments.lock.g.<N>` files (atomic O_EXCL create) and
+// `.attachments.lock.g.<N>.rel` release markers with zero check-then-unlink on
+// active lock paths and zero age-based eviction of slow live holders.
+// Returns `{ acquired: true, value }` or `{ acquired: false }` so callers fail closed.
+export function withAttachmentsLock(
+  busDir,
+  fn,
+  { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS, afterCreate = null } = {},
+) {
   const dir = path.join(busDir, "attachments");
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
     return { acquired: false };
   }
-  const lockPath = path.join(dir, ATTACHMENTS_LOCK_FILE);
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const host = currentHostName();
   const deadline = Date.now() + timeoutMs;
   let backoffMs = 2;
-  let fd = -1;
-  while (fd < 0) {
-    try {
-      fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, created_at: Date.now(), token }),
-        );
-      } finally {
-        fs.closeSync(fd);
-        fd = 0;
+  let myGen = 0n;
+  while (myGen === 0n) {
+    const state = listAttachmentLockGenerations(dir);
+    if (!state) return { acquired: false };
+    let canAttempt = true;
+    if (state.maxGen > 0n && !state.released.has(state.maxGen)) {
+      if (state.maxGen < state.maxSeen) {
+        canAttempt = false;
+      } else {
+        canAttempt = isLockGenerationReclaimable(dir, state.maxGen);
       }
-    } catch (err) {
-      if (err?.code !== "EEXIST") return { acquired: false };
-      if (isAttachmentsLockStale(lockPath)) {
-        try {
-          const snapshot = fs.readFileSync(lockPath, "utf8");
-          if (isAttachmentsLockStale(lockPath) && fs.readFileSync(lockPath, "utf8") === snapshot) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        } catch {}
-      }
-      if (Date.now() >= deadline) return { acquired: false };
-      sleepSync(backoffMs);
-      backoffMs = Math.min(backoffMs * 2, 25);
     }
+    if (canAttempt) {
+      const nextGen = state.maxSeen + 1n;
+      const genPath = lockGenPath(dir, nextGen);
+      let fd = -1;
+      try {
+        fd = fs.openSync(genPath, "wx");
+        try {
+          fs.writeFileSync(
+            fd,
+            JSON.stringify({
+              pid: process.pid,
+              host,
+              platform: process.platform,
+              token,
+              created_at: Date.now(),
+              gen: String(nextGen),
+            }),
+          );
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (typeof afterCreate === "function") afterCreate(nextGen);
+        const after = listAttachmentLockGenerations(dir);
+        if (after && after.maxGen === nextGen && after.maxSeen === nextGen) {
+          gcOldAttachmentLockGenerations(dir, after, nextGen);
+          myGen = nextGen;
+          break;
+        }
+        // A newer generation appeared concurrently; yield without releasing or
+        // touching any other generation file.
+      } catch (err) {
+        if (err?.code !== "EEXIST") return { acquired: false };
+      }
+    }
+    if (Date.now() >= deadline) return { acquired: false };
+    sleepSync(backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 25);
   }
   try {
     return { acquired: true, value: fn() };
   } finally {
     try {
-      const text = fs.readFileSync(lockPath, "utf8").replace(/^\uFEFF/, "");
-      const parsed = JSON.parse(text);
-      if (parsed?.token === token) fs.unlinkSync(lockPath);
+      const before = listAttachmentLockGenerations(dir);
+      if (before && before.maxGen === myGen && before.maxSeen === myGen) {
+        const fd = fs.openSync(lockRelPath(dir, myGen), "wx");
+        fs.closeSync(fd);
+      }
     } catch {}
   }
 }
@@ -921,11 +1020,9 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     }
 
     // Attachment deletions serialize per candidate with `chat_files_lease.rs`
-    // via `.attachments.lock`: inside the lock we re-enforce the managed name
-    // boundary, re-stat mtime, re-read stored message references and re-read
-    // `.draft-refs.json` right before unlinking. A lease published/reused while
-    // GC is planning or deleting an earlier file is guaranteed to either block
-    // GC and be observed here, or run after unlink and re-publish the file.
+    // via generation-fenced `.attachments.lock.g.<N>`: inside the lock we
+    // re-enforce the managed name boundary, re-stat mtime, re-read stored
+    // message references and re-read `.draft-refs.json` right before unlinking.
     for (const item of plan.attachmentFiles) {
       if (item.skip) continue;
       const keep = (list) => {
