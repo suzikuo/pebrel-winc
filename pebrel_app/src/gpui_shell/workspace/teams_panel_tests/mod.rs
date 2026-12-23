@@ -1,5 +1,6 @@
 //! Teams panel: injected hub snapshots, member focus events and poll lifetime.
 
+mod chat_feed_polish;
 mod ephemeral;
 mod rpc_stream;
 
@@ -333,8 +334,8 @@ fn job_zones_classify_every_state() {
     assert!(is_terminal_state("failed"));
     assert!(!is_terminal_state("queued"));
     assert!(!is_terminal_state("running"));
-    assert_eq!(short_time("2026-12-07T14:34:12.248Z"), "14:34");
-    assert_eq!(short_time("no-timestamp"), "no-ti");
+    assert_eq!(short_time("no-timestamp"), "no-timestamp");
+    assert_eq!(short_time("昨天上午"), "昨天上午");
 }
 
 fn run_job(run_id: &str, state: &str, priority: i64, updated_at: Option<&str>) -> Job {

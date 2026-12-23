@@ -48,6 +48,7 @@ mod chat;
 pub(in crate::gpui_shell::workspace) mod chat_details;
 mod chat_dialogs;
 mod chat_feed;
+mod chat_fold;
 mod chat_follow;
 mod chat_files;
 mod chat_manage;
@@ -334,6 +335,7 @@ pub(super) struct TeamsPanel {
     chat_detail: chat_details::ChatDetailState,
     pub(super) detail_focus: gpui::FocusHandle,
     rendered_chat_tail: Option<String>,
+    chat_folds: chat_fold::ChatFoldState,
     /// Message stream cached independently of the composer so composer
     /// repaints do not rebuild the transcript.
     chat_feed: Option<gpui::Entity<chat_feed::ChatFeed>>,
@@ -520,6 +522,7 @@ impl TeamsPanel {
             chat_detail: Default::default(),
             detail_focus: cx.focus_handle(),
             rendered_chat_tail: None,
+            chat_folds: Default::default(),
             chat_feed: None,
             chat_feed_dirty: false,
             creating_thread: false,

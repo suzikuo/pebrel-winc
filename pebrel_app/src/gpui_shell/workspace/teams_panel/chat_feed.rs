@@ -11,9 +11,14 @@ use crate::teams::{JointReview, Member};
 use gpui_component::button::ButtonCustomVariant;
 use std::collections::HashMap;
 
+/// Minimum chat viewport width required before the sender's short model badge
+/// is shown beside CTX and timestamp; narrower bubbles keep CTX + time intact.
+pub(super) const MODEL_BADGE_MIN_WIDTH: f32 = 420.0;
+
 #[derive(Default, PartialEq)]
 pub(super) struct ChatFeedModel {
     pub(super) project_id: Option<String>,
+    pub(super) thread_id: String,
     pub(super) members: Vec<Member>,
     /// Visible messages in render order (oldest first).
     pub(super) messages: Vec<TeamMessage>,
@@ -25,6 +30,10 @@ pub(super) struct ChatFeedModel {
     pub(super) card_inputs: HashMap<(String, String), Entity<InputState>>,
     /// Joint-review records keyed by source message id through `message_id`.
     pub(super) joint_reviews: Vec<JointReview>,
+    /// Manual expand/collapse overrides for the active channel keyed by message id.
+    pub(super) fold_overrides: HashMap<String, bool>,
+    /// Whether the current chat viewport is wide enough to display short model names.
+    pub(super) show_model_badge: bool,
 }
 
 impl ChatFeedModel {
@@ -74,9 +83,20 @@ impl Render for ChatFeed {
             self.render_count += 1;
         }
         let language = crate::gpui_shell::config::ui_language(cx);
-        let mut feed = v_flex().w_full().gap_3().pr_3().pb_2();
+        // Make every message row a direct child of the tracked scroll container
+        // so `ScrollHandle::scroll_to_top_of_item(index)` anchors collapses directly.
+        let mut stream = div()
+            .id("teams-chat-stream")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pr_3()
+            .debug_selector(|| "teams-chat-stream".to_owned());
         if self.model.messages.is_empty() {
-            feed = feed.child(
+            stream = stream.child(
                 div()
                     .py_3()
                     .px_2()
@@ -86,9 +106,11 @@ impl Render for ChatFeed {
                     .child(language.text(Message::WorkspaceTeamsChatEmptyStream)),
             );
         } else {
-            for message in &self.model.messages {
-                feed = feed.child(chat_message_card(
+            let last_index = self.model.messages.len().saturating_sub(1);
+            for (index, message) in self.model.messages.iter().enumerate() {
+                stream = stream.child(chat_message_card(
                     message,
+                    index == last_index,
                     &self.model,
                     &self.panel,
                     language,
@@ -96,20 +118,13 @@ impl Render for ChatFeed {
                     cx,
                 ));
             }
+            stream = stream.child(div().h(px(8.)).flex_shrink_0());
         }
         div()
             .relative()
             .size_full()
             .min_h_0()
-            .child(
-                div()
-                    .id("teams-chat-stream")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .debug_selector(|| "teams-chat-stream".to_owned())
-                    .child(feed),
-            )
+            .child(stream)
             .child(
                 div()
                     .absolute()
@@ -124,6 +139,7 @@ impl Render for ChatFeed {
 
 fn chat_message_card(
     message: &TeamMessage,
+    is_latest: bool,
     model: &ChatFeedModel,
     panel: &gpui::WeakEntity<TeamsPanel>,
     language: UiLanguage,
@@ -140,6 +156,13 @@ fn chat_message_card(
     };
     let display_mentions = if message.card.is_none() { mentions } else { Vec::new() };
     let (body, display_mentions) = chat_mentions::sanitize_body(&message.body, language, display_mentions);
+    let fold_plan = chat_fold::plan_message_fold(
+        message,
+        &body,
+        &display_mentions,
+        is_latest,
+        model.fold_overrides.get(&message.id).copied(),
+    );
     let kind_lower = message.kind.trim().to_ascii_lowercase();
     let show_kind = !matches!(kind_lower.as_str(), "" | "chat" | "reply");
     let kind_label = message_kind_label(language, &message.kind);
@@ -148,16 +171,26 @@ fn chat_message_card(
     } else {
         super::views::message_kind_color(&theme, &message.kind)
     };
-    let time = message.created_at.as_deref().map(short_time).unwrap_or_default().to_owned();
+    let (time, time_tooltip) = message
+        .created_at
+        .as_deref()
+        .map(format::message_time_display)
+        .unwrap_or_default();
     let own = matches!(message.from_id.as_str(), "human" | "user");
     let member = model.members.iter().find(|m| m.id == message.from_id);
+    let model_badge = (!own && model.show_model_badge)
+        .then(|| member.and_then(format::short_model_badge))
+        .flatten();
     let avatar_badge = member_identity::avatar(&message.from_id, 26.0);
     let fg = theme.foreground;
     let bubble = if own { theme.primary.opacity(0.12) } else { theme.secondary };
     // Only tiny plain replies can use the header's intrinsic width. Never
     // give Markdown a preferred width larger than its padded content box.
     let card_message = message.card.is_some();
-    let compact = !card_message && body.chars().take(5).count() <= 4 && body.chars().all(char::is_alphanumeric);
+    let compact = !card_message
+        && !fold_plan.is_foldable()
+        && body.chars().take(5).count() <= 4
+        && body.chars().all(char::is_alphanumeric);
     let mut card = v_flex()
         .id(SharedString::from(format!("teams-message-row-{}", message.id)))
         .gap_1()
@@ -190,104 +223,159 @@ fn chat_message_card(
         })
         .child(
             h_flex()
+                .w_full()
                 .items_center()
-                .flex_wrap()
-                .gap_1()
+                .gap_2()
                 .min_w_0()
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(from),
-                )
-                .children(targets.into_iter().enumerate().map(|(index, target)| {
-                    let selector = if index == 0 {
-                        format!("teams-message-target-{}", message.id)
-                    } else {
-                        format!("teams-message-target-{}-{index}", message.id)
-                    };
-                    let member = model.members.iter().find(|member| member.id == target);
-                    let label = format!("@{}", participant_label(language, &model.members, target));
-                    if member.is_none() {
-                        return div()
-                            .text_xs()
-                            .px_1()
-                            .rounded_full()
-                            .bg(theme.primary.opacity(0.14))
-                            .text_color(theme.primary)
-                            .debug_selector(move || selector.clone())
-                            .child(label)
-                            .into_any_element();
-                    }
-                    let member_id = target.to_owned();
-                    let project_id = model.project_id.clone();
-                    Button::new(SharedString::from(selector.clone()))
-                        .xsmall()
-                        .rounded(px(12.))
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .color(theme.primary.opacity(0.14))
-                                .foreground(theme.primary)
-                                .hover(theme.primary.opacity(0.23))
-                                .active(theme.primary.opacity(0.32)),
+                    h_flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(from),
                         )
-                        .debug_selector(move || selector.clone())
-                        .label(label)
-                        .on_click(chat_listener(panel, move |panel, _, window, cx| {
-                            panel.open_chat_message_member(project_id.as_deref(), &member_id, window, cx);
+                        .children(targets.into_iter().enumerate().map(|(index, target)| {
+                            let selector = if index == 0 {
+                                format!("teams-message-target-{}", message.id)
+                            } else {
+                                format!("teams-message-target-{}-{index}", message.id)
+                            };
+                            let member = model.members.iter().find(|member| member.id == target);
+                            let label = format!("@{}", participant_label(language, &model.members, target));
+                            if member.is_none() {
+                                return div()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded_full()
+                                    .bg(theme.primary.opacity(0.14))
+                                    .text_color(theme.primary)
+                                    .debug_selector(move || selector.clone())
+                                    .child(label)
+                                    .into_any_element();
+                            }
+                            let member_id = target.to_owned();
+                            let project_id = model.project_id.clone();
+                            Button::new(SharedString::from(selector.clone()))
+                                .xsmall()
+                                .rounded(px(12.))
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(theme.primary.opacity(0.14))
+                                        .foreground(theme.primary)
+                                        .hover(theme.primary.opacity(0.23))
+                                        .active(theme.primary.opacity(0.32)),
+                                )
+                                .debug_selector(move || selector.clone())
+                                .label(label)
+                                .on_click(chat_listener(panel, move |panel, _, window, cx| {
+                                    panel.open_chat_message_member(project_id.as_deref(), &member_id, window, cx);
+                                }))
+                                .into_any_element()
                         }))
-                        .into_any_element()
-                }))
-                .when(show_kind, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .px_1()
-                            .rounded_full()
-                            .bg(kind_color.opacity(0.15))
-                            .text_color(if own { fg } else { kind_color })
-                            .debug_selector({
-                                let id = message.id.clone();
-                                move || format!("teams-message-kind-{}", id)
-                            })
-                            .child(kind_label),
-                    )
-                })
-                .child(div().flex_1())
-                .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
-                    let limit = message
-                        .sender_ctx_limit
-                        .filter(|n| *n > 0)
-                        .or_else(|| member.and_then(|m| m.context_limit_tokens));
-                    let (label, _) = agent_stream::context_badge(tokens, limit, &theme);
-                    let id = message.id.clone();
-                    row.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme.muted_foreground)
-                            .debug_selector(move || format!("teams-message-ctx-{id}"))
-                            .child(label),
-                    )
-                })
+                        .when(show_kind, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded_full()
+                                    .bg(kind_color.opacity(0.15))
+                                    .text_color(if own { fg } else { kind_color })
+                                    .debug_selector({
+                                        let id = message.id.clone();
+                                        move || format!("teams-message-kind-{}", id)
+                                    })
+                                    .child(kind_label),
+                            )
+                        }),
+                )
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .debug_selector({
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .justify_end()
+                        .when_some(model_badge, |row, (short_label, full_label)| {
                             let id = message.id.clone();
-                            move || format!("teams-message-time-{id}")
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("teams-message-model-{id}")))
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(full_label.clone())
+                                            .build(window, cx)
+                                    })
+                                    .debug_selector(move || format!("teams-message-model-{id}"))
+                                    .child(short_label),
+                            )
                         })
-                        .child(time),
+                        .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
+                            let limit = message
+                                .sender_ctx_limit
+                                .filter(|n| *n > 0)
+                                .or_else(|| member.and_then(|m| m.context_limit_tokens));
+                            let (label, _) = agent_stream::context_badge(tokens, limit, &theme);
+                            let id = message.id.clone();
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .debug_selector(move || format!("teams-message-ctx-{id}"))
+                                    .child(label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("teams-message-time-{}", message.id)))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(!time_tooltip.is_empty(), |el| {
+                                    el.tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(time_tooltip.clone())
+                                            .build(window, cx)
+                                    })
+                                })
+                                .debug_selector({
+                                    let id = message.id.clone();
+                                    move || format!("teams-message-time-{id}")
+                                })
+                                .child(time),
+                        ),
                 ),
         );
 
     let id = message.id.clone();
     let owner = panel.clone();
-    let links = chat_files::bare_paths(&body);
+    let thread_id = if model.thread_id.is_empty() {
+        if message.thread_id.trim().is_empty() { "general".to_owned() } else { message.thread_id.clone() }
+    } else {
+        model.thread_id.clone()
+    };
+    let collapsed_card_result = matches!(fold_plan, chat_fold::FoldPlan::CardResult { expanded: false });
+    let links = if collapsed_card_result {
+        Vec::new()
+    } else {
+        chat_files::bare_paths(&body)
+    };
     if let Some(card_def) = &message.card {
         let entry = model.card_entries.get(&message.id).cloned().unwrap_or_default();
         card = card.child(
@@ -312,49 +400,136 @@ fn chat_message_card(
         );
     } else {
         let project_id = model.project_id.clone();
-        let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
-        card = card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(fg)
-                .id(SharedString::from(format!("chat-body-{id}")))
-                .debug_selector(move || format!("teams-message-full-{id}"))
-                .child(
-                    gpui_component::text::TextView::markdown(
-                        SharedString::from(format!("chat-markdown-{}", message.id)),
+        match fold_plan {
+            chat_fold::FoldPlan::None => {
+                let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
+                card = card.child(render_markdown_body(
+                    &id,
+                    format!("chat-markdown-{id}"),
+                    markdown,
+                    format!("teams-message-full-{id}"),
+                    owner,
+                    project_id,
+                    fg,
+                ));
+            },
+            chat_fold::FoldPlan::CardResult { expanded: false } => {
+                let label = language.text(Message::WorkspaceTeamsChatCardResultExpand).to_owned();
+                let selector = format!("teams-message-collapsed-{id}");
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .debug_selector(move || selector.clone())
+                        .child(fold_toggle_button(
+                            &id,
+                            label,
+                            true,
+                            model.project_id.clone(),
+                            thread_id.clone(),
+                            panel,
+                        )),
+                );
+            },
+            chat_fold::FoldPlan::CardResult { expanded: true } => {
+                let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
+                card = card
+                    .child(render_markdown_body(
+                        &id,
+                        format!("chat-markdown-{id}-full"),
                         markdown,
-                    )
-                    .selectable(true)
-                    .w_full()
-                    .min_w_0()
-                    .on_link_click(move |url, _, window, cx| {
-                        if let Some(id) = chat_mentions::member_link_id(url) {
-                            let _ = owner.update(cx, |panel, cx| {
-                                panel.open_chat_message_member(project_id.as_deref(), &id, window, cx);
-                            });
-                        } else if url.starts_with("https://")
-                            || url.starts_with("http://")
-                            || url.starts_with("mailto:")
-                        {
-                            cx.open_url(url);
-                        } else if let Some(panel) = owner.upgrade() {
-                            panel.update(cx, |panel, cx| panel.open_chat_path(url, cx));
-                        }
-                    }),
-                ),
-        );
-    }
-    let mut files = message.attachments.clone();
-    for path in links {
-        if !files.contains(&path) {
-            files.push(path);
+                        format!("teams-message-full-{id}"),
+                        owner,
+                        project_id,
+                        fg,
+                    ))
+                    .child(
+                        h_flex().w_full().justify_start().child(fold_toggle_button(
+                            &id,
+                            language.text(Message::WorkspaceTeamsChatMessageCollapse).to_owned(),
+                            false,
+                            model.project_id.clone(),
+                            thread_id.clone(),
+                            panel,
+                        )),
+                    );
+            },
+            chat_fold::FoldPlan::LongText { expanded: false, cut_end, suffix, remaining_lines } => {
+                let preview_mentions: Vec<_> = display_mentions
+                    .into_iter()
+                    .filter(|mention| mention.span.end <= cut_end)
+                    .collect();
+                let mut markdown = chat_mentions::mentioned_markdown(&body[..cut_end], &preview_mentions)
+                    .into_owned();
+                markdown.push_str(&suffix);
+                let expand_label = language.format(
+                    Message::WorkspaceTeamsChatMessageExpandMore,
+                    &[("count", &remaining_lines.to_string())],
+                );
+                card = card
+                    .child(render_markdown_body(
+                        &id,
+                        format!("chat-markdown-{id}-fold"),
+                        markdown,
+                        format!("teams-message-collapsed-{id}"),
+                        owner,
+                        project_id,
+                        fg,
+                    ))
+                    .child(
+                        h_flex().w_full().justify_start().child(fold_toggle_button(
+                            &id,
+                            expand_label,
+                            true,
+                            model.project_id.clone(),
+                            thread_id.clone(),
+                            panel,
+                        )),
+                    );
+            },
+            chat_fold::FoldPlan::LongText { expanded: true, .. } => {
+                let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
+                card = card
+                    .child(render_markdown_body(
+                        &id,
+                        format!("chat-markdown-{id}-full"),
+                        markdown,
+                        format!("teams-message-full-{id}"),
+                        owner,
+                        project_id,
+                        fg,
+                    ))
+                    .child(
+                        h_flex().w_full().justify_start().child(fold_toggle_button(
+                            &id,
+                            language.text(Message::WorkspaceTeamsChatMessageCollapse).to_owned(),
+                            false,
+                            model.project_id.clone(),
+                            thread_id.clone(),
+                            panel,
+                        )),
+                    );
+            },
         }
     }
-    if !files.is_empty() {
-        card = card.child(chat_files::file_chips_element(&files, &message.id, false, panel));
+    if !collapsed_card_result {
+        let mut files = message.attachments.clone();
+        for path in links {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        if !files.is_empty() {
+            let id = message.id.clone();
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(move || format!("teams-message-files-{id}"))
+                    .child(chat_files::file_chips_element(&files, &message.id, false, panel)),
+            );
+        }
     }
 
     if let Some(review) = model.joint_reviews.iter().find(|review| review.message_id == message.id) {
@@ -570,4 +745,71 @@ fn joint_review_block(
         );
     }
     block.into_any_element()
+}
+
+fn render_markdown_body(
+    id: &str,
+    markdown_id: String,
+    markdown: String,
+    selector: String,
+    owner: gpui::WeakEntity<TeamsPanel>,
+    project_id: Option<String>,
+    fg: gpui::Hsla,
+) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .text_sm()
+        .text_color(fg)
+        .id(SharedString::from(format!("chat-body-{id}")))
+        .debug_selector(move || selector.clone())
+        .child(
+            gpui_component::text::TextView::markdown(SharedString::from(markdown_id), markdown)
+                .selectable(true)
+                .w_full()
+                .min_w_0()
+                .on_link_click(move |url, _, window, cx| {
+                    if let Some(id) = chat_mentions::member_link_id(url) {
+                        let _ = owner.update(cx, |panel, cx| {
+                            panel.open_chat_message_member(project_id.as_deref(), &id, window, cx);
+                        });
+                    } else if url.starts_with("https://")
+                        || url.starts_with("http://")
+                        || url.starts_with("mailto:")
+                    {
+                        cx.open_url(url);
+                    } else if let Some(panel) = owner.upgrade() {
+                        panel.update(cx, |panel, cx| panel.open_chat_path(url, cx));
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+fn fold_toggle_button(
+    message_id: &str,
+    label: String,
+    next_expanded: bool,
+    project_id: Option<String>,
+    thread_id: String,
+    panel: &gpui::WeakEntity<TeamsPanel>,
+) -> gpui::AnyElement {
+    let selector = format!("teams-message-fold-toggle-{message_id}");
+    let id = message_id.to_owned();
+    Button::new(SharedString::from(format!("fold-{message_id}")))
+        .xsmall()
+        .ghost()
+        .label(label)
+        .debug_selector(move || selector.clone())
+        .on_click(chat_listener(panel, move |panel, _, _, cx| {
+            panel.toggle_message_fold(
+                project_id.clone(),
+                thread_id.clone(),
+                id.clone(),
+                next_expanded,
+                cx,
+            );
+        }))
+        .into_any_element()
 }
