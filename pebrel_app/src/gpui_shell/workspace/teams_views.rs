@@ -60,9 +60,6 @@ impl TeamsPanel {
         if let Some(banner) = self.render_offline_banner(cx) {
             column = column.child(banner);
         }
-        if let Some(alert) = self.render_watcher_alert_banner(cx) {
-            column = column.child(alert);
-        }
         column = column.child(self.render_overview_status_bar(cx));
         column = column.child(self.render_run_progress(cx));
 
@@ -235,7 +232,6 @@ impl TeamsPanel {
                 }
             }
         }
-        column = column.child(self.render_watchers_section(cx));
         column.into_any_element()
     }
 
@@ -1411,10 +1407,13 @@ pub(super) fn message_kind_color(theme: &gpui_component::Theme, kind: &str) -> g
 
 pub(super) fn detail_row(label: &'static str, value: String, muted: gpui::Hsla) -> gpui::AnyElement {
     h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
         .gap_2()
         .text_xs()
         .child(div().w(px(64.0)).flex_shrink_0().text_color(muted).child(label))
-        .child(div().flex_1().min_w_0().truncate().child(value))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(value))
         .into_any_element()
 }
 

@@ -368,9 +368,9 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsAutoAllDialogConfirm);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm_owner = owner.clone();
-            teams_dialog(dialog, window, 240.0, &scroll, div()
+            teams_dialog(dialog, window, cx, 240.0, &scroll, div()
                         .debug_selector(|| "teams-auto-all-dialog".to_owned())
                         .text_sm()
                         .child(body))
@@ -696,7 +696,7 @@ impl TeamsPanel {
                 );
             }
 
-            teams_dialog(dialog, window, 500.0, &scroll, form)
+            teams_dialog(dialog, window, cx, 500.0, &scroll, form)
                 .overlay_closable(true)
                 .title(title)
                 .footer(

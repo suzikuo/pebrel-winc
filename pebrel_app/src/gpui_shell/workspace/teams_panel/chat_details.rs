@@ -39,6 +39,7 @@ pub(super) struct ChatDetailState {
     pub report_error: Option<String>,
     pub report_loading: bool,
     pub(super) report_task: Option<Task<()>>,
+    pub(super) watchers_header_focus: Option<gpui::FocusHandle>,
 }
 
 impl ChatDetailState {
@@ -272,7 +273,12 @@ impl TeamsPanel {
                 || self.chat_detail.row_focus.values().any(|focus| focus.is_focused(window)))
     }
 
-    pub(super) fn render_chat_detail(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_chat_detail(
+        &mut self,
+        drawer_width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = cx.theme();
         let theme_border = theme.border;
         let theme_bg = theme.popover;
@@ -314,20 +320,23 @@ impl TeamsPanel {
                 .unwrap_or_else(|| id.clone()),
             ChatDetailView::Report(report) => format!("报告 · {}", report.name),
         };
-        let back = Button::new("teams-detail-back")
-            .xsmall()
-            .ghost()
-            .label("←")
-            .aria_label(language.text(Message::WorkspaceTeamsChatBack))
-            .tooltip(language.text(Message::WorkspaceTeamsChatBack))
-            .debug_selector(|| "teams-detail-back".to_owned())
-            .on_click(cx.listener(|panel, _, window, cx| {
-                panel.navigate_chat_detail_back(window, cx);
-            }));
+        let show_back = self.chat_detail.stack.len() > 1 || self.chat_detail.pending.is_some();
+        let back = show_back.then(|| {
+            Button::new("teams-detail-back")
+                .xsmall()
+                .ghost()
+                .icon(IconName::ArrowLeft)
+                .aria_label(language.text(Message::WorkspaceTeamsChatBack))
+                .tooltip(language.text(Message::WorkspaceTeamsChatBack))
+                .debug_selector(|| "teams-detail-back".to_owned())
+                .on_click(cx.listener(|panel, _, window, cx| {
+                    panel.navigate_chat_detail_back(window, cx);
+                }))
+        });
         let close = Button::new("teams-detail-close")
             .xsmall()
             .ghost()
-            .label("×")
+            .icon(IconName::Close)
             .aria_label(language.text(Message::CommonClose))
             .tooltip(language.text(Message::CommonClose))
             .debug_selector(|| "teams-detail-close".to_owned())
@@ -342,19 +351,19 @@ impl TeamsPanel {
             .w_full()
             .items_center()
             .gap_1()
-            .child(back)
-            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(title))
-            .when(matches!(top, ChatDetailView::Members), |header| {
-                header.child(self.render_current_group_settings(cx))
-            })
+            .flex_shrink_0()
+            .children(back)
+            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .child(close);
+        let watcher_alert = self.render_watcher_alert_banner(cx);
 
         let stream_visible = matches!(top, ChatDetailView::Member(_))
             && self.chat_detail.pending.is_none()
             && self.current_agent_stream().is_some();
         let body = match &top {
             ChatDetailView::Members => vec![
-                self.render_member_list(cx),
+                self.render_member_list(drawer_width, cx),
+                self.render_group_section(cx),
                 self.render_detail_team(cx),
                 self.render_task_links(cx),
             ],
@@ -368,6 +377,7 @@ impl TeamsPanel {
         };
         let (stream_header, body) = if stream_visible { (body, Vec::new()) } else { (Vec::new(), body) };
         let scroll = self.chat_detail.scroll.clone();
+        let stream_header_max_h = ((window.viewport_size().height - px(160.0)) * 0.42).clamp(px(96.0), px(240.0));
 
         v_flex()
             .id("teams-chat-detail")
@@ -412,7 +422,7 @@ impl TeamsPanel {
             .size_full()
             .min_h_0()
             .gap_2()
-            .p_2()
+            .p_3()
             .rounded_md()
             .border_1()
             .border_color(theme_border)
@@ -421,7 +431,21 @@ impl TeamsPanel {
             .shadow_sm()
             .text_sm()
             .child(header)
-            .when(stream_visible, |drawer| drawer.children(stream_header).child(self.render_agent_stream(cx)))
+            .children(watcher_alert)
+            .when(stream_visible, |drawer| {
+                drawer
+                    .child(
+                        div()
+                            .id("teams-detail-member-summary-scroll")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(stream_header_max_h)
+                            .flex_shrink_0()
+                            .overflow_y_scroll()
+                            .children(stream_header),
+                    )
+                    .child(self.render_agent_stream(cx))
+            })
             .when(!stream_visible, |drawer| drawer.child(
                 div()
                     .relative()
@@ -434,7 +458,8 @@ impl TeamsPanel {
                             .size_full()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_3()
+                            .pr_2()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .children(body),
@@ -487,14 +512,25 @@ impl TeamsPanel {
             .into_any_element()
     }
 
-    fn render_member_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_member_list(&mut self, drawer_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.secondary;
+        let selected_bg = theme.primary.opacity(0.15);
+        let focus_bg = theme.primary.opacity(0.12);
+        let ring = theme.ring;
+        let capsule_width = if drawer_width > px(0.0) && drawer_width < px(360.0) {
+            104.0
+        } else {
+            128.0
+        };
         let members = &self.data.members;
         self.chat_detail.selection = self.chat_detail.selection.min(members.len().saturating_sub(1));
         let owner = cx.entity().downgrade();
-        let mut list = v_flex().w_full().gap_1().child(
-            div().font_weight(gpui::FontWeight::MEDIUM).child(language.text(Message::WorkspaceTeamsWorkspaceMembers))
+        let heading = format!("{} · {}", language.text(Message::WorkspaceTeamsWorkspaceMembers), members.len());
+        let mut list = v_flex().w_full().min_w_0().gap_1().child(
+            div().text_xs().font_weight(gpui::FontWeight::MEDIUM).text_color(muted).child(heading)
         );
         if members.is_empty() {
             list = list.child(div().text_xs().text_color(muted).child("暂无成员"));
@@ -506,51 +542,147 @@ impl TeamsPanel {
             let selector = format!("teams-detail-member-{id}");
             let secondary_id = SharedString::from(format!("member-secondary-{id}"));
             let station = station_state(member, &self.data.approval_config);
-            let state = station_state_label(language, station);
+            let state = format::member_status_label(language, member, &self.data.approval_config);
             let status_color = match station {
                 format::StationState::Working => cx.theme().success,
                 format::StationState::Pending => cx.theme().warning,
+                format::StationState::Idle if format::is_approver(member) => cx.theme().success,
                 format::StationState::Idle | format::StationState::OfflineOrLeave => muted,
             };
             let name = format::member_name(member);
             let title = self.job_title(member);
             let secondary = match title {
                 Some(title) => Some(format!("{state} · {title}")),
-                None if member.on_leave => Some("休假中".to_owned()),
+                None if member.on_leave => Some(state.clone()),
                 None if matches!(station, format::StationState::Working | format::StationState::Pending)
-                    || (station == format::StationState::OfflineOrLeave && member.pane_id.is_some()) =>
-                    Some(state.to_owned()),
+                    || (station == format::StationState::OfflineOrLeave && member.pane_id.is_some())
+                    || format::is_approver(member) =>
+                    Some(state.clone()),
                 None => None,
             };
             let status_tip = format!("{name} · {state}");
+            let name_tip = name.clone();
             let avatar = member_identity::avatar(&member_id, 20.0)
                 .debug_selector(move || format!("teams-detail-member-avatar-{member_id}"));
-            let first_line = h_flex().w_full().min_w_0().gap_1().items_center()
+            let status_group = h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("member-status-{id}")))
+                        .size(px(7.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(status_color)
+                        .aria_label(state.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)
+                        }),
+                )
+                .child(div().flex_shrink_0().text_color(muted).child("›"));
+            let first_line = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1()
                 .child(avatar)
-                .child(div().flex_1().min_w_0().truncate().child(name))
-                .child(div().id("member-status").size(px(7.)).rounded_full().flex_shrink_0()
-                    .bg(status_color)
-                    .aria_label(state)
-                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)));
-            let content = v_flex().w_full().min_w_0().child(first_line)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("member-name-{id}")))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(name_tip.clone()).build(window, cx)
+                        })
+                        .child(name),
+                )
+                .child(status_group);
+            let name_target_id = format!("{selector}-row");
+            let name_focus = self.chat_detail.row_focus_handle(&key, cx);
+            let view = ChatDetailView::Member(id.clone());
+            let name_area = div()
+                .id(SharedString::from(name_target_id))
+                .debug_selector(move || selector.clone())
+                .flex_1()
+                .min_w_0()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .cursor_pointer()
+                .track_focus(&name_focus)
+                .tab_index(0)
+                .role(gpui::Role::Button)
+                .focus(move |style| style.border_color(ring))
+                .child(first_line)
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.chat_detail.selection = index;
+                    panel.open_detail_row(view.clone(), window, cx);
+                }));
+            let capsule = Self::member_agent_button_sized(
+                member,
+                self.data.approval_config.approver_model.as_ref(),
+                capsule_width,
+                owner.clone(),
+                cx,
+            );
+            let is_selected = index == self.chat_detail.selection;
+            let outer_row = v_flex()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .when(is_selected, |row| row.bg(selected_bg))
+                .hover(move |row| row.bg(hover_bg))
+                .in_focus(move |row| row.bg(focus_bg))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(name_area)
+                        .child(capsule),
+                )
                 .when_some(secondary, |row, text| {
                     let tooltip = text.clone();
-                    row.child(div().id(secondary_id).pl_6().min_w_0().truncate().text_xs()
-                        .text_color(muted)
-                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
-                        .child(text))
+                    row.child(
+                        div()
+                            .id(secondary_id)
+                            .pl(px(24.0))
+                            .pb_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .child(text),
+                    )
                 });
-            let focus = self.chat_detail.row_focus_handle(&key, cx);
-            let row = Self::detail_row(cx, focus, selector,
-                h_flex().w_full().min_w_0().gap_1()
-                    .child(div().flex_1().min_w_0().child(content))
-                    .child(div().text_color(muted).child("›")).into_any_element(),
-                index == self.chat_detail.selection, ChatDetailView::Member(id.clone()), index);
-            list = list.child(h_flex().gap_1().w_full().min_w_0().items_start()
-                .child(div().flex_1().min_w_0().child(row))
-                .child(Self::member_agent_button(member, self.data.approval_config.approver_model.as_ref(), owner.clone(), cx)));
+            list = list.child(outer_row);
         }
         list.into_any_element()
+    }
+
+    fn render_group_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let divider = theme.border;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(divider)
+            .gap_1()
+            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).text_color(muted).child("群信息与操作"))
+            .child(h_flex().w_full().flex_wrap().gap_1().child(self.render_current_group_settings(cx)))
+            .into_any_element()
     }
 
     fn render_current_group_settings(&self, cx: &mut Context<Self>) -> Button {
@@ -567,21 +699,36 @@ impl TeamsPanel {
 
     fn render_task_links(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        h_flex().gap_1().flex_wrap()
-            .child(Button::new("teams-detail-tasks").small().outline()
-                .label(language.text(Message::WorkspaceTeamsWorkspaceTasks))
-                .debug_selector(|| "teams-detail-tasks".into())
-                .on_click(cx.listener(|panel, _, window, cx| {
-                    panel.chat_detail.selection = 0;
-                    panel.push_chat_detail(ChatDetailView::Tasks, window, cx);
-                })))
-            .child(self.detail_reports_button(cx))
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let divider = theme.border;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(divider)
+            .gap_1()
+            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).text_color(muted).child("任务与报告"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(Button::new("teams-detail-tasks").small().outline()
+                        .label(language.text(Message::WorkspaceTeamsWorkspaceTasks))
+                        .debug_selector(|| "teams-detail-tasks".into())
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            panel.chat_detail.selection = 0;
+                            panel.push_chat_detail(ChatDetailView::Tasks, window, cx);
+                        })))
+                    .child(self.detail_reports_button(cx)),
+            )
             .into_any_element()
     }
 
     fn detail_reports_button(&self, cx: &mut Context<Self>) -> Button {
         let language = crate::gpui_shell::config::ui_language(cx);
-        Button::new("teams-detail-reports").small().ghost()
+        Button::new("teams-detail-reports").small().outline()
             .label(language.text(Message::WorkspaceTeamsWorkspaceReportsByRun))
             .debug_selector(|| "teams-detail-reports".into())
             .on_click(cx.listener(|panel, _, window, cx| {
@@ -590,24 +737,334 @@ impl TeamsPanel {
             }))
     }
 
-    fn render_detail_team(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_detail_team_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        let team_json = self.team_json_path();
+        let entity = cx.entity().downgrade();
+        let open_label = language.text(Message::WorkspaceTeamsOpenTeamJson);
+        let hint_label = language.text(Message::WorkspaceTeamsTeamJsonUnavailable);
+        let project = self.data.project.clone();
+        let online = self.online && self.endpoint.is_some();
+        let busy = self.controlling.is_some() || self.hub_starting || self.disbanding.is_some() || self.ephemeral_busy();
+        let menu_label = language.pick("团队管理", "Team");
+        let disabled = project.is_none();
+
+        Button::new("teams-detail-team-menu")
+            .small()
+            .outline()
+            .label(menu_label)
+            .dropdown_caret(true)
+            .aria_label(menu_label)
+            .tooltip(menu_label)
+            .debug_selector(|| "teams-detail-team-menu".to_owned())
+            .disabled(disabled)
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomRight, move |menu, _, _| {
+                let mut menu = menu.external_link_icon(false);
+                match team_json.clone() {
+                    Some(path) => {
+                        let entity = entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| "teams-open-team-json".to_owned())
+                                    .child(open_label)
+                            })
+                            .on_click(move |_, _, cx| {
+                                if let Some(entity) = entity.upgrade() {
+                                    let _ = entity.update(cx, |panel, cx| {
+                                        panel.open_document(path.clone(), cx)
+                                    });
+                                }
+                            }),
+                        );
+                    },
+                    None => {
+                        menu = menu
+                            .item(
+                                PopupMenuItem::element(move |_, _| {
+                                    div()
+                                        .debug_selector(|| "teams-open-team-json".to_owned())
+                                        .child(open_label)
+                                })
+                                .disabled(true),
+                            )
+                            .item(
+                                PopupMenuItem::element(move |_, cx| {
+                                    div()
+                                        .debug_selector(|| "teams-team-json-hint".to_owned())
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(hint_label)
+                                })
+                                .disabled(true),
+                            );
+                    },
+                }
+                if let Some(project) = project.clone() {
+                    let team_name = if project.name.is_empty() { project.id.clone() } else { project.name.clone() };
+                    let stopped = !project.ephemeral
+                        && matches!(project.state.as_str(), "idle" | "stopped")
+                        && project.daemon.as_ref().is_none_or(|daemon| !daemon.online);
+                    if stopped {
+                        let start_entity = entity.clone();
+                        let start_label = format!("启动 {team_name}");
+                        let start_pid = project.id.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| "teams-detail-team-start".to_owned())
+                                    .child(start_label.clone())
+                            })
+                            .disabled(!online || busy)
+                            .on_click(move |_, _, cx| {
+                                if let Some(panel) = start_entity.upgrade() {
+                                    let _ = panel.update(cx, |panel, cx| {
+                                        if panel.online && panel.data.project.as_ref().is_some_and(|p| p.id == start_pid) {
+                                            panel.start_team(cx);
+                                        }
+                                    });
+                                }
+                            }),
+                        );
+                    } else if project.state == "running" && !project.ephemeral {
+                        let stop_entity = entity.clone();
+                        let stop_label = language.format(Message::WorkspaceTeamsWorkspaceStop, &[("team", &team_name)]);
+                        let pid = project.id.clone();
+                        let confirm_name = team_name.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .debug_selector(|| "teams-detail-team-stop".to_owned())
+                                    .child(stop_label.clone())
+                            })
+                            .disabled(!online || busy)
+                            .on_click(move |_, window, cx| {
+                                if let Some(panel) = stop_entity.upgrade() {
+                                    let _ = panel.update(cx, |panel, cx| {
+                                        panel.open_stop_team_confirm_dialog(
+                                            pid.clone(),
+                                            confirm_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                    // Single disband entry: both regular and ephemeral teams go
+                    // through an explicit confirmation modal naming the team.
+                    let disband_entity = entity.clone();
+                    let disband_label = if project.ephemeral {
+                        format!("解散 {team_name}")
+                    } else {
+                        language.format(Message::WorkspaceTeamsDisbandTitle, &[("name", &team_name)])
+                    };
+                    let ephemeral = project.ephemeral;
+                    let pid = project.id.clone();
+                    let confirm_name = team_name.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::element(move |_, cx| {
+                            div()
+                                .debug_selector(|| "teams-disband-menu".to_owned())
+                                .text_color(cx.theme().danger)
+                                .child(disband_label.clone())
+                        })
+                        .disabled(!online || busy)
+                        .on_click(move |_, window, cx| {
+                            if let Some(panel) = disband_entity.upgrade() {
+                                let _ = panel.update(cx, |panel, cx| {
+                                    if ephemeral {
+                                        panel.open_ephemeral_disband_confirm_dialog(
+                                            pid.clone(),
+                                            confirm_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        panel.open_disband_dialog(window, cx);
+                                    }
+                                });
+                            }
+                        }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn open_stop_team_confirm_dialog(
+        &mut self,
+        project_id: String,
+        team_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.online
+            || self.controlling.is_some()
+            || self.hub_starting
+            || self.disbanding.is_some()
+            || !self.data.project.as_ref().is_some_and(|p| p.id == project_id && p.state == "running")
+        {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        let title = format!("停止团队 · {team_name}");
+        let body = format!("确定要停止团队「{team_name}」吗？运行中的成员会话将被关闭。");
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
+            let confirm_owner = owner.clone();
+            let confirm_pid = project_id.clone();
+            teams_dialog(
+                dialog,
+                window,
+                cx,
+                220.0,
+                &scroll,
+                div()
+                    .debug_selector(|| "teams-detail-team-stop-dialog".to_owned())
+                    .text_sm()
+                    .child(body.clone()),
+            )
+            .overlay_closable(true)
+            .title(title.clone())
+            .on_ok(|_, _, _| false)
+            .footer(
+                DialogFooter::new()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("teams-detail-team-stop-cancel")
+                            .debug_selector(|| "teams-detail-team-stop-cancel".to_owned())
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("teams-detail-team-stop-confirm")
+                            .danger()
+                            .debug_selector(|| "teams-detail-team-stop-confirm".to_owned())
+                            .label("停止团队")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if let Some(panel) = confirm_owner.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        let busy = panel.controlling.is_some()
+                                            || panel.hub_starting
+                                            || panel.disbanding.is_some();
+                                        if panel.online
+                                            && !busy
+                                            && panel.data.project.as_ref().is_some_and(|p| {
+                                                p.id == confirm_pid && p.state == "running"
+                                            })
+                                        {
+                                            panel.stop_team(cx);
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn open_ephemeral_disband_confirm_dialog(
+        &mut self,
+        project_id: String,
+        team_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.online
+            || self.ephemeral_busy()
+            || !self.data.project.as_ref().is_some_and(|p| p.id == project_id && p.ephemeral)
+        {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        let title = format!("解散临时团队 · {team_name}");
+        let body = format!("确定要解散临时团队「{team_name}」吗？解散后可依据失败提示重试。");
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
+            let confirm_owner = owner.clone();
+            let confirm_pid = project_id.clone();
+            teams_dialog(
+                dialog,
+                window,
+                cx,
+                220.0,
+                &scroll,
+                div()
+                    .debug_selector(|| "teams-ephemeral-disband-dialog".to_owned())
+                    .text_sm()
+                    .child(body.clone()),
+            )
+            .overlay_closable(true)
+            .title(title.clone())
+            .on_ok(|_, _, _| false)
+            .footer(
+                DialogFooter::new()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("teams-ephemeral-disband-cancel")
+                            .debug_selector(|| "teams-ephemeral-disband-cancel".to_owned())
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("teams-ephemeral-disband-confirm")
+                            .danger()
+                            .debug_selector(|| "teams-ephemeral-disband-confirm".to_owned())
+                            .label("解散团队")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if let Some(panel) = confirm_owner.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if panel.online
+                                            && !panel.ephemeral_busy()
+                                            && panel.data.project.as_ref().is_some_and(|p| {
+                                                p.id == confirm_pid && p.ephemeral
+                                            })
+                                        {
+                                            panel.run_ephemeral(
+                                                ephemeral::Request::Disband(confirm_pid.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn render_detail_team(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let divider = theme.border;
         let disabled = self.adding_member || !self.online || self.data.daemon_offline
             || self.data.approval_config.daemon_offline;
-        v_flex().gap_2()
-            .child(self.render_overview_status_bar(cx))
+        let team_menu = self.render_detail_team_menu(cx);
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(divider)
+            .gap_2()
+            .child(div().text_xs().font_weight(gpui::FontWeight::MEDIUM).text_color(muted).child("团队"))
+            .child(self.render_team_status_controls(Some(team_menu), cx))
             .child(h_flex().gap_1().flex_wrap()
-                .children(self.data.project.as_ref().and_then(|project| self.workspace_team_control(project, cx)))
-                .child(self.render_more_menu(cx)))
-            .child(h_flex().gap_1().flex_wrap()
-                .child(Button::new("teams-add-member").small().ghost()
+                .child(Button::new("teams-add-member").small().outline()
                     .debug_selector(|| "teams-add-member".into())
                     .label(language.text(Message::WorkspaceTeamsAddMember)).disabled(disabled)
                     .on_click(cx.listener(|panel, _, window, cx| panel.open_add_member_dialog(None, false, window, cx))))
-                .child(Button::new("teams-adopt-pane").small().ghost()
+                .child(Button::new("teams-adopt-pane").small().outline()
                     .debug_selector(|| "teams-adopt-pane".into())
                     .label(language.text(Message::WorkspaceTeamsAdoptPane)).disabled(disabled)
                     .on_click(cx.listener(|panel, _, window, cx| panel.open_add_member_dialog(None, true, window, cx)))))
+            .child(self.render_watchers_section(cx))
             .into_any_element()
     }
 
@@ -667,7 +1124,10 @@ impl TeamsPanel {
 
     fn render_member_detail(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.secondary;
+        let ring = theme.ring;
         let Some(member) = self.data.members.iter().find(|member| member.id == id).cloned()
         else {
             return div()
@@ -683,52 +1143,126 @@ impl TeamsPanel {
             .as_ref()
             .map(|project| if project.name.is_empty() { project.id.clone() } else { project.name.clone() })
             .unwrap_or_default();
-        let station = station_state(&member, &self.data.approval_config);
+        let status_label = format::member_status_label(language, &member, &self.data.approval_config);
         let mut column = v_flex()
-            .gap_1()
+            .w_full()
+            .min_w_0()
+            .gap_2()
             .debug_selector(|| "teams-detail-member".to_owned())
-            .child(Self::member_agent_button(&member, self.data.approval_config.approver_model.as_ref(), cx.entity().downgrade(), cx))
-            .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberTeam), team, muted))
-            .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberId), member.id.clone(), muted))
-            .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberRole), member.role.clone(), muted))
-            .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberStatus), station_state_label(language, station).to_owned(), muted))
-            .child(views::detail_row(
-                language.text(Message::WorkspaceTeamsWorkspaceAgentChannel),
-                format::member_channel_label(language, &member).to_owned(),
-                muted,
-            ));
+            .child(
+                h_flex().w_full().justify_start().child(
+                    Self::member_agent_button(
+                        &member,
+                        self.data.approval_config.approver_model.as_ref(),
+                        cx.entity().downgrade(),
+                        cx,
+                    ),
+                ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberTeam), team, muted))
+                    .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberId), member.id.clone(), muted))
+                    .child(views::detail_row(language.text(Message::WorkspaceTeamsMemberRole), member.role.clone(), muted))
+                    .child(views::detail_row(language.text(Message::WorkspaceTeamsWorkspaceMemberStatus), status_label, muted))
+                    .child(views::detail_row(
+                        language.text(Message::WorkspaceTeamsWorkspaceAgentChannel),
+                        format::member_channel_label(language, &member).to_owned(),
+                        muted,
+                    )),
+            );
         if let Some(job_id) = member.current_job_id.clone() && self.chat_detail.is_open() {
             let title = self.job_title(&member).unwrap_or("").to_owned();
+            let job_tip = if title.is_empty() { job_id.clone() } else { format!("{title}\n{job_id}") };
+            let primary_label = if title.is_empty() { job_id.clone() } else { title };
+            let id_label = job_id.clone();
             column = column.child(
-                Button::new("teams-detail-open-job")
-                    .small()
-                    .ghost()
-                    .label({
-                        let current_job = language.text(Message::WorkspaceTeamsCurrentJob);
-                        if title.is_empty() {
-                            format!("{current_job} {job_id}")
-                        } else {
-                            format!("{current_job} {job_id} · {title}")
-                        }
-                    })
-                    .debug_selector(|| "teams-detail-open-job".to_owned())
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.release_agent_stream(cx);
-                        panel.push_chat_detail(ChatDetailView::Task(job_id.clone()), window, cx);
-                    })),
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(language.text(Message::WorkspaceTeamsCurrentJob)),
+                    )
+                    .child(
+                        v_flex()
+                            .id("teams-detail-open-job")
+                            .w_full()
+                            .min_w_0()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .aria_label(job_tip.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(job_tip.clone()).build(window, cx)
+                            })
+                            .hover(move |style| style.bg(hover_bg))
+                            .focus(move |style| style.border_color(ring))
+                            .debug_selector(|| "teams-detail-open-job".to_owned())
+                            .on_key_down({
+                                let job_id = job_id.clone();
+                                cx.listener(move |panel, event, window, cx| {
+                                    if selectors::is_activate_key(event, false) {
+                                        cx.stop_propagation();
+                                        panel.release_agent_stream(cx);
+                                        panel.push_chat_detail(
+                                            ChatDetailView::Task(job_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
+                            })
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.release_agent_stream(cx);
+                                panel.push_chat_detail(ChatDetailView::Task(job_id.clone()), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .line_clamp(2)
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(primary_label),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(id_label),
+                            ),
+                    ),
             );
         }
         if let Some(pane_id) = member.pane_id {
             let window_id = member.window_id;
             column = column.child(
-                Button::new("teams-detail-focus-pane")
-                    .small()
-                    .ghost()
-                    .label(language.text(Message::WorkspaceTeamsWorkspaceMemberLocate))
-                    .debug_selector(|| "teams-detail-focus-pane".to_owned())
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.request_focus(pane_id, window_id, cx);
-                    })),
+                h_flex().w_full().justify_start().child(
+                    Button::new("teams-detail-focus-pane")
+                        .small()
+                        .outline()
+                        .label(language.text(Message::WorkspaceTeamsWorkspaceMemberLocate))
+                        .debug_selector(|| "teams-detail-focus-pane".to_owned())
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.request_focus(pane_id, window_id, cx);
+                        })),
+                ),
             );
         }
         if self.current_agent_stream().is_none() {
@@ -741,7 +1275,9 @@ impl TeamsPanel {
                 .debug_selector(move || selector.into())
                 .child(language.text(message)));
         }
-        if matches!(self.chat_detail.top(), Some(ChatDetailView::Member(current)) if current == id) {
+        if !self.is_approver_id(id)
+            && matches!(self.chat_detail.top(), Some(ChatDetailView::Member(current)) if current == id)
+        {
             column = column.child(self.render_pending_section(id, cx));
         }
         column.into_any_element()

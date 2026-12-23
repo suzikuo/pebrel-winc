@@ -20,9 +20,10 @@ struct Block {
     key: String,
     text: String,
     detail: String,
+    usage_fields: Vec<(&'static str, String)>,
 }
 
-fn usage_line(usage: &serde_json::Value) -> String {
+fn usage_fields(usage: &serde_json::Value) -> Vec<(&'static str, String)> {
     [
         ("input_tokens", "输入"),
         ("output_tokens", "输出"),
@@ -31,11 +32,16 @@ fn usage_line(usage: &serde_json::Value) -> String {
         ("cost_usd", "美元"),
     ]
     .into_iter()
-    .filter_map(|(key, name)| {
-        usage.get(key).filter(|v| v.is_number()).map(|v| format!("{name} {v}"))
-    })
-    .collect::<Vec<_>>()
-    .join(" · ")
+    .filter_map(|(key, name)| usage.get(key).filter(|v| v.is_number()).map(|v| (name, v.to_string())))
+    .collect()
+}
+
+fn usage_line(usage: &serde_json::Value) -> String {
+    usage_fields(usage)
+        .into_iter()
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub(super) fn context_badge(tokens: u64, limit: Option<u64>, theme: &gpui_component::Theme) -> (String, gpui::Hsla) {
@@ -82,6 +88,7 @@ impl Transcript {
         let mut key = String::new();
         let mut detail = String::new();
         let mut kind = event.kind;
+        let mut block_usage = Vec::new();
         let text = match kind.as_str() {
             "session_state" => {
                 if field("state") == "context_changed" {
@@ -106,6 +113,7 @@ impl Transcript {
                     .filter_map(|key| data["usage"][key].as_u64())
                     .reduce(u64::saturating_add)
                     .or(self.tokens);
+                block_usage = usage_fields(&data["usage"]);
                 let usage = usage_line(&data["usage"]);
                 let status =
                     if event.truncated == Some(true) { "输出已截断" } else { field("status") };
@@ -175,6 +183,7 @@ impl Transcript {
             key,
             text,
             detail,
+            usage_fields: block_usage,
         });
     }
 }
@@ -708,7 +717,7 @@ impl TeamsPanel {
             Some("idle" | "ready" | "") => language.text(Message::WorkspaceTeamsAgentReady).into(),
             Some(state) => state.to_owned(),
         };
-        let mut feed = v_flex().gap(px(2.)).w_full();
+        let mut feed = v_flex().gap(px(2.)).w_full().min_w_0();
         for block in &view.transcript.blocks {
             let seq = block.seq;
             let id = SharedString::from(format!("agent-block-{seq}"));
@@ -719,15 +728,39 @@ impl TeamsPanel {
                 },
                 "turn" => feed = feed.child(div().w_full().h(px(1.)).my_1().bg(theme.border)),
                 "end" if !block.text.is_empty() => {
-                    feed = feed.child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground.opacity(0.75))
-                            .child(block.text.clone()),
-                    );
+                    let status_prefix = block
+                        .text
+                        .split(" · ")
+                        .next()
+                        .filter(|first| !block.usage_fields.iter().any(|(name, value)| *first == format!("{name} {value}")));
+                    let mut stats = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_start()
+                        .gap_x_2()
+                        .gap_y_0p5()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground.opacity(0.85))
+                        .debug_selector(move || format!("agent-turn-usage-{seq}"));
+                    if !block.usage_fields.is_empty() {
+                        if let Some(status) = status_prefix.filter(|s| !s.is_empty()) {
+                            stats = stats.child(div().flex_shrink_0().child(status.to_owned()));
+                        }
+                        for (name, value) in &block.usage_fields {
+                            stats = stats.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .child(div().child(*name))
+                                    .child(div().text_color(theme.popover_foreground).child(value.clone())),
+                            );
+                        }
+                    } else {
+                        stats = stats.child(div().min_w_0().whitespace_normal().child(block.text.clone()));
+                    }
+                    feed = feed.child(stats);
                 },
                 "thinking_delta" | "tool_call" => {
                     let open = view.expanded.contains(&seq);
@@ -840,6 +873,8 @@ impl TeamsPanel {
                     })
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&view.scroll)
                     .text_sm()
@@ -847,40 +882,59 @@ impl TeamsPanel {
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
                     .gap_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(
-                        div()
-                            .text_color(if enabled {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(if state == Some("running") { "◐" } else { "●" }),
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(if enabled {
+                                        theme.success
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(if state == Some("running") { "◐" } else { "●" }),
+                            )
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(info)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(info))
                     .when(view.pane.is_none(), |row| {
                         let (label, color) = tokens.map(|n| context_badge(n, limit, theme))
                             .unwrap_or_else(|| ("CTX —".into(), theme.muted_foreground));
                         let reset = view.resets > 0 && tokens == Some(0);
-                        row.child(div().flex_shrink_0().text_color(color).child(label)
-                            .when(reset, |badge| badge.debug_selector(|| "teams-agent-reset-done".to_owned())))
-                            .child(Button::new("teams-agent-reset")
-                                .debug_selector(|| "teams-agent-reset".to_owned())
-                                .small().ghost()
-                                .label(if running { "运行中" } else if reset { "已重置" } else { "重置会话" })
-                                .tooltip(if running { "成员运行中，请稍后重置" } else { "重置会话" })
-                                .disabled(!enabled || running)
-                                .on_click(cx.listener(|panel, _, window, cx| {
-                                    panel.control_agent_stream("reset", window, cx)
-                                })))
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_shrink_0().text_color(color).child(label)
+                                    .when(reset, |badge| badge.debug_selector(|| "teams-agent-reset-done".to_owned())))
+                                .child(Button::new("teams-agent-reset")
+                                    .debug_selector(|| "teams-agent-reset".to_owned())
+                                    .small().ghost()
+                                    .label(if running { "运行中" } else if reset { "已重置" } else { "重置会话" })
+                                    .tooltip(if running { "成员运行中，请稍后重置" } else { "重置会话" })
+                                    .disabled(!enabled || running)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.control_agent_stream("reset", window, cx)
+                                    }))),
+                        )
                     })
                     .when(view.pane.is_some(), |column| {
                         column.child(
                             Button::new("teams-agent-pause")
                                 .debug_selector(|| "teams-agent-pause".to_owned())
                                 .small()
+                                .flex_shrink_0()
                                 .label(if paused { "恢复" } else { "暂停" })
                                 .disabled(!enabled)
                                 .on_click(cx.listener(move |panel, _, window, cx| {

@@ -8,9 +8,53 @@ impl TeamsPanel {
             || self.data.scripts_summary.circuit_open > 0
     }
 
+    pub(in crate::gpui_shell::workspace::teams_panel) fn sync_watchers_fold(&mut self) {
+        let project_id = self.data.project.as_ref().map(|project| project.id.as_str());
+        let has_alert = self.has_watcher_alert();
+        self.watchers_fold.sync(project_id, has_alert);
+    }
+
+    pub(in crate::gpui_shell::workspace::teams_panel) fn toggle_watchers_section(&mut self, cx: &mut Context<Self>) {
+        let has_scripts = !self.data.scripts_summary.items.is_empty();
+        self.sync_watchers_fold();
+        self.watchers_fold.toggle(has_scripts, self.has_watcher_alert());
+        cx.notify();
+    }
+
+    pub(in crate::gpui_shell::workspace::teams_panel) fn reveal_watchers_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switched_home = self.chat_detail.top() != Some(&chat_details::ChatDetailView::Members);
+        if switched_home {
+            self.show_chat_detail(chat_details::ChatDetailView::Members, cx);
+        }
+        self.sync_watchers_fold();
+        self.watchers_fold.force_open();
+        // Index 2 in the home scroll column is `render_detail_team`, which holds
+        // the scripts & self-healing section without overshooting its header.
+        self.chat_detail.scroll.scroll_to_item(2);
+        let focus = self
+            .chat_detail
+            .watchers_header_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        focus.focus(window, cx);
+        if switched_home {
+            let next_focus = focus.clone();
+            window.on_next_frame(move |window, cx| {
+                next_focus.focus(window, cx);
+                window.refresh();
+            });
+        }
+        cx.notify();
+    }
+
     /// One-row danger strip, only painted while a recovery or script circuit is
-    /// open. It sits above the run progress so a tripped team reads first.
-    pub(super) fn render_watcher_alert_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// open. Sits below the drawer header and above the scroll area; clicking
+    /// expands and focuses the scripts & self-healing section.
+    pub(in crate::gpui_shell::workspace::teams_panel) fn render_watcher_alert_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if !self.has_watcher_alert() {
             return None;
         }
@@ -23,16 +67,36 @@ impl TeamsPanel {
             Message::WorkspaceTeamsWatchersAlert,
             &[("recovery", &recovery.to_string()), ("scripts", &scripts.to_string())],
         );
+        let action_label = language.pick("查看脚本与自愈", "View scripts & recovery");
         let row = h_flex()
+            .id("teams-watcher-alert")
+            .w_full()
             .items_center()
             .gap_2()
             .px_2()
             .py_1()
             .min_w_0()
+            .flex_wrap()
+            .flex_shrink_0()
             .rounded_md()
             .border_1()
             .border_color(danger)
             .bg(danger.opacity(0.12))
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .tab_index(0)
+            .aria_label(format!("{label} · {action_label}"))
+            .hover(|style| style.bg(danger.opacity(0.18)))
+            .focus(|style| style.border_color(theme.ring))
+            .on_key_down(cx.listener(|panel, event, window, cx| {
+                if selectors::is_activate_key(event, false) {
+                    cx.stop_propagation();
+                    panel.reveal_watchers_section(window, cx);
+                }
+            }))
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.reveal_watchers_section(window, cx);
+            }))
             .debug_selector(|| "teams-watcher-alert".to_owned())
             .child(
                 div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded_full().bg(danger),
@@ -41,55 +105,93 @@ impl TeamsPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .text_xs()
                     .text_color(danger)
                     .child(label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(danger)
+                    .debug_selector(|| "teams-watcher-alert-action".to_owned())
+                    .child(action_label),
             );
         Some(row.into_any_element())
     }
 
-    /// Compact "scripts & self-healing" strip under the roster. Collapsed to a
-    /// single line when there is nothing to manage; one click flips the default
-    /// expansion, exactly like the report run headers.
-    pub(super) fn render_watchers_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Compact "scripts & self-healing" strip inside the detail drawer's team
+    /// section. Explicit per-team collapse state keeps manual collapse intact
+    /// across polling; a new circuit-open rising edge expands it once.
+    pub(in crate::gpui_shell::workspace::teams_panel) fn render_watchers_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
+        let has_script_items = !self.data.scripts_summary.items.is_empty();
+        let has_alert = self.has_watcher_alert();
+        self.sync_watchers_fold();
+        let expanded = self.watchers_fold.is_expanded(has_script_items, has_alert);
+        let focus = self
+            .chat_detail
+            .watchers_header_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let hover = theme.secondary;
+        let ring = theme.ring;
         let recovery = &self.data.recovery_summary;
         let scripts = &self.data.scripts_summary;
-        let has_script_items = !scripts.items.is_empty();
-        let expanded = watchers_expanded(has_script_items, self.has_watcher_alert(), self.watchers_toggled);
         let state_label =
             if recovery.enabled { Message::WorkspaceTeamsWatchersOn } else { Message::WorkspaceTeamsWatchersOff };
         let counts = language.format(
             Message::WorkspaceTeamsWatchersScriptsRunning,
             &[("running", &scripts.running.to_string()), ("total", &scripts.total.to_string())],
         );
-        let title = format!(
-            "{} {} · {} · {}",
-            if expanded { "▾" } else { "▸" },
-            language.text(Message::WorkspaceTeamsWatchersSection),
-            language.text(state_label),
-            counts,
-        );
+        let meta = format!("{} · {}", language.text(state_label), counts);
+        let section_label = language.text(Message::WorkspaceTeamsWatchersSection);
         let section_id = "teams-watchers-header";
         let header = h_flex()
             .id("teams-watchers-header")
+            .track_focus(&focus)
+            .tab_index(0)
+            .role(gpui::Role::Button)
+            .aria_label(format!("{section_label} · {meta}"))
+            .w_full()
             .items_center()
             .gap_2()
+            .px_1()
+            .py_1()
+            .rounded_md()
             .min_w_0()
             .cursor_pointer()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .hover(move |style| style.bg(hover))
+            .focus(move |style| style.border_color(ring))
+            .on_key_down(cx.listener(|panel, event, _, cx| {
+                if selectors::is_activate_key(event, false) {
+                    cx.stop_propagation();
+                    panel.toggle_watchers_section(cx);
+                }
+            }))
             .on_click(cx.listener(|panel, _, _, cx| panel.toggle_watchers_section(cx)))
             .debug_selector(move || section_id.to_owned())
+            .child(div().flex_shrink_0().text_xs().text_color(muted).child(if expanded { "▾" } else { "▸" }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(section_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
                     .text_color(muted)
-                    .child(title),
+                    .child(meta),
             );
 
         let mut section = v_flex()

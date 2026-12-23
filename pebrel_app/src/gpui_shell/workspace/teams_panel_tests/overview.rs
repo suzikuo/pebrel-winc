@@ -381,6 +381,18 @@ fn station_labels_channels_and_message_sanitizing_are_plain() {
     };
     assert_eq!(
         format::station_state(&approver, &engine),
+        format::StationState::Idle
+    );
+    assert_eq!(
+        format::member_status_label(zh, &approver, &engine),
+        "引擎在线"
+    );
+    let busy_approver = Member {
+        state: "running".into(),
+        ..approver.clone()
+    };
+    assert_eq!(
+        format::station_state(&busy_approver, &engine),
         format::StationState::Working
     );
     assert_eq!(

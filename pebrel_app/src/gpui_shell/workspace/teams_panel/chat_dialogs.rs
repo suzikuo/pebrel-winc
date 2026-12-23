@@ -140,7 +140,7 @@ impl TeamsPanel {
                 );
             }
 
-            teams_dialog(dialog, window, 420.0, &scroll, form)
+            teams_dialog(dialog, window, cx, 420.0, &scroll, form)
                 .overlay_closable(true)
                 .title(title.clone())
                 .footer(
@@ -395,7 +395,7 @@ impl TeamsPanel {
                 );
             }
 
-            teams_dialog(dialog, window, 400.0, &scroll, body)
+            teams_dialog(dialog, window, cx, 400.0, &scroll, body)
                 .overlay_closable(!busy)
                 .title(title.clone())
                 .footer(
