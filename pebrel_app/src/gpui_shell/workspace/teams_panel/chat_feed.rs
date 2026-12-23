@@ -733,32 +733,35 @@ pub(super) fn attachment_tiles<T: 'static>(
                     panel.open_chat_path(&open, cx);
                 }
             }));
-        // Bare paths in the message body retain their existing click-to-open behavior.
-        let tile = if index < inline_count && is_image
-            && let chat_files::ThumbnailState::Ready(thumbnail) = thumbnails.resolve(file, root, cx)
-        {
-            let width = (height * thumbnail.width as f32 / thumbnail.height.max(1) as f32)
-                .clamp(32., max_width);
-            let selector = format!("teams-attachment-thumbnail-{id}");
-            button
-                .ghost()
-                .px_0()
-                .py_0()
-                .h(px(height))
-                .w(px(width))
-                .max_w(gpui::relative(1.))
-                .debug_selector(move || selector.clone())
-                .child(gpui::img(thumbnail.image.clone())
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .rounded_md())
-        } else {
-            let selector = format!("teams-attachment-file-{id}");
-            let icon = if is_image { "▧" } else { "↗" };
-            button
-                .max_w(gpui::relative(1.))
-                .debug_selector(move || selector.clone())
-                .child(div().min_w_0().truncate().child(format!("{icon} {name}")))
+        // Bare paths retain their existing click-to-open behavior.
+        let thumbnail =
+            (index < inline_count && is_image).then(|| thumbnails.resolve(file, root, cx));
+        let icon = if is_image { "▧" } else { "↗" };
+        let file_label = || div().min_w_0().truncate().child(format!("{icon} {name}"));
+        let button = button.max_w(gpui::relative(1.));
+        let tile = match thumbnail {
+            Some(chat_files::ThumbnailState::Ready(thumbnail)) => {
+                let selector = format!("teams-attachment-thumbnail-{id}");
+                button
+                    .ghost()
+                    .px_0()
+                    .py_0()
+                    .h(px(height))
+                    .w(px(max_width))
+                    .debug_selector(move || selector.clone())
+                    .child(gpui::img(thumbnail.image.clone())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .rounded_md())
+            },
+            Some(chat_files::ThumbnailState::Loading) => {
+                // Reserve the thumbnail's space so decode completion cannot push the tail down.
+                button.h(px(height)).w(px(max_width)).child(file_label())
+            },
+            Some(chat_files::ThumbnailState::Failed) | None => {
+                let selector = format!("teams-attachment-file-{id}");
+                button.debug_selector(move || selector.clone()).child(file_label())
+            },
         };
         let mut item = h_flex().min_w_0().max_w(gpui::relative(1.)).gap_1().child(tile);
         if let AttachmentLocation::Draft { thread, sending } = location {
