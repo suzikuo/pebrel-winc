@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, cp, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, mkdir, readdir, readFile, writeFile, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { startAgentRuntimeHost } from './agent-runtime-host.mjs';
 import { ProjectMounts } from "./project-mounts.mjs";
-import { startWslHost } from "./wsl-host.mjs";
+import { readHostMetadata, startWslHost } from "./wsl-host.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 
 const orchFixture = useOrchTestFixture();
@@ -323,8 +323,15 @@ test("WSL ensure reuses matching hosts and replaces stale code once under conten
   const metadata = path.join(home, ".cache", "pebrel-orch", "hosts", key, "host.json");
   const skill = path.join(home, "skill");
   const script = path.join(skill, "v2", "wsl-host.mjs");
+  const hostDir = path.dirname(metadata);
+  const replaceWithLegacyHost = async (payload) => {
+    for (const name of await readdir(hostDir)) {
+      if (name.startsWith("host.g.")) await rm(path.join(hostDir, name), { force: true });
+    }
+    await writeFile(metadata, JSON.stringify(payload));
+  };
   t.after(async () => {
-    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    const record = readHostMetadata(metadata)?.record;
     if (record) {
       const command = `/proc/${record.pid}/cmdline`;
       const isOurHost = async () => (await readFile(command, "utf8").catch(() => "")).split("\0")[3] === metadata;
@@ -357,16 +364,18 @@ test("WSL ensure reuses matching hosts and replaces stale code once under conten
   assert.notEqual(second.fingerprint, first.fingerprint);
   assert.equal((await health(second)).fingerprint, second.fingerprint);
   await assert.rejects(health(first));
-  await writeFile(metadata, JSON.stringify({ ...second, version: "old" }));
+  await replaceWithLegacyHost({ ...second, version: "old" });
   const third = await ensure();
   assert.notEqual(third.pid, second.pid);
   assert.equal(third.version, first.version);
+  assert.equal(readHostMetadata(metadata)?.source, "gen");
   const { version, fingerprint, ...legacy } = third;
-  await writeFile(metadata, JSON.stringify(legacy));
+  await replaceWithLegacyHost(legacy);
   const upgraded = await ensure();
   assert.notEqual(upgraded.pid, third.pid);
   assert.equal(upgraded.version, version);
   assert.equal(upgraded.fingerprint, fingerprint);
+  assert.equal(readHostMetadata(metadata)?.source, "gen");
   assert.deepEqual(await ensure(), upgraded);
 
   let previous = upgraded;

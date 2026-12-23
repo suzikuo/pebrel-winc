@@ -470,33 +470,42 @@ function stripHostFence(data) {
   };
 }
 
-// Resolve the authoritative host metadata without allowing a lower-generation host.json view to shadow a newer host.g.<N>.json.
-export function readHostMetadata(metadata) {
-  const gens = listHostGenerations(metadata);
-  let top = null;
-  const ordered = [...gens.entries.keys()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-  for (const gen of ordered) {
-    const raw = readJsonRecord(gens.entries.get(gen));
-    if (!raw) continue;
-    const parsed = stripHostFence(raw);
-    top = {
-      ...parsed,
-      gen: parsed.gen ?? gen.toString(),
-      genBig: parseBigIntGen(parsed.gen) ?? gen,
-    };
-    break;
+// Resolve host metadata from immutable generation files (host.g.<N>.json).
+// Legacy unfenced host.json is read solely for one-way migration when no generation file exists.
+export function readHostMetadata(metadata, { onAfterListGenerations = null } = {}) {
+  let sawGenFile = false;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const gens = listHostGenerations(metadata);
+    if (onAfterListGenerations) onAfterListGenerations(gens, attempt);
+    if (gens.entries.size > 0) {
+      sawGenFile = true;
+      const ordered = [...gens.entries.keys()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+      const topGen = ordered[0];
+      let rawText;
+      try {
+        rawText = fs.readFileSync(gens.entries.get(topGen), "utf8");
+      } catch (error) {
+        if (error?.code === "ENOENT") continue;
+        return null;
+      }
+      let raw;
+      try {
+        raw = JSON.parse(rawText);
+      } catch {
+        return null;
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const parsed = stripHostFence(raw);
+      return { ...parsed, gen: parsed.gen ?? topGen.toString(), source: "gen" };
+    }
+    if (sawGenFile) return null;
+    const rawView = readJsonRecord(metadata);
+    if (!rawView) return null;
+    // Only unfenced pre-2.8.26 records qualify for legacy migration; ignore leftover fenced views.
+    if (rawView.lock_gen != null || rawView.lock_token != null) return null;
+    return { ...stripHostFence(rawView), gen: null, token: null, source: "legacy" };
   }
-  const rawView = readJsonRecord(metadata);
-  const view = rawView ? stripHostFence(rawView) : null;
-  const viewGen = view ? parseBigIntGen(view.gen) : null;
-  if (top) {
-    // Reject any host.json view stamped with a strictly older generation (e.g. preempted renameSync).
-    if (view && viewGen !== null && viewGen < top.genBig) return top;
-    // Honor an unfenced external override (e.g. version/fingerprint edits or legacy writes) or equal/newer view.
-    if (view && (viewGen === null || viewGen >= top.genBig)) return view;
-    return top;
-  }
-  return view;
+  return null;
 }
 
 function gcOldHostGenerations(metadata, keepGen) {
@@ -526,23 +535,25 @@ function fileMatchesOwner(filePath, { gen = null, token = null, pid = null } = {
   return fileGen === null && fileToken === null && Number.isSafeInteger(pid) && pid > 1 && data.pid === pid;
 }
 
+// Fenced cleanup only ever touches its own immutable host.g.<gen>.json and temp files,
+// never shared host.json. Unfenced cleanup only removes a retired legacy host.json.
 export function removeMetadataIfOwned(metadata, { gen = null, token = null, pid = null } = {}) {
+  const hasFence = gen !== null && token !== null;
   if (Number.isSafeInteger(pid) && pid > 1) {
     if (token) {
       try { fs.rmSync(`${metadata}.${pid}.${token}.tmp`, { force: true }); } catch {}
-      try { fs.rmSync(`${metadata}.${pid}.${token}.view.tmp`, { force: true }); } catch {}
-    } else {
+    } else if (!hasFence) {
       try { fs.rmSync(`${metadata}.${pid}`, { force: true }); } catch {}
     }
   }
-  const hasFence = gen !== null && token !== null;
   if (hasFence) {
     const genPath = hostGenerationPath(metadata, gen);
     if (fileMatchesOwner(genPath, { gen, token, pid })) {
       try { fs.rmSync(genPath, { force: true }); } catch {}
     }
+    return;
   }
-  if (fileMatchesOwner(metadata, { gen: hasFence ? gen : null, token: hasFence ? token : null, pid })) {
+  if (fileMatchesOwner(metadata, { pid })) {
     try { fs.rmSync(metadata, { force: true }); } catch {}
   }
 }
@@ -556,8 +567,8 @@ function writeUniqueTemp(filePath, content) {
   }
 }
 
-// Publish host metadata into an immutable generation file (host.g.<N>.json) via atomic linkSync
-// before updating the host.json compatibility view. Superseded attempts never replace newer records.
+// Publish managed host metadata solely to an immutable per-generation file (host.g.<N>.json)
+// via atomic linkSync (EEXIST never overwrites). Shared host.json is never written by fenced runs.
 export async function publishHostMetadata(
   metadata,
   hostMeta,
@@ -567,7 +578,6 @@ export async function publishHostMetadata(
     token = null,
     isStopping = () => false,
     onAfterCanPublish = null,
-    onBeforeViewRename = null,
     activeTemps = null,
   } = {},
 ) {
@@ -635,33 +645,6 @@ export async function publishHostMetadata(
       try { fs.rmSync(genPath, { force: true }); } catch {}
     }
     return { published: false, reason: "superseded_after_gen" };
-  }
-
-  const viewTemp = track(`${metadata}.${process.pid}.${token}.view.tmp`);
-  let viewRenamed = false;
-  try {
-    writeUniqueTemp(viewTemp, payload);
-    if (onBeforeViewRename) await onBeforeViewRename();
-    if (!isAuthoritative()) {
-      if (fileMatchesOwner(genPath, { gen: genStr, token, pid: hostMeta.pid })) {
-        try { fs.rmSync(genPath, { force: true }); } catch {}
-      }
-      return { published: false, reason: "superseded_before_view" };
-    }
-    fs.renameSync(viewTemp, metadata);
-    viewRenamed = true;
-    activeTemps?.delete(viewTemp);
-  } finally {
-    if (!viewRenamed) untrackAndRemove(viewTemp);
-  }
-
-  // Even if preempted between the final check and renameSync, never unlink host.json here;
-  // readHostMetadata ignores lower-gen host.json views and we only remove our own gen file.
-  if (!isAuthoritative()) {
-    if (fileMatchesOwner(genPath, { gen: genStr, token, pid: hostMeta.pid })) {
-      try { fs.rmSync(genPath, { force: true }); } catch {}
-    }
-    return { published: false, reason: "superseded_after_view" };
   }
   gcOldHostGenerations(metadata, expectedGenBig);
   return { published: true, gen: genStr, token };

@@ -673,7 +673,7 @@ test("ensureHost escalates SIGTERM to SIGKILL and keeps lock held when child exi
   });
 });
 
-test("publishHostMetadata prevents superseded attempts from overwriting or deleting newer generation metadata", async () => {
+test("publishHostMetadata keeps immutable generation files authoritative under concurrent read/GC, late writes, and cleanup", async () => {
   await withTempDir("orch-wsl-publish-race-", async (dir) => {
     const metadata = path.join(dir, "host.json");
     const lockPath = path.join(dir, "start.lock");
@@ -682,13 +682,14 @@ test("publishHostMetadata prevents superseded attempts from overwriting or delet
     const meta2 = { url: "http://127.0.0.1:46002", token: "2".repeat(48), pid: 51002, version: "1", fingerprint: "b".repeat(64) };
     let nowMs = 100_000;
     const clock = () => nowMs;
-    const withHook = async (obj, method, wrapper, fn) => {
+    const withHook = (obj, method, wrapper, fn) => {
       const orig = obj[method];
       obj[method] = wrapper(orig);
-      try { return await fn(); } finally { obj[method] = orig; }
+      try { return fn(); } finally { obj[method] = orig; }
     };
 
     // 1. Pause deterministically AFTER canPublish() passed and BEFORE linkSync writes host.g.<gen>.json.
+    //    Managed runs never write shared host.json at all.
     const lock1 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
     assert.ok(lock1);
     let lock2 = null;
@@ -697,7 +698,6 @@ test("publishHostMetadata prevents superseded attempts from overwriting or delet
       gen: lock1.gen,
       token: lock1.token,
       onAfterCanPublish: async () => {
-        // Parent 1 dies / expires while old child is paused; attempt 2 takes over and publishes.
         nowMs += 500;
         lock2 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
         assert.ok(lock2);
@@ -711,101 +711,101 @@ test("publishHostMetadata prevents superseded attempts from overwriting or delet
     });
     assert.equal(res1.published, false);
     assert.equal(res1.reason, "superseded_after_gen");
+    assert.equal(fs.existsSync(metadata), false);
     assert.equal(fs.existsSync(genPath(lock1.gen)), false);
     assert.equal(fs.existsSync(genPath(lock2.gen)), true);
     assert.deepEqual(readHostMetadata(metadata)?.record, meta2);
-    assert.equal(JSON.parse(await readFile(metadata, "utf8")).lock_gen, lock2.gen);
+    assert.equal(readHostMetadata(metadata)?.source, "gen");
 
-    // Exit cleanup for attempt 1 must never delete attempt 2's records.
+    // Exit cleanup for attempt 1 never touches attempt 2's immutable record or creates/deletes host.json.
     removeMetadataIfOwned(metadata, { gen: lock1.gen, token: lock1.token, pid: meta1.pid });
     assert.equal(fs.existsSync(genPath(lock2.gen)), true);
     assert.deepEqual(readHostMetadata(metadata)?.record, meta2);
     assert.equal(fs.readdirSync(dir).some((name) => name.endsWith(".tmp")), false);
     assert.equal(lock2.release(), true);
 
-    // 2. Pause deterministically AFTER host.g.<gen>.json link + authoritative check, BEFORE view rename.
-    const lock3 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
-    assert.ok(lock3);
-    let lock4 = null;
-    const meta3 = { ...meta1, pid: 51003, url: "http://127.0.0.1:46003" };
-    const meta4 = { ...meta2, pid: 51004, url: "http://127.0.0.1:46004" };
-    const res3 = await publishHostMetadata(metadata, meta3, {
-      lockPath,
-      gen: lock3.gen,
-      token: lock3.token,
-      onBeforeViewRename: async () => {
-        nowMs += 500;
-        lock4 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
-        assert.ok(lock4);
-        const pub4 = await publishHostMetadata(metadata, meta4, {
-          lockPath,
-          gen: lock4.gen,
-          token: lock4.token,
-        });
-        assert.equal(pub4.published, true);
-      },
-    });
-    assert.equal(res3.published, false);
-    assert.equal(res3.reason, "superseded_before_view");
-    assert.equal(fs.existsSync(genPath(lock3.gen)), false);
-    assert.equal(fs.existsSync(genPath(lock4.gen)), true);
-    assert.deepEqual(readHostMetadata(metadata)?.record, meta4);
-    assert.equal(JSON.parse(await readFile(metadata, "utf8")).lock_gen, lock4.gen);
-    assert.equal(lock4.release(), true);
-
-    // 3. Even if OS preemption happens between the final isAuthoritative() check and renameSync(host.json),
-    //    readHostMetadata ignores the stale lower-gen host.json view and preserves gen 6 as authoritative.
+    // 2. Concurrent reader lists g.5, pauses; g.6 publishes and GCs g.5, and a rogue late writer writes g.5 into host.json.
+    //    Reader catches ENOENT, rescans, and returns g.6 without ever falling back to host.json.
     const lock5 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
     assert.ok(lock5);
-    let lock6 = null;
     const meta5 = { ...meta1, pid: 51005, url: "http://127.0.0.1:46005" };
     const meta6 = { ...meta2, pid: 51006, url: "http://127.0.0.1:46006" };
-    let intercepted = false;
-    const res5 = await withHook(fs, "renameSync", (orig) => (src, dest) => {
-      if (!intercepted && dest === metadata) {
-        intercepted = true;
-        fs.renameSync = orig;
+    assert.equal((await publishHostMetadata(metadata, meta5, { lockPath, gen: lock5.gen, token: lock5.token })).published, true);
+    let lock6 = null;
+    let paused = false;
+    const readAfterGc = readHostMetadata(metadata, {
+      onAfterListGenerations: (gens, attempt) => {
+        if (!paused && attempt === 0) {
+          paused = true;
+          assert.equal(gens.maxGen, BigInt(lock5.gen));
+          nowMs += 500;
+          lock6 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+          assert.ok(lock6);
+          const payload6 = JSON.stringify({ ...meta6, lock_gen: lock6.gen, lock_token: lock6.token });
+          fs.writeFileSync(genPath(lock6.gen), payload6);
+          fs.rmSync(genPath(lock5.gen), { force: true });
+          // Simulate a rogue/pre-fix late rename restoring stale g.5 into shared host.json.
+          fs.writeFileSync(metadata, JSON.stringify({ ...meta5, lock_gen: lock5.gen, lock_token: lock5.token }));
+        }
+      },
+    });
+    assert.equal(paused, true);
+    assert.equal(readAfterGc?.source, "gen");
+    assert.equal(readAfterGc?.gen, lock6.gen);
+    assert.deepEqual(readAfterGc?.record, meta6);
+
+    // 3. Concurrent fenced cleanup pauses after matching host.g.<old>.json while a new gen publishes and host.json exists;
+    //    cleanup never touches host.json or the new gen file.
+    let rmHookHit = false;
+    let lock7 = null;
+    const meta7 = { ...meta1, pid: 51007, url: "http://127.0.0.1:46007" };
+    withHook(fs, "rmSync", (orig) => (target, opts) => {
+      if (!rmHookHit && target === genPath(lock6.gen)) {
+        rmHookHit = true;
+        fs.rmSync = orig;
         nowMs += 500;
-        lock6 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
-        assert.ok(lock6);
-        // Publish attempt 6 completely before letting attempt 5's preempted renameSync overwrite host.json.
-        const payload6 = JSON.stringify({ ...meta6, lock_gen: lock6.gen, lock_token: lock6.token });
-        fs.writeFileSync(genPath(lock6.gen), payload6);
-        const tmp6 = `${metadata}.${meta6.pid}.${lock6.token}.view.tmp`;
-        fs.writeFileSync(tmp6, payload6);
-        orig(tmp6, metadata);
+        lock7 = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+        assert.ok(lock7);
+        fs.writeFileSync(genPath(lock7.gen), JSON.stringify({ ...meta7, lock_gen: lock7.gen, lock_token: lock7.token }));
       }
-      return orig(src, dest);
-    }, () => publishHostMetadata(metadata, meta5, {
-      lockPath,
-      gen: lock5.gen,
-      token: lock5.token,
-    }));
-    assert.equal(intercepted, true);
-    assert.ok(lock6);
-    assert.equal(res5.published, false);
-    assert.equal(res5.reason, "superseded_after_view");
-    assert.equal(JSON.parse(await readFile(metadata, "utf8")).lock_gen, lock5.gen);
-    assert.equal(fs.existsSync(genPath(lock5.gen)), false);
-    assert.equal(fs.existsSync(genPath(lock6.gen)), true);
-    assert.deepEqual(readHostMetadata(metadata)?.record, meta6);
-    assert.equal(readHostMetadata(metadata)?.gen, lock6.gen);
+      return orig(target, opts);
+    }, () => removeMetadataIfOwned(metadata, { gen: lock6.gen, token: lock6.token, pid: meta6.pid }));
+    assert.equal(rmHookHit, true);
+    assert.ok(lock7);
+    assert.equal(fs.existsSync(genPath(lock6.gen)), false);
+    assert.equal(fs.existsSync(genPath(lock7.gen)), true);
+    assert.equal(fs.existsSync(metadata), true);
+    assert.deepEqual(readHostMetadata(metadata)?.record, meta7);
 
-    // Attempt 5 exit cleanup may remove the stale gen-5 view, but gen-6 stays intact and authoritative.
-    removeMetadataIfOwned(metadata, { gen: lock5.gen, token: lock5.token, pid: meta5.pid });
-    assert.equal(fs.existsSync(metadata), false);
-    assert.equal(fs.existsSync(genPath(lock6.gen)), true);
-    assert.deepEqual(readHostMetadata(metadata)?.record, meta6);
+    // 4. Reader lists g.7, pauses; failed cleanup deletes g.7 and a rogue writer puts stale data in host.json.
+    //    Because sawGenFile was true, reader returns null and never falls back to host.json.
+    let removedOnlyGen = false;
+    const readAfterSoleGenRemoved = readHostMetadata(metadata, {
+      onAfterListGenerations: (gens, attempt) => {
+        if (!removedOnlyGen && attempt === 0) {
+          removedOnlyGen = true;
+          assert.equal(gens.maxGen, BigInt(lock7.gen));
+          removeMetadataIfOwned(metadata, { gen: lock7.gen, token: lock7.token, pid: meta7.pid });
+          fs.writeFileSync(metadata, JSON.stringify({ ...meta5 }));
+        }
+      },
+    });
+    assert.equal(removedOnlyGen, true);
+    assert.equal(readAfterSoleGenRemoved, null);
 
-    // Unfenced cleanup cannot touch a fenced generation file even with matching PID.
-    removeMetadataIfOwned(metadata, { pid: meta6.pid });
-    assert.equal(fs.existsSync(genPath(lock6.gen)), true);
-
-    // External unfenced override of host.json (no lock_gen) remains readable for compatibility.
-    const externalOverride = { ...meta6, version: "old" };
-    await writeFile(metadata, JSON.stringify(externalOverride));
-    assert.deepEqual(readHostMetadata(metadata)?.record, externalOverride);
-    assert.equal(lock6.release(), true);
+    // 5. Leftover fenced host.json without any host.g.* is rejected; only unfenced legacy host.json is migrated.
+    await writeFile(metadata, JSON.stringify({ ...meta5, lock_gen: "9", lock_token: "stale" }));
+    assert.equal(readHostMetadata(metadata), null);
+    await writeFile(metadata, JSON.stringify(meta5));
+    assert.equal(readHostMetadata(metadata)?.source, "legacy");
+    assert.deepEqual(readHostMetadata(metadata)?.record, meta5);
+    // Unfenced cleanup refuses to delete a fenced gen file even with matching PID.
+    fs.writeFileSync(genPath(lock7.gen), JSON.stringify({ ...meta7, lock_gen: lock7.gen, lock_token: lock7.token }));
+    removeMetadataIfOwned(metadata, { pid: meta7.pid });
+    assert.equal(fs.existsSync(genPath(lock7.gen)), true);
+    assert.equal(lock7.release(), true);
+    assert.equal(lock6.release(), false);
+    assert.equal(lock5.release(), false);
   });
 });
 
@@ -886,7 +886,7 @@ test("wsl-host CLI reclaims dead start.lock and bypasses live lock via fast path
   const lockPath = path.join(hostDir, "start.lock");
   await mkdir(hostDir, { recursive: true });
   t.after(async () => {
-    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    const record = readHostMetadata(metadata)?.record;
     if (record) {
       const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").then((raw) => raw.split("\0")).catch(() => []);
       if (args[3] === metadata) {
@@ -915,6 +915,8 @@ test("wsl-host CLI reclaims dead start.lock and bypasses live lock via fast path
   };
   const first = await ensure();
   assert.equal(inspectLock(lockPath), null);
+  assert.equal(readHostMetadata(metadata)?.source, "gen");
+  assert.equal(fs.existsSync(metadata), false);
   // Seed a live lock and verify fast path returns the healthy host untouched.
   await writeFile(lockPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "keep-lock" }));
   const second = await ensure();
@@ -941,7 +943,7 @@ test("WslHosts returns bounded wsl_host_start_timeout on short timeout, retries 
   await cp(new URL("../", import.meta.url), skill, { recursive: true });
 
   t.after(async () => {
-    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    const record = readHostMetadata(metadata)?.record;
     if (record) {
       const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").then((raw) => raw.split("\0")).catch(() => []);
       if (args[3] === metadata) {
@@ -978,14 +980,17 @@ test("WslHosts returns bounded wsl_host_start_timeout on short timeout, retries 
   assert.equal(inspectLock(lockPath), null);
 
   // Stop the host spawned by A so B exercises a full stale-lock wait + real startup under the default budget.
-  const firstRecord = JSON.parse(await readFile(metadata, "utf8"));
+  const firstRecord = readHostMetadata(metadata)?.record;
+  assert.ok(firstRecord);
   process.kill(firstRecord.pid, "SIGTERM");
   for (let i = 0; i < 60; i++) {
     const alive = await readFile(`/proc/${firstRecord.pid}/cmdline`, "utf8").catch(() => "");
     if (!alive) break;
     await delay(50);
   }
-  await rm(metadata, { force: true });
+  for (const name of fs.readdirSync(hostDir)) {
+    if (name === "host.json" || name.startsWith("host.g.")) await rm(path.join(hostDir, name), { force: true });
+  }
 
   // B. Full 7500ms live-lock wait + real spawn completes within default WslHosts ensureTimeoutMs (17000ms).
   await writeFile(lockPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "full-stale-wait" }));
