@@ -1042,8 +1042,8 @@ impl TeamsPanel {
         }).collect::<Vec<_>>().join("\n");
         let avatars = h_flex().flex_shrink_0().children(
             collaborators.iter().take(3).enumerate().map(|(index, (member, _))| {
-                member_identity::avatar(&member.id, f32::from(font * (24. / 14.)).clamp(24., 36.))
-                    .text_size((font * (12. / 14.)).min(px(18.)))
+                member_identity::avatar(&member.id, 24.)
+                    .text_size((font * (12. / 14.)).min(px(14.)))
                     .when(index > 0, |avatar| avatar.ml(px(-6.)))
                     .border_1()
                     .border_color(theme.secondary)

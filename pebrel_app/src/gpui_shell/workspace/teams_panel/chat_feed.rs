@@ -203,8 +203,8 @@ fn chat_message_card(
     let font = theme.font_size;
     let meta_size = font * (12. / 14.);
     let meta_line = font * (16. / 14.);
-    let avatar_badge = member_identity::avatar(&message.from_id, f32::from(font * (26. / 14.)).clamp(26., 38.))
-        .text_size(meta_size.min(px(18.)));
+    let avatar_badge =
+        member_identity::avatar(&message.from_id, 26.).text_size(meta_size.min(px(14.)));
     // Only tiny plain replies can use the header's intrinsic width. Never
     // give Markdown a preferred width larger than its padded content box.
     let card_message = message.card.is_some();
