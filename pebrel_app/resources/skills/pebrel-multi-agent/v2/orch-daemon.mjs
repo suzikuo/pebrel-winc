@@ -3941,7 +3941,7 @@ export async function startDaemon({
     if (!run || run.distilled_at) return;
     // A replayed run.finished can be stale after the run was reopened by a
     // rework; only the currently terminal run may consume the dedupe key.
-    const round = Number(run.completion_round || 0); if (!["done", "failed", "cancelled"].includes(run.state)) return; if (payload && Number.isFinite(Number(payload.completion_round)) && Number(payload.completion_round) !== round) return;
+    const round = Number(run.completion_round || 0); if (!["done", "failed", "cancelled"].includes(run.state)) return; if (payload && (payload.completion_round == null || Number(payload.completion_round) !== round)) return;
     const candidateCount = Number(
       store.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0,
     );
@@ -4307,22 +4307,22 @@ export async function startDaemon({
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
         const bindings = memberManagement.revision;
-        const pr = await listPanes(); ledger.deliverability.setSettled(pr?.ok && Array.isArray(pr.result?.panes) && !pr.result.partial);
+        const pr = await listPanes();
         if (bindings !== memberManagement.revision) {
           reconcilePending = true;
-          pendingPaneScan = true;
+          pendingPaneScan = true; ledger.deliverability.setSettled(false);
           return;
         }
         if (pr?.ok && Array.isArray(pr.result?.panes)) {
           paneScanOk = !pr.result.partial;
           paneById = uniquePaneIds(pr.result.panes);
-          rememberPaneSnapshot(paneById, pr.result);
+          rememberPaneSnapshot(paneById, pr.result); ledger.deliverability.setSettled(paneScanOk);
           reconcileAcpPermissions(paneById);
           await observeQuotaPanes(paneById, pr.result);
           try {
             engine?.tick(paneById);
           } catch {}
-        }
+        } else ledger.deliverability.setSettled(false);
       }
 
       collaboration.backfillAsks();

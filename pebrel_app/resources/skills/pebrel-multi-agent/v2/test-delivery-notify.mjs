@@ -35,6 +35,14 @@ async function daemonFixture(t, options = {}) {
       await daemon.stop();
       await start();
     },
+    async http(api, body, method = body === undefined ? "GET" : "POST") {
+      const res = await fetch(`${daemon.meta.url}${api}`, {
+        method,
+        headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return res.json();
+    },
     async mcp(member, name, args = {}) {
       const res = await fetch(`${daemon.meta.url}/mcp?member=${member}`, {
         method: "POST",
@@ -344,6 +352,93 @@ test("daemon turn-end escalation falls back to general human when the coordinato
   assert.match(human[0].body, /lead/);
   assert.equal(store.listInbox("lead", { statuses: ["queued", "delivered", "seen"], limit: 200 })
     .filter((m) => m.kind === "alert").length, 0);
+});
+
+test("a discarded pane snapshot keeps settled false and defers run relay to pending instead of a false human fallback", async (t) => {
+  const f = await daemonFixture(t);
+  f.daemon.store.upsertMember({ id: "pm", role: "产研主管", cli: "pi" });
+  f.daemon.store.upsertMember({ id: "lead", role: "CEO", cli: "pi", state: "offline" });
+  f.daemon.store.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  const { store } = f.daemon;
+  f.list = () => ({ ok: false, error: { code: "pane_scan_unavailable" } });
+  await f.daemon.reconcile();
+  store.createRun({ id: "race-run", title: "Race Run" });
+  job(store, "race-job", { run_id: "race-run" });
+  store.claimJob("race-job", "dev");
+  store.completeJob("race-job", { status: "done" });
+  let first = true;
+  f.list = async () => {
+    if (first) {
+      first = false;
+      await f.http("/members", { id: "dev", role: "dev", cli: "pi", pane_id: 21, window_id: 1 });
+    }
+    return { ok: true, result: { panes: [{ pane_id: 21, task_state: "idle", state_change_seq: 1, agent: { session_id: "s21" } }] } };
+  };
+  await f.daemon.reconcile();
+  store.markRunDistilled("race-run");
+  assert.equal(store.listThreadMessages("general", 100, "human")
+    .filter((m) => m.to_id === "human" && m.body.includes("[Run 完结提醒]")).length, 0,
+  "discarded snapshot must not misclassify the offline row as confirmed");
+  const pending = store.db.prepare("SELECT state, target_id FROM notice_routes WHERE dedupe_key = ?")
+    .get("run-relay:race-run:1");
+  assert.deepEqual({ ...pending }, { state: "pending", target_id: "lead" });
+  f.list = () => ({ ok: true, result: { panes: [] } });
+  await f.daemon.reconcile();
+  await f.daemon.reconcile();
+  assert.equal(store.listThreadMessages("general", 100, "human")
+    .filter((m) => m.to_id === "human" && m.body.includes("[Run 完结提醒]") && m.body.includes("Race Run")).length, 1);
+  assert.equal(store.db.prepare("SELECT state FROM notice_routes WHERE dedupe_key = ?")
+    .get("run-relay:race-run:1").state, "sent");
+});
+
+test("an offline unbound target stays pending before the first complete scan and falls back only after detection", async (t) => {
+  const f = await daemonFixture(t);
+  f.daemon.store.upsertMember({ id: "pm", role: "产研主管", cli: "pi" });
+  f.daemon.store.upsertMember({ id: "lead", role: "CEO", cli: "pi", state: "offline" });
+  f.daemon.store.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  const { store } = f.daemon;
+  store.createRun({ id: "first-scan", title: "First Scan" });
+  job(store, "first-job", { run_id: "first-scan" });
+  store.claimJob("first-job", "dev");
+  store.completeJob("first-job", { status: "done" });
+  store.markRunDistilled("first-scan");
+  assert.equal(store.listThreadMessages("general", 100, "human")
+    .filter((m) => m.to_id === "human" && m.body.includes("[Run 完结提醒]")).length, 0,
+  "no complete pane scan yet: persistent offline state waits for detection");
+  assert.equal(store.db.prepare("SELECT state FROM notice_routes WHERE dedupe_key = ?")
+    .get("run-relay:first-scan:1").state, "pending");
+  f.list = () => ({ ok: true, result: { panes: [] } });
+  await f.daemon.reconcile();
+  const fallback = store.listThreadMessages("general", 100, "human")
+    .filter((m) => m.to_id === "human" && m.body.includes("[Run 完结提醒]") && m.body.includes("First Scan"));
+  assert.equal(fallback.length, 1);
+  assert.equal(store.db.prepare("SELECT state FROM notice_routes WHERE dedupe_key = ?")
+    .get("run-relay:first-scan:1").state, "sent");
+});
+
+test("null completion_round payloads never match legacy zero-round runs", async (t) => {
+  const f = await daemonFixture(t);
+  f.bind("lead", 11, "CEO");
+  f.bind("pm", 10, "产研主管");
+  const { store } = f.daemon;
+  store.upsertMember({ id: "dev", role: "dev", cli: "pi" });
+  await f.daemon.reconcile();
+  const ts = new Date().toISOString();
+  store.db.prepare(`INSERT INTO runs (id, title, goal, project_root, state, created_at, updated_at, completion_round, distilled_at)
+    VALUES ('legacy-null', 'Legacy Null', '', 'x', 'done', ?, ?, 0, ?)`).run(ts, ts, ts);
+  const legacyDone = store.getRun("legacy-null");
+  store.withTx((emit) => emit("run.distilled", "run", "legacy-null", { ...legacyDone, completion_round: null }));
+  store.db.prepare(`INSERT INTO runs (id, title, goal, project_root, state, created_at, updated_at, completion_round)
+    VALUES ('legacy-finished', 'Legacy Finished', '', 'x', 'done', ?, ?, 0)`).run(ts, ts);
+  const legacyFinished = store.getRun("legacy-finished");
+  store.withTx((emit) => emit("run.finished", "run", "legacy-finished", { ...legacyFinished, completion_round: null }));
+  await f.daemon.reconcile();
+  assert.equal(store.listInbox("lead", { statuses: ["queued", "delivered", "seen"], limit: 200 })
+    .filter((m) => m.body.includes("[Run 完结接力]")).length, 0);
+  assert.equal(store.listInbox("pm", { statuses: ["queued", "delivered", "seen"], limit: 200 })
+    .filter((m) => m.body.includes("[记忆蒸馏提醒]") && m.body.includes("Legacy Finished")).length, 0);
+  assert.equal(store.listThreadMessages("general", 100, "human")
+    .filter((m) => m.to_id === "human" && m.body.includes("Legacy Null")).length, 0);
 });
 
 function storeFixture(t) {

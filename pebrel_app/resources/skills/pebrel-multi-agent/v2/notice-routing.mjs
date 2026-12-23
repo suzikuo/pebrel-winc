@@ -245,7 +245,8 @@ export function createRelayNoticePump(store, { route, probe, cursorName = "deliv
     if (ev?.kind !== "run.distilled") return;
     const run = store.getRun(ev.entity_id);
     if (!run || !TERMINAL_RUN_STATES.has(String(run.state || "")) || !run.distilled_at) return;
-    const payloadRound = Number(ev.payload?.completion_round);
+    if (ev.payload?.completion_round == null) return;
+    const payloadRound = Number(ev.payload.completion_round);
     const round = Number(run.completion_round || 0);
     if (!Number.isFinite(payloadRound) || payloadRound !== round) return;
     const target = route("escalation");
@@ -290,7 +291,7 @@ export function classifyMemberDeliverability(store, memberId, { member, pane, ac
     return busy ? "busy" : "online";
   }
   const headless = Boolean(store.headless?.has(memberId));
-  if (member.state === "offline" && (member.pane_id == null || paneScanSettled)) return "offline";
+  if (member.state === "offline" && paneScanSettled) return "offline";
   if (member.pane_id == null && !headless) return paneScanSettled ? "offline" : "unknown";
   return "unknown";
 }
