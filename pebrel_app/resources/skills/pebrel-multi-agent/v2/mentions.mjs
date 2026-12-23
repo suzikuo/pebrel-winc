@@ -39,6 +39,26 @@ function consumeColumns(text, startCol, columns) {
   return { index: i, col: cols };
 }
 
+// Expand tabs to 4-column tab stops before container matching so that columns
+// of a tab that survive past a container content column remain as content
+// indentation (`\t  @全员` after a 2-column list item is six columns).
+function expandTabs(line) {
+  if (!line.includes("\t")) return line;
+  let out = "";
+  let col = 0;
+  for (const ch of line) {
+    if (ch === "\t") {
+      const spaces = 4 - (col % 4);
+      out += " ".repeat(spaces);
+      col += spaces;
+    } else {
+      out += ch;
+      col += 1;
+    }
+  }
+  return out;
+}
+
 // Container prefixes (blockquotes and list items) decide where a line's content
 // starts and when a container opened earlier ends. Fences and indented code
 // belong to the containers they were opened in: closing the container closes
@@ -101,7 +121,7 @@ function protectedMask(text) {
   while (offset < text.length) {
     const newline = text.indexOf("\n", offset);
     const lineEnd = newline === -1 ? text.length : newline;
-    const line = text.slice(offset, lineEnd).replace(/\r$/, "");
+    const line = expandTabs(text.slice(offset, lineEnd).replace(/\r$/, ""));
     const matched = matchContainers(line, containers);
     if (fence != null) {
       if (matched.ok) {
