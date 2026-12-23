@@ -235,9 +235,13 @@ impl NebulaWorkspace {
             // 切换偏好时面板可能已经关闭，旧动画标志不得保留布局占位。
             self.side_panel_anim_armed = false;
         }
-        if self.chat_in_main()
-            || (!self.side_panel_anim_armed && !self.side_panel.open)
-        {
+        if self.chat_in_main() {
+            // Teams 遮挡右栏槽；离开时按真实开关状态直接布局，不重播旧动画。
+            self.side_panel_anim_armed = false;
+            return div().into_any_element();
+        }
+        let animate = self.side_panel_anim_armed;
+        if !animate && !self.side_panel.open {
             return div().into_any_element();
         }
         let active = self.details_tab(cx);
@@ -279,17 +283,17 @@ impl NebulaWorkspace {
                 Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
                 |content, t| content.opacity(t),
             ));
-        // Instant: both 240 ms translations are dropped and the band rests at
-        // its final width, so the panel appears in place instead of sliding.
-        let band: gpui::AnyElement = if instant {
-            band.into_any_element()
-        } else {
+        // Explicit toggles arm the slide; remounts after Teams/Settings use the
+        // final geometry so they never replay a 240 ms transition from t=0.
+        let band: gpui::AnyElement = if animate {
             band.with_animation(
                 ("side-panel-push", open as usize),
                 Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
                 move |band, t| band.left(px(width * if open { 1.0 - t } else { t })),
             )
             .into_any_element()
+        } else {
+            band.into_any_element()
         };
         // L0: with a translucent shell surface, keep the drawer readable with a
         // 0.82 background scrim painted under the content.
@@ -312,15 +316,15 @@ impl NebulaWorkspace {
                     })
                     .child(band),
             );
-        if instant {
-            slot.w(px(width)).into_any_element()
-        } else {
+        if animate {
             slot.with_animation(
                 ("side-panel-slide", open as usize),
                 Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
                 move |slot, t| slot.w(px(width * if open { t } else { 1.0 - t })),
             )
             .into_any_element()
+        } else {
+            slot.w(px(width)).into_any_element()
         }
     }
 

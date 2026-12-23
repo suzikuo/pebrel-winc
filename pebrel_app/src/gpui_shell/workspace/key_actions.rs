@@ -48,6 +48,7 @@ impl NebulaWorkspace {
             return;
         }
         self.leave_settings(window, cx);
+        self.side_panel_anim_armed = false;
         if ix == self.active {
             self.reveal_active_tab();
             cx.notify();

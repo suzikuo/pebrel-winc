@@ -25,8 +25,15 @@ fn local_path(raw: &str, root: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn bare_path_tokens(body: &str) -> impl Iterator<Item = &str> {
-    body.split_whitespace()
-        .map(|s| s.trim_matches(['`', '"', '(', ')', ',', '，', '。', ';', '；']))
+    // Inline code backticks end a path token: punctuation or CJK prose after
+    // the closing backtick must never be swallowed into the chip path.
+    body.split(|c: char| c.is_whitespace() || c == '`')
+        .map(|s| {
+            s.trim_matches([
+                '`', '"', '\'', '(', ')', '[', ']', '{', '}', ',', '，', '。', '、', ';', '；', ':',
+                '：', '!', '！', '?', '？',
+            ])
+        })
         .filter(|s| {
             (s.starts_with("file://")
                 || s.starts_with(".agent-bus/")
@@ -50,6 +57,34 @@ fn chat_paths_are_local_and_project_relative() {
         bare_paths("报告 `.agent-bus/report.md` 和 pebrel_app/src/main.rs"),
         [".agent-bus/report.md", "pebrel_app/src/main.rs"]
     );
+}
+
+#[test]
+fn bare_paths_stop_at_inline_code_end_and_trailing_punctuation() {
+    assert_eq!(
+        bare_paths(
+            "已改 `pebrel_app/resources/skills/pebrel-multi-agent/v2/orch-daemon.mjs`, 但漏更新"
+        ),
+        ["pebrel_app/resources/skills/pebrel-multi-agent/v2/orch-daemon.mjs"]
+    );
+    assert_eq!(
+        bare_paths("`pebrel_app/src/main.rs`，但漏更新；以及 `.agent-bus/report.md`。"),
+        ["pebrel_app/src/main.rs", ".agent-bus/report.md"]
+    );
+    assert_eq!(
+        bare_paths("`pebrel_app/src/main.rs`但漏更新"),
+        ["pebrel_app/src/main.rs"]
+    );
+    assert_eq!(
+        bare_paths(
+            "先看 `.agent-bus/a.md`、再改 `pebrel_app/src/b.rs`，最后读 `file:///tmp/c.txt`。"
+        ),
+        [".agent-bus/a.md", "pebrel_app/src/b.rs", "file:///tmp/c.txt"]
+    );
+    // The reported tail without a project prefix must not produce a bogus chip.
+    assert!(bare_paths("`orch-daemon.mjs`, 但漏更新").is_empty());
+    // Markdown links stay owned by the markdown renderer, not bare chips.
+    assert!(bare_paths("详见 [报告](pebrel_app/src/main.rs)。").is_empty());
 }
 
 fn pasted_image(bytes: &[u8]) -> Result<PathBuf, String> {
