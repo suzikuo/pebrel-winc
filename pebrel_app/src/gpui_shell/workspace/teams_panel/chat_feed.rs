@@ -198,12 +198,13 @@ fn chat_message_card(
     let model_badge = (!own && model.show_model_badge)
         .then(|| member.and_then(format::short_model_badge))
         .flatten();
-    let avatar_badge = member_identity::avatar(&message.from_id, 26.0);
     let fg = if own { theme.foreground } else { theme.secondary_foreground };
     let bubble = if own { theme.list_active } else { theme.secondary };
     let font = theme.font_size;
     let meta_size = font * (12. / 14.);
     let meta_line = font * (16. / 14.);
+    let avatar_badge = member_identity::avatar(&message.from_id, f32::from(font * (26. / 14.)).clamp(26., 38.))
+        .text_size(meta_size.min(px(18.)));
     // Only tiny plain replies can use the header's intrinsic width. Never
     // give Markdown a preferred width larger than its padded content box.
     let card_message = message.card.is_some();
