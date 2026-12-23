@@ -45,13 +45,22 @@ export class ProjectAgentSessions {
   }
 
   async start(member, cwd) {
-    if (!this.wantsRpc(member.id, member.cli) || member.pane_id != null) return null;
-    const session = await this.startCandidate(member, cwd, this.activeKey(member.id));
-    if (session && !session.pane.exited) this.store.headless.add(member.id);
-    return session;
+    return (await this.startResult(member, cwd)).session;
+  }
+
+  async startResult(member, cwd) {
+    if (!this.wantsRpc(member.id, member.cli) || member.pane_id != null) return { session: null, created: false };
+    const { session, created } = await this.startCandidateResult(member, cwd, this.activeKey(member.id));
+    const active = Boolean(session && !session.pane.exited);
+    if (active) this.store.headless.add(member.id);
+    return { session, created: Boolean(created && active) };
   }
 
   async startCandidate(member, cwd, key = null) {
+    return (await this.startCandidateResult(member, cwd, key)).session;
+  }
+
+  async startCandidateResult(member, cwd, key = null) {
     const { id: member_id, pane_id, window_id, pebrel_process_id, pebrel_generation } = member;
     const cli = normalizeCliName(member.cli || this.store.getMember(member_id)?.cli || "pi");
     const result = await this.client.command("start", {
@@ -59,7 +68,7 @@ export class ProjectAgentSessions {
       target: { member_id, pane_id, window_id, pebrel_process_id, pebrel_generation }, cwd,
     });
     if (!result.ok) throw Object.assign(new Error(result.error), { code: result.error, status: 502 });
-    return result.session;
+    return { session: result.session, created: result.created !== false && result.reused !== true };
   }
 
   valid(session) {

@@ -1028,22 +1028,30 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
     members: [{ id: "lead", role: "CEO", cli: "pi", model: "old-lead", is_coordinator: true }],
   }, null, 2));
   const starts = [];
+  const sessions = [];
   let failStarts = true;
+  let readyGate = null;
   const host = await startAgentRuntimeHost({
     dir: hostDir,
     createSession: (options) => {
       if (failStarts) throw Object.assign(new Error("mock_start_rejected"), { code: "mock_start_rejected", status: 400 });
       starts.push({ kind: options.kind, cli: options.member.cli, model: options.model, member_model: options.member.model });
       const { target, member } = options;
+      let state = "idle";
+      const gate = readyGate;
+      readyGate = null;
       const pane = { ...target, member_id: member.id, task_state: "idle", state_change_seq: 1,
-        agent: { session_id: `mock-${member.id}` } };
+        agent: { session_id: `mock-${member.id}-${starts.length}` } };
       const session = {
-        id: `mock-${member.id}`, target, pane, paused: false, pending_permissions: [],
-        ready: async () => {}, close: async () => {},
-        snapshot: () => ({ id: session.id, target, pane: { ...pane }, paused: false, pending_permissions: [],
-          last_seq: 0, events: [] }),
+        id: `mock-${member.id}-${starts.length}`, target, pane, paused: false, pending_permissions: [],
+        get state() { return state; },
+        ready: () => gate ? gate.promise : Promise.resolve(),
+        close: async () => { state = "exited"; },
+        snapshot: () => ({ id: session.id, target, pane: { ...pane, exited: state === "exited", task_state: state },
+          paused: false, pending_permissions: [], last_seq: 0, events: [] }),
         control: async () => {}, send_turn: async () => {},
       };
+      sessions.push(session);
       return session;
     },
   });
@@ -1067,6 +1075,12 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
     });
     return { status: res.status, data: await res.json() };
   };
+  const readSeed = () => JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  const readLead = async () => (await request("members")).data.members.find((member) => member.id === "lead");
+  const bindBody = (model) => ({
+    id: "lead", role: "CEO", cli: "qodercli", model, mode: null, effort: null,
+    pane_id: null, window_id: null, adapter_host: true, launch_kind: "fresh", is_coordinator: true,
+  });
   let res = await request("mount", {});
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.deepEqual((await request("members")).data.members, []);
@@ -1081,7 +1095,7 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   assert.doesNotMatch(res.data.members[0].error, /invalid_adapter_binding/);
   assert.equal(starts.length, 0);
   assert.deepEqual((await request("members")).data.members, [], "failed fresh start publishes no member projection");
-  let seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  let seed = readSeed();
   assert.equal(seed.cli, "pi");
   assert.equal(seed.model, "old-lead");
   assert.equal(seed.pending_agent.cli, "qodercli");
@@ -1091,14 +1105,118 @@ test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and
   res = await request("start", { spawn_coordinator: true });
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(starts.length, 1);
+  assert.equal(sessions.length, 1);
   assert.deepEqual(starts[0], { kind: "qodercli", cli: "qodercli", model: "next-lead", member_model: "next-lead" });
-  const lead = (await request("members")).data.members.find((member) => member.id === "lead");
+  let lead = await readLead();
   assert.equal(lead.cli, "qodercli");
   assert.equal(lead.model, "next-lead");
   assert.equal(lead.rpc, true);
   assert.equal(lead.pending_next_start, null);
-  seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  seed = readSeed();
   assert.equal(seed.cli, "qodercli");
   assert.equal(seed.model, "next-lead");
+  assert.equal(seed.pending_agent, undefined);
+
+  // Stage a newer model, then rebind through POST /members with adapter_host and
+  // launch_kind fresh. The host answers with the existing session snapshot, so
+  // it is a reuse: live config, pending value and host creation count stay put.
+  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "second-lead" });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  res = await request("members", bindBody("second-lead"));
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.member.model, "next-lead");
+  assert.equal(sessions.length, 1);
+  assert.equal(starts.length, 1);
+  lead = await readLead();
+  assert.equal(lead.model, "next-lead", "reused host session keeps the live model");
+  assert.equal(lead.pending_next_start.model, "second-lead");
+  seed = readSeed();
+  assert.equal(seed.model, "next-lead");
+  assert.equal(seed.pending_agent.model, "second-lead");
+
+  // Duplicate and concurrent bindings of the same slot remain consistent.
+  const repeats = await Promise.all([request("members", bindBody("second-lead")), request("members", bindBody("second-lead"))]);
+  for (const repeat of repeats) assert.equal(repeat.status, 200, JSON.stringify(repeat.data));
+  assert.equal(sessions.length, 1);
+  assert.equal(starts.length, 1);
+  lead = await readLead();
+  assert.equal(lead.model, "next-lead");
+  assert.equal(lead.pending_next_start.model, "second-lead");
+
+  // Close the first host session so the next binding creates a new one. While
+  // that creation is in flight, stage a newer value; the launched second-lead
+  // becomes live but the newer third-lead stays staged.
+  sessions[0].close();
+  let releaseGate;
+  readyGate = { promise: new Promise((resolve) => { releaseGate = resolve; }) };
+  const duringStart = request("members", bindBody("second-lead"));
+  for (let i = 0; i < 200 && sessions.length < 2; i++) await sleep(5);
+  assert.equal(sessions.length, 2, "host session creation started");
+  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "third-lead" });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.pending_next_start.model, "third-lead");
+  releaseGate();
+  res = await duringStart;
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 2);
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].model, "second-lead");
+  lead = await readLead();
+  assert.equal(lead.model, "second-lead");
+  assert.equal(lead.pending_next_start.model, "third-lead", "a newer staged value survives the in-flight start");
+  seed = readSeed();
+  assert.equal(seed.model, "second-lead");
+  assert.equal(seed.pending_agent.model, "third-lead");
+
+  // The next genuine new session applies the newer staged model.
+  sessions[1].close();
+  res = await request("members", bindBody("third-lead"));
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 3);
+  assert.equal(starts.length, 3);
+  assert.equal(starts[2].model, "third-lead");
+  lead = await readLead();
+  assert.equal(lead.model, "third-lead");
+  assert.equal(lead.pending_next_start, null);
+  seed = readSeed();
+  assert.equal(seed.model, "third-lead");
+  assert.equal(seed.pending_agent, undefined);
+
+  // bindSpawnedSeat uses the same rules: reuse preserves, failure preserves,
+  // and only a confirmed new headless session publishes and commits.
+  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "fourth-lead" });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 3, "spawn reuses the active host slot");
+  assert.equal(starts.length, 3);
+  lead = await readLead();
+  assert.equal(lead.model, "third-lead");
+  assert.equal(lead.pending_next_start.model, "fourth-lead");
+  assert.equal(readSeed().pending_agent.model, "fourth-lead");
+
+  sessions[2].close();
+  failStarts = true;
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 502, JSON.stringify(res.data));
+  assert.match(res.data.error, /mock_start_rejected/);
+  lead = await readLead();
+  assert.equal(lead.model, "third-lead", "failed spawn keeps the previous live projection");
+  assert.equal(lead.pending_next_start.model, "fourth-lead");
+  seed = readSeed();
+  assert.equal(seed.model, "third-lead");
+  assert.equal(seed.pending_agent.model, "fourth-lead");
+
+  failStarts = false;
+  res = await request("members/lead/spawn", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(sessions.length, 4);
+  assert.equal(starts.length, 4);
+  assert.equal(starts[3].model, "fourth-lead");
+  lead = await readLead();
+  assert.equal(lead.model, "fourth-lead");
+  assert.equal(lead.pending_next_start, null);
+  seed = readSeed();
+  assert.equal(seed.model, "fourth-lead");
   assert.equal(seed.pending_agent, undefined);
 });

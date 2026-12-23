@@ -208,7 +208,7 @@ export async function startAgentRuntimeHost({
               current.target = Object.freeze({ ...target });
               entry.paneId = target.pane_id;
             }
-            return json(res, 200, { ok: true, session: current.snapshot() });
+            return json(res, 200, { ok: true, session: current.snapshot(), created: false });
           }
         }
         const storage = createHash("sha256").update(JSON.stringify([project, slot])).digest("hex");
@@ -230,7 +230,7 @@ export async function startAgentRuntimeHost({
         sessions.set(slot, entry);
         try {
           await entry.ready;
-          return json(res, 200, { ok: true, session: session.snapshot() });
+          return json(res, 200, { ok: true, session: session.snapshot(), created: true });
         } catch (error) {
           if (sessions.get(slot) === entry) sessions.delete(slot);
           await session.close();

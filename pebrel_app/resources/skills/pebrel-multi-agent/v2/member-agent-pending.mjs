@@ -87,24 +87,43 @@ export function normalizeRosterPendingAgents(nextTeam, previousTeam, { now = new
   return nextTeam;
 }
 
-// Returns the committed agent fields when the staged config now matches the
-// actually launched config, otherwise null (same-session rebind keeps pending).
+function pendingMatchesLaunched(pending, effective) {
+  if (pending.cli && effective.cli !== pending.cli) return false;
+  if (pending.model && effective.model !== pending.model) return false;
+  if (pending.mode && effective.mode !== pending.mode) return false;
+  if (pending.effort && effective.effort !== pending.effort) return false;
+  return true;
+}
+
+// Publish the config a newly created session actually launched with. A matching
+// staged value is applied and cleared; a newer staged value written while the
+// session was starting stays staged for the following start.
+export function applyLaunchedAgent(team, memberId, launched) {
+  if (!team || !Array.isArray(team.members)) return null;
+  const member = team.members.find((entry) => entry?.id === memberId);
+  if (!member) return null;
+  const effective = agentFieldsOf(launched ?? member);
+  member.cli = effective.cli;
+  member.model = effective.model;
+  member.mode = effective.mode;
+  member.effort = effective.effort;
+  const pending = pendingAgentOf(member);
+  const applied = Boolean(pending && pendingMatchesLaunched(pending, effective));
+  if (applied) delete member.pending_agent;
+  return { applied, agent: effective, pending_next_start: pendingAgentOf(member) };
+}
+
+// Compatibility helper: only promotes the roster live fields when the pending
+// config exactly matches the launched session (same-session rebind returns null).
 export function commitPendingAgentIfMatches(team, memberId, launched) {
   if (!team || !Array.isArray(team.members)) return null;
   const member = team.members.find((entry) => entry?.id === memberId);
   const pending = pendingAgentOf(member);
   if (!pending) return null;
   const effective = agentFieldsOf(launched ?? member);
-  if (pending.cli && effective.cli !== pending.cli) return null;
-  if (pending.model && effective.model !== pending.model) return null;
-  if (pending.mode && effective.mode !== pending.mode) return null;
-  if (pending.effort && effective.effort !== pending.effort) return null;
-  member.cli = pending.cli || member.cli;
-  member.model = pending.model || member.model || "default";
-  member.mode = pending.mode;
-  member.effort = pending.effort;
-  delete member.pending_agent;
-  return { applied: true, agent: agentFieldsOf(member) };
+  if (!pendingMatchesLaunched(pending, effective)) return null;
+  const applied = applyLaunchedAgent(team, memberId, effective);
+  return { applied: true, agent: applied.agent };
 }
 
 export function buildNextStartAgent(member, patch = {}) {

@@ -72,8 +72,8 @@
           "len": 13878
         },
         "v2/agent-runtime-host.mjs": {
-          "sha256": "227e61106572268b80b0e47b17d9d5c7ad5eda22127ad82ec4abf5ab4537e0e5",
-          "len": 16273
+          "sha256": "5bfae76dd537c87c36029bbd9f5c8984b13028491f172ffc59269d033cfd46c5",
+          "len": 16304
         },
         "v2/allowlist.mjs": {
           "sha256": "044fdf211c894d5eba6688d16f383edc325ff25ec3babf46694db6f7a8450225",
@@ -156,8 +156,8 @@
           "len": 6811
         },
         "v2/member-agent-pending.mjs": {
-          "sha256": "d91bb5da6cce47c778ea2cd59f5c2933bd51c4ac2ecb0aa933e6a7502107e645",
-          "len": 6554
+          "sha256": "2b1a0f521c8cdadb48a8a2846c729e5a79c35df2a224253b3e04be7a4c7335ca",
+          "len": 7441
         },
         "v2/member-agent-runtime.mjs": {
           "sha256": "0eb2ca016ef19ccdceb7beb1acedec39f45a92d7c4ec8e4df1b8043c209ace03",
@@ -192,8 +192,8 @@
           "len": 14466
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "97e41bae766cfd8d07691d3addb8bb4c39d719598cd9040df7195b20bdbd6eaf",
-          "len": 331646
+          "sha256": "0cef1365a54807b3f79d4ad063827a9667207c5e28c16abca9ac1015378b70a2",
+          "len": 334339
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
@@ -236,8 +236,8 @@
           "len": 140
         },
         "v2/project-agent-sessions.mjs": {
-          "sha256": "241bf1787f9ef81716f2edb13c14d2a483f528a3d5391eaa05bdf09ade7bee74",
-          "len": 6998
+          "sha256": "3e72443486473c4922ba88eb4cd913a47f80044c6dbf3424724bd3a82472070a",
+          "len": 7428
         },
         "v2/project-init.mjs": {
           "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",

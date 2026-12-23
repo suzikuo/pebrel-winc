@@ -40,7 +40,7 @@ import {
 import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
 import { ResidentApprover, computeFingerprint, APPROVAL_MODES, resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
-import { applyPendingAgent, buildNextStartAgent, commitPendingAgentIfMatches, nextStartAgentProjection, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
+import { applyLaunchedAgent, applyPendingAgent, buildNextStartAgent, commitPendingAgentIfMatches, nextStartAgentProjection, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
 import { resolveRuntimeEndpoint } from "./pebrel-runtime-client.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
 import {
@@ -695,6 +695,28 @@ export async function startDaemon({
       } catch {}
       emitDaemonEvent("member.next_start_agent_applied", "member", memberId, { member_id: memberId, agent: committed.agent });
       return committed;
+    } catch {
+      return null;
+    }
+  }
+
+  // Publish a newly created host session: the roster reflects the launched
+  // config, clearing pending only when the currently staged value matches it.
+  function recordHeadlessLaunchedAgent(memberId, launched) {
+    try {
+      const team = readTeamJson();
+      if (!team) return null;
+      const applied = applyLaunchedAgent(team, memberId, launched);
+      if (!applied) return null;
+      writeTeamDoc(team);
+      if (applied.applied) {
+        try {
+          store.recordAudit({ actor: "daemon:member", action: "member.next_start_agent_applied", target: memberId,
+            decision: "applied", rule: "next_start_agent", detail: `cli=${applied.agent.cli} model=${applied.agent.model}` });
+        } catch {}
+        emitDaemonEvent("member.next_start_agent_applied", "member", memberId, { member_id: memberId, agent: applied.agent });
+      }
+      return applied;
     } catch {
       return null;
     }
@@ -3180,10 +3202,11 @@ export async function startDaemon({
     const teamRoot = path.basename(absBus) === ".agent-bus" ? path.dirname(absBus) : absRoot;
     const workRoot = Array.isArray(team?.roots) && team.roots.length ? String(team.roots[0]) : absRoot;
     const groupName = String(groupOverride || team?.group || group || path.basename(teamRoot));
+    const spawnSeed = applyPendingAgent(team?.members?.find((entry) => entry?.id === memberId) ?? store.getMember(memberId));
     const args = [
       "--disable-warning=ExperimentalWarning", teamSpawnScript, "spawn", "--root", teamRoot, "--bus", absBus,
       "--cwd", workRoot, "--role", memberId, "--group", groupName, "--no-register",
-      ...(rpcSessions?.wantsRpc?.(memberId) ? ["--adapter-host"] : []),
+      ...(rpcSessions?.wantsRpc?.(memberId, spawnSeed?.cli) ? ["--adapter-host"] : []),
     ];
     // Let the parent own registration so a completed child cannot undo a concurrent stop/remove.
     return new Promise((resolve, reject) => {
@@ -3201,9 +3224,13 @@ export async function startDaemon({
   }
 
   async function startHeadlessSession(member) {
-    const session = await rpcSessions.start(member, member.worktree || absRoot);
+    const result = typeof rpcSessions.startResult === 'function'
+      ? await rpcSessions.startResult(member, member.worktree || absRoot)
+      : { session: await rpcSessions.start(member, member.worktree || absRoot), created: true };
+    const session = result?.session;
     if (!session || session.pane.exited) throw memberOperationError('adapter_start_failed', 502);
-    return { session, state: member.current_job_id || session.pane.task_state === 'running' ? 'running' : 'idle' };
+    return { session, created: result.created === true,
+      state: member.current_job_id || session.pane.task_state === 'running' ? 'running' : 'idle' };
   }
 
   async function startHeadless(member) {
@@ -3213,6 +3240,34 @@ export async function startDaemon({
 
   async function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
     const effective = applyPendingAgent(seed);
+    const before = store.getMember(seed.id);
+    if (receipt.adapter_host) {
+      const candidate = {
+        ...effective,
+        pane_id: null,
+        window_id: null,
+        worktree: receipt.worktree ?? seed.worktree ?? before?.worktree ?? null,
+        current_job_id: before?.current_job_id ?? null,
+      };
+      const started = await startHeadlessSession(candidate);
+      if (!started.created) {
+        // Host reused an existing session: keep its live projection and pending.
+        return store.getMember(seed.id) ?? before ?? { ...seed, pane_id: null, window_id: null };
+      }
+      const saved = store.upsertMember({
+        ...effective,
+        pebrel_process_id: receipt.pebrel_process_id,
+        pebrel_generation: receipt.pebrel_generation,
+        pane_id: null,
+        window_id: null,
+        worktree: candidate.worktree,
+        branch: receipt.branch ?? seed.branch ?? null,
+        state: started.state,
+      });
+      persistMemberRepoRoot(saved.id, receipt.repo_root);
+      recordHeadlessLaunchedAgent(seed.id, saved);
+      return saved;
+    }
     const saved = store.upsertMember({
       ...effective,
       pebrel_process_id: receipt.pebrel_process_id,
@@ -3221,12 +3276,11 @@ export async function startDaemon({
       window_id: receipt.window_id == null ? null : Number(receipt.window_id),
       worktree: receipt.worktree ?? seed.worktree ?? null,
       branch: receipt.branch ?? seed.branch ?? null,
-      state: receipt.adapter_host ? 'offline' : state,
+      state,
     });
     persistMemberRepoRoot(saved.id, receipt.repo_root);
-    const finalMember = receipt.adapter_host ? await startHeadless(saved) : saved;
-    commitStagedAgent(seed.id, finalMember);
-    return finalMember;
+    commitStagedAgent(seed.id, saved);
+    return saved;
   }
 
   // Fallback signal source: 5s tick over the last daemon pane snapshot. When the
@@ -4939,17 +4993,24 @@ export async function startDaemon({
             worktree: body.worktree ?? before?.worktree ?? null,
             current_job_id: body.current_job_id ?? before?.current_job_id ?? null,
           };
-          const { state } = await startHeadlessSession(candidate);
-          member = store.upsertMember({ ...body, pane_id: null, window_id: null, state }, { verifiedPane });
+          const started = await startHeadlessSession(candidate);
+          if (!started.created) {
+            // The host reused the slot's existing session. Keep the actual
+            // live config and staged pending value, and publish no projection.
+            const current = store.getMember(body.id) ?? before;
+            return sendJson(res, 200, { ok: true, member: current });
+          }
+          member = store.upsertMember({ ...body, pane_id: null, window_id: null, state: started.state }, { verifiedPane });
         } else {
           member = store.upsertMember(body, { verifiedPane });
         }
         if (before && body.pane_id != null && !samePaneBinding(before, member)) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
         if (body.pane_id != null || headless) memberManagement.changed(member.id);
-        // Only a fresh binding / freshly started headless session may promote
+        // Only a fresh binding / freshly created headless session may promote
         // pending_agent; a same-session reuse or explicit reuse keeps it staged.
-        if ((body.pane_id != null || headless) && !reusedBinding) commitStagedAgent(member.id, member);
+        if (headless && !reusedBinding) recordHeadlessLaunchedAgent(member.id, member);
+        else if (body.pane_id != null && !reusedBinding) commitStagedAgent(member.id, member);
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
