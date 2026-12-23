@@ -768,7 +768,7 @@ pub(super) fn attachment_tiles<T: 'static>(
             let remove = file.clone();
             let draft_key = (project_id.to_owned(), thread.to_owned());
             let selector = format!("remove-file-{index}");
-            item = item.child(Button::new(SharedString::from(selector.clone()))
+            let remove_button = Button::new(SharedString::from(selector.clone()))
                 .small()
                 .ghost()
                 .flex_shrink_0()
@@ -781,6 +781,7 @@ pub(super) fn attachment_tiles<T: 'static>(
                         panel.remove_draft_file(&remove, cx);
                     }
                 }));
+            item = item.child(remove_button);
         }
         row = row.child(item);
     }
