@@ -1145,11 +1145,11 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsStopConfirmAction).to_owned();
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
-            teams_dialog(dialog, window, 200.0, &scroll, div()
+            teams_dialog(dialog, window, cx, 200.0, &scroll, div()
                         .debug_selector(|| "teams-member-stop-dialog".to_owned())
                         .text_sm()
                         .child(body.clone()))

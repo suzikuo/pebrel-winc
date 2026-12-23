@@ -134,9 +134,23 @@ fn member_row(
                 )
                 .child(div().flex_shrink_0().text_color(theme.muted_foreground).child("›"))
                 .when(!disabled, |card| {
-                    card.tab_index(0)
+                    let key_owner = stream_owner.clone();
+                    let key_member = stream_member.clone();
+                    card.role(gpui::Role::Button)
+                        .tab_index(0)
                         .cursor_pointer()
                         .active(|s| s.bg(theme.border))
+                        .on_key_down(move |event, window, cx| {
+                            if selectors::is_activate_key(event, false) {
+                                cx.stop_propagation();
+                                if let Some(panel) = key_owner.upgrade() {
+                                    window.close_dialog(cx);
+                                    panel.update(cx, |p, cx| {
+                                        p.open_member_output(&key_member, window, cx)
+                                    });
+                                }
+                            }
+                        })
                         .on_click(move |_, window, cx| {
                             if let Some(panel) = stream_owner.upgrade() {
                                 window.close_dialog(cx);
@@ -243,7 +257,7 @@ impl TeamsPanel {
         let project = self.data.project.as_ref().map(|p| p.id.clone());
         self.decide_dialog_error = None;
         let scroll = gpui::ScrollHandle::new();
-        let picker = selectors::DialogPickerState::new(cx);
+        let picker = selectors::DialogPickerState::with_ime_inputs(cx, &[&title]);
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm = confirming.get();
             let mut body = v_flex().gap_2().debug_selector(|| "teams-group-dialog".into());

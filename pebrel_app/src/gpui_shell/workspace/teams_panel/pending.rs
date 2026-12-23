@@ -261,13 +261,14 @@ impl TeamsPanel {
             .unwrap_or_else(|| member.clone());
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let owner = owner.clone();
             let target = target.clone();
             let member = member.clone();
             teams_dialog(
                 dialog,
                 window,
+                cx,
                 220.,
                 &scroll,
                 div().child(format!("跳过 {name} 当前批次的 {count} 条暂缓消息？")),
@@ -339,6 +340,16 @@ impl TeamsPanel {
                 .hover(move |style| style.bg(hover_bg))
                 .focus(move |style| style.border_color(ring))
                 .debug_selector(|| "teams-member-pending".into())
+                .on_key_down({
+                    let member = member.clone();
+                    cx.listener(move |panel, event, window, cx| {
+                        if selectors::is_activate_key(event, false) {
+                            cx.stop_propagation();
+                            panel.detail_focus.focus(window, cx);
+                            panel.open_pending(&member, cx);
+                        }
+                    })
+                })
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.detail_focus.focus(window, cx);
                     panel.open_pending(&member, cx);

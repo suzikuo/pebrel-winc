@@ -129,7 +129,7 @@ impl TeamsPanel {
             let owner = owner.clone();
             let id = project.id.clone();
             let error = error.clone();
-            teams_dialog(dialog, window, 260., &scroll, content)
+            teams_dialog(dialog, window, cx, 260., &scroll, content)
                 .title(CLEAR_LABEL)
                 .overlay_closable(false)
                 .keyboard(!busy)

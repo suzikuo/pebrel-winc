@@ -110,7 +110,7 @@ impl TeamsPanel {
                 .then_some(&panel.data.approval_config);
             let mut content = v_flex().gap_2().w_full().debug_selector(|| "teams-approver-model-dialog".into());
             let Some(model) = config.and_then(|config| config.approver_model.as_ref()) else {
-                return teams_dialog(dialog, window, 240., &scroll, content.child("审批模型不可用"))
+                return teams_dialog(dialog, window, cx, 240., &scroll, content.child("审批模型不可用"))
                     .title("审批模型")
                     .close_button(true);
             };
@@ -172,7 +172,7 @@ impl TeamsPanel {
                         }),
                 );
             }
-            teams_dialog(dialog, window, 320., &scroll, content)
+            teams_dialog(dialog, window, cx, 320., &scroll, content)
                 .title("审批模型")
                 .footer(footer)
         });
@@ -586,7 +586,7 @@ impl TeamsPanel {
                     ),
             );
 
-            teams_dialog(dialog, window, estimated, &scroll, content)
+            teams_dialog(dialog, window, cx, estimated, &scroll, content)
                 .overlay_closable(true)
                 .title(title.clone())
                 .footer(

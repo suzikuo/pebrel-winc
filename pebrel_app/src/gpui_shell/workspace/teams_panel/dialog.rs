@@ -4,38 +4,12 @@ use super::*;
 pub(super) fn teams_dialog(
     dialog: Dialog,
     window: &Window,
+    cx: &App,
     estimated: f32,
     scroll: &gpui::ScrollHandle,
     content: impl IntoElement,
 ) -> Dialog {
-    // Reserve the centered top margin as well as the header, actions and padding.
-    let height = f32::from(window.viewport_size().height);
-    let margin = ((height - estimated) * 0.5).max(16.);
-    let limit = (height - margin - 160.).clamp(40., 560.);
-    let body = div()
-        .relative()
-        .w_full()
-        .min_h_0()
-        .child(
-            div()
-                .id("teams-dialog-scroll")
-                .debug_selector(|| "teams-dialog-scroll".to_owned())
-                .max_h(px(limit))
-                .w_full()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .child(div().w_full().pr_3().child(content)),
-        )
-        .child(
-            div()
-                .absolute()
-                .right_0()
-                .top_0()
-                .bottom_0()
-                .w(px(12.))
-                .child(gpui_component::scroll::Scrollbar::vertical(scroll)),
-        );
-    center_modal_dialog(dialog, window, estimated).close_button(false).keyboard(true).child(body)
+    teams_dialog_with_picker(dialog, window, cx, estimated, scroll, None, content)
 }
 
 /// Teams modal with an opaque `popover` surface and optional dialog-owned
@@ -65,6 +39,8 @@ pub(super) fn teams_dialog_with_picker(
     });
     let popup_layer = picker.and_then(|picker| picker.render_layer(window, cx));
     let body_picker = picker.cloned();
+    let ime_action_picker = picker.cloned();
+    let ime_key_picker = picker.cloned();
     let body = div()
         .relative()
         .w_full()
@@ -72,6 +48,22 @@ pub(super) fn teams_dialog_with_picker(
         .when_some(body_picker, |body, picker| {
             body.capture_any_mouse_down(move |event, window, cx| {
                 picker.dismiss_if_outside(event.position, window, cx);
+            })
+        })
+        .when_some(ime_action_picker, |body, picker| {
+            body.capture_action(move |_: &gpui_component::input::Escape, window, cx| {
+                if picker.consume_protected_ime_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            })
+        })
+        .when_some(ime_key_picker, |body, picker| {
+            body.capture_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape"
+                    && picker.consume_protected_ime_escape(window, cx)
+                {
+                    cx.stop_propagation();
+                }
             })
         })
         .child(
@@ -107,7 +99,7 @@ pub(super) fn teams_dialog_with_picker(
         })
         .when_some(ok_picker, |dialog, ok_picker| {
             dialog.on_ok(move |_, window, cx| {
-                if ok_picker.any_open() {
+                if ok_picker.is_list_focused(window) {
                     ok_picker.select_highlighted(window, cx);
                 }
                 false

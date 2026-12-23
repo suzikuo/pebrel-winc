@@ -1076,7 +1076,7 @@ impl TeamsPanel {
                     ),
             );
 
-            teams_dialog(dialog, window, 360.0, &scroll, content)
+            teams_dialog(dialog, window, cx, 360.0, &scroll, content)
                 .overlay_closable(true)
                 .title(title.clone())
                 .footer(

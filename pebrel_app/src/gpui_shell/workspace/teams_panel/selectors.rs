@@ -16,6 +16,12 @@ pub(super) fn selectable_chip(id: impl Into<SharedString>, selected: bool) -> Bu
     }
 }
 
+/// Matches Enter/Space (and optionally ArrowDown) for custom Role::Button divs.
+pub(super) fn is_activate_key(event: &gpui::KeyDownEvent, allow_down: bool) -> bool {
+    let key = event.keystroke.key.as_str();
+    matches!(key, "enter" | "space" | " ") || (allow_down && key == "down")
+}
+
 /// Borderless popup option row with hover fill, keyboard highlight, and a fixed
 /// right-column checkmark for the selected value.
 pub(super) fn selectable_row(
@@ -75,6 +81,7 @@ struct DialogPickerInner {
     popup_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     scroll_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     trigger_focus_handles: HashMap<String, gpui::FocusHandle>,
+    protected_inputs: Vec<Entity<InputState>>,
 }
 
 /// Per-dialog state owning at most one anchored choice list. Dropped
@@ -84,6 +91,10 @@ pub(super) struct DialogPickerState(Rc<RefCell<DialogPickerInner>>);
 
 impl DialogPickerState {
     pub(super) fn new(cx: &App) -> Self {
+        Self::with_ime_inputs(cx, &[])
+    }
+
+    pub(super) fn with_ime_inputs(cx: &App, inputs: &[&Entity<InputState>]) -> Self {
         Self(Rc::new(RefCell::new(DialogPickerInner {
             active: None,
             scroll: gpui::ScrollHandle::new(),
@@ -92,6 +103,7 @@ impl DialogPickerState {
             popup_bounds: None,
             scroll_bounds: None,
             trigger_focus_handles: HashMap::new(),
+            protected_inputs: inputs.iter().map(|input| (*input).clone()).collect(),
         })))
     }
 
@@ -101,6 +113,11 @@ impl DialogPickerState {
 
     pub(super) fn any_open(&self) -> bool {
         self.0.borrow().active.is_some()
+    }
+
+    pub(super) fn is_list_focused(&self, window: &Window) -> bool {
+        let inner = self.0.borrow();
+        inner.active.is_some() && inner.list_focus.is_focused(window)
     }
 
     pub(super) fn trigger_focus(&self, id: &str, cx: &App) -> gpui::FocusHandle {
@@ -119,7 +136,7 @@ impl DialogPickerState {
         let needs_refresh = changed && inner.active.is_some();
         drop(inner);
         if needs_refresh {
-            window.on_next_frame(|_, _| {});
+            window.on_next_frame(|window, _| window.refresh());
         }
     }
 
@@ -135,7 +152,7 @@ impl DialogPickerState {
         let needs_refresh = changed && inner.active.as_ref().is_some_and(|active| active.id == id);
         drop(inner);
         if needs_refresh {
-            window.on_next_frame(|_, _| {});
+            window.on_next_frame(|window, _| window.refresh());
         }
     }
 
@@ -217,10 +234,18 @@ impl DialogPickerState {
         window.refresh();
     }
 
-    pub(super) fn close_if_ime_inactive(&self, window: &mut Window, cx: &mut App) -> bool {
+    /// Dismiss active IME composition on any protected input before closing
+    /// either the picker or the modal. Returns true if composition was consumed.
+    pub(super) fn consume_protected_ime_escape(&self, window: &mut Window, cx: &mut App) -> bool {
         use gpui::EntityInputHandler as _;
-        let ime = self.0.borrow().active.as_ref().and_then(|active| active.ime_input.clone());
-        if let Some(input) = ime {
+        let mut inputs = self.0.borrow().protected_inputs.clone();
+        if let Some(active_ime) =
+            self.0.borrow().active.as_ref().and_then(|active| active.ime_input.clone())
+            && !inputs.iter().any(|input| input == &active_ime)
+        {
+            inputs.push(active_ime);
+        }
+        for input in inputs {
             let handled = input.update(cx, |state, cx| {
                 if state.marked_text_range(window, cx).is_none() {
                     return false;
@@ -231,6 +256,13 @@ impl DialogPickerState {
             if handled {
                 return true;
             }
+        }
+        false
+    }
+
+    pub(super) fn close_if_ime_inactive(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.consume_protected_ime_escape(window, cx) {
+            return true;
         }
         if self.any_open() {
             self.close(true, window, cx);
@@ -294,19 +326,17 @@ impl DialogPickerState {
                 inner.list_focus.clone(),
             )
         };
-        // Auto-close when the anchor field scrolls completely outside the modal body.
+        // Auto-close immediately when the anchor field scrolls outside the modal body.
         if let Some(sb) = scroll_bounds
             && (anchor.bottom() <= sb.top()
                 || anchor.top() >= sb.bottom()
                 || anchor.right() <= sb.left()
                 || anchor.left() >= sb.right())
         {
-            let state = self.clone();
-            window.on_next_frame(move |window, cx| {
-                if state.is_open(&id) {
-                    state.close(false, window, cx);
-                }
-            });
+            let mut inner = self.0.borrow_mut();
+            inner.popup_bounds = None;
+            inner.active = None;
+            drop(inner);
             return None;
         }
         let viewport = window.viewport_size();
@@ -544,14 +574,38 @@ pub(super) fn field_picker(
         .rounded_md()
         .border_1()
         .border_color(if open { theme.ring } else { theme.input })
-        .bg(theme.background)
-        .text_color(if disabled { theme.muted_foreground } else { theme.foreground })
+        .bg(theme.popover)
+        .text_color(if disabled { theme.muted_foreground } else { theme.popover_foreground })
         .when(!disabled && !choices.is_empty(), |row| {
             let hover_bg = theme.secondary.opacity(0.6);
             let ring = theme.ring;
+            let key_state = state.clone();
+            let key_id = toggle_id.clone();
+            let key_choices = choices.clone();
+            let key_value = current_value.clone();
+            let key_select = on_select.clone();
+            let key_option = option_selector.clone();
+            let key_focus = focus.clone();
+            let key_ime = ime_input.clone();
             row.cursor_pointer()
                 .hover(move |style| style.bg(hover_bg))
                 .focus(move |style| style.border_color(ring))
+                .on_key_down(move |event, window, cx| {
+                    if is_activate_key(event, true) {
+                        cx.stop_propagation();
+                        key_state.toggle(
+                            key_id.clone(),
+                            key_choices.clone(),
+                            key_value.clone(),
+                            key_select.clone(),
+                            key_option.clone(),
+                            Some(key_focus.clone()),
+                            key_ime.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                })
                 .on_click(move |_, window, cx| {
                     state.toggle(
                         toggle_id.clone(),

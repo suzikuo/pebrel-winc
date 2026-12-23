@@ -26,11 +26,28 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let switched_home = self.chat_detail.top() != Some(&chat_details::ChatDetailView::Members);
+        if switched_home {
+            self.show_chat_detail(chat_details::ChatDetailView::Members, cx);
+        }
         self.sync_watchers_fold();
         self.watchers_fold.force_open();
-        self.chat_detail.scroll.scroll_to_bottom();
-        let focus = self.chat_detail.watchers_header_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        // Index 2 in the home scroll column is `render_detail_team`, which holds
+        // the scripts & self-healing section without overshooting its header.
+        self.chat_detail.scroll.scroll_to_item(2);
+        let focus = self
+            .chat_detail
+            .watchers_header_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         focus.focus(window, cx);
+        if switched_home {
+            let next_focus = focus.clone();
+            window.on_next_frame(move |window, cx| {
+                next_focus.focus(window, cx);
+                window.refresh();
+            });
+        }
         cx.notify();
     }
 
@@ -71,6 +88,12 @@ impl TeamsPanel {
             .aria_label(format!("{label} · {action_label}"))
             .hover(|style| style.bg(danger.opacity(0.18)))
             .focus(|style| style.border_color(theme.ring))
+            .on_key_down(cx.listener(|panel, event, window, cx| {
+                if selectors::is_activate_key(event, false) {
+                    cx.stop_propagation();
+                    panel.reveal_watchers_section(window, cx);
+                }
+            }))
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.reveal_watchers_section(window, cx);
             }))
@@ -145,6 +168,12 @@ impl TeamsPanel {
             .border_color(gpui::transparent_black())
             .hover(move |style| style.bg(hover))
             .focus(move |style| style.border_color(ring))
+            .on_key_down(cx.listener(|panel, event, _, cx| {
+                if selectors::is_activate_key(event, false) {
+                    cx.stop_propagation();
+                    panel.toggle_watchers_section(cx);
+                }
+            }))
             .on_click(cx.listener(|panel, _, _, cx| panel.toggle_watchers_section(cx)))
             .debug_selector(move || section_id.to_owned())
             .child(div().flex_shrink_0().text_xs().text_color(muted).child(if expanded { "▾" } else { "▸" }))

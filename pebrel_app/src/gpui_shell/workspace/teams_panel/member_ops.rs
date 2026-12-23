@@ -138,7 +138,7 @@ impl TeamsPanel {
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
             let confirm_input = dialog_input.clone();
-            teams_dialog(dialog, window, 320.0, &scroll, v_flex()
+            teams_dialog(dialog, window, cx, 320.0, &scroll, v_flex()
                         .w_full()
                         .gap_1()
                         .child(
@@ -268,11 +268,11 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsRemoveMember).to_owned();
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
-            teams_dialog(dialog, window, 200.0, &scroll, div().text_sm().child(body.clone()))
+            teams_dialog(dialog, window, cx, 200.0, &scroll, div().text_sm().child(body.clone()))
                 .overlay_closable(true)
                 .title(title.clone())
                 .footer(

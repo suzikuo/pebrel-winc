@@ -830,6 +830,7 @@ impl TeamsPanel {
                         let stop_entity = entity.clone();
                         let stop_label = language.format(Message::WorkspaceTeamsWorkspaceStop, &[("team", &team_name)]);
                         let pid = project.id.clone();
+                        let confirm_name = team_name.clone();
                         menu = menu.separator().item(
                             PopupMenuItem::element(move |_, _| {
                                 div()
@@ -837,19 +838,22 @@ impl TeamsPanel {
                                     .child(stop_label.clone())
                             })
                             .disabled(!online || busy)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 if let Some(panel) = stop_entity.upgrade() {
                                     let _ = panel.update(cx, |panel, cx| {
-                                        if panel.online && panel.data.project.as_ref().is_some_and(|p| p.id == pid && p.state == "running") {
-                                            panel.stop_team(cx);
-                                        }
+                                        panel.open_stop_team_confirm_dialog(
+                                            pid.clone(),
+                                            confirm_name.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 }
                             }),
                         );
                     }
-                    // Single disband entry: ephemeral teams confirm via their own
-                    // request path; regular teams open the confirmation dialog.
+                    // Single disband entry: both regular and ephemeral teams go
+                    // through an explicit confirmation modal naming the team.
                     let disband_entity = entity.clone();
                     let disband_label = if project.ephemeral {
                         format!("解散 {team_name}")
@@ -858,6 +862,7 @@ impl TeamsPanel {
                     };
                     let ephemeral = project.ephemeral;
                     let pid = project.id.clone();
+                    let confirm_name = team_name.clone();
                     menu = menu.separator().item(
                         PopupMenuItem::element(move |_, cx| {
                             div()
@@ -870,7 +875,12 @@ impl TeamsPanel {
                             if let Some(panel) = disband_entity.upgrade() {
                                 let _ = panel.update(cx, |panel, cx| {
                                     if ephemeral {
-                                        panel.run_ephemeral(ephemeral::Request::Disband(pid.clone()), cx);
+                                        panel.open_ephemeral_disband_confirm_dialog(
+                                            pid.clone(),
+                                            confirm_name.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     } else {
                                         panel.open_disband_dialog(window, cx);
                                     }
@@ -882,6 +892,150 @@ impl TeamsPanel {
                 menu
             })
             .into_any_element()
+    }
+
+    fn open_stop_team_confirm_dialog(
+        &mut self,
+        project_id: String,
+        team_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.online
+            || self.controlling.is_some()
+            || self.hub_starting
+            || self.disbanding.is_some()
+            || !self.data.project.as_ref().is_some_and(|p| p.id == project_id && p.state == "running")
+        {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        let title = format!("停止团队 · {team_name}");
+        let body = format!("确定要停止团队「{team_name}」吗？运行中的成员会话将被关闭。");
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
+            let confirm_owner = owner.clone();
+            let confirm_pid = project_id.clone();
+            teams_dialog(
+                dialog,
+                window,
+                cx,
+                220.0,
+                &scroll,
+                div()
+                    .debug_selector(|| "teams-detail-team-stop-dialog".to_owned())
+                    .text_sm()
+                    .child(body.clone()),
+            )
+            .overlay_closable(true)
+            .title(title.clone())
+            .on_ok(|_, _, _| false)
+            .footer(
+                DialogFooter::new()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("teams-detail-team-stop-cancel")
+                            .debug_selector(|| "teams-detail-team-stop-cancel".to_owned())
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("teams-detail-team-stop-confirm")
+                            .danger()
+                            .debug_selector(|| "teams-detail-team-stop-confirm".to_owned())
+                            .label("停止团队")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if let Some(panel) = confirm_owner.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        let busy = panel.controlling.is_some()
+                                            || panel.hub_starting
+                                            || panel.disbanding.is_some();
+                                        if panel.online
+                                            && !busy
+                                            && panel.data.project.as_ref().is_some_and(|p| {
+                                                p.id == confirm_pid && p.state == "running"
+                                            })
+                                        {
+                                            panel.stop_team(cx);
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn open_ephemeral_disband_confirm_dialog(
+        &mut self,
+        project_id: String,
+        team_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.online
+            || self.ephemeral_busy()
+            || !self.data.project.as_ref().is_some_and(|p| p.id == project_id && p.ephemeral)
+        {
+            return;
+        }
+        let owner = cx.entity().downgrade();
+        let scroll = gpui::ScrollHandle::new();
+        let title = format!("解散临时团队 · {team_name}");
+        let body = format!("确定要解散临时团队「{team_name}」吗？解散后可依据失败提示重试。");
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
+            let confirm_owner = owner.clone();
+            let confirm_pid = project_id.clone();
+            teams_dialog(
+                dialog,
+                window,
+                cx,
+                220.0,
+                &scroll,
+                div()
+                    .debug_selector(|| "teams-ephemeral-disband-dialog".to_owned())
+                    .text_sm()
+                    .child(body.clone()),
+            )
+            .overlay_closable(true)
+            .title(title.clone())
+            .on_ok(|_, _, _| false)
+            .footer(
+                DialogFooter::new()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("teams-ephemeral-disband-cancel")
+                            .debug_selector(|| "teams-ephemeral-disband-cancel".to_owned())
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("teams-ephemeral-disband-confirm")
+                            .danger()
+                            .debug_selector(|| "teams-ephemeral-disband-confirm".to_owned())
+                            .label("解散团队")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if let Some(panel) = confirm_owner.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if panel.online
+                                            && !panel.ephemeral_busy()
+                                            && panel.data.project.as_ref().is_some_and(|p| {
+                                                p.id == confirm_pid && p.ephemeral
+                                            })
+                                        {
+                                            panel.run_ephemeral(
+                                                ephemeral::Request::Disband(confirm_pid.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        });
     }
 
     fn render_detail_team(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1056,6 +1210,20 @@ impl TeamsPanel {
                             .hover(move |style| style.bg(hover_bg))
                             .focus(move |style| style.border_color(ring))
                             .debug_selector(|| "teams-detail-open-job".to_owned())
+                            .on_key_down({
+                                let job_id = job_id.clone();
+                                cx.listener(move |panel, event, window, cx| {
+                                    if selectors::is_activate_key(event, false) {
+                                        cx.stop_propagation();
+                                        panel.release_agent_stream(cx);
+                                        panel.push_chat_detail(
+                                            ChatDetailView::Task(job_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
+                            })
                             .on_click(cx.listener(move |panel, _, window, cx| {
                                 panel.release_agent_stream(cx);
                                 panel.push_chat_detail(ChatDetailView::Task(job_id.clone()), window, cx);

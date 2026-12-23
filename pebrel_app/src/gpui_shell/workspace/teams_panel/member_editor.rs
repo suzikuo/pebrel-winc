@@ -178,7 +178,7 @@ impl TeamsPanel {
         self.ensure_cli_catalog(cx);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        let picker = selectors::DialogPickerState::new(cx);
+        let picker = selectors::DialogPickerState::with_ime_inputs(cx, &[&model]);
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let title =
@@ -282,12 +282,20 @@ impl TeamsPanel {
                 let model_ime = model.clone();
                 let theme = cx.theme();
                 let model_field_border = if model_open { theme.ring } else { theme.input };
-                let model_field_bg = theme.background;
+                let model_field_bg = theme.popover;
                 let model_ring = theme.ring;
                 let model_hover = theme.secondary.opacity(0.6);
                 let model_icon_color = theme.muted_foreground;
                 let model_toggle_enabled = !model_choices.is_empty();
                 let model_current = typed_model.clone();
+                let close_picker_on_input = picker.clone();
+                let model_key_picker = picker.clone();
+                let model_key_choices = model_choices.clone();
+                let model_key_current = model_current.clone();
+                let model_key_select = on_model_select.clone();
+                let model_key_option = model_option_sel.clone();
+                let model_key_focus = model_toggle_focus.clone();
+                let model_key_ime = model_ime.clone();
                 let model_field = selectors::measure_field(
                     "teams-member-agent-model".into(),
                     &picker,
@@ -306,6 +314,12 @@ impl TeamsPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .debug_selector(|| "teams-member-agent-model-input".into())
+                                .capture_any_mouse_down(move |_, window, cx| {
+                                    // Entering the text input dismisses any open dropdown so Enter submits/edits instead of selecting a list item.
+                                    if close_picker_on_input.is_open("teams-member-agent-model") {
+                                        close_picker_on_input.close(false, window, cx);
+                                    }
+                                })
                                 .child(Input::new(&model).appearance(false).w_full()),
                         )
                         .child(
@@ -333,6 +347,22 @@ impl TeamsPanel {
                                 .when(model_toggle_enabled, |btn| {
                                     btn.cursor_pointer()
                                         .hover(move |style| style.bg(model_hover))
+                                        .on_key_down(move |event, window, cx| {
+                                            if selectors::is_activate_key(event, true) {
+                                                cx.stop_propagation();
+                                                model_key_picker.toggle(
+                                                    "teams-member-agent-model".into(),
+                                                    model_key_choices.clone(),
+                                                    model_key_current.clone(),
+                                                    model_key_select.clone(),
+                                                    model_key_option.clone(),
+                                                    Some(model_key_focus.clone()),
+                                                    Some(model_key_ime.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })
                                         .on_click(move |_, window, cx| {
                                             model_picker.toggle(
                                                 "teams-member-agent-model".into(),

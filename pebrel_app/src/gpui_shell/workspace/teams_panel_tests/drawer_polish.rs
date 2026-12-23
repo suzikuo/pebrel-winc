@@ -415,3 +415,375 @@ fn member_detail_long_job_and_short_window_keep_stream_and_composer_visible(
     assert!(transcript.size.height > px(0.0), "transcript viewport must remain visible");
     assert!(injection.bottom() <= drawer.bottom(), "bottom input must stay inside drawer");
 }
+
+#[gpui::test]
+fn custom_model_enter_keeps_typed_value_and_does_not_select_dropdown_item(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    window.simulate_resize(size(px(900.), px(640.)));
+    let mut data = drawer_snapshot();
+    data.members[2].state = "idle".into();
+    let submitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = submitted.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.cli_catalog = Some(vec![crate::teams::TeamCli {
+            id: "claude".into(),
+            models: vec!["anthropic/claude-sonnet-4".into()],
+        }]);
+        panel.switch_member_model_fn = Arc::new(move |_, _, cli, model, _| {
+            sink.lock().unwrap().push(format!("{cli}/{model}"));
+            Ok(crate::teams::MemberModelUpdateOutcome::HotSwitched)
+        });
+        panel.refresh(cx);
+    });
+    draw(window);
+    panel.update_in(window, |panel, window, cx| panel.open_member_agent_editor("pm", window, cx));
+    draw(window);
+
+    // Open dropdown, then click directly into the model text input.
+    click_control(window, "teams-member-agent-model");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-agent-model-popup").is_some());
+    click_control(window, "teams-member-agent-model-input");
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-member-agent-model-popup").is_none(),
+        "entering model text input must dismiss dropdown so Enter never overwrites typed model"
+    );
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("my-custom-model-v9");
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-agent-dialog").is_some());
+    click_control(window, "teams-member-agent-apply");
+    window.run_until_parked();
+    draw(window);
+    assert_eq!(*submitted.lock().unwrap(), vec!["claude/my-custom-model-v9".to_owned()]);
+}
+
+#[gpui::test]
+fn ime_escape_in_modal_cancels_composition_before_closing_picker_or_dialog(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let (panel, window) = open_conversation(cx);
+    let mut data = drawer_snapshot();
+    data.members[2].state = "idle".into();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.refresh(cx);
+    });
+    draw(window);
+
+    window.update(|window, cx| {
+        let model = cx.new(|cx| InputState::new(window, cx).default_value("abc"));
+        let picker = super::super::selectors::DialogPickerState::with_ime_inputs(cx, &[&model]);
+        // Closed picker + active IME composition: consumes composition, returns true.
+        model.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "pin", None, window, cx);
+            assert!(state.marked_text_range(window, cx).is_some());
+        });
+        assert!(picker.close_if_ime_inactive(window, cx));
+        model.update(cx, |state, cx| {
+            assert!(state.marked_text_range(window, cx).is_none());
+        });
+        // Second Escape with no IME composition and closed picker returns false (closes modal).
+        assert!(!picker.close_if_ime_inactive(window, cx));
+
+        // Open picker + active IME composition: consumes composition first, keeps picker open!
+        picker.toggle(
+            "test-picker".into(),
+            vec![("a".into(), "A".into())],
+            "a".into(),
+            std::rc::Rc::new(|_, _, _| {}),
+            std::rc::Rc::new(|v| format!("opt-{v}")),
+            None,
+            Some(model.clone()),
+            window,
+            cx,
+        );
+        model.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+            assert!(state.marked_text_range(window, cx).is_some());
+        });
+        assert!(picker.close_if_ime_inactive(window, cx));
+        assert!(picker.any_open(), "IME Escape must not close open picker");
+        model.update(cx, |state, cx| {
+            assert!(state.marked_text_range(window, cx).is_none());
+        });
+        // Next Escape closes the picker only.
+        assert!(picker.close_if_ime_inactive(window, cx));
+        assert!(!picker.any_open());
+    });
+}
+
+#[gpui::test]
+fn watcher_alert_from_subpage_returns_home_expands_and_focuses_header(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    let mut data = drawer_snapshot();
+    data.recovery_summary = RecoverySummary {
+        enabled: true,
+        circuit_open_count: 1,
+        ..RecoverySummary::default()
+    };
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.refresh(cx);
+    });
+    draw(window);
+    click_control(window, "teams-chat-details");
+    draw(window);
+    // Navigate into Tasks sub-page, then collapse watchers beforehand to confirm reveal opens it.
+    panel.update_in(window, |panel, window, cx| {
+        panel.watchers_fold.toggle(false, true);
+        panel.push_chat_detail(ChatDetailView::Tasks, window, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Tasks));
+    });
+    assert!(window.debug_bounds("teams-watcher-alert").is_some());
+    click_control(window, "teams-watcher-alert");
+    draw(window);
+    // Extra frame flushes the deferred focus request onto the newly mounted home header.
+    draw(window);
+    window.update(|window, cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        let focus = panel.chat_detail.watchers_header_focus.as_ref().expect("watchers header focus");
+        assert!(focus.is_focused(window), "watchers header must hold focus after alert jump");
+    });
+    assert!(window.debug_bounds("teams-watcher-recovery-row").is_some());
+}
+
+#[gpui::test]
+fn team_management_stop_and_ephemeral_disband_require_confirmation_and_cancel_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    // 1) Regular running team stop requires confirmation.
+    let (panel, window) = open_conversation(cx);
+    let stops = Arc::new(AtomicUsize::new(0));
+    let stop_count = stops.clone();
+    panel.update(window, |panel, cx| {
+        panel.stop_fn = Arc::new(move |_, _| {
+            stop_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        panel.fetch = snapshot_fetch(drawer_snapshot());
+        panel.refresh(cx);
+    });
+    draw(window);
+    click_control(window, "teams-chat-details");
+    draw(window);
+    click_control(window, "teams-detail-team-menu");
+    draw(window);
+    click_control(window, "teams-detail-team-stop");
+    draw(window);
+    assert!(window.debug_bounds("teams-detail-team-stop-dialog").is_some());
+    click_control(window, "teams-detail-team-stop-cancel");
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-detail-team-stop-dialog").is_none());
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+    // 2) Ephemeral team disband requires confirmation and cancel fires zero requests.
+    let mut ephemeral_data = drawer_snapshot();
+    if let Some(proj) = ephemeral_data.project.as_mut() {
+        proj.ephemeral = true;
+    }
+    let disbands = Arc::new(AtomicUsize::new(0));
+    let disband_count = disbands.clone();
+    panel.update(window, |panel, cx| {
+        panel.ephemeral.send = Arc::new(move |_, req| {
+            disband_count.fetch_add(1, Ordering::SeqCst);
+            match req {
+                crate::gpui_shell::workspace::teams_panel::ephemeral::Request::Disband(id) => {
+                    Ok(crate::gpui_shell::workspace::teams_panel::ephemeral::Response::Disbanded(
+                        id,
+                    ))
+                },
+                _ => unreachable!(),
+            }
+        });
+        panel.fetch = snapshot_fetch(ephemeral_data);
+        panel.refresh(cx);
+    });
+    draw(window);
+    click_control(window, "teams-detail-team-menu");
+    draw(window);
+    click_control(window, "teams-disband-menu");
+    draw(window);
+    assert!(window.debug_bounds("teams-ephemeral-disband-dialog").is_some());
+    click_control(window, "teams-ephemeral-disband-cancel");
+    window.run_until_parked();
+    draw(window);
+    assert!(window.debug_bounds("teams-ephemeral-disband-dialog").is_none());
+    assert_eq!(disbands.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn custom_button_divs_activate_via_keyboard_enter_and_space(cx: &mut TestAppContext) {
+    let (panel, window) = open_conversation(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(drawer_snapshot());
+        panel.refresh(cx);
+    });
+    draw(window);
+    click_control(window, "teams-chat-details");
+    draw(window);
+
+    // Watchers header toggles on Enter.
+    panel.update_in(window, |panel, window, cx| {
+        let focus = panel
+            .chat_detail
+            .watchers_header_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        focus.focus(window, cx);
+    });
+    draw(window);
+    assert!(window.debug_bounds("teams-watcher-recovery-row").is_none());
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert!(window.debug_bounds("teams-watcher-recovery-row").is_some());
+
+    // Open dev detail; focus `teams-detail-open-job` via Tab and activate with Space.
+    click_control(window, "teams-detail-member-dev");
+    draw(window);
+    let mut tabs_to_job = 0usize;
+    for step in 1..=8 {
+        window.simulate_keystrokes("tab");
+        draw(window);
+        window.simulate_keystrokes("space");
+        draw(window);
+        if window.debug_bounds("teams-member-agent-dialog").is_some() {
+            window.simulate_keystrokes("escape");
+            draw(window);
+            continue;
+        }
+        let opened = panel.read_with(window, |panel, _| {
+            panel.chat_detail.top() == Some(&ChatDetailView::Task("job1".into()))
+        });
+        if opened {
+            tabs_to_job = step;
+            break;
+        }
+        panel.update(window, |panel, _| {
+            panel.chat_detail.pending = None;
+        });
+        draw(window);
+    }
+    assert!(tabs_to_job > 0, "expected Tab + Space to open teams-detail-open-job");
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Task("job1".into())));
+    });
+    click_control(window, "teams-detail-back");
+    draw(window);
+
+    // Tab directly past `open-job` and `focus-pane` onto `teams-member-pending`,
+    // then activate with Enter.
+    for _ in 0..(tabs_to_job + 2) {
+        window.simulate_keystrokes("tab");
+        draw(window);
+    }
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert!(
+        window.debug_bounds("teams-pending-section").is_some(),
+        "expected Tab + Enter to expand teams-member-pending"
+    );
+    panel.update(window, |panel, _| panel.chat_detail.pending = None);
+    draw(window);
+
+    // Verify `field_picker` opens on Down arrow in member editor.
+    panel.update_in(window, |panel, window, cx| panel.open_member_agent_editor("pm", window, cx));
+    draw(window);
+    let cli = window.debug_bounds("teams-member-agent-cli").expect("cli picker");
+    // Focus trigger by tab/direct focus, then press ArrowDown.
+    window.simulate_click(cli.center(), Modifiers::default());
+    draw(window);
+    assert!(window.debug_bounds("teams-member-agent-cli-popup").is_some());
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-agent-cli-popup").is_none());
+    window.simulate_keystrokes("down");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-agent-cli-popup").is_some());
+}
+
+#[gpui::test]
+fn scrolled_out_picker_auto_closes_and_group_pin_picker_aligns_and_falls_back(
+    cx: &mut TestAppContext,
+) {
+    // 1) Auto-close when anchor scrolls out of `teams-dialog-scroll`.
+    window_test_scroll_auto_close(cx);
+
+    // 2) Group default point-of-contact picker aligns, flips on short viewport,
+    //    closes on Escape without closing modal, and falls back when pinned member removed.
+    let (panel, window) = open_conversation(cx);
+    window.simulate_resize(size(px(900.), px(640.)));
+    let mut data = drawer_snapshot();
+    data.threads.push(crate::teams::ThreadInfo {
+        id: "topic".into(),
+        title: "方案讨论".into(),
+        kind: "discussion".into(),
+        members: vec!["dev".into(), "pm".into()],
+        pinned_target_id: Some("pm".into()),
+        ..Default::default()
+    });
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.refresh(cx);
+    });
+    draw(window);
+    panel.update_in(window, |panel, window, cx| {
+        panel.open_group_dialog("topic".into(), false, window, cx);
+    });
+    draw(window);
+    let pin = window.debug_bounds("teams-group-pin-select").expect("pin trigger");
+    click_control(window, "teams-group-pin-select");
+    draw(window);
+    let popup = window.debug_bounds("teams-group-pin-select-popup").expect("pin popup");
+    assert!((f32::from(popup.left()) - f32::from(pin.left())).abs() <= 1.5);
+    assert!((f32::from(popup.size.width) - f32::from(pin.size.width)).abs() <= 2.5);
+
+    // Escape closes ONLY the pin popup, keeping group dialog open.
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-group-pin-select-popup").is_none());
+    assert!(window.debug_bounds("teams-group-dialog").is_some());
+
+    // Removing the pinned member resets selection back to auto.
+    click_control(window, "teams-group-member-pm");
+    draw(window);
+    click_control(window, "teams-group-pin-select");
+    draw(window);
+    assert!(window.debug_bounds("teams-group-pin-auto").is_some());
+    assert!(window.debug_bounds("teams-group-pin-member-pm").is_none());
+}
+
+fn window_test_scroll_auto_close(cx: &mut TestAppContext) {
+    let (_, window) = open_conversation(cx);
+    window.simulate_resize(size(px(640.), px(480.)));
+    window.update(|window, cx| {
+        let picker = super::super::selectors::DialogPickerState::new(cx);
+        let scroll_bounds = gpui::Bounds::new(gpui::point(px(100.), px(100.)), size(px(300.), px(200.)));
+        let offscreen_anchor =
+            gpui::Bounds::new(gpui::point(px(120.), px(340.)), size(px(200.), px(32.)));
+        picker.set_scroll_bounds(scroll_bounds, window);
+        picker.set_field_bounds("field", offscreen_anchor, window);
+        picker.toggle(
+            "field".into(),
+            vec![("a".into(), "A".into())],
+            "a".into(),
+            std::rc::Rc::new(|_, _, _| {}),
+            std::rc::Rc::new(|v| format!("opt-{v}")),
+            None,
+            None,
+            window,
+            cx,
+        );
+        assert!(picker.any_open());
+        // `render_layer` immediately clears and hides the picker when anchor is scrolled out.
+        assert!(picker.render_layer(window, cx).is_none());
+        assert!(!picker.any_open(), "scrolled-out anchor must auto-close picker immediately");
+    });
+}
