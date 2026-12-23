@@ -13,7 +13,7 @@ import { computeWorktreeLayout, reclaimWorktree } from "./worktree.mjs";
 
 const ACTIVE_JOB_STATES = new Set(["queued", "assigned", "running", "review"]);
 const ACTIVE_MERGE_STATUSES = new Set(["queued", "pending", "rebasing", "verifying", "merging", "waiting_clean_main"]);
-const RESERVED_TOP_DIRS = new Set(["v2", "memory", ".build-locks", "archive", "scripts"]);
+const RESERVED_TOP_DIRS = new Set(["v2", "memory", ".build-locks", "archive", "scripts", "attachments"]);
 // Only rotated script-log backups (.log.1 / .log.2) may ever be pruned; active *.log never is.
 const SCRIPT_LOG_BACKUP_RE = /\.log\.[12]$/i;
 
@@ -30,6 +30,7 @@ export const DEFAULT_POLICY = Object.freeze({
   log_max_bytes: 262_144,
   log_min_age_days: 7,
   archive_max_log_bytes: 65_536,
+  attachments_min_age_hours: 24,
 });
 
 function gcError(code, extra = {}) {
@@ -122,6 +123,9 @@ export function isWhitelistedRel(relPath) {
   if (rel === "v2/daemon.json" || rel === "v2/approver.json") return true;
   if (rel === "v2/archive" || rel.startsWith("v2/archive/")) return true;
   if (rel === "v2" || rel === "v2/runs" || rel === "v2/mcp-configs" || rel === ".build-locks") return true;
+  // The hosted-attachment directory itself is never a deletion target; only
+  // the orphan files inside it are planned by the attachment GC section.
+  if (rel === "attachments") return true;
   if (/(^|\/)incident-[^/]*\.md$/.test(rel)) return true;
   // Companion scripts + scripts.json are source-of-truth: never prunable.
   if (rel === "scripts" || rel.startsWith("scripts/")) return true;
@@ -274,6 +278,10 @@ function normalizePolicy(raw = {}) {
       pick("archive_max_log_bytes", "archiveMaxLogBytes", DEFAULT_POLICY.archive_max_log_bytes),
       DEFAULT_POLICY.archive_max_log_bytes,
     ),
+    attachments_min_age_hours: num(
+      pick("attachments_min_age_hours", "attachmentsMinAgeHours", DEFAULT_POLICY.attachments_min_age_hours),
+      DEFAULT_POLICY.attachments_min_age_hours,
+    ),
   };
 }
 
@@ -309,6 +317,39 @@ function readMemberIds(store) {
   } catch {
     return null;
   }
+}
+
+// Attachment references come from the store's attachment-only entry point. A
+// missing reader returns null so the attachment GC section fails closed and
+// never deletes a file whose reference status cannot be verified.
+function readAttachmentPaths(store) {
+  if (!store || typeof store.listAttachmentPaths !== "function") return null;
+  try {
+    const rows = store.listAttachmentPaths();
+    return Array.isArray(rows) ? rows.map((item) => String(item ?? "")) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Any stored attachment string that points into an `attachments/` directory
+// protects that basename, whether it was saved project-relative
+// (`.agent-bus/attachments/x.png`), bare (`attachments/x.png`) or absolute.
+// Legacy `%TEMP%/pebrel-chat-*` paths never match and are never touched.
+function attachmentRefNames(rawPaths) {
+  const names = new Set();
+  for (const raw of Array.isArray(rawPaths) ? rawPaths : []) {
+    const norm = String(raw ?? "").trim().replace(/\\/g, "/");
+    if (!norm) continue;
+    const base = norm.split("/").pop();
+    if (!base) continue;
+    const dir = norm.includes("/") ? norm.slice(0, norm.lastIndexOf("/")) : "";
+    const dirBase = dir.split("/").pop().toLowerCase();
+    if (dirBase === "attachments" || norm.toLowerCase().includes(".agent-bus/attachments/")) {
+      names.add(base.toLowerCase());
+    }
+  }
+  return names;
 }
 
 // ---------------- Archive ----------------
@@ -392,6 +433,7 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
       force_undistilled: opts.force_undistilled,
       offline: opts.offline,
       prune_archive_days: opts.prune_archive_days,
+      attachments_min_age_hours: opts.attachments_min_age_hours,
     },
     runs: {
       protected_active: [],
@@ -407,12 +449,21 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     db_pruned: { events: 0, audit_log: 0, messages: 0, memories: 0, wal_checkpointed: false },
     archived: [],
     archive_pruned: [],
+    attachments: {
+      kept_referenced: [],
+      kept_recent: [],
+      removed: [],
+      skipped_busy: [],
+      skipped_reason: null,
+      reclaimed_bytes: 0,
+    },
     reclaimed_bytes: 0,
   };
 
   // Phase 1 — plan (no writes).
   const plan = {
     files: [], // { path, rel, size, allowArchive? }
+    attachmentFiles: [], // { path, rel, name, size }
     dirs: [], // V1 trees
     runDirs: [], // run dirs to clean up after their files are gone
     archiveWrites: [], // { run, runDir, files }
@@ -593,6 +644,49 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     result.script_logs_pruned.push(relPosix(bus.resolved, full));
   }
 
+  // Hosted chat attachments (.agent-bus/attachments/). References come from
+  // stored messages; unsent drafts are protected by the retention window
+  // because the app writes/touches them while the draft is alive. Dotfiles are
+  // atomic-write temp files and are never collected.
+  const attachmentCutoff = now - opts.attachments_min_age_hours * 3_600_000;
+  const attachmentRefsRaw = readAttachmentPaths(store);
+  if (attachmentRefsRaw == null) {
+    result.attachments.skipped_reason = "references_unavailable";
+  } else {
+    const attachmentsDir = path.join(bus.resolved, "attachments");
+    let entries = [];
+    try {
+      entries = fs.readdirSync(attachmentsDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    const refs = attachmentRefNames(attachmentRefsRaw);
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(attachmentsDir, entry.name);
+      const rel = relPosix(bus.resolved, full);
+      const stat = (() => {
+        try {
+          return fs.statSync(full);
+        } catch {
+          return null;
+        }
+      })();
+      if (!stat) continue;
+      if (refs.has(entry.name.toLowerCase())) {
+        result.attachments.kept_referenced.push(rel);
+        continue;
+      }
+      if (stat.mtimeMs > attachmentCutoff) {
+        result.attachments.kept_recent.push(rel);
+        continue;
+      }
+      plan.attachmentFiles.push({ path: full, rel, name: entry.name, size: stat.size });
+      result.attachments.removed.push(rel);
+    }
+  }
+
   // Optional archive retention.
   if (opts.prune_archive_days != null) {
     const archiveDir = path.join(bus.resolved, "v2", "archive");
@@ -626,9 +720,20 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     const verified = resolveDeletable(bus, item.path);
     item.real = verified.real;
   }
+  for (const item of plan.attachmentFiles) {
+    try {
+      const verified = resolveDeletable(bus, item.path);
+      item.real = verified.real;
+    } catch {
+      // Concurrently removed or no longer contained: never delete.
+      item.skip = true;
+      result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+    }
+  }
 
   result.reclaimed_bytes = plan.files.reduce((sum, item) => sum + item.size, 0) +
-    plan.dirs.reduce((sum, item) => sum + item.size, 0);
+    plan.dirs.reduce((sum, item) => sum + item.size, 0) +
+    plan.attachmentFiles.filter((item) => !item.skip).reduce((sum, item) => sum + item.size, 0);
 
   // Phase 3 — execute (skipped entirely for dry-run).
   if (!dry) {
@@ -661,6 +766,44 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
 
     for (const item of plan.dirs) {
       fs.rmSync(item.real, { recursive: true, force: true });
+    }
+
+    // Attachment deletions re-check the retention cutoff and the stored message
+    // references right before unlinking: a draft touched or a message stored
+    // while GC was planning can never lose its hosted file. If references
+    // cannot be re-read, every planned deletion is skipped (fail-closed).
+    const finalRefsRaw = readAttachmentPaths(store);
+    const finalRefs = finalRefsRaw == null ? null : attachmentRefNames(finalRefsRaw);
+    for (const item of plan.attachmentFiles) {
+      if (item.skip) continue;
+      const keep = (list) => {
+        result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+        list.push(item.rel);
+        result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
+      };
+      let fresh = false;
+      try {
+        fresh = fs.statSync(item.real).mtimeMs > attachmentCutoff;
+      } catch {
+        keep(result.attachments.skipped_busy);
+        continue;
+      }
+      if (fresh) {
+        keep(result.attachments.kept_recent);
+        continue;
+      }
+      if (!finalRefs || finalRefs.has(item.name.toLowerCase())) {
+        keep(result.attachments.kept_referenced);
+        continue;
+      }
+      try {
+        fs.unlinkSync(item.real);
+        result.attachments.reclaimed_bytes += item.size;
+      } catch {
+        // ENOENT (already gone) or EBUSY/EPERM (still in use): leave it for
+        // the next pass instead of aborting the whole GC run.
+        keep(result.attachments.skipped_busy);
+      }
     }
   }
 
@@ -712,6 +855,10 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
   result.stale_locks_removed.sort();
   result.script_logs_pruned.sort();
   result.archive_pruned.sort();
+  result.attachments.kept_referenced.sort();
+  result.attachments.kept_recent.sort();
+  result.attachments.removed.sort();
+  result.attachments.skipped_busy.sort();
   return result;
 }
 

@@ -596,6 +596,9 @@ function gcPolicyFromOpts(opts) {
   if (opts["min-age-hours"] !== undefined && opts["min-age-hours"] !== true) {
     policy.min_age_hours = Number(opts["min-age-hours"]);
   }
+  if (opts["attachments-min-age-hours"] !== undefined && opts["attachments-min-age-hours"] !== true) {
+    policy.attachments_min_age_hours = Number(opts["attachments-min-age-hours"]);
+  }
   if (flagOn(opts.archive)) policy.archive = true;
   if (flagOn(opts["no-v1"])) policy.include_v1 = false;
   if (flagOn(opts["prune-db"])) policy.prune_db = true;
@@ -905,7 +908,7 @@ Commands:
   memory match [--role <r>] [--title <t>] [--brief <path>] [--q <text>]   (dry-run Top3 match, never bumps hits)
   memory extract --run <run_id> [--member pm]           (extract ## Memory Candidates from run reports)
   run-distill --id <run_id> [--member pm] [--gc]        (mark run distilled to unblock GC)
-  gc [--dry-run] [--keep-runs 8] [--min-age-hours 24] [--archive] [--no-v1] [--prune-db] [--vacuum] [--force-undistilled] [--prune-worktrees] [--offline]
+  gc [--dry-run] [--keep-runs 8] [--min-age-hours 24] [--attachments-min-age-hours 24] [--archive] [--no-v1] [--prune-db] [--vacuum] [--force-undistilled] [--prune-worktrees] [--offline]
   member-add --id <id> --role <role> [--cli qodercli] [--model dfmodel] [--pane <n>] [--window <n>] [--worktree <dir>] [--branch <br>] [--persona <text>] [--coordinator]
   member-remove --id <id>    (removes member, requeues jobs, safe-reclaims its worktree, notifies PM)
   merge-list [--run <run_id>]                 (merge queue rows: repo/branch/status/attempt/conflicts)

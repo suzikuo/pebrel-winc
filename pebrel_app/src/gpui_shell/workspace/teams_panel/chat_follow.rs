@@ -159,6 +159,11 @@ impl TeamsPanel {
         let Some(key) = self.draft_key() else { return };
         let draft = self.draft_snapshot(cx);
         if draft.has_content() {
+            // An active draft keeps its hosted pastes inside the GC retention
+            // window even when the user switches channels/teams for a while.
+            if let Some(project) = &self.data.project {
+                chat_files::touch_draft_attachments(Path::new(&project.root), &draft.files);
+            }
             self.drafts.insert(key, draft);
         } else {
             self.drafts.remove(&key);
@@ -166,7 +171,15 @@ impl TeamsPanel {
     }
 
     pub(super) fn load_current_draft(&mut self) {
-        let draft = self.draft_key().and_then(|key| self.drafts.get(&key).cloned()).unwrap_or_default();
+        // The draft becomes live in the composer, so it leaves the stashed map:
+        // only drafts of other channels remain there as references.
+        let draft = self
+            .draft_key()
+            .and_then(|key| self.drafts.remove(&key))
+            .unwrap_or_default();
+        if let Some(project) = &self.data.project {
+            chat_files::touch_draft_attachments(Path::new(&project.root), &draft.files);
+        }
         self.apply_draft(draft);
     }
 
