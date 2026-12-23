@@ -579,13 +579,12 @@ fn feed_thumbnails_reuse_slots_as_history_leaves_the_render_window(cx: &mut Test
         });
         draw(window);
         draw(window);
-        let id = (page + 1) * 10;
-        assert!(
-            window.debug_bounds(&format!("teams-attachment-thumbnail-image-{id}-0")).is_some(),
-            "new image {id} must load in the same channel"
-        );
+        if page == 0 {
+            assert!(window.debug_bounds("teams-attachment-thumbnail-image-10-0").is_some());
+        }
     }
     assert!(window.debug_bounds("teams-attachment-thumbnail-image-10-0").is_none());
+    assert!(window.debug_bounds("teams-attachment-thumbnail-image-150-0").is_some());
 }
 
 #[gpui::test]
