@@ -11,7 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
 import {
+  WSL_HOST_ENSURE_TIMEOUT_MS,
   WSL_HOST_LOCK_STALE_MS,
+  WSL_HOST_LOCK_WAIT_MS,
   WSL_HOST_MAX_HOLD_MS,
   WSL_HOST_TIMINGS,
   acquireStartLock,
@@ -19,6 +21,7 @@ import {
   inspectLock,
   tryAcquireStartLock,
 } from "./wsl-host.mjs";
+import { WslHosts } from "./wsl-host-client.mjs";
 
 const orchFixture = useOrchTestFixture();
 const KEY = "fedcba9876543210";
@@ -60,12 +63,17 @@ async function postJson(url, body) {
 }
 
 test("WSL host lock stale threshold strictly covers longest legitimate startup sequence", () => {
-  const { healthTimeoutMs, retireTimeoutMs, startTimeoutMs, staleGraceMs } = WSL_HOST_TIMINGS;
+  const { healthTimeoutMs, retireTimeoutMs, startTimeoutMs, staleGraceMs, ensureOverheadMs } = WSL_HOST_TIMINGS;
   assert.equal(WSL_HOST_MAX_HOLD_MS, healthTimeoutMs + retireTimeoutMs + startTimeoutMs);
   assert.ok(WSL_HOST_LOCK_STALE_MS >= WSL_HOST_MAX_HOLD_MS + staleGraceMs);
   assert.ok(WSL_HOST_LOCK_STALE_MS > WSL_HOST_MAX_HOLD_MS);
-  // Keep headroom inside wsl-host-client's 9s ensure timeout.
+  assert.equal(WSL_HOST_LOCK_WAIT_MS, WSL_HOST_LOCK_STALE_MS + WSL_HOST_TIMINGS.pollMs * 2);
   assert.ok(WSL_HOST_LOCK_STALE_MS < 9000);
+  assert.equal(
+    WSL_HOST_ENSURE_TIMEOUT_MS,
+    healthTimeoutMs + WSL_HOST_LOCK_WAIT_MS + WSL_HOST_MAX_HOLD_MS + ensureOverheadMs,
+  );
+  assert.ok(WSL_HOST_ENSURE_TIMEOUT_MS > healthTimeoutMs + WSL_HOST_LOCK_WAIT_MS + WSL_HOST_MAX_HOLD_MS);
 });
 
 test("ensureHost uses lock-free fast path and double-checks after acquiring the lock", async () => {
@@ -322,11 +330,178 @@ test("start.lock handles legacy dirs, missing fields, corrupt writes, future tim
       assert.equal(await readFile(target, "utf8"), "keep-me");
     }
 
-    // Dead-owner guard file is reclaimed safely.
-    await writeFile(guardPath, JSON.stringify({ pid: deadPid, started_at: Date.now(), token: "dead-guard" }));
-    const afterDeadGuard = await acquireStartLock(lockPath, { staleMs: 500, waitTimeoutMs: 500, pollMs: 10 });
-    assert.equal(afterDeadGuard.release(), true);
-    assert.equal(inspectLock(guardPath), null);
+    // Leftover start.lock.guard (even with a live PID) is ignored and never blocks acquisition.
+    await writeFile(guardPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "live-guard" }));
+    const afterGuard = await acquireStartLock(lockPath, { staleMs: 500, waitTimeoutMs: 500, pollMs: 10 });
+    assert.equal(afterGuard.release(), true);
+    assert.equal(inspectLock(lockPath), null);
+    assert.equal(fs.existsSync(`${lockPath}.g.${afterGuard.gen}.rel`), true);
+  });
+});
+
+test("generation lock survives adversarial reclaim, stale-release, GC, and legacy cleanup interleavings", async () => {
+  await withTempDir("orch-wsl-interleave-", async (dir) => {
+    const lockPath = path.join(dir, "start.lock");
+    const guardPath = `${lockPath}.guard`;
+    const deadPid = await createDeadPid();
+    const origLinkSync = fs.linkSync;
+    const origOpenSync = fs.openSync;
+    const origUnlinkSync = fs.unlinkSync;
+    let nowMs = 50_000;
+    const clock = () => nowMs;
+    const activeGenFile = (handle) => `${lockPath}.g.${handle.gen}`;
+
+    const withHook = (obj, method, wrapper, fn) => {
+      const orig = obj[method];
+      obj[method] = wrapper(orig);
+      try { return fn(); } finally { obj[method] = orig; }
+    };
+
+    // 1. Two reclaimers observe the same stale generation lock (no expectedSnapshot);
+    //    winner publishes .g.2 before loser executes fs.linkSync -> loser gets null, .g.2 survives.
+    await writeFile(`${lockPath}.g.1`, JSON.stringify({ pid: deadPid, started_at: nowMs, token: "dead-gen-1", gen: "1" }));
+    let winner = null;
+    let intercepted = false;
+    const loser = withHook(fs, "linkSync", (orig) => (src, dest) => {
+      if (!intercepted && dest === `${lockPath}.g.2`) {
+        intercepted = true;
+        // Temporarily restore real linkSync so winner can acquire while loser is paused.
+        fs.linkSync = orig;
+        winner = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+      }
+      return orig(src, dest);
+    }, () => tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 }));
+    assert.equal(intercepted, true);
+    assert.ok(winner);
+    assert.equal(loser, null);
+    assert.equal(fs.existsSync(guardPath), false);
+    assert.equal(fs.existsSync(activeGenFile(winner)), true);
+    assert.equal(inspectLock(lockPath, nowMs)?.token, winner.token);
+    assert.equal(winner.release(), true);
+    assert.equal(inspectLock(lockPath, nowMs), null);
+
+    // 2. Two reclaimers observe the same stale legacy start.lock (no expectedSnapshot);
+    //    winner publishes the next generation before loser executes fs.linkSync -> winner survives.
+    await writeFile(lockPath, JSON.stringify({ pid: deadPid, started_at: nowMs, token: "dead-legacy" }));
+    winner = null;
+    intercepted = false;
+    const loserLegacy = withHook(fs, "linkSync", (orig) => (src, dest) => {
+      if (!intercepted && dest.startsWith(`${lockPath}.g.`)) {
+        intercepted = true;
+        fs.linkSync = orig;
+        winner = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+      }
+      return orig(src, dest);
+    }, () => tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 }));
+    assert.equal(intercepted, true);
+    assert.ok(winner);
+    assert.equal(loserLegacy, null);
+    assert.equal(fs.existsSync(activeGenFile(winner)), true);
+    assert.equal(inspectLock(lockPath, nowMs)?.token, winner.token);
+
+    // 3. Old holder's release() interleaved with takeover after the pre-check:
+    //    openSync for old .rel pauses while clock expires and takeover publishes next gen.
+    let takeover = null;
+    intercepted = false;
+    const oldReleased = withHook(fs, "openSync", (orig) => (target, ...rest) => {
+      if (!intercepted && target === `${lockPath}.g.${winner.gen}.rel`) {
+        intercepted = true;
+        fs.openSync = orig;
+        nowMs += 500;
+        takeover = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+      }
+      return orig(target, ...rest);
+    }, () => winner.release());
+    assert.equal(intercepted, true);
+    assert.ok(takeover);
+    assert.equal(oldReleased, false);
+    assert.equal(fs.existsSync(activeGenFile(takeover)), true);
+    assert.equal(inspectLock(lockPath, nowMs)?.token, takeover.token);
+    assert.equal(takeover.release(), true);
+
+    // 4. Late reclaimer wakes after takeover + release + next takeover + GC of the target gen:
+    //    post-link maxGen verification rejects it without touching the live lock.
+    const staleBase = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+    assert.ok(staleBase);
+    nowMs += 500;
+    const targetGen = String(BigInt(staleBase.gen) + 1n);
+    let mid = null;
+    let latest = null;
+    intercepted = false;
+    const lateReclaimer = withHook(fs, "linkSync", (orig) => (src, dest) => {
+      if (!intercepted && dest === `${lockPath}.g.${targetGen}`) {
+        intercepted = true;
+        fs.linkSync = orig;
+        mid = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+        assert.ok(mid);
+        assert.equal(mid.release(), true);
+        latest = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+        assert.ok(latest);
+      }
+      return orig(src, dest);
+    }, () => tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 }));
+    assert.equal(intercepted, true);
+    assert.equal(lateReclaimer, null);
+    assert.equal(fs.existsSync(activeGenFile(latest)), true);
+    assert.equal(inspectLock(lockPath, nowMs)?.token, latest.token);
+    assert.equal(latest.release(), true);
+
+    // 5. Legacy start.lock cleanup racing with a new replacement on start.lock and takeover on gen:
+    //    unlinking legacy start.lock is skipped when a newer gen exists, leaving latest gen intact.
+    await writeFile(lockPath, JSON.stringify({ pid: deadPid, started_at: nowMs, token: "dead-legacy-2" }));
+    let afterLegacy = null;
+    let unlinkCalled = false;
+    const holder = withHook(fs, "linkSync", (orig) => (src, dest) => {
+      const result = orig(src, dest);
+      if (!afterLegacy && dest.startsWith(`${lockPath}.g.`)) {
+        fs.linkSync = orig;
+        nowMs += 500;
+        afterLegacy = tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 });
+      }
+      return result;
+    }, () => withHook(fs, "unlinkSync", (orig) => (target) => {
+      if (target === lockPath) unlinkCalled = true;
+      return orig(target);
+    }, () => tryAcquireStartLock(lockPath, { now: clock, staleMs: 500 })));
+    assert.equal(holder, null);
+    assert.ok(afterLegacy);
+    assert.equal(unlinkCalled, false);
+    assert.equal(fs.existsSync(activeGenFile(afterLegacy)), true);
+    assert.equal(inspectLock(lockPath, nowMs)?.token, afterLegacy.token);
+    assert.equal(afterLegacy.release(), true);
+    assert.equal(fs.linkSync, origLinkSync);
+    assert.equal(fs.openSync, origOpenSync);
+    assert.equal(fs.unlinkSync, origUnlinkSync);
+  });
+});
+
+test("ensureHost finishes full wait + retire + start cleanly even when total exceeds staleMs", async () => {
+  await withTempDir("orch-wsl-wait-start-", async (dir) => {
+    const lockPath = path.join(dir, "start.lock");
+    const hostRecord = { url: "http://127.0.0.1:45690", token: "e".repeat(48), pid: 61234 };
+    const staleRecord = { url: "http://127.0.0.1:45691", token: "f".repeat(48), pid: 61233 };
+    const timings = { healthTimeoutMs: 40, retireTimeoutMs: 180, startTimeoutMs: 200, pollMs: 15 };
+    const staleMs = 200;
+    // Live owner that stalls past staleMs; subsequent startup still exceeds staleMs in total.
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "stuck-owner" }));
+    let live = staleRecord;
+    let current = false;
+    const startedAt = Date.now();
+    const record = await ensureHost(KEY, path.join(dir, "claims"), {
+      ...timings,
+      staleMs,
+      dir,
+      readHost: async () => ({ record: live, current }),
+      retireHost: async () => { await delay(timings.retireTimeoutMs); },
+      spawnHost: () => {
+        setTimeout(() => { live = hostRecord; current = true; }, 120);
+        return fakeChild(hostRecord.pid);
+      },
+    });
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(record, hostRecord);
+    assert.ok(elapsed >= staleMs + timings.retireTimeoutMs, `expected >= ${staleMs + timings.retireTimeoutMs}ms, got ${elapsed}ms`);
+    assert.equal(inspectLock(lockPath), null);
   });
 });
 
@@ -411,6 +586,83 @@ test("wsl-host CLI reclaims dead start.lock and bypasses live lock via fast path
   const second = await ensure();
   assert.deepEqual(second, first);
   assert.equal(inspectLock(lockPath)?.token, "keep-lock");
+});
+
+test("WslHosts returns bounded wsl_host_start_timeout on short timeout, retries cleanly, and completes full stale-lock recovery under default budget", { skip: process.platform !== "linux" }, async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "orch-wsl-client-"));
+  const registryFile = path.join(home, "registry.json");
+  const claimsDir = path.join(home, "claims");
+  const key = (await import("node:crypto")).createHash("sha256").update(registryFile).digest("hex").slice(0, 16);
+  const hostDir = path.join(home, ".cache", "pebrel-orch", "hosts", key);
+  const metadata = path.join(hostDir, "host.json");
+  const lockPath = path.join(hostDir, "start.lock");
+  const skill = path.join(home, "skill");
+  const script = path.join(skill, "v2", "wsl-host.mjs");
+  const distro = process.env.WSL_DISTRO_NAME || "Ubuntu";
+  const projectRoot = path.join(home, "project");
+  const projectBus = path.join(projectRoot, ".agent-bus");
+  await mkdir(hostDir, { recursive: true });
+  await mkdir(projectBus, { recursive: true });
+  await writeFile(path.join(projectBus, "team.json"), JSON.stringify({ members: [] }));
+  await cp(new URL("../", import.meta.url), skill, { recursive: true });
+
+  t.after(async () => {
+    const record = await readFile(metadata, "utf8").then(JSON.parse).catch(() => null);
+    if (record) {
+      const args = await readFile(`/proc/${record.pid}/cmdline`, "utf8").then((raw) => raw.split("\0")).catch(() => []);
+      if (args[3] === metadata) {
+        process.kill(record.pid, "SIGTERM");
+        for (let i = 0; i < 60; i++) {
+          const alive = await readFile(`/proc/${record.pid}/cmdline`, "utf8").catch(() => "");
+          if (!alive) break;
+          await delay(50);
+        }
+      }
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const env = {
+    ...orchFixture.childEnv({ home }),
+    WSL_DISTRO_NAME: distro,
+    PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+  };
+  const project = {
+    id: "client-timeout-test",
+    group: "client-timeout-test",
+    wsl: { distro, linux_root: projectRoot, linux_bus: projectBus },
+  };
+
+  // A. When ensureTimeoutMs expires on a live lock, WslHosts returns wsl_host_start_timeout (bounded)
+  //    and clears its cached host promise so a subsequent retry succeeds cleanly.
+  await writeFile(lockPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "blocking-live" }));
+  const shortClient = new WslHosts({ registryFile, claimsDir, script, env, ensureTimeoutMs: 500 });
+  await assert.rejects(() => shortClient.unmount(project), { message: "wsl_host_start_timeout" });
+  await rm(lockPath, { force: true });
+  const retried = await shortClient.unmount(project);
+  assert.equal(retried.ok, true);
+  assert.equal(inspectLock(lockPath), null);
+
+  // Stop the host spawned by A so B exercises a full stale-lock wait + real startup under the default budget.
+  const firstRecord = JSON.parse(await readFile(metadata, "utf8"));
+  process.kill(firstRecord.pid, "SIGTERM");
+  for (let i = 0; i < 60; i++) {
+    const alive = await readFile(`/proc/${firstRecord.pid}/cmdline`, "utf8").catch(() => "");
+    if (!alive) break;
+    await delay(50);
+  }
+  await rm(metadata, { force: true });
+
+  // B. Full 7500ms live-lock wait + real spawn completes within default WslHosts ensureTimeoutMs (17000ms).
+  await writeFile(lockPath, JSON.stringify({ pid: process.pid, started_at: Date.now(), token: "full-stale-wait" }));
+  const defaultClient = new WslHosts({ registryFile, claimsDir, script, env });
+  const startedAt = Date.now();
+  const recovered = await defaultClient.unmount(project);
+  const elapsed = Date.now() - startedAt;
+  assert.equal(recovered.ok, true);
+  assert.ok(elapsed >= WSL_HOST_LOCK_STALE_MS - 150, `expected >= ${WSL_HOST_LOCK_STALE_MS - 150}ms, got ${elapsed}ms`);
+  assert.ok(elapsed < WSL_HOST_ENSURE_TIMEOUT_MS, `expected < ${WSL_HOST_ENSURE_TIMEOUT_MS}ms, got ${elapsed}ms`);
+  assert.equal(inspectLock(lockPath), null);
 });
 
 test("Hub disband degrades cleanly on WSL host unreachable/timeout, preserves retryability, and leaves other errors untouched", async (t) => {

@@ -1,17 +1,20 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { guestLoginArgv, winToWslMount } from "./wsl-env.mjs";
+import { WSL_HOST_ENSURE_TIMEOUT_MS, guestLoginArgv, winToWslMount } from "./wsl-env.mjs";
 
 const run = promisify(execFile);
 
 export class WslHosts {
   #hosts = new Map();
-  constructor({ registryFile, claimsDir, script, env = process.env }) {
+  constructor({ registryFile, claimsDir, script, env = process.env, ensureTimeoutMs = WSL_HOST_ENSURE_TIMEOUT_MS }) {
     this.key = createHash("sha256").update(registryFile).digest("hex").slice(0, 16);
     this.script = process.platform === "win32" ? winToWslMount(script) : script;
     this.claimsDir = process.platform === "win32" ? winToWslMount(claimsDir) : claimsDir;
     this.env = env;
+    this.ensureTimeoutMs = Number.isFinite(ensureTimeoutMs) && ensureTimeoutMs > 0
+      ? ensureTimeoutMs
+      : WSL_HOST_ENSURE_TIMEOUT_MS;
   }
 
   async #ensure(key, distro, user) {
@@ -36,17 +39,24 @@ export class WslHosts {
     const command = ["node", "--disable-warning=ExperimentalWarning", this.script, "ensure", this.key, this.claimsDir];
     const login = guestLoginArgv(command);
     let result;
-    if (process.platform === "win32") {
-      const args = ["-d", distro];
-      if (user) args.push("-u", user);
-      const wslenv = new Set((this.env.WSLENV ?? "").split(":").filter(Boolean));
-      for (const item of ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT"]) wslenv.add(item);
-      result = await run("wsl.exe", [...args, "--exec", ...login], {
-        timeout: 9000, windowsHide: true, env: { ...this.env, WSLENV: [...wslenv].join(":") },
-      });
-    } else {
-      if (distro.toLowerCase() !== this.env.WSL_DISTRO_NAME?.toLowerCase()) throw new Error("wsl_distro_unavailable");
-      result = await run(login[0], login.slice(1), { timeout: 9000, env: this.env });
+    try {
+      if (process.platform === "win32") {
+        const args = ["-d", distro];
+        if (user) args.push("-u", user);
+        const wslenv = new Set((this.env.WSLENV ?? "").split(":").filter(Boolean));
+        for (const item of ["PEBREL_CLI/p", "PEBREL_RUNTIME_ENDPOINT"]) wslenv.add(item);
+        result = await run("wsl.exe", [...args, "--exec", ...login], {
+          timeout: this.ensureTimeoutMs, windowsHide: true, env: { ...this.env, WSLENV: [...wslenv].join(":") },
+        });
+      } else {
+        if (distro.toLowerCase() !== this.env.WSL_DISTRO_NAME?.toLowerCase()) throw new Error("wsl_distro_unavailable");
+        result = await run(login[0], login.slice(1), { timeout: this.ensureTimeoutMs, env: this.env });
+      }
+    } catch (error) {
+      if (error?.code === "ETIMEDOUT" || (error?.killed && error?.signal === "SIGTERM")) {
+        throw new Error("wsl_host_start_timeout", { cause: error });
+      }
+      throw error;
     }
     const marker = "ORCH_WSL_HOST=";
     const line = result.stdout.split(/\r?\n/).findLast((value) => value.startsWith(marker));

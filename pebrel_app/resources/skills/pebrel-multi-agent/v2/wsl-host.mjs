@@ -9,7 +9,14 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../scripts/is-main.mjs";
 import { hostIdentity } from "./agent-runtime-host.mjs";
-import { guestLoginArgv } from "./wsl-env.mjs";
+import {
+  WSL_HOST_ENSURE_TIMEOUT_MS,
+  WSL_HOST_LOCK_STALE_MS,
+  WSL_HOST_LOCK_WAIT_MS,
+  WSL_HOST_MAX_HOLD_MS,
+  WSL_HOST_TIMINGS,
+  guestLoginArgv,
+} from "./wsl-env.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, routeMountedProject } from "./project-mounts.mjs";
 
 const hash = createHash("sha256").update(hostIdentity.fingerprint);
@@ -104,25 +111,18 @@ export async function startWslHost({ token = randomBytes(24).toString("hex"), cl
   };
 }
 
-export const WSL_HOST_TIMINGS = Object.freeze({
-  healthTimeoutMs: 500,
-  retireTimeoutMs: 3000,
-  startTimeoutMs: 3000,
-  pollMs: 50,
-  staleGraceMs: 1000,
-});
-export const WSL_HOST_MAX_HOLD_MS =
-  WSL_HOST_TIMINGS.healthTimeoutMs +
-  WSL_HOST_TIMINGS.retireTimeoutMs +
-  WSL_HOST_TIMINGS.startTimeoutMs;
-export const WSL_HOST_LOCK_STALE_MS =
-  WSL_HOST_MAX_HOLD_MS + WSL_HOST_TIMINGS.staleGraceMs;
+export {
+  WSL_HOST_ENSURE_TIMEOUT_MS,
+  WSL_HOST_LOCK_STALE_MS,
+  WSL_HOST_LOCK_WAIT_MS,
+  WSL_HOST_MAX_HOLD_MS,
+  WSL_HOST_TIMINGS,
+};
 
 const CLOCK_SKEW_MS = 1000;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
-function sleepSync(ms) {
-  Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function defaultIsPidAlive(pid) {
@@ -151,10 +151,10 @@ function parseLockMetadata(raw, now) {
   }
 }
 
-export function inspectLock(lockPath, now = Date.now()) {
+function inspectRawEntry(entryPath, now) {
   let stat;
   try {
-    stat = fs.lstatSync(lockPath, { bigint: true });
+    stat = fs.lstatSync(entryPath, { bigint: true });
   } catch (error) {
     if (error?.code === "ENOENT") return null;
     throw error;
@@ -173,7 +173,7 @@ export function inspectLock(lockPath, now = Date.now()) {
     valid: false,
   };
   if (isSymlink) return base;
-  const metaPath = isDir ? path.join(lockPath, "owner.json") : lockPath;
+  const metaPath = isDir ? path.join(entryPath, "owner.json") : entryPath;
   try {
     if (isDir) {
       const metaStat = fs.lstatSync(metaPath);
@@ -183,6 +183,71 @@ export function inspectLock(lockPath, now = Date.now()) {
   } catch {
     return base;
   }
+}
+
+function listLockGenerations(lockPath) {
+  const dir = path.dirname(lockPath);
+  const base = escapeRegex(path.basename(lockPath));
+  const genRe = new RegExp(`^${base}\\.g\\.([1-9]\\d*)(\\.rel)?$`);
+  const entries = new Map();
+  const released = new Set();
+  let maxGen = 0n;
+  let maxSeen = 0n;
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return { entries, released, maxGen, maxSeen };
+    throw error;
+  }
+  for (const name of names) {
+    const match = genRe.exec(name);
+    if (!match) continue;
+    const gen = BigInt(match[1]);
+    if (gen > maxSeen) maxSeen = gen;
+    if (match[2]) {
+      released.add(gen);
+    } else {
+      entries.set(gen, path.join(dir, name));
+      if (gen > maxGen) maxGen = gen;
+    }
+  }
+  return { entries, released, maxGen, maxSeen };
+}
+
+function generationPaths(lockPath, gen) {
+  return {
+    genPath: `${lockPath}.g.${gen}`,
+    relPath: `${lockPath}.g.${gen}.rel`,
+  };
+}
+
+function inspectLockState(lockPath, now) {
+  const state = listLockGenerations(lockPath);
+  if (state.maxGen > 0n && !state.released.has(state.maxGen)) {
+    const genPath = state.entries.get(state.maxGen);
+    const snapshot = inspectRawEntry(genPath, now);
+    if (!snapshot) return { source: "race", gen: state.maxGen, state, snapshot: null };
+    return {
+      source: "gen",
+      gen: state.maxGen,
+      state,
+      snapshot: { ...snapshot, gen: String(state.maxGen) },
+    };
+  }
+  const legacy = inspectRawEntry(lockPath, now);
+  if (legacy) {
+    return { source: "legacy", gen: 0n, state, snapshot: { ...legacy, gen: null } };
+  }
+  return { source: "none", gen: 0n, state, snapshot: null };
+}
+
+export function inspectLock(lockPath, now = Date.now()) {
+  for (let i = 0; i < 3; i++) {
+    const info = inspectLockState(lockPath, now);
+    if (info.source !== "race") return info.snapshot;
+  }
+  return null;
 }
 
 export function lockReclaimReason(snapshot, now, staleMs = WSL_HOST_LOCK_STALE_MS, isPidAlive = defaultIsPidAlive) {
@@ -203,7 +268,8 @@ function sameLock(a, b) {
     a.pid === b.pid &&
     a.startedAt === b.startedAt &&
     a.token === b.token &&
-    a.mtimeMs === b.mtimeMs,
+    a.mtimeMs === b.mtimeMs &&
+    (a.gen ?? null) === (b.gen ?? null),
   );
 }
 
@@ -213,6 +279,19 @@ function removeLockEntry(lockPath, snapshot) {
     else fs.unlinkSync(lockPath);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
+  }
+}
+
+function gcOldGenerations(lockPath, state, keepGen) {
+  const dir = path.dirname(lockPath);
+  const base = path.basename(lockPath);
+  for (const [gen, filePath] of state.entries) {
+    if (gen >= keepGen) continue;
+    try { fs.unlinkSync(filePath); } catch {}
+  }
+  for (const gen of state.released) {
+    if (gen >= keepGen) continue;
+    try { fs.unlinkSync(path.join(dir, `${base}.g.${gen}.rel`)); } catch {}
   }
 }
 
@@ -232,106 +311,90 @@ function writeStageFile(lockPath, payload) {
   return { stagePath, dev: stat.dev, ino: stat.ino };
 }
 
-function withLockGuard(lockPath, options, fn) {
-  const now = options.now ?? (() => Date.now());
-  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
-  const guardStaleMs = options.guardStaleMs ?? WSL_HOST_TIMINGS.staleGraceMs;
-  const guardWaitMs = options.guardWaitMs ?? Math.max(1000, guardStaleMs);
-  const guardPath = `${lockPath}.guard`;
-  const deadline = Date.now() + guardWaitMs;
-  while (true) {
-    const payload = { pid: process.pid, started_at: now(), token: randomBytes(8).toString("hex") };
-    const stage = writeStageFile(guardPath, payload);
-    let acquired = false;
-    try {
-      try {
-        fs.linkSync(stage.stagePath, guardPath);
-        acquired = true;
-      } catch (error) {
-        if (error?.code !== "EEXIST" && error?.code !== "EISDIR") throw error;
-      }
-    } finally {
-      try { fs.unlinkSync(stage.stagePath); } catch {}
-    }
-    if (acquired) {
-      try {
-        return { ok: true, value: fn() };
-      } finally {
-        const current = inspectLock(guardPath, now());
-        if (current && current.dev === stage.dev && current.ino === stage.ino && current.token === payload.token) {
-          removeLockEntry(guardPath, current);
-        }
-      }
-    }
-    const currentNow = now();
-    const current = inspectLock(guardPath, currentNow);
-    if (current && lockReclaimReason(current, currentNow, guardStaleMs, isPidAlive)) {
-      removeLockEntry(guardPath, current);
-      continue;
-    }
-    if (Date.now() >= deadline) return { ok: false };
-    sleepSync(2);
-  }
-}
-
+// Acquire via immutable monotonically numbered generation files (<lock>.g.<N>) published with
+// atomic hardlink (EEXIST) and released via per-generation markers (<lock>.g.<N>.rel).
+// No guard lock and no check-then-unlink on any active lock path.
 export function tryAcquireStartLock(lockPath, options = {}) {
   const now = options.now ?? (() => Date.now());
   const staleMs = options.staleMs ?? WSL_HOST_LOCK_STALE_MS;
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
   const hasExpected = options.expectedSnapshot !== undefined;
   const expectedSnapshot = options.expectedSnapshot;
-  const payload = { pid: process.pid, started_at: now(), token: randomBytes(12).toString("hex") };
+  const currentNow = now();
+  const info = inspectLockState(lockPath, currentNow);
+  if (info.source === "race") return null;
+
+  let reclaimReason = null;
+  if (info.snapshot) {
+    if (hasExpected && !sameLock(info.snapshot, expectedSnapshot)) return null;
+    reclaimReason = lockReclaimReason(info.snapshot, currentNow, staleMs, isPidAlive);
+    if (!reclaimReason) return null;
+  } else if (hasExpected && expectedSnapshot !== null) {
+    return null;
+  }
+
+  const nextGen = info.state.maxSeen + 1n;
+  const { genPath, relPath } = generationPaths(lockPath, nextGen);
+  const payload = { pid: process.pid, started_at: currentNow, token: randomBytes(12).toString("hex"), gen: String(nextGen) };
   const stage = writeStageFile(lockPath, payload);
-  let outcome;
   try {
-    outcome = withLockGuard(lockPath, options, () => {
-      const currentNow = now();
-      const current = inspectLock(lockPath, currentNow);
-      let reclaimReason = null;
-      if (current) {
-        if (hasExpected && !sameLock(current, expectedSnapshot)) return null;
-        reclaimReason = lockReclaimReason(current, currentNow, staleMs, isPidAlive);
-        if (!reclaimReason) return null;
-        removeLockEntry(lockPath, current);
-      }
-      try {
-        fs.linkSync(stage.stagePath, lockPath);
-      } catch (error) {
-        if (error?.code === "EEXIST" || error?.code === "EISDIR") return null;
-        throw error;
-      }
-      return {
-        lockPath,
-        pid: payload.pid,
-        startedAt: payload.started_at,
-        token: payload.token,
-        dev: stage.dev,
-        ino: stage.ino,
-        reclaimed: Boolean(current),
-        reclaimReason,
-      };
-    });
+    try {
+      fs.linkSync(stage.stagePath, genPath);
+    } catch (error) {
+      if (error?.code === "EEXIST" || error?.code === "EISDIR") return null;
+      throw error;
+    }
   } finally {
     try { fs.unlinkSync(stage.stagePath); } catch {}
   }
-  if (!outcome.ok || !outcome.value) return null;
-  const acquired = outcome.value;
+
+  // If a newer generation was published (and possibly GC'd our predecessor) while we stalled
+  // before linkSync, yield without touching disk or running GC.
+  const after = listLockGenerations(lockPath);
+  if (after.maxGen > nextGen || after.maxSeen > nextGen) return null;
+
+  gcOldGenerations(lockPath, after, nextGen);
+  if (info.source === "legacy") {
+    const stillActive = listLockGenerations(lockPath);
+    if (stillActive.maxGen === nextGen && stillActive.maxSeen === nextGen && !stillActive.released.has(nextGen)) {
+      const currentLegacy = inspectRawEntry(lockPath, now());
+      if (currentLegacy && sameLock({ ...currentLegacy, gen: null }, info.snapshot)) {
+        removeLockEntry(lockPath, currentLegacy);
+      }
+    }
+  }
+
   let released = false;
   return {
-    ...acquired,
+    lockPath,
+    gen: String(nextGen),
+    pid: payload.pid,
+    startedAt: payload.started_at,
+    token: payload.token,
+    dev: stage.dev,
+    ino: stage.ino,
+    reclaimed: Boolean(info.snapshot),
+    reclaimReason,
     release() {
       if (released) return false;
-      const result = withLockGuard(lockPath, options, () => {
-        const current = inspectLock(lockPath, now());
-        if (!current || current.dev !== acquired.dev || current.ino !== acquired.ino || current.token !== acquired.token) {
+      const before = listLockGenerations(lockPath);
+      if (before.maxGen > nextGen || before.maxSeen > nextGen) {
+        released = true;
+        return false;
+      }
+      try {
+        const fd = fs.openSync(relPath, "wx", 0o600);
+        fs.closeSync(fd);
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          released = true;
           return false;
         }
-        removeLockEntry(lockPath, current);
-        return true;
-      });
-      if (!result.ok) throw new Error("wsl_host_lock_release_timeout");
+        throw error;
+      }
       released = true;
-      return result.value;
+      const afterRelease = listLockGenerations(lockPath);
+      return afterRelease.maxGen === nextGen && afterRelease.maxSeen === nextGen;
     },
   };
 }
@@ -417,8 +480,6 @@ export async function ensureHost(key, claimsDir, options = {}) {
     waitTimeoutMs,
     now: options.now,
     isPidAlive: options.isPidAlive,
-    guardStaleMs: options.guardStaleMs,
-    guardWaitMs: options.guardWaitMs,
   });
   try {
     // Re-check under the lock so concurrent callers never spawn duplicate hosts.

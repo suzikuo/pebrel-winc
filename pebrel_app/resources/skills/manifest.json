@@ -320,16 +320,16 @@
           "len": 23070
         },
         "v2/wsl-env.mjs": {
-          "sha256": "9bec6205388104669f3dd5faf56ba108168fac5b8d6b54fdbacacc4a74b8fe1a",
-          "len": 13106
+          "sha256": "54a047b12eeb3bb6cb8a5d230d51a6c90f4eb57e808000e74213b94baaadd963",
+          "len": 13884
         },
         "v2/wsl-host-client.mjs": {
-          "sha256": "af84303528e4bac3e7da543dae8213c14845c16553e2d584a6cdbe5f6f10c5e5",
-          "len": 4521
+          "sha256": "06f76cdecc5c71807a037e0d98d7008bdcebcc91f4deb10956debfe515c4d9b9",
+          "len": 5019
         },
         "v2/wsl-host.mjs": {
-          "sha256": "33554ddfa842526c396246216cef25e925b2f03999493c232bedc840394335fa",
-          "len": 18309
+          "sha256": "a9f23bb6e4c11622b27bfbe4c69e0641937b5d98adf49de7692b89d25564c673",
+          "len": 19956
         }
       }
     }
