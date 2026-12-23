@@ -39,9 +39,11 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { channelInfo, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getCli, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
+import { buildNextStartAgent, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam, applyPendingAgent, nextStartAgentProjection } from "./member-agent-pending.mjs";
+import { resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
 
 export { APPROVAL_MODES, normalizeApprovalPolicy };
 export { normalizePathForMatch, wslPathKey } from "./project-paths.mjs";
@@ -2019,6 +2021,8 @@ export async function startHub({
       approval_mode: approval.mode,
       approval_escalation: approval.escalation,
       approval_engine: approval.approval_engine,
+      approver_model: approval.approver_model || null,
+      pending_held: snap.pending_held || { total: 0, members: [] },
       last_activity_at: lastActivity,
       watcher_alerts: watcherAlerts,
       alert_count: watcherAlerts + counts.failed + Number(snapshotFailed),
@@ -2410,7 +2414,8 @@ export async function startHub({
   }
 
   async function spawnMemberTab(project, m, group) {
-    if (project.control_plane === "mounted" && usesAdapterHost(m.cli, m)) {
+    const desired = applyPendingAgent(m);
+    if (project.control_plane === "mounted" && usesAdapterHost(desired.cli, desired)) {
       return { id: m.id, pane_id: null, window_id: null, adapter_host: true };
     }
     if (isWslProject(project)) {
@@ -2480,14 +2485,15 @@ export async function startHub({
   }
 
   async function bindMember(project, m, item, { isCoordinator = null } = {}) {
+    const desired = applyPendingAgent(m);
     try {
       const body = {
         id: m.id,
         role: m.role,
-        cli: m.cli,
-        model: m.model || "default",
-        mode: m.mode ?? null,
-        effort: m.effort ?? null,
+        cli: desired.cli,
+        model: desired.model || "default",
+        mode: desired.mode ?? null,
+        effort: desired.effort ?? null,
         adapter_host: item.adapter_host === true,
         pane_id: item.pane_id,
         window_id: item.window_id,
@@ -2571,7 +2577,8 @@ export async function startHub({
       const retained = pendingById.get(member.id);
       const retainedPane = retained?.pane_id === registered?.pane_id ? registeredPane : locateSeatPane(retained);
       if (retained && !retainedPane) pending.delete(retained.pane_id);
-      const headless = project.control_plane === 'mounted' && usesAdapterHost(member.cli, member);
+      const desiredMember = applyPendingAgent(member);
+      const headless = project.control_plane === 'mounted' && usesAdapterHost(desiredMember.cli, desiredMember);
       const pane = headless ? null : retainedPane || registeredPane;
       const candidate = retainedPane ? retained : registered;
       if (pane && isCoordinator && !spawnCoordinator && !coordinatorCwdMatches(pane, project, team, existingMembers)) {
@@ -4704,6 +4711,7 @@ export async function startHub({
             }
             const previous = readRoster(project.bus).team;
             const next = { ...team, dismissed_member_ids: dismissedRosterIds({ ...team, dismissed_member_ids: dismissedRosterIds(previous) }), updated_at: nowIso() };
+            normalizeRosterPendingAgents(next, previous);
             const persistProjectTeam = () => {
               if (next.team_name) project.team_name = String(next.team_name);
               if (next.group) project.group = String(next.group);
@@ -4830,6 +4838,49 @@ export async function startHub({
             });
             return sendJson(res, result.status, result.body);
           } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+        }
+        const nextStartAgentMatch = method === "POST" && rest.match(/^members\/([^/]+)\/next-start-agent$/);
+        if (nextStartAgentMatch) {
+          const memberId = decodeURIComponent(nextStartAgentMatch[1]);
+          if (!MEMBER_ID_RE.test(memberId)) return sendJson(res, 400, { ok: false, error: "invalid_member_id" });
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          }
+          if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          const meta = daemonMetaFor(project);
+          if (meta?.url && meta?.token) {
+            try {
+              const data = await daemonFetch(project, `/members/${encodeURIComponent(memberId)}/next-start-agent`, {
+                method: "POST", body, timeout: 3000,
+              });
+              summaryCache.delete(project.id);
+              scheduleProjectsPush();
+              return sendJson(res, 200, data);
+            } catch (err) {
+              if (err?.upstream) return sendJson(res, err.status || 400, err.upstream);
+            }
+          }
+          if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
+          const teamPath = path.join(project.bus, "team.json");
+          const team = readJsonSafe(teamPath, null);
+          if (!team || !Array.isArray(team.members)) return sendJson(res, 404, { ok: false, error: "team_not_found" });
+          const member = team.members.find((entry) => entry?.id === memberId);
+          if (!member) return sendJson(res, 404, { ok: false, error: "member_not_found" });
+          const built = buildNextStartAgent(member, body);
+          if (!built.ok) return sendJson(res, 400, { ok: false, error: built.error, detail: built.detail });
+          if (!getCli(normalizeCliName(built.desired.cli))) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", detail: "unknown cli" });
+          const candidate = { ...team, members: team.members.map((entry) => entry?.id === memberId ? { ...entry, ...built.desired } : entry) };
+          const errors = validateTeam(candidate);
+          if (errors.length) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", errors });
+          const staged = stageNextStartAgentOnTeam(team, memberId, body, { now: nowIso() });
+          if (!staged.ok) return sendJson(res, staged.error === "member_not_found" ? 404 : 400, { ok: false, error: staged.error });
+          writeJsonAtomic(teamPath, { ...team, updated_at: nowIso() }, 0o644);
+          summaryCache.delete(project.id);
+          scheduleProjectsPush();
+          return sendJson(res, 200, { ok: true, ...nextStartAgentProjection(staged.member, null) });
         }
         const groupMutation = method === 'POST' && (rest === 'threads' || /^threads\/[^/]+\/members$/.test(rest));
         const groupRemoval = method === 'DELETE' && /^threads\/[^/]+(?:\/members(?:\/[^/]+)?)?$/.test(rest);
@@ -4993,7 +5044,7 @@ export async function startHub({
             return sendJson(res, 400, { ok: false, error: "invalid_request" });
           }
 
-          const { request, mode, policy, error, errors } = approvalUpdate(body);
+          const { request, mode, policy, approver_model: approverModel, error, errors } = approvalUpdate(body);
           if (error) return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
           if (configured) {
             try {
@@ -5011,16 +5062,32 @@ export async function startHub({
               if (live?.ok) return sendJson(res, 504, { ok: false, error: "approval_update_unconfirmed" });
             }
           }
-          if (!mode && !policy) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
+          if (!mode && !policy && !approverModel) return sendJson(res, 503, { ...offline(), ok: false, error: "daemon_offline" });
           if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
-          try {
-            persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);
-          } catch (err) {
-            return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: err.message });
+          let approverModelApply = null;
+          if (approverModel) {
+            const beforeModel = resolveApproverModel({ configPath: path.join(project.bus, "v2", "approver.json"), env: process.env, applyTiming: "next_start" });
+            if (beforeModel.env_override) {
+              return sendJson(res, 409, { ok: false, error: "approver_model_env_override", approver_model: beforeModel });
+            }
+            try {
+              writeApproverModelFile(path.join(project.bus, "v2", "approver.json"), approverModel);
+            } catch (err) {
+              return sendJson(res, 400, { ok: false, error: "approver_config_write_failed", detail: String(err?.message || err) });
+            }
+            approverModelApply = { applied: false, apply_timing: "next_start", effective_model: approverModel, previous_model: beforeModel.effective_model };
+          }
+          if (mode || policy) {
+            try {
+              persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);
+            } catch (err) {
+              return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: err.message });
+            }
           }
           summaryCache.delete(project.id);
           scheduleProjectsPush();
-          return sendJson(res, 200, { ...offline(), applied: "next_start" });
+          return sendJson(res, 200, { ...offline(), applied: "next_start",
+            ...(approverModelApply ? { prev_approver_model: approverModelApply.previous_model, approver_model_apply: approverModelApply } : {}) });
         }
         if (/^approval\/allowlist(\/.*)?$/.test(rest)) {
           const meta = daemonMetaFor(project);

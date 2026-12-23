@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { APPROVAL_MODES, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
+import { resolveApproverModel } from "./approver.mjs";
 
 // Both writers merge against the latest roster. Only a missing file means an empty team.
 export function persistApprovalConfig(bus, mode, policy, writeAtomic) {
@@ -17,7 +18,7 @@ export function persistApprovalConfig(bus, mode, policy, writeAtomic) {
   writeAtomic(file, team, 0o644);
 }
 
-export function offlineApprovalConfig(bus, unavailable = false) {
+export function offlineApprovalConfig(bus, unavailable = false, { env = process.env, applyTiming = "next_start" } = {}) {
   const disk = loadOrchConfig(bus);
   const { mode, mode_source: source, approval: policy } = effectiveOrchConfig(disk, {}, {});
   return {
@@ -33,6 +34,7 @@ export function offlineApprovalConfig(bus, unavailable = false) {
       timeout_sec: policy.escalation_timeout_sec,
       timeout_action: "deny",
     },
+    approver_model: resolveApproverModel({ configPath: path.join(bus, "v2", "approver.json"), env, applyTiming }),
     approval_engine: { state: unavailable ? "unavailable" : "not_started", mode },
     daemon_offline: true,
     source,
@@ -61,13 +63,22 @@ export function approvalUpdate(body) {
     const errors = approvalPolicyErrors(policy);
     if (errors.length) return { error: "invalid_approval_policy", errors };
   }
-  if (!mode && !policy) return { error: "nothing_to_update" };
+  let approverModel = null;
+  if (Object.hasOwn(body ?? {}, "approver_model") && body.approver_model !== undefined && body.approver_model !== null) {
+    if (typeof body.approver_model !== "string" || !body.approver_model.trim() || body.approver_model.trim().length > 200) {
+      return { error: "invalid_approver_model" };
+    }
+    approverModel = body.approver_model.trim();
+  }
+  if (!mode && !policy && !approverModel) return { error: "nothing_to_update" };
   return {
     mode,
     policy,
+    approver_model: approverModel,
     request: {
       ...(mode ? { mode } : {}),
       ...(policy ? { policy } : {}),
+      ...(approverModel ? { approver_model: approverModel } : {}),
     },
   };
 }

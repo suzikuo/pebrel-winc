@@ -262,17 +262,75 @@ export function isEnhancedSafeReadonlyChain(command, allowedRoots = [], layers =
   return true;
 }
 
-export function loadApproverConfig(configPath = null) {
-  let fileCfg = {};
-  if (configPath && fs.existsSync(configPath)) {
-    try {
-      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) || {};
-    } catch {}
+export const DEFAULT_APPROVER_MODEL = "deepseek-chat";
+
+function readApproverConfigFile(configPath = null) {
+  if (!configPath || !fs.existsSync(configPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
   }
-  const apiBase = (process.env.ORCH_APPROVER_API_BASE || fileCfg.api_base || "").trim().replace(/\/+$/, "");
-  const apiKey = (process.env.ORCH_APPROVER_API_KEY || fileCfg.api_key || "").trim();
-  const model = (process.env.ORCH_APPROVER_MODEL || fileCfg.model || "deepseek-chat").trim();
-  const timeoutMs = Number(process.env.ORCH_APPROVER_TIMEOUT_MS || fileCfg.timeout_ms || 12000);
+}
+
+// Single source of truth for the approver model projection. Environment override
+// wins and is read-only; otherwise approver.json `model`, then the historical
+// runtime default. Legacy member.model / team.llm_guard are intentionally ignored.
+export function resolveApproverModel({ configPath = null, env = process.env, applyTiming = "hot" } = {}) {
+  const envModel = String(env?.ORCH_APPROVER_MODEL ?? "").trim();
+  if (envModel) {
+    return {
+      effective_model: envModel,
+      source: "env",
+      editable: false,
+      apply_timing: "restart",
+      env_override: true,
+    };
+  }
+  const fileModel = String(readApproverConfigFile(configPath)?.model ?? "").trim();
+  if (fileModel) {
+    return {
+      effective_model: fileModel,
+      source: "config",
+      editable: true,
+      apply_timing: applyTiming,
+      env_override: false,
+    };
+  }
+  return {
+    effective_model: DEFAULT_APPROVER_MODEL,
+    source: "default",
+    editable: true,
+    apply_timing: applyTiming,
+    env_override: false,
+  };
+}
+
+export function writeApproverModelFile(configPath, model) {
+  const value = String(model ?? "").trim();
+  if (!value) throw Object.assign(new Error("invalid_approver_model"), { code: "invalid_approver_model" });
+  if (!configPath) throw Object.assign(new Error("approver_config_unavailable"), { code: "approver_config_unavailable" });
+  const fileCfg = readApproverConfigFile(configPath);
+  const dir = path.dirname(configPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(configPath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  fs.writeFileSync(tmp, `${JSON.stringify({ ...fileCfg, model: value }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.renameSync(tmp, configPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+  return value;
+}
+
+export function loadApproverConfig(configPath = null, env = process.env) {
+  let fileCfg = readApproverConfigFile(configPath);
+  const apiBase = (env?.ORCH_APPROVER_API_BASE || fileCfg.api_base || "").trim().replace(/\/+$/, "");
+  const apiKey = (env?.ORCH_APPROVER_API_KEY || fileCfg.api_key || "").trim();
+  const model = (env?.ORCH_APPROVER_MODEL || fileCfg.model || DEFAULT_APPROVER_MODEL).trim();
+  const timeoutMs = Number(env?.ORCH_APPROVER_TIMEOUT_MS || fileCfg.timeout_ms || 12000);
   return {
     apiBase,
     apiKey,
@@ -295,9 +353,11 @@ export class ResidentApprover {
     busDir = null,
     projectRoot = null,
     statsListener = null,
+    env = process.env,
   } = {}) {
     this.configPath = configPath;
-    this.config = loadApproverConfig(configPath);
+    this.env = env;
+    this.config = loadApproverConfig(configPath, env);
     this.allowedRoots = allowedRoots.map((r) => path.resolve(String(r)));
     this.fetchImpl = fetchImpl;
     this.busDir = busDir ? path.resolve(String(busDir)) : null;
@@ -321,7 +381,7 @@ export class ResidentApprover {
   }
 
   reloadConfig() {
-    this.config = loadApproverConfig(this.configPath);
+    this.config = loadApproverConfig(this.configPath, this.env);
     return this.config;
   }
 

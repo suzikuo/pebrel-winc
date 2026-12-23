@@ -39,7 +39,8 @@ import {
 } from "./memory.mjs";
 import { resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
-import { ResidentApprover, computeFingerprint, APPROVAL_MODES } from "./approver.mjs";
+import { ResidentApprover, computeFingerprint, APPROVAL_MODES, resolveApproverModel, writeApproverModelFile } from "./approver.mjs";
+import { applyPendingAgent, buildNextStartAgent, commitPendingAgentIfMatches, nextStartAgentProjection, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
 import { resolveRuntimeEndpoint } from "./pebrel-runtime-client.mjs";
 import { deriveAllowlistPattern, matchSessionAllowlist } from "./allowlist.mjs";
 import {
@@ -52,7 +53,7 @@ import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { persistApprovalConfig } from "./approval-config-http.mjs";
-import { channelInfo, getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getCli, getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { dismissedRosterIds } from "./local-overview.mjs";
@@ -407,6 +408,7 @@ const ACTIVE_MERGE_STATUSES = ["queued", "pending", "rebasing", "verifying", "me
 export async function startDaemon({
   busDir,
   projectRoot,
+  env = process.env,
   port = 0,
   host = "127.0.0.1",
   enablePebrel = true,
@@ -489,6 +491,16 @@ export async function startDaemon({
   const dbPath = path.join(v2Dir, "state.sqlite");
   const ephemeral = config.team?.ephemeral === true;
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
+  // Startup gate: persist the fallback cutpoint (if any) and hold never-attempted
+  // ordinary chats inside the cutpoint before the first reconcile can dispatch.
+  let startupHoldGate = null;
+  if (!ephemeral) {
+    try {
+      startupHoldGate = store.applyStartupDeliveryGate({ skipMembers: [approverId()] });
+    } catch (err) {
+      console.warn(`[orch-daemon] startup delivery gate failed: ${err?.message || err}`);
+    }
+  }
   const sendEphemeral = ephemeral && ephemeralChat(store, config.team.max_rounds);
   if (ephemeral) store.ensureThread({ id: 'general', title: config.team.team_name, created_by: 'human' });
   const paneOwnership = mount?.paneOwnership;
@@ -658,6 +670,35 @@ export async function startDaemon({
       try { store.removeMember(existing.id, { requeueRunningJobs: false }); } catch {}
     }
     setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+  }
+
+  function writeTeamDoc(team) {
+    writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify({ ...team, updated_at: new Date(nowFn()).toISOString() }, null, 2) + "\n", 0o644);
+  }
+
+  // A fresh launch that actually used the staged config promotes it to live.
+  function commitStagedAgent(memberId, launched) {
+    try {
+      const team = readTeamJson();
+      if (!team) return null;
+      const committed = commitPendingAgentIfMatches(team, memberId, launched);
+      if (!committed) return null;
+      writeTeamDoc(team);
+      try {
+        store.recordAudit({ actor: "daemon:member", action: "member.next_start_agent_applied", target: memberId,
+          decision: "applied", rule: "next_start_agent", detail: `cli=${committed.agent.cli} model=${committed.agent.model}` });
+      } catch {}
+      emitDaemonEvent("member.next_start_agent_applied", "member", memberId, { member_id: memberId, agent: committed.agent });
+      return committed;
+    } catch {
+      return null;
+    }
+  }
+
+  function nextStartAgentResponse(memberId, team, live = null) {
+    const seed = team?.members?.find((entry) => entry?.id === memberId) ?? null;
+    const effectiveLive = live ? { ...live, online: live.online === true || live.pane_id != null || store.headless.has(memberId) } : null;
+    return { ok: true, ...nextStartAgentProjection(seed ?? { id: memberId }, effectiveLive) };
   }
 
   // Pane helpers are async: injected fns (tests) may return sync values or Promises;
@@ -1079,6 +1120,7 @@ export async function startDaemon({
     layers: startupConfig.approval_layers,
     busDir: absBus,
     projectRoot: absRoot,
+    env,
   });
 
   // ---------------- Approval glue: session allowlist, audit dual-write, escalation ----------------
@@ -2606,6 +2648,10 @@ export async function startDaemon({
     return queryOrchConfig(absBus, action, { cli, effective, validateTeam });
   }
 
+  function approverModelProjection(applyTiming = "hot") {
+    return resolveApproverModel({ configPath: approverCfgPath, env, applyTiming });
+  }
+
   function approvalConfigPayload() {
     const cfg = approver.getConfig();
     const timeout = effectiveTimeoutSec();
@@ -2634,6 +2680,7 @@ export async function startDaemon({
       },
       session_id: sessId,
       approval_engine: { state: "online", mode: cfg.mode },
+      approver_model: approverModelProjection("hot"),
       stats: { ...(cfg.stats || {}), attention: { bridge: bridgeStats } },
     };
   }
@@ -2748,6 +2795,8 @@ export async function startDaemon({
     const permissions = acpMemberPermissionView(member.id, pane);
     return { ...memberQuota.view(member), ...guard.view(pane, seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
       on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id),
+      pending_next_start: pendingAgentOf(seed),
+      held_total: store.heldCount(member.id), held_batch_version: store.heldBatchVersion(member.id),
       waiting_permission: permissions.waiting_permission,
       permission_issues: permissions.permission_issues,
       recovery_actions: permissions.recovery_actions,
@@ -3153,8 +3202,9 @@ export async function startDaemon({
   }
 
   async function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
+    const effective = applyPendingAgent(seed);
     const saved = store.upsertMember({
-      ...seed,
+      ...effective,
       pebrel_process_id: receipt.pebrel_process_id,
       pebrel_generation: receipt.pebrel_generation,
       pane_id: receipt.pane_id,
@@ -3164,7 +3214,9 @@ export async function startDaemon({
       state: receipt.adapter_host ? 'offline' : state,
     });
     persistMemberRepoRoot(saved.id, receipt.repo_root);
-    return receipt.adapter_host ? startHeadless(saved) : saved;
+    const finalMember = receipt.adapter_host ? await startHeadless(saved) : saved;
+    commitStagedAgent(seed.id, finalMember);
+    return finalMember;
   }
 
   // Fallback signal source: 5s tick over the last daemon pane snapshot. When the
@@ -4447,7 +4499,7 @@ export async function startDaemon({
         }
         // The seat can change while fetching the screen or setting up the turn.
         const work = items.filter(item => item.thread_id === threadId &&
-          (item.joint ? jointWakeCurrent(store, item) : !isRecalledMessage(store, item)));
+          (item.joint ? jointWakeCurrent(store, item) : !isRecalledMessage(store, item) && !store.isMessageHeld(item.item_id, item.member_id)));
         if (!work.length) continue;
         const protectedWork = work.some((item) => item.kind === "obligation");
         const pending = work.filter((item) => item.kind === "obligation").map((item) => item.item_id);
@@ -4470,7 +4522,9 @@ export async function startDaemon({
           directReply });
         const jointWork = work.filter(item => item.joint);
         const inflight = jointWork.map(beginInflightDelivery);
-        const stillCurrent = jointWork.length ? () => jointWork.every(item => jointWakeCurrent(store, item)) : null;
+        const stillCurrent = work.length ? () => work.every(item =>
+          item.kind !== 'message' || (item.joint ? jointWakeCurrent(store, item)
+            : (!isRecalledMessage(store, item) && !store.isMessageHeld(item.item_id, item.member_id)))) : null;
         let sent;
         let rejected;
         try {
@@ -4856,6 +4910,7 @@ export async function startDaemon({
         persistMemberRepoRoot(member.id, body.repo_root);
         if (body.pane_id != null || headless) memberManagement.changed(member.id);
         if (headless) member = await startHeadless(member);
+        if (body.pane_id != null || headless) commitStagedAgent(member.id, member);
         {
           const reviewer = reviewRoute();
           if (reviewer && !existed && member.id !== reviewer && !member.is_coordinator) {
@@ -4877,6 +4932,8 @@ export async function startDaemon({
         if (!Array.isArray(body?.closed_pane_ids) || body.closed_pane_ids.some((id) => !Number.isInteger(id))) {
           return sendJson(res, 400, { ok: false, error: "invalid_closed_panes" });
         }
+        // Explicit team stop pins the message cutpoint before members are released.
+        const cutpoint = store.persistStopCutpoint({ reason: "stop_team" });
         const closed = new Set(body.closed_pane_ids);
         const remaining = [];
         const requeuedJobs = [];
@@ -4892,7 +4949,7 @@ export async function startDaemon({
           memberQuota.cancel(member.id);
           requeuedJobs.push(...store.stopMember(member.id).requeued_jobs);
         }
-        return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs });
+        return sendJson(res, 200, { ok: true, remaining, requeued_jobs: requeuedJobs, cutpoint_rowid: cutpoint.cutpoint_rowid });
       }
       // Take one member offline in place: clear its pane binding and requeue
       // its running jobs. The members row and team.json roster stay intact so
@@ -4917,6 +4974,32 @@ export async function startDaemon({
         return sendJson(res, 200, {
           ok: true, ...result, previous_binding: { pane_id: existing.pane_id, window_id: existing.window_id },
         });
+      }
+      const nextStartAgentMatch = pathname.match(/^\/members\/([^/]+)\/next-start-agent$/);
+      if (req.method === "POST" && nextStartAgentMatch) {
+        const id = decodeURIComponent(nextStartAgentMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        const team = readTeamJson();
+        if (!team || !Array.isArray(team.members)) return sendJson(res, 404, { ok: false, error: "team_not_found" });
+        const member = team.members.find((entry) => entry?.id === id);
+        if (!member) return sendJson(res, 404, { ok: false, error: "member_not_found" });
+        const built = buildNextStartAgent(member, body);
+        if (!built.ok) return sendJson(res, 400, { ok: false, error: built.error, detail: built.detail });
+        if (!getCli(normalizeCliName(built.desired.cli))) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", detail: "unknown cli" });
+        const candidate = { ...team, members: team.members.map((entry) => entry?.id === id ? { ...entry, ...built.desired } : entry) };
+        const errors = validateTeam(candidate);
+        if (errors.length) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", errors });
+        const staged = stageNextStartAgentOnTeam(team, id, body, { now: new Date(nowFn()).toISOString() });
+        if (!staged.ok) return sendJson(res, staged.error === "member_not_found" ? 404 : 400, { ok: false, error: staged.error });
+        writeTeamDoc(team);
+        try {
+          store.recordAudit({ actor: requestPrincipal(), action: "member.next_start_agent_saved", target: id, decision: staged.pending_next_start ? "pending_next_start" : "cleared",
+            rule: "next_start_agent", detail: staged.pending_next_start ? `cli=${staged.pending_next_start.cli} model=${staged.pending_next_start.model}` : "same_as_live",
+            meta: { member_id: id, pending_next_start: staged.pending_next_start } });
+        } catch {}
+        emitDaemonEvent("member.next_start_agent_saved", "member", id, { member_id: id, pending_next_start: staged.pending_next_start });
+        return sendJson(res, 200, nextStartAgentResponse(id, team, store.getMember(id)));
       }
       const dismissMatch = req.method === "POST" ? pathname.match(/^\/members\/([^/]+)\/dismiss$/) : null;
       const delMemberMatch = req.method === "DELETE" ? pathname.match(/^\/members\/([^/]+)$/) : null;
@@ -4943,9 +5026,11 @@ export async function startDaemon({
         const teamDoc = body && typeof body === "object" && body.team && typeof body.team === "object" ? body.team : body;
         const errors = validateTeam(teamDoc);
         if (errors.length > 0) return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
+        const previousTeam = readTeamJson();
         const next = { ...teamDoc, dismissed_member_ids: dismissedRosterIds({
-          ...teamDoc, dismissed_member_ids: dismissedRosterIds(readTeamJson()),
+          ...teamDoc, dismissed_member_ids: dismissedRosterIds(previousTeam),
         }), updated_at: new Date().toISOString() };
+        normalizeRosterPendingAgents(next, previousTeam);
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
         engine.configure(loadOrchConfig(absBus).recovery);
         for (const member of next.members || []) {
@@ -5099,6 +5184,23 @@ export async function startDaemon({
         return sendJson(res, 200, { ok: true, thread: { ...store.getThread(id), members: Object.keys(participants) },
           protocol: group, removed_members: removed, started_members: [], stopped_members: [] });
       }
+      const clearMatch = pathname.match(/^\/threads\/([^/]+)\/clear$/);
+      if (req.method === "POST" && clearMatch) {
+        const id = decodeURIComponent(clearMatch[1]);
+        let body = {};
+        try { body = (await readJsonBody(req)) ?? {}; } catch { body = {}; }
+        if (id !== 'general' && !store.getThread(id)) return sendJson(res, 404, { ok: false, error: 'thread_not_found' });
+        try {
+          const cleared = store.clearThreadForHuman({ thread_id: id, tail_rowid: body?.tail_rowid, viewer: body?.viewer ?? 'human' });
+          try {
+            store.recordAudit({ actor: requestPrincipal(), action: 'thread.cleared', target: id, decision: 'cleared',
+              rule: 'human_visibility_watermark', detail: `tail_rowid=${cleared.cleared_rowid} cleared_messages=${cleared.cleared_messages} advanced=${cleared.advanced}` });
+          } catch {}
+          return sendJson(res, 200, { ok: true, ...cleared, unread_count: store.unreadCount(id, 'human') });
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.code || error.message });
+        }
+      }
       const overrideMatch = pathname.match(/^\/threads\/([^/]+)\/human_override$/);
       if (req.method === "POST" && overrideMatch) {
         const body = await readJsonBody(req);
@@ -5157,6 +5259,43 @@ export async function startDaemon({
           return sendJson(res, 200, { ok: true, ...result });
         } catch (error) {
           return sendJson(res, error.status || 400, { ok: false, error: error.message });
+        }
+      }
+      if (req.method === "GET" && pathname === "/messages/pending") {
+        const memberId = String(url.searchParams.get("member_id") ?? url.searchParams.get("member") ?? "").trim();
+        if (!memberId) return sendJson(res, 400, { ok: false, error: "member_id_required" });
+        const rawLimit = url.searchParams.get("limit");
+        if (rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1)) {
+          return sendJson(res, 400, { ok: false, error: "invalid_pagination" });
+        }
+        const statuses = url.searchParams.getAll("status").flatMap((value) => value.split(",")).map((s) => s.trim().toLowerCase()).filter(Boolean);
+        try {
+          const page = store.pendingMemberView(memberId, {
+            statuses: statuses.length ? statuses : null,
+            limit: rawLimit === null ? 30 : Math.min(Number(rawLimit), 100),
+            cursor: url.searchParams.get("cursor"),
+          });
+          return sendJson(res, 200, page);
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.code || error.message,
+            ...(error.current_batch_version !== undefined ? { current_batch_version: error.current_batch_version } : {}) });
+        }
+      }
+      if (req.method === "POST" && pathname === "/messages/pending/resolve") {
+        const body = await readJsonBody(req);
+        try {
+          const result = store.resolveHeldMessages({
+            memberId: body?.member_id ?? body?.member,
+            action: body?.action,
+            batchVersion: body?.batch_version,
+            itemIds: body?.item_ids,
+            actor: body?.actor_id || requestPrincipal(),
+          });
+          setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
+          return sendJson(res, 200, result);
+        } catch (error) {
+          return sendJson(res, error.status || 400, { ok: false, error: error.code || error.message,
+            ...(error.current_batch_version !== undefined ? { current_batch_version: error.current_batch_version } : {}) });
         }
       }
       if (req.method === "GET" && pathname === "/messages") {
@@ -5714,8 +5853,40 @@ export async function startDaemon({
         if (body?.policy !== undefined || body?.approval_policy !== undefined) {
           policyPatch = validateApprovalPolicyInput(body.policy ?? body.approval_policy);
         }
+        let nextApproverModel = null;
+        if (body && typeof body === "object" && Object.hasOwn(body, "approver_model") && body.approver_model != null) {
+          if (typeof body.approver_model !== "string" || !body.approver_model.trim() || body.approver_model.trim().length > 200) {
+            throw approvalError("invalid_approver_model");
+          }
+          nextApproverModel = body.approver_model.trim();
+        }
         const prev = approver.getConfig();
         const targetMode = nextMode || prev.mode;
+        let approverModelApply = null;
+        if (nextApproverModel) {
+          const beforeModel = approverModelProjection("hot");
+          if (beforeModel.env_override) {
+            return sendJson(res, 409, { ok: false, error: "approver_model_env_override", approver_model: beforeModel });
+          }
+          try {
+            writeApproverModelFile(approverCfgPath, nextApproverModel);
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: "approver_config_write_failed", detail: String(err?.message || err) });
+          }
+          approver.reloadConfig();
+          const applied = approver.config.model === nextApproverModel;
+          const afterModel = approverModelProjection(applied ? "hot" : "next_start");
+          approverModelApply = { applied, apply_timing: applied ? "hot" : "next_start",
+            effective_model: approver.config.model, previous_model: beforeModel.effective_model };
+          if (beforeModel.effective_model !== approver.config.model) {
+            auditApprovalDecision({ actor: "human:approval-config", action: "approver_model_change", target: "approver.json",
+              decision: approver.config.model, rule: `prev=${beforeModel.effective_model}`, layer: "L0-config" });
+            emitDaemonEvent("approval.approver_model_changed", "config", "approval", {
+              prev_model: beforeModel.effective_model, model: approver.config.model,
+              applied, apply_timing: approverModelApply.apply_timing, source: afterModel.source,
+            });
+          }
+        }
         if (nextMode || policyPatch) {
           try {
             persistApprovalConfig(absBus, nextMode, policyPatch, (file, team, mode) =>
@@ -5746,7 +5917,9 @@ export async function startDaemon({
             policy_updated: Boolean(policyPatch),
           });
         }
-        return sendJson(res, 200, { ...approvalConfigPayload(), prev_mode: prev.mode });
+        return sendJson(res, 200, { ...approvalConfigPayload(), prev_mode: prev.mode,
+          ...(approverModelApply ? { prev_approver_model: approverModelApply.previous_model, approver_model_apply: approverModelApply,
+            applied: approverModelApply.applied ? "hot" : "next_start" } : {}) });
       }
       if (req.method === "GET" && pathname === "/approval/allowlist") {
         return sendJson(res, 200, { ok: true, session_id: sessId, rules: getSessionRules() });
@@ -6583,6 +6756,7 @@ export async function startDaemon({
     stop,
     memberQuota,
     rpcSessions,
+    startupHoldGate,
     recovery: engine,
     scripts: scriptSupervisor,
     recoveryTick,

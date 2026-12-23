@@ -700,6 +700,14 @@ export class OrchStore {
     this.db.exec(PROTOCOL_SCHEMA);
     this.db.exec(MEMBER_QUOTA_SCHEMA);
     this.db.exec(`BEGIN IMMEDIATE; ${DELIVERY_SCHEMA} COMMIT;`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS thread_visibility_watermarks (
+      thread_id TEXT NOT NULL,
+      viewer TEXT NOT NULL,
+      cleared_rowid INTEGER NOT NULL DEFAULT 0,
+      cleared_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (thread_id, viewer)
+    );`);
     const runCols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => c.name));
     if (!runCols.has("distilled_at")) this.db.exec("ALTER TABLE runs ADD COLUMN distilled_at TEXT");
     const auditCols = new Set(this.db.prepare("PRAGMA table_info(audit_log)").all().map((c) => c.name));
@@ -1099,17 +1107,30 @@ export class OrchStore {
   // cursor where the member is a recipient and the sender is someone else.
   // Self-sent messages never count, and a cursor only advances, so repeated
   // syncs, pagination and reconnect cannot inflate or lose the count.
+  _isHumanViewer(viewer) {
+    return viewer === 'human' || viewer === 'user';
+  }
+
+  threadVisibilityWatermark(threadId, viewer = 'human') {
+    const actor = this._isHumanViewer(viewer) ? 'human' : String(viewer || '');
+    return Number(this.db.prepare('SELECT cleared_rowid FROM thread_visibility_watermarks WHERE thread_id = ? AND viewer = ?')
+      .get(String(threadId), actor)?.cleared_rowid ?? 0);
+  }
+
   unreadCount(threadId, memberId = 'human') {
     const member = String(memberId || 'human');
+    const thread = String(threadId);
+    const watermark = this._isHumanViewer(member) ? this.threadVisibilityWatermark(thread, 'human') : 0;
     const row = this.db.prepare(`SELECT count(*) AS n FROM messages m
       LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
       LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
       WHERE m.thread_id = ?
         AND m.rowid > COALESCE(c.last_rowid, 0)
+        AND m.rowid > ?
         AND m.from_id <> ? AND m.from_id <> 'system'
         AND m.kind IN ('chat','reply')
         AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)`)
-      .get(member, member, String(threadId), member, member);
+      .get(member, member, thread, watermark, member, member);
     return Number(row?.n ?? 0);
   }
 
@@ -1149,19 +1170,27 @@ export class OrchStore {
   listThreads(limit = 50, memberId = 'human') {
     const roster = this.groupRoster();
     const member = String(memberId || 'human');
-    const latest = this.db.prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1");
+    const human = this._isHumanViewer(member);
+    const visibleClause = human
+      ? `AND m.rowid > COALESCE((SELECT w.cleared_rowid FROM thread_visibility_watermarks w
+          WHERE w.thread_id = t.id AND w.viewer = 'human'), 0)`
+      : '';
+    const latest = this.db.prepare(`SELECT * FROM messages WHERE thread_id = ?
+      ${human ? `AND rowid > COALESCE((SELECT w.cleared_rowid FROM thread_visibility_watermarks w
+        WHERE w.thread_id = messages.thread_id AND w.viewer = 'human'), 0)` : ''}
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`);
     return this.db.prepare(`SELECT t.*, t.updated_at AS last_activity_at,
       COALESCE((SELECT count(*) FROM messages m
         LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
         LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
-        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0) ${visibleClause}
           AND m.from_id <> ? AND m.from_id <> 'system'
           AND m.kind IN ('chat','reply')
           AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)), 0) AS unread_count,
       (SELECT m.id FROM messages m
         LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
         LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
-        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0) ${visibleClause}
           AND m.from_id <> ? AND m.from_id <> 'system'
           AND m.kind IN ('chat','reply')
           AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)
@@ -1169,7 +1198,7 @@ export class OrchStore {
       (SELECT MIN(m.rowid) FROM messages m
         LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
         LEFT JOIN thread_read_cursors c ON c.thread_id = m.thread_id AND c.member_id = ?
-        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0)
+        WHERE m.thread_id = t.id AND m.rowid > COALESCE(c.last_rowid, 0) ${visibleClause}
           AND m.from_id <> ? AND m.from_id <> 'system'
           AND m.kind IN ('chat','reply')
           AND (m.to_id = ? OR m.to_id = 'all' OR r.key IS NOT NULL)) AS first_unread_rowid,
@@ -1183,6 +1212,7 @@ export class OrchStore {
           : "";
         return {
           ...thread, last_message_preview,
+          ...(human ? { cleared_rowid: this.threadVisibilityWatermark(thread.id, 'human') } : {}),
           default_target_id: this.groupRoute(thread.id, roster).target,
           members: Object.keys(safeJsonParse(participants_json || '{}', {})),
         };
@@ -1474,6 +1504,314 @@ export class OrchStore {
     for (const row of rows) {
       if (row.created_at < cutoff || Date.parse(row.created_at) < starts.get(row.key)) skip.run(row.key, row.id);
     }
+  }
+
+  // ---------------- Pending backlog holds (restart/stop cutpoint) ----------------
+
+  persistStopCutpoint({ reason = "stop_team", ts = null } = {}) {
+    const at = ts || this._nowIso();
+    const maxRowid = Number(this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m);
+    return this.withTx((emit) => {
+      const existing = this.db.prepare("SELECT * FROM delivery_cutpoint WHERE id = 1").get();
+      const rowid = Math.max(Number(existing?.cutpoint_rowid ?? 0), maxRowid);
+      if (existing) {
+        this.db.prepare("UPDATE delivery_cutpoint SET cutpoint_rowid = ?, reason = ?, updated_at = ? WHERE id = 1").run(rowid, reason, at);
+      } else {
+        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at) VALUES (1, ?, ?, ?, ?)").run(rowid, reason, at, at);
+      }
+      const saved = { cutpoint_rowid: rowid, previous_rowid: Number(existing?.cutpoint_rowid ?? 0), reason, updated_at: at };
+      emit("delivery.cutpoint", "project", "delivery_cutpoint", saved);
+      return saved;
+    }).result;
+  }
+
+  isMessageHeld(messageId, memberId) {
+    return Boolean(this.db.prepare("SELECT 1 AS held FROM delivery_holds WHERE message_id = ? AND member_id = ? AND state = 'held'")
+      .get(String(messageId), String(memberId)));
+  }
+
+  heldCount(memberId) {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM delivery_holds WHERE member_id = ? AND state = 'held'")
+      .get(String(memberId))?.n ?? 0);
+  }
+
+  heldBatchVersion(memberId) {
+    return Number(this.db.prepare("SELECT batch_version FROM delivery_hold_state WHERE member_id = ?")
+      .get(String(memberId))?.batch_version ?? 0);
+  }
+
+  heldSummary() {
+    const rows = this.db.prepare(`SELECT h.member_id, COUNT(*) AS held_total,
+        COALESCE((SELECT s.batch_version FROM delivery_hold_state s WHERE s.member_id = h.member_id), MAX(h.batch_version)) AS batch_version
+      FROM delivery_holds h WHERE h.state = 'held' GROUP BY h.member_id ORDER BY h.member_id ASC`).all();
+    return {
+      total: rows.reduce((sum, row) => sum + Number(row.held_total || 0), 0),
+      members: rows.map((row) => ({ member_id: row.member_id, held_total: Number(row.held_total), batch_version: Number(row.batch_version) })),
+    };
+  }
+
+  // Runs before the first reconcile of a daemon start: persist a fallback
+  // cutpoint when none exists, then hold only never-attempted ordinary chats
+  // inside that cutpoint per recipient. Already attempted/started/delivered or
+  // previously resolved items are never re-held.
+  applyStartupDeliveryGate({ skipMembers = [], now = null } = {}) {
+    const ts = now || this._nowIso();
+    const skip = new Set((skipMembers || []).map(String));
+    return this.withTx((emit) => {
+      const existing = this.db.prepare("SELECT * FROM delivery_cutpoint WHERE id = 1").get();
+      let cutpoint;
+      let reason;
+      let created = false;
+      if (existing) {
+        cutpoint = Number(existing.cutpoint_rowid);
+        reason = existing.reason;
+      } else {
+        cutpoint = Number(this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m);
+        reason = "cold_start";
+        this.db.prepare("INSERT INTO delivery_cutpoint (id, cutpoint_rowid, reason, created_at, updated_at) VALUES (1, ?, ?, ?, ?)").run(cutpoint, reason, ts, ts);
+        created = true;
+      }
+      const members = new Set(this.db.prepare("SELECT id FROM members").all().map((row) => row.id));
+      const priorHistory = (messageId, memberId) => {
+        if (this.db.prepare("SELECT 1 FROM delivery_holds WHERE message_id = ? AND member_id = ?").get(messageId, memberId)) return true;
+        if (this.db.prepare(`SELECT 1 FROM delivery_wakes WHERE kind = 'message' AND member_id = ? AND item_id IN (?, ?)`)
+          .get(memberId, messageId, `${messageId}:${memberId}`)) return true;
+        return Boolean(this.db.prepare(`SELECT 1 FROM turn_wake_messages tw JOIN turns t ON t.turn_epoch = tw.turn_epoch
+          WHERE tw.message_id = ? AND t.member_id = ?`).get(messageId, memberId));
+      };
+      const candidates = new Map();
+      const addCandidate = (memberId, item) => {
+        if (!members.has(memberId) || skip.has(memberId) || priorHistory(item.message_id, memberId)) return;
+        const list = candidates.get(memberId) ?? [];
+        list.push(item);
+        candidates.set(memberId, list);
+      };
+      const systemSenders = `m.from_id NOT IN ('system','scheduler','approver')
+        AND m.from_id NOT LIKE 'daemon:%' AND m.from_id NOT LIKE 'approver:%' AND m.from_id NOT LIKE 'script:%'`;
+      const directRows = this.db.prepare(`SELECT m.id, m.thread_id, m.to_id FROM messages m
+        WHERE m.rowid <= ? AND m.to_id <> 'all' AND m.actionable = 1
+          AND m.kind IN ('chat','reply','steer') AND m.revoked_at IS NULL
+          AND m.card_json IS NULL AND m.card_result_json IS NULL AND ${systemSenders}
+          AND m.status = 'queued' AND m.acked_at IS NULL AND m.delivered_at IS NULL AND m.retry_count = 0
+          AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+          AND NOT EXISTS (SELECT 1 FROM obligations o WHERE o.kind = 'ask' AND o.subject_id = m.id)
+        ORDER BY m.rowid ASC`).all(cutpoint);
+      for (const row of directRows) addCandidate(row.to_id, { message_id: row.id, thread_id: row.thread_id, broadcast: false });
+      const broadcastRows = this.db.prepare(`SELECT m.id, m.thread_id, m.receipts_json FROM messages m
+        WHERE m.rowid <= ? AND m.to_id = 'all' AND m.actionable = 1
+          AND m.kind IN ('chat','reply','steer') AND m.revoked_at IS NULL AND m.receipts_json IS NOT NULL
+          AND m.card_json IS NULL AND m.card_result_json IS NULL AND ${systemSenders}
+          AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+          AND NOT EXISTS (SELECT 1 FROM obligations o WHERE o.kind = 'ask' AND o.subject_id = m.id)
+        ORDER BY m.rowid ASC`).all(cutpoint);
+      for (const row of broadcastRows) {
+        const receipts = safeJsonParse(row.receipts_json, {});
+        for (const [memberId, state] of Object.entries(receipts)) {
+          if (state === "queued") addCandidate(memberId, { message_id: row.id, thread_id: row.thread_id, broadcast: true });
+        }
+      }
+      const directHold = this.db.prepare("UPDATE messages SET status = 'held' WHERE id = ? AND status = 'queued' AND revoked_at IS NULL");
+      const insertHold = this.db.prepare(`INSERT OR IGNORE INTO delivery_holds
+        (message_id, member_id, thread_id, batch_version, state, source, cutpoint_rowid, created_at)
+        VALUES (?, ?, ?, ?, 'held', ?, ?, ?)`);
+      const retagHeld = this.db.prepare("UPDATE delivery_holds SET batch_version = ? WHERE member_id = ? AND state = 'held'");
+      const bumpState = this.db.prepare(`INSERT INTO delivery_hold_state (member_id, batch_version, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(member_id) DO UPDATE SET batch_version = excluded.batch_version, updated_at = excluded.updated_at`);
+      const summary = [];
+      for (const [memberId, items] of candidates) {
+        const current = Number(this.db.prepare("SELECT batch_version FROM delivery_hold_state WHERE member_id = ?").get(memberId)?.batch_version ?? 0);
+        const nextVersion = current + 1;
+        let added = 0;
+        for (const item of items) {
+          if (item.broadcast) {
+            const message = this.db.prepare("SELECT receipts_json FROM messages WHERE id = ?").get(item.message_id);
+            const receipts = safeJsonParse(message?.receipts_json, {});
+            if (receipts[memberId] !== "queued") continue;
+            receipts[memberId] = "held";
+            this.db.prepare("UPDATE messages SET receipts_json = ? WHERE id = ?").run(JSON.stringify(receipts), item.message_id);
+          } else if (!directHold.run(item.message_id).changes) {
+            continue;
+          }
+          if (insertHold.run(item.message_id, memberId, item.thread_id, nextVersion, reason, cutpoint, ts).changes) added += 1;
+        }
+        if (!added) continue;
+        retagHeld.run(nextVersion, memberId);
+        bumpState.run(memberId, nextVersion, ts);
+        const heldTotal = this.heldCount(memberId);
+        summary.push({ member_id: memberId, added, held_total: heldTotal, batch_version: nextVersion });
+        emit("pending.held", "member", memberId, { member_id: memberId, added, held_total: heldTotal, batch_version: nextVersion, reason, cutpoint_rowid: cutpoint });
+      }
+      return { created, cutpoint_rowid: cutpoint, reason, members: summary, total_added: summary.reduce((sum, item) => sum + item.added, 0) };
+    }).result;
+  }
+
+  resolveHeldMessages({ member_id, memberId = member_id, action, batch_version = null, batchVersion = batch_version, item_ids = null, itemIds = item_ids, actor = "human" } = {}) {
+    const member = String(memberId ?? member_id ?? "").trim();
+    if (!member) throw Object.assign(new Error("member_id_required"), { code: "member_id_required", status: 400 });
+    if (!this.getMember(member)) throw Object.assign(new Error("member_not_found"), { code: "member_not_found", status: 404 });
+    const act = String(action || "").trim().toLowerCase();
+    if (!["resume", "skip"].includes(act)) throw Object.assign(new Error("invalid_action"), { code: "invalid_action", status: 400 });
+    const ids = Array.isArray(itemIds) ? [...new Set(itemIds.map(String).filter(Boolean))] : null;
+    if (itemIds !== null && itemIds !== undefined && (!Array.isArray(itemIds) || !ids.length)) {
+      throw Object.assign(new Error("invalid_item_ids"), { code: "invalid_item_ids", status: 400 });
+    }
+    const version = batchVersion == null ? null : Number(batchVersion);
+    if (batchVersion != null && (!Number.isSafeInteger(version) || version < 0)) {
+      throw Object.assign(new Error("invalid_batch_version"), { code: "invalid_batch_version", status: 400 });
+    }
+    if ((!ids || !ids.length) && version == null) throw Object.assign(new Error("selector_required"), { code: "selector_required", status: 400 });
+    if (ids && ids.length > 500) throw Object.assign(new Error("too_many_items"), { code: "too_many_items", status: 400 });
+    const tx = this.withTx((emit) => {
+      const currentVersion = this.heldBatchVersion(member);
+      if (version != null && version !== currentVersion) {
+        throw Object.assign(new Error("stale_batch_version"), { code: "stale_batch_version", status: 409, current_batch_version: currentVersion });
+      }
+      const rows = ids && ids.length
+        ? this.db.prepare(`SELECT * FROM delivery_holds WHERE member_id = ? AND state = 'held' AND message_id IN (${ids.map(() => "?").join(",")}) ORDER BY message_id ASC`).all(member, ...ids)
+        : this.db.prepare("SELECT * FROM delivery_holds WHERE member_id = ? AND state = 'held' AND batch_version = ? ORDER BY message_id ASC").all(member, version);
+      const ts = this._nowIso();
+      const nextStatus = act === "resume" ? "queued" : "skipped";
+      const nextHoldState = act === "resume" ? "resumed" : "skipped";
+      const resolveStmt = this.db.prepare("UPDATE delivery_holds SET state = ?, resolved_at = ?, resolved_by = ? WHERE message_id = ? AND member_id = ? AND state = 'held'");
+      const changed = [];
+      for (const hold of rows) {
+        const message = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(hold.message_id);
+        if (!message) continue;
+        if (message.to_id === "all") {
+          const receipts = safeJsonParse(message.receipts_json, {});
+          if (receipts[member] !== "held") continue;
+          receipts[member] = nextStatus;
+          this.db.prepare("UPDATE messages SET receipts_json = ? WHERE id = ?").run(JSON.stringify(receipts), message.id);
+        } else if (message.to_id === member) {
+          if (!this.db.prepare("UPDATE messages SET status = ? WHERE id = ? AND status = 'held'").run(nextStatus, message.id).changes) continue;
+        } else {
+          continue;
+        }
+        if (!resolveStmt.run(nextHoldState, ts, String(actor || "human"), message.id, member).changes) continue;
+        changed.push({ message_id: message.id, thread_id: message.thread_id, from_id: message.from_id, kind: message.kind,
+          broadcast: message.to_id === "all", previous_status: "held", status: nextStatus, batch_version: Number(hold.batch_version) });
+      }
+      const heldTotal = this.heldCount(member);
+      const result = { ok: true, member_id: member, action: act, batch_version: currentVersion, processed: changed.length,
+        changed, held_total: heldTotal, idempotent: changed.length === 0, ...(changed.length ? { resolved_at: ts } : {}) };
+      emit("pending.resolved", "member", member, { member_id: member, action: act, batch_version: currentVersion,
+        processed: changed.length, changed: changed.map((item) => item.message_id), held_total: heldTotal });
+      return result;
+    });
+    const result = tx.result;
+    try {
+      this.recordAudit({ actor: String(actor || "human"), action: act === "resume" ? "pending_messages_resumed" : "pending_messages_skipped",
+        target: member, decision: act, rule: ids?.length ? "item_ids" : "batch_version",
+        detail: `processed=${result.processed} held_total=${result.held_total} batch_version=${result.batch_version}`,
+        meta: { member_id: member, action: act, batch_version: result.batch_version, processed: result.processed,
+          message_ids: result.changed.map((item) => item.message_id), idempotent: result.idempotent } });
+    } catch {}
+    return result;
+  }
+
+  pendingMemberView(memberId, { statuses = null, limit = 30, cursor = null } = {}) {
+    const member = String(memberId || "").trim();
+    if (!this.getMember(member)) throw Object.assign(new Error("member_not_found"), { code: "member_not_found", status: 404 });
+    const allowed = ["held", "queued", "delivered", "seen"];
+    const statusList = Array.isArray(statuses) && statuses.length ? statuses.map((s) => String(s).toLowerCase()) : allowed.slice();
+    if (statusList.some((s) => !allowed.includes(s))) throw Object.assign(new Error("invalid_status"), { code: "invalid_status", status: 400 });
+    const size = Math.max(1, Math.min(100, Number(limit) || 30));
+    let cursorData = null;
+    if (cursor) {
+      try { cursorData = JSON.parse(Buffer.from(String(cursor), "base64url").toString("utf8")); } catch { cursorData = null; }
+      if (!cursorData || ![0, 1].includes(cursorData.g) || !Number.isSafeInteger(cursorData.r) || cursorData.r < 1) {
+        throw Object.assign(new Error("invalid_cursor"), { code: "invalid_cursor", status: 400 });
+      }
+    }
+    const batchVersion = this.heldBatchVersion(member);
+    const heldTotal = this.heldCount(member);
+    const params = [member, member, member, ...statusList];
+    const cursorClause = cursorData ? "WHERE held_rank < ? OR (held_rank = ? AND seq < ?)" : "";
+    if (cursorData) params.push(cursorData.g, cursorData.g, cursorData.r);
+    params.push(size + 1);
+    const rows = this.db.prepare(`SELECT * FROM (
+        SELECT m.rowid AS seq, m.*, COALESCE(r.value, m.status) AS inbox_status,
+               h.batch_version AS held_batch_version,
+               CASE WHEN COALESCE(r.value, m.status) = 'held' THEN 1 ELSE 0 END AS held_rank
+          FROM messages m
+          LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+          LEFT JOIN delivery_holds h ON h.message_id = m.id AND h.member_id = ? AND h.state = 'held'
+         WHERE (m.to_id = ? OR r.key IS NOT NULL)
+           AND m.revoked_at IS NULL
+           AND COALESCE(r.value, m.status) IN (${statusList.map(() => "?").join(",")})
+      ) ranked ${cursorClause}
+      ORDER BY held_rank DESC, seq DESC LIMIT ?`).all(...params);
+    const hasMore = rows.length > size;
+    if (hasMore) rows.pop();
+    const titleStmt = this.db.prepare("SELECT title FROM threads WHERE id = ?");
+    const threads = new Map();
+    const messages = rows.map((row) => {
+      if (!threads.has(row.thread_id)) threads.set(row.thread_id, titleStmt.get(row.thread_id)?.title ?? null);
+      const view = this._messageView(row, member);
+      const body = String(view.body ?? "");
+      return { id: row.id, rowid: Number(row.seq), thread_id: row.thread_id, thread_title: threads.get(row.thread_id),
+        from_id: row.from_id, to_id: row.to_id, kind: row.kind, created_at: row.created_at, reply_to: row.reply_to,
+        attachments: view.attachments, summary: Array.from(body.replace(/\s+/g, " ").trim()).slice(0, 160).join(""), body,
+        status: row.inbox_status, held: row.inbox_status === "held",
+        batch_version: row.inbox_status === "held" ? Number(row.held_batch_version ?? batchVersion) : null };
+    });
+    const last = rows.at(-1);
+    const nextCursor = hasMore && last ? Buffer.from(JSON.stringify({ g: Number(last.held_rank), r: Number(last.seq) })).toString("base64url") : null;
+    const obligations = this.db.prepare(`SELECT id, thread_id, kind, subject_id, generation, state, actions_json, escalation_target, failed_turns, created_at, result_json
+      FROM obligations WHERE member_id = ? AND state IN ('open','escalated') ORDER BY created_at ASC`).all(member).map((row) => {
+      const { actions_json, result_json, ...rest } = row;
+      return { ...rest, actions: safeJsonParse(actions_json, []), result: safeJsonParse(result_json, null) };
+    });
+    const turn = this.db.prepare(`SELECT turn_epoch, thread_id, pane_id, session_id, start_seq, running_seq, started_at
+      FROM turns WHERE member_id = ? AND ended_at IS NULL ORDER BY turn_epoch DESC LIMIT 1`).get(member);
+    return { ok: true, member_id: member, generated_at: this._nowIso(), batch_version: batchVersion, held_total: heldTotal,
+      statuses: statusList, messages, page: { limit: size, has_more: hasMore, next_cursor: nextCursor },
+      obligations, current_turn: turn ? { ...turn } : null };
+  }
+
+  // ---------------- Human-visible clear watermark (project + thread) ----------------
+
+  clearThreadForHuman({ thread_id, tail_rowid = null, viewer = "human", ts = null } = {}) {
+    const threadId = String(thread_id ?? "").trim();
+    if (!threadId) throw Object.assign(new Error("thread_id_required"), { code: "thread_id_required", status: 400 });
+    const actorViewer = this._isHumanViewer(viewer) ? "human" : null;
+    if (!actorViewer) throw Object.assign(new Error("invalid_viewer"), { code: "invalid_viewer", status: 400 });
+    if (tail_rowid === null || tail_rowid === undefined) throw Object.assign(new Error("clear_tail_required"), { code: "clear_tail_required", status: 400 });
+    const tail = Number(tail_rowid);
+    if (!Number.isSafeInteger(tail) || tail < 0) throw Object.assign(new Error("invalid_clear_tail"), { code: "invalid_clear_tail", status: 400 });
+    if (tail > 0 && !this.db.prepare("SELECT 1 AS ok FROM messages WHERE thread_id = ? AND rowid = ?").get(threadId, tail)) {
+      throw Object.assign(new Error("invalid_clear_tail"), { code: "invalid_clear_tail", status: 400 });
+    }
+    const at = ts || this._nowIso();
+    return this.withTx((emit) => {
+      const existing = this.db.prepare("SELECT * FROM thread_visibility_watermarks WHERE thread_id = ? AND viewer = ?").get(threadId, actorViewer);
+      const previous = Number(existing?.cleared_rowid ?? 0);
+      const next = Math.max(previous, tail);
+      const advanced = next > previous;
+      if (existing) {
+        this.db.prepare("UPDATE thread_visibility_watermarks SET cleared_rowid = ?, cleared_at = CASE WHEN ? THEN ? ELSE cleared_at END, updated_at = ? WHERE thread_id = ? AND viewer = ?")
+          .run(next, advanced ? 1 : 0, at, at, threadId, actorViewer);
+      } else {
+        this.db.prepare("INSERT INTO thread_visibility_watermarks (thread_id, viewer, cleared_rowid, cleared_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+          .run(threadId, actorViewer, next, at, at);
+      }
+      const clearedMessages = advanced
+        ? Number(this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ? AND rowid > ? AND rowid <= ?").get(threadId, previous, next)?.n ?? 0)
+        : 0;
+      let cursorRowid = Number(this.threadReadCursor(threadId, actorViewer)?.last_rowid ?? 0);
+      if (next > cursorRowid) {
+        cursorRowid = next;
+        this.db.prepare(`INSERT INTO thread_read_cursors (thread_id, member_id, last_rowid, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(thread_id, member_id) DO UPDATE SET last_rowid = excluded.last_rowid, updated_at = excluded.updated_at`)
+          .run(threadId, actorViewer, cursorRowid, at);
+        emit("thread.read", "thread", threadId, { thread_id: threadId, member_id: actorViewer, last_rowid: cursorRowid, updated_at: at });
+      }
+      const saved = { thread_id: threadId, viewer: actorViewer, cleared_rowid: next, previous_rowid: previous, advanced,
+        cleared_messages: clearedMessages, cleared_at: existing?.cleared_at && !advanced ? existing.cleared_at : at,
+        updated_at: at, read_cursor_rowid: cursorRowid };
+      emit("thread.cleared", "thread", threadId, saved);
+      return saved;
+    }).result;
   }
 
   threadVisibleToMember(memberId, threadId) {
@@ -1794,9 +2132,14 @@ export class OrchStore {
   }
 
   listThreadMessages(threadId, limit = 100, viewer = null) {
+    const id = String(threadId);
+    const visible = this._isHumanViewer(viewer)
+      ? "AND rowid > ?" : "";
+    const params = this._isHumanViewer(viewer)
+      ? [id, this.threadVisibilityWatermark(id, "human"), limit] : [id, limit];
     return this.db
-      .prepare("SELECT rowid AS seq, * FROM messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
-      .all(String(threadId), limit)
+      .prepare(`SELECT rowid AS seq, * FROM messages WHERE thread_id = ? ${visible} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(...params)
       .reverse()
       .map((r) => this._messageView(r, viewer));
   }
@@ -1806,10 +2149,14 @@ export class OrchStore {
   listThreadMessagesAround(threadId, aroundRowid, limit = 50, viewer = null) {
     const anchor = Number(aroundRowid);
     if (!Number.isSafeInteger(anchor) || anchor < 1) return [];
+    const id = String(threadId);
     const size = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const visible = this._isHumanViewer(viewer) ? `AND rowid > ?` : "";
+    const params = this._isHumanViewer(viewer)
+      ? [id, anchor, this.threadVisibilityWatermark(id, "human"), size] : [id, anchor, size];
     return this.db
-      .prepare("SELECT rowid AS seq, * FROM messages WHERE thread_id = ? AND rowid >= ? ORDER BY rowid ASC LIMIT ?")
-      .all(String(threadId), anchor, size)
+      .prepare(`SELECT rowid AS seq, * FROM messages WHERE thread_id = ? AND rowid >= ? ${visible} ORDER BY rowid ASC LIMIT ?`)
+      .all(...params)
       .map((r) => this._messageView(r, viewer));
   }
 
@@ -1822,8 +2169,17 @@ export class OrchStore {
       ? null
       : this.db.prepare("SELECT created_at, id FROM messages WHERE id = ?").get(beforeId);
     if (beforeId !== null && !cursor) return null;
-    const filter = cursor ? "WHERE (created_at, id) < (?, ?)" : "";
-    const params = cursor ? [cursor.created_at, cursor.id] : [];
+    const clauses = [];
+    const params = [];
+    if (cursor) {
+      clauses.push("(created_at, id) < (?, ?)");
+      params.push(cursor.created_at, cursor.id);
+    }
+    if (this._isHumanViewer(viewer)) {
+      clauses.push(`rowid > COALESCE((SELECT w.cleared_rowid FROM thread_visibility_watermarks w
+        WHERE w.thread_id = messages.thread_id AND w.viewer = 'human'), 0)`);
+    }
+    const filter = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .prepare(`SELECT rowid AS seq, * FROM messages ${filter} ORDER BY created_at DESC, id DESC LIMIT ?`)
       .all(...params, limit + 1);
@@ -1834,9 +2190,12 @@ export class OrchStore {
   }
 
   listRepliesTo(msgId, viewer = null) {
+    const original = this.db.prepare("SELECT thread_id FROM messages WHERE id = ?").get(String(msgId));
+    const watermark = this._isHumanViewer(viewer) && original
+      ? this.threadVisibilityWatermark(original.thread_id, "human") : 0;
     return this.db
-      .prepare("SELECT * FROM messages WHERE reply_to = ? ORDER BY created_at ASC")
-      .all(String(msgId))
+      .prepare("SELECT * FROM messages WHERE reply_to = ? AND rowid > ? ORDER BY created_at ASC")
+      .all(String(msgId), watermark)
       .map((r) => this._messageView(r, viewer));
   }
 
@@ -1885,10 +2244,10 @@ export class OrchStore {
     if (String(to || sender) !== sender) {
       throw Object.assign(new Error("ack_recipient_mismatch"), { code: "ack_recipient_mismatch" });
     }
-    let eligible = original.to_id === memberId;
+    let eligible = original.to_id === memberId && original.status !== "held";
     if (!eligible && original.to_id === "all") {
       const receipts = safeJsonParse(original.receipts_json, null);
-      eligible = Boolean(receipts && Object.hasOwn(receipts, memberId) && receipts[memberId] !== "skipped");
+      eligible = Boolean(receipts && Object.hasOwn(receipts, memberId) && !["skipped", "held"].includes(receipts[memberId]));
     }
     if (!eligible) throw Object.assign(new Error("not_recipient"), { code: "not_recipient", status: 403 });
     const allowed = allowedAckDeliveryIds(memberId, original);
@@ -1931,7 +2290,7 @@ export class OrchStore {
     const original = this.getMessage(msgId);
     if (original?.to_id === 'all' && original.receipts_json) {
       const receipts = JSON.parse(original.receipts_json);
-      if (!Object.hasOwn(receipts, actorId) || ['acked', 'skipped'].includes(receipts[actorId])) return original;
+      if (!Object.hasOwn(receipts, actorId) || ['acked', 'skipped', 'held'].includes(receipts[actorId])) return original;
       receipts[actorId] = 'acked';
       const done = Object.values(receipts).every(s => ['acked', 'skipped'].includes(s));
       this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'acked' ELSE status END,
@@ -1941,7 +2300,7 @@ export class OrchStore {
       return saved;
     }
     const { changes } = this.db
-      .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND acked_at IS NULL")
+      .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND acked_at IS NULL AND status <> 'held'")
       .run(ts, String(msgId));
     const saved = this.getMessage(msgId, actorId);
     if (changes) emit("message.acked", "message", msgId, { ...this.getMessage(msgId), acked_by: actorId });
@@ -1970,10 +2329,10 @@ export class OrchStore {
     return this.withTx((emit) => {
       const info = to_id
         ? this.db
-            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status != 'acked' AND to_id = ?")
+            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status NOT IN ('acked','held') AND to_id = ?")
             .run(ts, String(to_id))
         : this.db
-            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status != 'acked'")
+            .prepare("UPDATE messages SET status = 'acked', acked_at = ? WHERE status NOT IN ('acked','held')")
             .run(ts);
       const acked_count = Number(info.changes || 0);
       if (acked_count > 0) {
@@ -2026,7 +2385,7 @@ export class OrchStore {
         const submitted = review ? jointSubmittedMembers(this.db, msgId) : null;
         for (const member of members) {
           const undispatched = submitted && !submitted.has(member) && receipts[member] !== 'delivered';
-          if (undispatched || ['queued', 'skipped'].includes(receipts[member])) {
+          if (undispatched || ['queued', 'skipped', 'held'].includes(receipts[member])) {
             // Tombstone the receipt immediately so the queue view drops it; an
             // in-flight RPC settles the real state once its result returns.
             receipts[member] = 'revoked';
@@ -2048,7 +2407,7 @@ export class OrchStore {
             JSON.stringify({ actor, outcomes }), msgId);
       } else {
         const recipients = messageRecipients(original);
-        if (['queued', 'skipped'].includes(original.status) || recipients.length === 0) {
+        if (['queued', 'skipped', 'held'].includes(original.status) || recipients.length === 0) {
           for (const { member } of recipients) {
             if (inflight.has(member)) {
               outcomes.push({ member_id: member, outcome: 'stop_pending', detail: 'delivery_in_flight' });
@@ -2074,6 +2433,8 @@ export class OrchStore {
       } catch {}
       this.db.prepare("UPDATE obligations SET state = 'cancelled' WHERE subject_id = ? AND state IN ('open','escalated')")
         .run(msgId);
+      this.db.prepare("UPDATE delivery_holds SET state = 'revoked', resolved_at = ?, resolved_by = ? WHERE message_id = ? AND state = 'held'")
+        .run(ts, actor, msgId);
       const saved = this.getMessage(msgId);
       emit('message.revoked', 'message', msgId, saved);
       return { message: saved, claimed: true, pending };
@@ -4162,6 +4523,7 @@ export class OrchStore {
       members: this.listMembers(),
       threads: this.listThreads(30, viewer),
       recent_messages: this.listRecentMessages(40, viewer),
+      pending_held: this.heldSummary(),
       runs: this.listRuns(50),
       jobs: this.listJobs(runId),
       merge_queue: this.listMergeQueue(runId),

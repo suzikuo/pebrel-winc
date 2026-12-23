@@ -47,6 +47,32 @@ CREATE TABLE IF NOT EXISTS joint_review_delivery (
 );
 CREATE INDEX IF NOT EXISTS idx_joint_reviews_active ON joint_reviews(message_id)
   WHERE state IN ('awaiting_review', 'changes_requested');
+CREATE TABLE IF NOT EXISTS delivery_cutpoint (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  cutpoint_rowid INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_holds (
+  message_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  batch_version INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'held',
+  source TEXT NOT NULL,
+  cutpoint_rowid INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,
+  resolved_by TEXT,
+  PRIMARY KEY (message_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_holds_member_state ON delivery_holds(member_id, state, batch_version);
+CREATE TABLE IF NOT EXISTS delivery_hold_state (
+  member_id TEXT PRIMARY KEY,
+  batch_version INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 DROP VIEW IF EXISTS delivery_work;
 DROP VIEW IF EXISTS joint_review_turn;
 CREATE VIEW joint_review_turn AS
@@ -73,12 +99,16 @@ CREATE VIEW delivery_work AS
     FROM messages WHERE status = 'queued' AND to_id <> 'all' AND actionable = 1 AND NOT EXISTS (
       SELECT 1 FROM obligations WHERE kind = 'ask' AND subject_id = messages.id
     ) AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = messages.id)
+      AND NOT EXISTS (SELECT 1 FROM delivery_holds h WHERE h.message_id = messages.id
+        AND h.member_id = messages.to_id AND h.state = 'held')
   UNION ALL
   SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
          r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
     FROM messages m, json_each(m.receipts_json) r
     WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL AND m.actionable = 1
       AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM delivery_holds h WHERE h.message_id = m.id
+        AND h.member_id = r.key AND h.state = 'held')
   UNION ALL
   SELECT 'message', m.id, j.member_id, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
          'queued', NULL, NULL, NULL, 0, m.id || ':' || j.member_id
@@ -183,6 +213,7 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
   for (const item of items) {
     const { kind, item_id: id, member_id: memberId, generation } = item;
     if (kind === "obligation" && !rejected) continue;
+    if (kind === "message" && store.isMessageHeld?.(id, memberId)) continue;
     const delay = Math.min(maxDelayMs, 10_000 * 2 ** Math.min(item.attempts, 30));
     const persisted = upsert.run(Math.min(item.attempts + 1, 31), now + delay, kind, id, memberId, generation);
     if (sent && item.joint) {
@@ -255,6 +286,7 @@ export function messageDeliverableToRunning(store, item) {
   if (item?.kind !== 'message' || !item.item_id || !item.member_id) return false;
   const message = store.getMessage(item.item_id);
   if (!message || message.revoked_at || message.status === 'revoked') return false;
+  if (store.isMessageHeld?.(item.item_id, item.member_id)) return false;
   if (item.joint) return jointWakeCurrent(store, item);
   if (message.acked_at) return false;
   if (message.to_id === 'all') {

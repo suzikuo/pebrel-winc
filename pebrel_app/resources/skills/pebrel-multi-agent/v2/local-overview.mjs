@@ -1,5 +1,6 @@
 import { contextLimit } from './headless-guard.mjs';
 import { channelInfo } from '../scripts/cli-catalog.mjs';
+import { pendingAgentOf } from './member-agent-pending.mjs';
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -106,6 +107,7 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,
       is_approver: member.id === "approver" || member.is_approver === true, on_leave: member.on_leave === true,
+      pending_next_start: pendingAgentOf(member),
       pane_id: null, window_id: null, current_job_id: null, state: "offline", updated_at: member.updated_at ?? null,
     }));
   }

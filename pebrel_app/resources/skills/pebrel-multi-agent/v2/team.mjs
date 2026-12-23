@@ -23,6 +23,7 @@ import {
 import { writeMcpConfigFile } from "./orch.mjs";
 import { OrchStore } from "./db.mjs";
 import { loadOrchConfig, loadRoleTemplates as loadTemplates, temporaryRosterErrors } from "./orch-config.mjs";
+import { applyPendingAgent } from "./member-agent-pending.mjs";
 import {
   isWsl,
   wslDistro,
@@ -139,6 +140,7 @@ export function resolveTeamRole(team, roleQuery, fallbackIndex = -1, opts = {}) 
 
   let effective = { ...member };
   let activeFallback = null;
+  if (fallbackIndex < 0) effective = applyPendingAgent(effective);
   if (fallbackIndex >= 0) {
     const fb = Array.isArray(member.fallbacks) ? member.fallbacks[fallbackIndex] : null;
     if (!fb) return null;
