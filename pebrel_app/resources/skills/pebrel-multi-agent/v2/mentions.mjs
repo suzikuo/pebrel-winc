@@ -287,3 +287,25 @@ export function mentionTargets(body, knownIds = []) {
 export function isBroadcastAlias(token) {
   return BROADCAST_SET.has(String(token ?? ""));
 }
+
+// Named mentions only. Broadcast aliases stay with the human group path so an
+// agent message cannot fan out to every seat.
+export function sideMentionIds(body, knownIds, allowedIds, self, direct) {
+  const allowed = new Set(allowedIds);
+  const seen = new Set();
+  const ids = [];
+  for (const id of mentionTargets(body, knownIds).ids) {
+    if (seen.has(id) || id === self || id === "approver" || id === direct || !allowed.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+export function revokeQueuedSideReceipts(receipts, toId) {
+  const next = { ...receipts };
+  for (const member of Object.keys(next)) {
+    if (member !== toId && ["queued", "skipped", "held"].includes(next[member])) next[member] = "revoked";
+  }
+  return next;
+}

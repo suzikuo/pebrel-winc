@@ -106,7 +106,8 @@ CREATE VIEW delivery_work AS
   SELECT 'message', m.id, r.key, m.created_at, m.thread_id, m.body, m.from_id, m.kind,
          r.value, NULL, NULL, NULL, 0, m.id || ':' || r.key
     FROM messages m, json_each(m.receipts_json) r
-    WHERE m.to_id = 'all' AND r.value = 'queued' AND m.acked_at IS NULL AND m.actionable = 1
+    WHERE r.key <> m.to_id AND r.value = 'queued' AND m.revoked_at IS NULL AND m.actionable = 1
+      AND (m.to_id <> 'all' OR m.acked_at IS NULL)
       AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
       AND NOT EXISTS (SELECT 1 FROM delivery_holds h WHERE h.message_id = m.id
         AND h.member_id = r.key AND h.state = 'held')
@@ -134,8 +135,11 @@ export function directReplyAckId(memberId, messageId) {
 
 export function deliveryAckId(memberId, message) {
   if (!message) return null;
-  if (message.to_id === "all") return `${message.id}:${memberId}`;
   if (message.to_id === memberId) return message.id;
+  if (message.to_id === "all") return `${message.id}:${memberId}`;
+  let receipts = null;
+  try { receipts = JSON.parse(message.receipts_json || "null"); } catch { receipts = null; }
+  if (receipts && Object.hasOwn(receipts, memberId)) return `${message.id}:${memberId}`;
   return null;
 }
 
@@ -225,13 +229,16 @@ export function recordWakeAttempt(store, items, { sent, now, maxDelayMs, rejecte
     }
     if (!persisted.changes && !(sent && item.joint)) continue;
     if (sent && kind === "message") {
-      if (item.wake_key !== id) {
+      const sideReceipt = item.wake_key !== id;
+      if (sideReceipt) {
         // Never resurrect a receipt the human already recalled while the send was in flight.
         store.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'delivered'))
           WHERE id = ? AND json_extract(receipts_json, ?) = 'queued'`)
           .run(memberId, id, `$."${String(memberId).replaceAll('"', '\\"')}"`);
       }
-      if (item.status === "queued") store.markMessageDelivered(id);
+      // A mention beside a direct target must not mark the whole message delivered.
+      const marksMessage = !sideReceipt || store.getMessage(id)?.to_id === "all";
+      if (item.status === "queued") { if (marksMessage) store.markMessageDelivered(id); }
       else store.bumpMessageRetry(id);
     }
     if (item.attempts > 0) {
@@ -289,12 +296,12 @@ export function messageDeliverableToRunning(store, item) {
   if (!message || message.revoked_at || message.status === 'revoked') return false;
   if (store.isMessageHeld?.(item.item_id, item.member_id)) return false;
   if (item.joint) return jointWakeCurrent(store, item);
-  if (message.acked_at) return false;
-  if (message.to_id === 'all') {
-    let receipts;
-    try { receipts = JSON.parse(message.receipts_json || '{}'); } catch { return false; }
-    return receipts[item.member_id] === 'queued';
+  let receipts = null;
+  if (message.receipts_json) {
+    try { receipts = JSON.parse(message.receipts_json); } catch { return false; }
   }
+  if (message.to_id !== item.member_id && receipts?.[item.member_id] === 'queued') return true;
+  if (message.acked_at || message.to_id === 'all') return false;
   return message.to_id === item.member_id && message.status === 'queued';
 }
 

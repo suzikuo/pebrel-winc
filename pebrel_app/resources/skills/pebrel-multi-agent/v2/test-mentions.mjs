@@ -167,3 +167,104 @@ test("joint review uses scanned mention order and treats protected broadcast tex
   assert.equal(unicodeOwner.joint_review.owner_id, "张三");
   assert.deepEqual(unicodeOwner.joint_review.reviewers, ["dev"]);
 });
+
+test("agent chat mentions wake each permitted teammate once without taking the direct target", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "approver"]);
+  store.upsertMember({ id: "qa", role: "qa", cli: "pi", state: "offline", pane_id: null });
+  const send = (body, extra = {}) => store.sendMessage({
+    thread_id: "general", from_id: "dev", to_id: "human", kind: "chat", body, ...extra,
+  });
+  const message = send("请@pm @pm @dev @approver @qa 看一下");
+  assert.equal(message.to_id, "human");
+  assert.deepEqual(receipts(store, message), { pm: "queued", qa: "queued" });
+  assert.deepEqual(due(store, message.id), ["human", "pm", "qa"]);
+
+  assert.equal(receipts(store, send("`@pm` \\@qa https://x.test/@pm pm@example.com")), null);
+  assert.equal(receipts(store, send("@all @全员 @所有人")), null);
+  assert.equal(receipts(store, send("@pm", { kind: "dispatch" })), null);
+  assert.equal(receipts(store, send("@pm", { kind: "wake" })), null);
+  assert.equal(receipts(store, send("@pm", { kind: "system" })), null);
+
+  const direct = store.sendMessage({
+    thread_id: "general", from_id: "dev", to_id: "pm", kind: "reply", body: "@pm @qa @unknown",
+  });
+  assert.equal(direct.to_id, "pm");
+  assert.deepEqual(receipts(store, direct), { qa: "queued" });
+  assert.deepEqual(due(store, direct.id), ["pm", "qa"]);
+
+  store.ackMessage(message.id, "pm");
+  assert.equal(store.getMessage(message.id).status, "queued");
+  assert.equal(store.getMessage(message.id).acked_at, null);
+  assert.equal(JSON.parse(store.getMessage(message.id).receipts_json).pm, "acked");
+  assert.deepEqual(due(store, message.id), ["human", "qa"]);
+  store.packageInbox("qa", { mark_seen: true });
+  assert.equal(store.getMessage(direct.id).status, "queued");
+  assert.equal(JSON.parse(store.getMessage(direct.id).receipts_json).qa, "seen");
+  assert.deepEqual(due(store, message.id), ["human"]);
+
+  const human = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "all", body: "@pm @qa" });
+  assert.deepEqual(receipts(store, human), { pm: "queued", qa: "queued" });
+});
+
+test("agent mentions stay inside an active thread protocol", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "outside"]);
+  store.ensureThread({ id: "group", kind: "chat" });
+  const collaboration = new Collaboration(store, { route: () => "pm" });
+  collaboration.protocol.override("group", { revision: 0, participants: { pm: "member", qa: "member" } });
+  assert.throws(() => collaboration.send("pm", { to: "human", thread_id: "group", body: "请@outside" }),
+    (error) => error.code === "thread_membership_required");
+  const message = collaboration.send("pm", { to: "human", thread_id: "group", body: "请@qa @pm" });
+  assert.equal(message.to_id, "human");
+  assert.deepEqual(receipts(store, message), { qa: "queued" });
+  assert.deepEqual(due(store, message.id), ["human", "qa"]);
+  store.beginRevocation(message.id, { actor: "pm" });
+  assert.deepEqual(due(store, message.id), []);
+});
+
+test("side receipts stay readable after the direct ack and settle per recipient", (t) => {
+  const { store } = fixture(t);
+  const message = store.sendMessage({ thread_id: "general", from_id: "dev", to_id: "pm", body: "@qa" });
+  store.ackMessage(message.id, "pm");
+  assert.equal(store.getMessage(message.id).status, "acked");
+  assert.equal(JSON.parse(store.getMessage(message.id).receipts_json).qa, "queued");
+  assert.deepEqual(due(store, message.id), ["qa"]);
+  const seen = store.packageInbox("qa", { mark_seen: true });
+  assert.equal(seen.messages.length, 1);
+  assert.equal(seen.messages[0].status, "seen");
+  assert.equal(store.getMessage(message.id).status, "acked");
+  assert.equal(store.getMessage(message.id).acked_at == null, false);
+
+  const stale = store.sendMessage({ thread_id: "general", from_id: "dev", to_id: "pm", body: "@qa" });
+  store.ackMessage(stale.id, "pm");
+  store.db.prepare("UPDATE messages SET created_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", stale.id);
+  store.skipOldBroadcasts(Date.now());
+  assert.equal(JSON.parse(store.getMessage(stale.id).receipts_json).qa, "skipped");
+  assert.deepEqual(due(store, stale.id), []);
+  assert.equal(store.listInbox("qa").some((row) => row.id === stale.id), false);
+
+  const recalled = store.sendMessage({ thread_id: "general", from_id: "dev", to_id: "pm", body: "@qa" });
+  const tombstone = store.beginRevocation(recalled.id, { actor: "dev" }).message.revoked_at;
+  const delivered = store.settleInflightDelivery(recalled.id, "qa", { delivered: true });
+  assert.equal(delivered.status, "revoked");
+  assert.equal(delivered.revoked_at, tombstone);
+  assert.equal(JSON.parse(delivered.receipts_json).qa, "delivered");
+  assert.deepEqual(due(store, recalled.id), []);
+  const failed = store.sendMessage({ thread_id: "general", from_id: "dev", to_id: "pm", body: "@qa" });
+  const failedAt = store.beginRevocation(failed.id, { actor: "dev" }).message.revoked_at;
+  const missed = store.settleInflightDelivery(failed.id, "qa", { delivered: false });
+  assert.equal(missed.status, "revoked");
+  assert.equal(missed.revoked_at, failedAt);
+  assert.equal(JSON.parse(missed.receipts_json).qa, "revoked");
+  assert.deepEqual(due(store, failed.id), []);
+
+  const broadcast = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "all", body: "@all" });
+  const first = store.packageInbox("pm", { mark_seen: true });
+  assert.equal(first.messages.find((row) => row.id === broadcast.id).status, "seen");
+  assert.equal(JSON.parse(store.getMessage(broadcast.id).receipts_json).pm, "seen");
+  assert.equal(store.getMessage(broadcast.id).status, "queued");
+});
+
+function due(store, messageId) {
+  return store.db.prepare("SELECT member_id FROM delivery_work WHERE item_id = ? ORDER BY member_id")
+    .all(messageId).map((row) => row.member_id);
+}
