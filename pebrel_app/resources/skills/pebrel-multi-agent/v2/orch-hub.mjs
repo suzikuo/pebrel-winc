@@ -2580,7 +2580,9 @@ export async function startHub({
       if (retained && !retainedPane) pending.delete(retained.pane_id);
       const desiredMember = applyPendingAgent(member);
       const headless = project.control_plane === 'mounted' && usesAdapterHost(desiredMember.cli, desiredMember);
-      const pane = headless ? null : retainedPane || registeredPane;
+      // A still-reusable real pane keeps its live binding: a staged CLI whose
+      // channel is adapter-hosted must not preempt reuse on this start.
+      const pane = retainedPane || registeredPane || null;
       const candidate = retainedPane ? retained : registered;
       if (pane && isCoordinator && !spawnCoordinator && !coordinatorCwdMatches(pane, project, team, existingMembers)) {
         return { item: { id: member.id, pane_id: null, skipped: "coordinator_pane_cwd_mismatch" }, bound: false, spawned: false };

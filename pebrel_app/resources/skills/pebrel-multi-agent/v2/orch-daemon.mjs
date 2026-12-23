@@ -3200,10 +3200,15 @@ export async function startDaemon({
     });
   }
 
-  async function startHeadless(member) {
+  async function startHeadlessSession(member) {
     const session = await rpcSessions.start(member, member.worktree || absRoot);
     if (!session || session.pane.exited) throw memberOperationError('adapter_start_failed', 502);
-    return store.upsertMember({ id: member.id, state: member.current_job_id || session.pane.task_state === 'running' ? 'running' : 'idle' });
+    return { session, state: member.current_job_id || session.pane.task_state === 'running' ? 'running' : 'idle' };
+  }
+
+  async function startHeadless(member) {
+    const { state } = await startHeadlessSession(member);
+    return store.upsertMember({ id: member.id, state });
   }
 
   async function bindSpawnedSeat(seed, receipt, state = store.getMember(seed.id)?.current_job_id ? "running" : "idle") {
@@ -4909,7 +4914,6 @@ export async function startDaemon({
         if (body.pane_id != null && store.headless.has(body.id)) throw memberOperationError('agent_session_active');
         const headless = body.adapter_host === true;
         if (headless && before?.pane_id != null && before.state !== 'offline') throw memberOperationError('pane_already_bound');
-        if (headless && (body.pane_id != null || !rpcSessions?.wantsRpc(body.id))) throw memberOperationError('invalid_adapter_binding', 400);
         const reusedPane = Boolean(before && body.pane_id != null && samePaneBinding(before, body));
         const launchKind = String(body.launch_kind || "").trim().toLowerCase();
         const reusedBinding = reusedPane || launchKind === "reuse";
@@ -4918,11 +4922,31 @@ export async function startDaemon({
         if (reusedBinding && before) {
           body = { ...body, cli: before.cli, model: before.model, mode: before.mode ?? null, effort: before.effort ?? null };
         }
-        let member = store.upsertMember(headless ? { ...body, pane_id: null, window_id: null, state: 'offline' } : body, { verifiedPane });
+        // Adapter eligibility follows the effective config about to launch and
+        // the roster channel rules: a fresh binding may use a staged CLI while a
+        // reused binding has already been normalized back to its live config.
+        if (headless && (body.pane_id != null || !rpcSessions?.wantsRpc(body.id, body.cli))) {
+          throw memberOperationError('invalid_adapter_binding', 400);
+        }
+        let member;
+        if (headless) {
+          // Start the new session before publishing the member projection so a
+          // failed start leaves the live row and staged pending config untouched.
+          const candidate = {
+            ...body,
+            pane_id: null,
+            window_id: null,
+            worktree: body.worktree ?? before?.worktree ?? null,
+            current_job_id: body.current_job_id ?? before?.current_job_id ?? null,
+          };
+          const { state } = await startHeadlessSession(candidate);
+          member = store.upsertMember({ ...body, pane_id: null, window_id: null, state }, { verifiedPane });
+        } else {
+          member = store.upsertMember(body, { verifiedPane });
+        }
         if (before && body.pane_id != null && !samePaneBinding(before, member)) memberQuota.cancel(member.id);
         persistMemberRepoRoot(member.id, body.repo_root);
         if (body.pane_id != null || headless) memberManagement.changed(member.id);
-        if (headless) member = await startHeadless(member);
         // Only a fresh binding / freshly started headless session may promote
         // pending_agent; a same-session reuse or explicit reuse keeps it staged.
         if ((body.pane_id != null || headless) && !reusedBinding) commitStagedAgent(member.id, member);

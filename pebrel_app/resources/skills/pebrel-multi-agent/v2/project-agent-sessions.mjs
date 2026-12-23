@@ -20,9 +20,9 @@ export class ProjectAgentSessions {
     return norm === "pi" || hasAcp(norm);
   }
 
-  wantsRpc(memberId) {
+  wantsRpc(memberId, cli = null) {
     const seed = this.readTeam()?.members?.find((member) => member.id === memberId);
-    return Boolean(seed && usesAdapterHost(this.store.getMember(memberId)?.cli ?? seed.cli, seed));
+    return Boolean(seed && usesAdapterHost(cli || this.store.getMember(memberId)?.cli || seed.cli, seed));
   }
 
   watchTurns(onFinished) {
@@ -45,9 +45,9 @@ export class ProjectAgentSessions {
   }
 
   async start(member, cwd) {
-    if (!this.wantsRpc(member.id) || member.pane_id != null) return null;
+    if (!this.wantsRpc(member.id, member.cli) || member.pane_id != null) return null;
     const session = await this.startCandidate(member, cwd, this.activeKey(member.id));
-    this.store.headless.add(member.id);
+    if (session && !session.pane.exited) this.store.headless.add(member.id);
     return session;
   }
 

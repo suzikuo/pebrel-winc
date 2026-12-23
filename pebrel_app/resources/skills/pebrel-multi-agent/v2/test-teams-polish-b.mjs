@@ -11,6 +11,7 @@ import { applyPendingAgent, commitPendingAgentIfMatches, normalizeRosterPendingA
 import { resolveTeamRole } from "./team.mjs";
 import { messageDeliverableToRunning, deliverRunning } from "./delivery.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+import { startAgentRuntimeHost } from "./agent-runtime-host.mjs";
 
 const orchFixture = useOrchTestFixture();
 
@@ -860,4 +861,244 @@ test("B2 hub launch keeps live agent config when reusing a pane and uses pending
   assert.equal(recorded[1].launch_kind, "fresh");
   assert.equal(recorded[1].cli, "qodercli");
   assert.equal(recorded[1].model, "next-dev");
+});
+
+
+test("B2 mounted Hub+daemon reuses a real pane, passes staged Qoder config to the host, and keeps pending on failure", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-mounted-b2-"));
+  const hostDir = path.join(dir, "pi-runtime");
+  fs.mkdirSync(hostDir, { recursive: true });
+  const root = path.join(dir, "project");
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+  const teamPath = path.join(bus, "team.json");
+  const writeTeam = () => fs.writeFileSync(teamPath, JSON.stringify({
+    team_name: "mounted", group: "mounted-group",
+    members: [{ id: "lead", role: "CEO", cli: "pi", model: "old-lead", is_coordinator: true }],
+  }, null, 2));
+  writeTeam();
+
+  const starts = [];
+  let failStarts = true;
+  const host = await startAgentRuntimeHost({
+    dir: hostDir,
+    createSession: (options) => {
+      if (failStarts) throw Object.assign(new Error("mock_start_rejected"), { code: "mock_start_rejected", status: 400 });
+      starts.push({ kind: options.kind, cli: options.member.cli, model: options.model, member_model: options.member.model,
+        mode: options.mode ?? null, effort: options.effort ?? null, target: options.target });
+      let closed = false;
+      const { target, member } = options;
+      const pane = { ...target, member_id: member.id, task_state: "idle", state_change_seq: 1,
+        agent: { session_id: `mock-${member.id}` } };
+      const session = {
+        id: `mock-${member.id}`, target, pane, paused: false, pending_permissions: [],
+        ready: async () => {}, close: async () => { closed = true; },
+        snapshot: () => ({ id: session.id, target, pane: { ...pane }, paused: false, pending_permissions: [],
+          last_seq: 0, events: [] }),
+        control: async () => {}, send_turn: async () => {},
+      };
+      return session;
+    },
+  });
+  fs.writeFileSync(path.join(hostDir, "host.json"), JSON.stringify(host.meta));
+
+  let panesVisible = true;
+  const snapshot = () => ({ ok: true, result: {
+    process_id: 123, instance_generation: "gen-mounted",
+    windows: panesVisible ? [{ id: 1, tabs: [{ active: true, panes: [{
+      id: 7, pane_id: 7, window_id: 1, cwd: root, active: true, exited: false,
+      task_state: "running", agent: { kind: "pi" },
+    }] }] }] : [],
+  } });
+  const registryPath = path.join(dir, "registry.json");
+  fs.writeFileSync(registryPath, JSON.stringify({
+    version: 1,
+    projects: [{ id: "mounted", name: "Mounted", group: "mounted-group", root, bus }],
+  }));
+  const hub = await orchFixture.hub({
+    registryPath,
+    unified: true,
+    pebrelRunner: snapshot,
+    projectOptions: { enablePebrel: false, pebrelListFn: snapshot },
+  });
+  t.after(async () => {
+    await hub.stop();
+    await host.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+
+  const request = async (route, body, method = body === undefined ? "GET" : "POST") => {
+    const res = await fetch(`${hub.meta.url}/api/projects/mounted/${route}`, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  let res = await request("mount", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+
+  // Seed an offline live member bound to a real pane, then stage a pending
+  // adapter-hosted Qoder config for the next fresh start.
+  res = await request("members", {
+    id: "lead", role: "CEO", cli: "pi", model: "old-lead", mode: null, effort: null,
+    pane_id: 7, window_id: 1, pebrel_process_id: 123, pebrel_generation: "gen-mounted",
+    state: "offline", is_coordinator: true,
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "next-lead" });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.current_live.cli, "pi");
+  assert.equal(res.data.pending_next_start.cli, "qodercli");
+
+  // 1. The reusable pane wins over the staged adapter channel: rebind sends the
+  // live config as reuse, starts no headless session, and keeps pending staged.
+  res = await request("start", { spawn_coordinator: false });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(starts.length, 0, "reusing a real pane must not start a headless session");
+  let membersRes = await request("members");
+  let lead = membersRes.data.members.find((member) => member.id === "lead");
+  assert.equal(lead.cli, "pi");
+  assert.equal(lead.model, "old-lead");
+  assert.equal(lead.pane_id, 7);
+  assert.equal(lead.pending_next_start.cli, "qodercli");
+  assert.equal(lead.pending_next_start.model, "next-lead");
+  let seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  assert.equal(seed.cli, "pi");
+  assert.equal(seed.pending_agent.cli, "qodercli");
+
+  // 2. After the pane is lost (member cleared to offline) the fresh launch
+  // uses the staged config for adapter eligibility and reaches the runtime host;
+  // a failed start keeps both the live projection and the staged pending value.
+  panesVisible = false;
+  res = await request("members", {
+    id: "lead", role: "CEO", cli: "pi", model: "old-lead", mode: null, effort: null,
+    pane_id: null, window_id: null, state: "offline", is_coordinator: true,
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  res = await request("start", { spawn_coordinator: true });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.match(res.data.members[0].error, /mock_start_rejected/);
+  assert.equal(starts.length, 0);
+  seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  assert.equal(seed.cli, "pi");
+  assert.equal(seed.model, "old-lead");
+  assert.equal(seed.pending_agent.cli, "qodercli");
+  assert.equal(seed.pending_agent.model, "next-lead");
+  lead = (await request("members")).data.members.find((member) => member.id === "lead");
+  assert.equal(lead.cli, "pi");
+  assert.equal(lead.model, "old-lead");
+  assert.equal(lead.pane_id, null);
+  assert.equal(lead.state, "offline");
+  assert.equal(lead.pending_next_start.cli, "qodercli");
+
+  // 3. Retry with a healthy host: the new session receives Qoder/next-lead,
+  // then live state updates and pending clears only because the start succeeded.
+  failStarts = false;
+  res = await request("start", { spawn_coordinator: true });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(starts.length, 1, JSON.stringify(res.data));
+  assert.equal(starts[0].kind, "qodercli");
+  assert.equal(starts[0].cli, "qodercli");
+  assert.equal(starts[0].model, "next-lead");
+  assert.equal(starts[0].member_model, "next-lead");
+  lead = (await request("members")).data.members.find((member) => member.id === "lead");
+  assert.equal(lead.cli, "qodercli");
+  assert.equal(lead.model, "next-lead");
+  assert.equal(lead.pane_id, null);
+  assert.equal(lead.rpc, true);
+  assert.equal(lead.pending_next_start, null);
+  seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  assert.equal(seed.cli, "qodercli");
+  assert.equal(seed.model, "next-lead");
+  assert.equal(seed.pending_agent, undefined);
+});
+
+
+test("B2 mounted Hub+daemon pristine roster accepts staged Qoder eligibility and commits only after a real start", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-mounted-pristine-"));
+  const hostDir = path.join(dir, "pi-runtime");
+  fs.mkdirSync(hostDir, { recursive: true });
+  const root = path.join(dir, "project");
+  const bus = path.join(root, ".agent-bus");
+  fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+  const teamPath = path.join(bus, "team.json");
+  fs.writeFileSync(teamPath, JSON.stringify({
+    team_name: "pristine", group: "pristine-group",
+    members: [{ id: "lead", role: "CEO", cli: "pi", model: "old-lead", is_coordinator: true }],
+  }, null, 2));
+  const starts = [];
+  let failStarts = true;
+  const host = await startAgentRuntimeHost({
+    dir: hostDir,
+    createSession: (options) => {
+      if (failStarts) throw Object.assign(new Error("mock_start_rejected"), { code: "mock_start_rejected", status: 400 });
+      starts.push({ kind: options.kind, cli: options.member.cli, model: options.model, member_model: options.member.model });
+      const { target, member } = options;
+      const pane = { ...target, member_id: member.id, task_state: "idle", state_change_seq: 1,
+        agent: { session_id: `mock-${member.id}` } };
+      const session = {
+        id: `mock-${member.id}`, target, pane, paused: false, pending_permissions: [],
+        ready: async () => {}, close: async () => {},
+        snapshot: () => ({ id: session.id, target, pane: { ...pane }, paused: false, pending_permissions: [],
+          last_seq: 0, events: [] }),
+        control: async () => {}, send_turn: async () => {},
+      };
+      return session;
+    },
+  });
+  fs.writeFileSync(path.join(hostDir, "host.json"), JSON.stringify(host.meta));
+  const registryPath = path.join(dir, "registry.json");
+  fs.writeFileSync(registryPath, JSON.stringify({
+    version: 1,
+    projects: [{ id: "pristine", name: "Pristine", group: "pristine-group", root, bus }],
+  }));
+  const hub = await orchFixture.hub({ registryPath, unified: true, projectOptions: { enablePebrel: false } });
+  t.after(async () => {
+    await hub.stop();
+    await host.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+  const request = async (route, body) => {
+    const res = await fetch(`${hub.meta.url}/api/projects/pristine/${route}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  let res = await request("mount", {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.deepEqual((await request("members")).data.members, []);
+  res = await request("members/lead/next-start-agent", { cli: "qodercli", model: "next-lead" });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(res.data.current_live.cli, "pi");
+  assert.equal(res.data.pending_next_start.model, "next-lead");
+
+  res = await request("start", { spawn_coordinator: true });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.match(res.data.members[0].error, /mock_start_rejected/);
+  assert.doesNotMatch(res.data.members[0].error, /invalid_adapter_binding/);
+  assert.equal(starts.length, 0);
+  assert.deepEqual((await request("members")).data.members, [], "failed fresh start publishes no member projection");
+  let seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  assert.equal(seed.cli, "pi");
+  assert.equal(seed.model, "old-lead");
+  assert.equal(seed.pending_agent.cli, "qodercli");
+  assert.equal(seed.pending_agent.model, "next-lead");
+
+  failStarts = false;
+  res = await request("start", { spawn_coordinator: true });
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0], { kind: "qodercli", cli: "qodercli", model: "next-lead", member_model: "next-lead" });
+  const lead = (await request("members")).data.members.find((member) => member.id === "lead");
+  assert.equal(lead.cli, "qodercli");
+  assert.equal(lead.model, "next-lead");
+  assert.equal(lead.rpc, true);
+  assert.equal(lead.pending_next_start, null);
+  seed = JSON.parse(fs.readFileSync(teamPath, "utf8")).members.find((member) => member.id === "lead");
+  assert.equal(seed.cli, "qodercli");
+  assert.equal(seed.model, "next-lead");
+  assert.equal(seed.pending_agent, undefined);
 });
