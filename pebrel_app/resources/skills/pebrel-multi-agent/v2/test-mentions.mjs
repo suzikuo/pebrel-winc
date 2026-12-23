@@ -50,6 +50,10 @@ test("mention scanner preserves ids, Chinese adjacency, longest match and protec
   assert.deepEqual(mentionTargets("> ~~~\n> @全员\n> ~~~", ids), { broadcast: false, ids: [] });
   assert.deepEqual(mentionTargets("> @pm", ids), { broadcast: false, ids: ["pm"] });
   assert.deepEqual(mentionTargets(">     @pm", ids), { broadcast: false, ids: [] });
+  // A quote that ends closes the fence opened inside it.
+  assert.deepEqual(mentionTargets("> ~~~\n> @pm\n\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  // A fence inside a list item protects its body and still closes normally.
+  assert.deepEqual(mentionTargets("- ~~~\n  @pm\n  ~~~\n\n@qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("\\@pm @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("https://example.com/@pm @qa", ids), { broadcast: false, ids: ["qa"] });
   assert.deepEqual(mentionTargets("mail pm@example.com @qa", ids), { broadcast: false, ids: ["qa"] });
@@ -81,6 +85,9 @@ test("human group delivery uses one scanner for ordinary, broadcast and unknown 
   assert.equal(receipts(store, send("    @pm @全员")), null);
   assert.deepEqual(receipts(store, send("说明\n    @pm @全员\n结束 @qa")), { qa: "queued" });
   assert.equal(receipts(store, send("> ~~~js\n> @pm\n> @全员\n> ~~~")), null);
+  // Container boundaries: a quote closes its fence, a list item keeps its own.
+  assert.deepEqual(receipts(store, send("> ~~~\n> @pm\n\n@qa")), { qa: "queued" });
+  assert.deepEqual(receipts(store, send("- ~~~\n  @pm\n  ~~~\n\n@qa")), { qa: "queued" });
 });
 
 test("legacy Unicode member ids still resolve in ordinary delivery", (t) => {

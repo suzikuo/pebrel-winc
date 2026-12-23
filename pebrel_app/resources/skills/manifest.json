@@ -180,8 +180,8 @@
           "len": 17802
         },
         "v2/mentions.mjs": {
-          "sha256": "8f7d98967e9617ff6dcd7c11d9cc726b73a196495cbeb544ff6d9a9ced793af0",
-          "len": 6169
+          "sha256": "67df333dd33a292f669a91b0d5a0ac9163751d346cdbe5e7ffc4fb997f56ea83",
+          "len": 8190
         },
         "v2/merge-worker.mjs": {
           "sha256": "334e70911ffa947a1e4950f49ac59c7a732a8c05c926cf2f884242996a7b443d",
