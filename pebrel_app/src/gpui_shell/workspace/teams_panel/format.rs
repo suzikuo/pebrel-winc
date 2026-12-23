@@ -162,10 +162,35 @@ pub(super) fn risk_state(risk: &str) -> &str {
     }
 }
 
-/// `2026-12-07T14:34:12.248Z` → `14:34`; anything unexpected is shown as-is.
-pub(super) fn short_time(stamp: &str) -> &str {
-    let time = stamp.split_once('T').map(|(_, time)| time).unwrap_or(stamp);
-    time.get(..5).unwrap_or(time)
+/// Parse an RFC 3339 timestamp (`Z` or explicit offset like `+09:00`/`-05:00`)
+/// and format `(HH:MM, YYYY-MM-DD HH:MM:SS ±HH:MM)` in `tz`.
+pub(super) fn format_time_in<Tz: chrono::TimeZone>(stamp: &str, tz: &Tz) -> Option<(String, String)>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let trimmed = stamp.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let local = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?.with_timezone(tz);
+    Some((
+        local.format("%H:%M").to_string(),
+        local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+    ))
+}
+
+/// System-local `(short_hh_mm, full_date_seconds_offset)` for a message timestamp.
+/// Unparseable legacy stamps are returned intact so UTF-8 text is never corrupted.
+pub(super) fn message_time_display(stamp: &str) -> (String, String) {
+    format_time_in(stamp, &chrono::Local).unwrap_or_else(|| {
+        let raw = stamp.trim().to_owned();
+        (raw.clone(), raw)
+    })
+}
+
+/// `2026-12-07T14:34:12.248Z` → local `HH:MM`; unparseable stamps stay as-is.
+pub(super) fn short_time(stamp: &str) -> String {
+    message_time_display(stamp).0
 }
 
 pub(super) fn disband_success_detail(
@@ -317,6 +342,35 @@ pub(super) fn primary_model_label(language: UiLanguage, members: &[Member]) -> O
         model.to_owned()
     };
     Some(if cli.is_empty() { model_label } else { format!("{cli} · {model_label}") })
+}
+
+/// Compact `(short_label, full_tooltip)` for a chat message header derived from
+/// the sender's reliable `cli`/`model` metadata. Slash-delimited provider
+/// prefixes are stripped from the short label (e.g. `pi` + `openai/gpt-6.2-sol`
+/// → `pi·gpt-6.2-sol`) while the tooltip keeps the complete value.
+pub(super) fn short_model_badge(member: &Member) -> Option<(String, String)> {
+    let cli = member.cli.trim();
+    let model = member.model.trim();
+    let has_model = !model.is_empty() && !model.eq_ignore_ascii_case("default");
+    if !has_model {
+        if cli.is_empty() {
+            return None;
+        }
+        let full = if model.is_empty() { cli.to_owned() } else { format!("{cli} · {model}") };
+        return Some((cli.to_owned(), full));
+    }
+    let short_model = model
+        .rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(model);
+    let short = if cli.is_empty() {
+        short_model.to_owned()
+    } else {
+        format!("{cli}·{short_model}")
+    };
+    let full = if cli.is_empty() { model.to_owned() } else { format!("{cli} · {model}") };
+    Some((short, full))
 }
 
 fn active_job_title(jobs: &[Job], runs: &[Run]) -> Option<String> {

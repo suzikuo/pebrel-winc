@@ -538,8 +538,19 @@ impl TeamsPanel {
     /// Rebuilds the cached transcript from current snapshot state. Returns
     /// whether the feed changed; callers outside a draw get a notified feed.
     pub(super) fn sync_chat_feed(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        let model = self.chat_feed_model(crate::gpui_shell::config::ui_language(cx));
+        self.sync_chat_feed_inner(None, cx)
+    }
+
+    fn sync_chat_feed_inner(
+        &mut self,
+        show_model_badge: Option<bool>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let language = crate::gpui_shell::config::ui_language(cx);
         let feed = self.ensure_chat_feed(cx);
+        let effective_show_model =
+            show_model_badge.unwrap_or_else(|| feed.read(cx).model().show_model_badge);
+        let model = self.chat_feed_model(language, effective_show_model);
         let changed = feed.read(cx).model() != &model;
         if changed {
             self.chat_feed_dirty = true;
@@ -551,11 +562,32 @@ impl TeamsPanel {
         changed
     }
 
+    pub(super) fn toggle_message_fold(
+        &mut self,
+        project_id: Option<String>,
+        thread_id: String,
+        message_id: String,
+        expanded: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project = project_id
+            .or_else(|| self.data.project.as_ref().map(|project| project.id.clone()))
+            .unwrap_or_default();
+        self.chat_folds.set_override(&project, &thread_id, &message_id, expanded);
+        self.sync_chat_feed(cx);
+        cx.notify();
+    }
+
     fn chat_feed_model(
         &self,
         language: crate::i18n::UiLanguage,
+        show_model_badge: bool,
     ) -> super::chat_feed::ChatFeedModel {
         let id = self.active_thread_id();
+        let project_id = self.data.project.as_ref().map(|project| project.id.clone());
+        let fold_overrides = self
+            .chat_folds
+            .channel_overrides(project_id.as_deref().unwrap_or_default(), &id);
         let limit = if self.chat_anchor_rowid.is_some() {
             CHAT_STREAM_LIMIT + 10
         } else {
@@ -585,13 +617,16 @@ impl TeamsPanel {
             }
         }
         super::chat_feed::ChatFeedModel {
-            project_id: self.data.project.as_ref().map(|project| project.id.clone()),
+            project_id,
+            thread_id: id,
             members: self.data.members.clone(),
             messages,
             replies,
             card_entries: self.card_ui.entries.clone(),
             card_inputs: self.card_ui.inputs.clone(),
             joint_reviews: self.data.joint_reviews.clone(),
+            fold_overrides,
+            show_model_badge,
         }
     }
 
@@ -667,7 +702,27 @@ impl TeamsPanel {
         }
     }
 
-    fn prepare_chat_scroll(&mut self, latest: Option<String>) {
+    fn prepare_chat_scroll(
+        &mut self,
+        latest: Option<String>,
+        feed: &gpui::Entity<super::chat_feed::ChatFeed>,
+        cx: &App,
+    ) {
+        if let Some(anchor_id) = self.chat_folds.take_pending_anchor()
+            && let Some(index) = feed
+                .read(cx)
+                .model()
+                .messages
+                .iter()
+                .position(|message| message.id == anchor_id)
+        {
+            self.chat_feed_dirty = false;
+            self.pending_chat_bottom = false;
+            self.chat_at_tail = false;
+            self.chat_scroll.scroll_to_top_of_item(index);
+            self.rendered_chat_tail = latest;
+            return;
+        }
         if self.chat_anchor_rowid.is_some() {
             // An anchored page starts at the first unread; it is never the live
             // tail, even when the page happens to fit the viewport. Revealing it
@@ -844,7 +899,6 @@ impl TeamsPanel {
                                 .as_deref()
                                 .or(thread.updated_at.as_deref())
                                 .map(short_time)
-                                .map(str::to_owned)
                         })
                 })
                 .unwrap_or_else(|| language.text(Message::WorkspaceTeamsChatEmptyStream).into());
@@ -1063,19 +1117,21 @@ impl TeamsPanel {
     }
 
     fn render_conversation(&mut self, composer_width: gpui::Pixels, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
-        self.sync_chat_feed(cx);
+        let show_model_badge =
+            self.wide_chat && composer_width >= px(chat_feed::MODEL_BADGE_MIN_WIDTH);
+        self.sync_chat_feed_inner(Some(show_model_badge), cx);
         let feed = self.chat_feed.clone().expect("chat feed initialized above");
         let latest = feed.read(cx).model().latest();
         let rendered_tail = feed.read(cx).model().tail();
         // The feed owns the scroll container, so its cached layout has a definite
         // viewport size instead of needing content measurement.
         let feed_element =
-            feed.cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
+            feed.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
         let theme = cx.theme();
         let theme_secondary = theme.secondary;
         let theme_muted = theme.muted_foreground;
         let active_protocol = self.protocol_for_thread(&self.active_thread_id()).cloned();
-        self.prepare_chat_scroll(latest.clone());
+        self.prepare_chat_scroll(latest.clone(), &feed, cx);
         let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
             self.feedback
                 .as_ref()
