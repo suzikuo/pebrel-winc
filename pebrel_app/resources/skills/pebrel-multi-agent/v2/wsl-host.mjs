@@ -413,17 +413,276 @@ export async function acquireStartLock(lockPath, options = {}) {
   }
 }
 
+function parseBigIntGen(value) {
+  if (typeof value === "bigint") return value > 0n ? value : null;
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? BigInt(value) : null;
+  if (typeof value === "string" && /^[1-9]\d*$/.test(value)) return BigInt(value);
+  return null;
+}
+
+function hostStem(metadata) {
+  const base = path.basename(metadata);
+  return base.endsWith(".json") ? base.slice(0, -5) : base;
+}
+
+function hostGenerationPath(metadata, gen) {
+  return path.join(path.dirname(metadata), `${hostStem(metadata)}.g.${gen}.json`);
+}
+
+function listHostGenerations(metadata) {
+  const dir = path.dirname(metadata);
+  const re = new RegExp(`^${escapeRegex(hostStem(metadata))}\\.g\\.([1-9]\\d*)\\.json$`);
+  const entries = new Map();
+  let maxGen = 0n;
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return { entries, maxGen };
+    throw error;
+  }
+  for (const name of names) {
+    const match = re.exec(name);
+    if (!match) continue;
+    const gen = BigInt(match[1]);
+    entries.set(gen, path.join(dir, name));
+    if (gen > maxGen) maxGen = gen;
+  }
+  return { entries, maxGen };
+}
+
+function readJsonRecord(filePath) {
+  try {
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function stripHostFence(data) {
+  if (!data) return null;
+  const { lock_gen, lock_token, ...record } = data;
+  return {
+    record,
+    gen: parseBigIntGen(lock_gen)?.toString() ?? null,
+    token: typeof lock_token === "string" && lock_token ? lock_token : null,
+  };
+}
+
+// Resolve the authoritative host metadata without allowing a lower-generation host.json view to shadow a newer host.g.<N>.json.
+export function readHostMetadata(metadata) {
+  const gens = listHostGenerations(metadata);
+  let top = null;
+  const ordered = [...gens.entries.keys()].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+  for (const gen of ordered) {
+    const raw = readJsonRecord(gens.entries.get(gen));
+    if (!raw) continue;
+    const parsed = stripHostFence(raw);
+    top = {
+      ...parsed,
+      gen: parsed.gen ?? gen.toString(),
+      genBig: parseBigIntGen(parsed.gen) ?? gen,
+    };
+    break;
+  }
+  const rawView = readJsonRecord(metadata);
+  const view = rawView ? stripHostFence(rawView) : null;
+  const viewGen = view ? parseBigIntGen(view.gen) : null;
+  if (top) {
+    // Reject any host.json view stamped with a strictly older generation (e.g. preempted renameSync).
+    if (view && viewGen !== null && viewGen < top.genBig) return top;
+    // Honor an unfenced external override (e.g. version/fingerprint edits or legacy writes) or equal/newer view.
+    if (view && (viewGen === null || viewGen >= top.genBig)) return view;
+    return top;
+  }
+  return view;
+}
+
+function gcOldHostGenerations(metadata, keepGen) {
+  const keep = parseBigIntGen(keepGen);
+  if (keep === null) return;
+  const gens = listHostGenerations(metadata);
+  for (const [gen, filePath] of gens.entries) {
+    if (gen >= keep) continue;
+    try { fs.rmSync(filePath, { force: true }); } catch {}
+  }
+}
+
+function fileMatchesOwner(filePath, { gen = null, token = null, pid = null } = {}) {
+  const data = readJsonRecord(filePath);
+  if (!data) return false;
+  const fileGen = parseBigIntGen(data.lock_gen);
+  const fileToken = typeof data.lock_token === "string" && data.lock_token ? data.lock_token : null;
+  if (gen !== null || token !== null) {
+    return (
+      fileGen !== null &&
+      fileGen === parseBigIntGen(gen) &&
+      fileToken !== null &&
+      fileToken === token &&
+      (pid === null || data.pid === pid)
+    );
+  }
+  return fileGen === null && fileToken === null && Number.isSafeInteger(pid) && pid > 1 && data.pid === pid;
+}
+
+export function removeMetadataIfOwned(metadata, { gen = null, token = null, pid = null } = {}) {
+  if (Number.isSafeInteger(pid) && pid > 1) {
+    if (token) {
+      try { fs.rmSync(`${metadata}.${pid}.${token}.tmp`, { force: true }); } catch {}
+      try { fs.rmSync(`${metadata}.${pid}.${token}.view.tmp`, { force: true }); } catch {}
+    } else {
+      try { fs.rmSync(`${metadata}.${pid}`, { force: true }); } catch {}
+    }
+  }
+  const hasFence = gen !== null && token !== null;
+  if (hasFence) {
+    const genPath = hostGenerationPath(metadata, gen);
+    if (fileMatchesOwner(genPath, { gen, token, pid })) {
+      try { fs.rmSync(genPath, { force: true }); } catch {}
+    }
+  }
+  if (fileMatchesOwner(metadata, { gen: hasFence ? gen : null, token: hasFence ? token : null, pid })) {
+    try { fs.rmSync(metadata, { force: true }); } catch {}
+  }
+}
+
+function writeUniqueTemp(filePath, content) {
+  const fd = fs.openSync(filePath, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Publish host metadata into an immutable generation file (host.g.<N>.json) via atomic linkSync
+// before updating the host.json compatibility view. Superseded attempts never replace newer records.
+export async function publishHostMetadata(
+  metadata,
+  hostMeta,
+  {
+    lockPath = null,
+    gen = null,
+    token = null,
+    isStopping = () => false,
+    onAfterCanPublish = null,
+    onBeforeViewRename = null,
+    activeTemps = null,
+  } = {},
+) {
+  const fenced = Boolean(lockPath && gen && token);
+  const expectedGenBig = fenced ? parseBigIntGen(gen) : null;
+  if (fenced && expectedGenBig === null) {
+    return { published: false, reason: "invalid_gen" };
+  }
+  const canPublish = () => {
+    if (isStopping()) return false;
+    if (!fenced) return true;
+    const current = inspectLock(lockPath);
+    return Boolean(current && current.gen === String(expectedGenBig) && current.token === token);
+  };
+  if (!canPublish()) return { published: false, reason: "superseded" };
+  if (onAfterCanPublish) await onAfterCanPublish();
+
+  const track = (filePath) => {
+    activeTemps?.add(filePath);
+    return filePath;
+  };
+  const untrackAndRemove = (filePath) => {
+    activeTemps?.delete(filePath);
+    try { fs.rmSync(filePath, { force: true }); } catch {}
+  };
+
+  if (!fenced) {
+    const tempPath = track(`${metadata}.${process.pid}`);
+    let renamed = false;
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(hostMeta), { mode: 0o600 });
+      if (isStopping()) return { published: false, reason: "stopping" };
+      fs.renameSync(tempPath, metadata);
+      renamed = true;
+      activeTemps?.delete(tempPath);
+      return { published: true, gen: null, token: null };
+    } finally {
+      if (!renamed) untrackAndRemove(tempPath);
+    }
+  }
+
+  const genStr = String(expectedGenBig);
+  const payload = JSON.stringify({ ...hostMeta, lock_gen: genStr, lock_token: token });
+  const genPath = hostGenerationPath(metadata, genStr);
+  const stagePath = track(`${metadata}.${process.pid}.${token}.tmp`);
+  let genLinked = false;
+  try {
+    writeUniqueTemp(stagePath, payload);
+    try {
+      fs.linkSync(stagePath, genPath);
+      genLinked = true;
+    } catch (error) {
+      if (error?.code === "EEXIST" || error?.code === "EISDIR") {
+        return { published: false, reason: "gen_exists" };
+      }
+      throw error;
+    }
+  } finally {
+    untrackAndRemove(stagePath);
+  }
+
+  const isAuthoritative = () => canPublish() && listHostGenerations(metadata).maxGen === expectedGenBig;
+  if (!isAuthoritative()) {
+    if (genLinked && fileMatchesOwner(genPath, { gen: genStr, token, pid: hostMeta.pid })) {
+      try { fs.rmSync(genPath, { force: true }); } catch {}
+    }
+    return { published: false, reason: "superseded_after_gen" };
+  }
+
+  const viewTemp = track(`${metadata}.${process.pid}.${token}.view.tmp`);
+  let viewRenamed = false;
+  try {
+    writeUniqueTemp(viewTemp, payload);
+    if (onBeforeViewRename) await onBeforeViewRename();
+    if (!isAuthoritative()) {
+      if (fileMatchesOwner(genPath, { gen: genStr, token, pid: hostMeta.pid })) {
+        try { fs.rmSync(genPath, { force: true }); } catch {}
+      }
+      return { published: false, reason: "superseded_before_view" };
+    }
+    fs.renameSync(viewTemp, metadata);
+    viewRenamed = true;
+    activeTemps?.delete(viewTemp);
+  } finally {
+    if (!viewRenamed) untrackAndRemove(viewTemp);
+  }
+
+  // Even if preempted between the final check and renameSync, never unlink host.json here;
+  // readHostMetadata ignores lower-gen host.json views and we only remove our own gen file.
+  if (!isAuthoritative()) {
+    if (fileMatchesOwner(genPath, { gen: genStr, token, pid: hostMeta.pid })) {
+      try { fs.rmSync(genPath, { force: true }); } catch {}
+    }
+    return { published: false, reason: "superseded_after_view" };
+  }
+  gcOldHostGenerations(metadata, expectedGenBig);
+  return { published: true, gen: genStr, token };
+}
+
 async function readHost(metadata, { timeoutMs = WSL_HOST_TIMINGS.healthTimeoutMs } = {}) {
   try {
-    const record = JSON.parse(fs.readFileSync(metadata, "utf8"));
-    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(record.url)) return null;
+    const entry = readHostMetadata(metadata);
+    const record = entry?.record;
+    if (!record || !/^http:\/\/127\.0\.0\.1:\d+$/.test(record.url)) return null;
     const health = await fetch(`${record.url}/host`, {
       headers: { Authorization: `Bearer ${record.token}` }, signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
     });
     if (!health.ok) return null;
     const live = await health.json();
     if (!live.ok || !Number.isSafeInteger(live.pid) || live.pid <= 1 || live.pid !== record.pid) return null;
-    return { record, current: compatible(record) && compatible(live) };
+    return {
+      record,
+      current: compatible(record) && compatible(live),
+      owner: { gen: entry.gen, token: entry.token, pid: record.pid },
+    };
   } catch { return null; }
 }
 
@@ -501,15 +760,6 @@ async function stopUnreadyChild(
   return await waitForExit(Math.max(0, deadline - Date.now()));
 }
 
-function removeMetadataIfPid(metadata, pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return;
-  try { fs.rmSync(`${metadata}.${pid}`, { force: true }); } catch {}
-  try {
-    const record = JSON.parse(fs.readFileSync(metadata, "utf8"));
-    if (record?.pid === pid) fs.rmSync(metadata, { force: true });
-  } catch {}
-}
-
 export async function ensureHost(key, claimsDir, options = {}) {
   if (!/^[a-f0-9]{16}$/.test(key)) throw new Error("invalid_wsl_host_key");
   const dir = options.dir ?? path.join(os.homedir(), ".cache", "pebrel-orch", "hosts", key);
@@ -550,7 +800,7 @@ export async function ensureHost(key, claimsDir, options = {}) {
     if (existing?.current) return existing.record;
     if (existing) {
       await retire(existing.record.pid);
-      fs.rmSync(metadata, { force: true });
+      removeMetadataIfOwned(metadata, existing.owner ?? { pid: existing.record.pid });
     }
     const child = spawnHost({ metadata, claimsDir, lockPath, gen: lock.gen, token: lock.token });
     let spawnError = null;
@@ -577,14 +827,14 @@ export async function ensureHost(key, claimsDir, options = {}) {
       throw new Error("wsl_host_start_failed");
     } finally {
       if (!accepted) {
-        // Reap unready child under the lock so it cannot publish host.json after a retry starts.
+        // Reap unready child under the lock so it cannot publish host metadata after a retry starts.
         const stopped = await stopUnreadyChild(child, {
           hasExited: () => childExited,
           timeoutMs: cleanupTimeoutMs,
           isPidAlive: options.isPidAlive,
         });
         if (stopped) {
-          removeMetadataIfPid(metadata, child.pid);
+          removeMetadataIfOwned(metadata, { gen: lock.gen, token: lock.token, pid: child.pid });
         } else {
           keepLockHeld = true;
         }
@@ -603,50 +853,41 @@ if (isMain(import.meta.url)) {
     } else if (command === "serve") {
       const [claimsDir, lockPath, expectedGen, expectedToken] = args;
       let stopping = false;
-      let published = false;
-      let tempPath = null;
+      const activeTemps = new Set();
       let host = null;
       const stopAndExit = async () => {
         if (stopping) return;
         stopping = true;
-        if (!published && tempPath) {
-          try { fs.unlinkSync(tempPath); } catch {}
+        for (const tempFile of activeTemps) {
+          try { fs.rmSync(tempFile, { force: true }); } catch {}
         }
+        activeTemps.clear();
         if (host) {
           try { await host.stop(); } catch {}
         }
         process.exit(0);
       };
       for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, stopAndExit);
-      const canPublish = () => {
+      const isActiveAttempt = () => {
         if (stopping) return false;
         if (!lockPath || !expectedGen || !expectedToken) return true;
         const current = inspectLock(lockPath);
         return Boolean(current && current.gen === expectedGen && current.token === expectedToken);
       };
-      if (!canPublish()) {
+      if (!isActiveAttempt()) {
         process.exitCode = 1;
       } else {
         host = await startWslHost({ claimsDir, runtimeHostDir: path.join(path.dirname(arg), "pi-runtime") });
-        if (!canPublish()) {
+        const result = await publishHostMetadata(arg, host.meta, {
+          lockPath,
+          gen: expectedGen,
+          token: expectedToken,
+          isStopping: () => stopping,
+          activeTemps,
+        });
+        if (!result.published) {
           await host.stop();
           process.exitCode = 1;
-        } else {
-          tempPath = `${arg}.${process.pid}`;
-          try {
-            fs.writeFileSync(tempPath, JSON.stringify(host.meta), { mode: 0o600 });
-            if (!canPublish()) {
-              await host.stop();
-              process.exitCode = 1;
-            } else {
-              fs.renameSync(tempPath, arg);
-              published = true;
-            }
-          } finally {
-            if (!published && tempPath) {
-              try { fs.unlinkSync(tempPath); } catch {}
-            }
-          }
         }
       }
     } else if (command === "launch") {
