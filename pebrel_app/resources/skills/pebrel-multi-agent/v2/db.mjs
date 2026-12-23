@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
 import { jointReviewCanRespond, jointReviewView, jointSubmittedMembers, listJointReviews, openJointMessageReview } from "./joint-review-store.mjs";
-import { mentionTargets } from "./mentions.mjs";
+import { mentionTargets, revokeQueuedSideReceipts, sideMentionIds } from "./mentions.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
@@ -570,16 +570,11 @@ CREATE INDEX IF NOT EXISTS idx_script_runs_script ON script_runs(script_id, star
 CREATE INDEX IF NOT EXISTS idx_script_runs_status ON script_runs(status);
 `;
 
-/// Recipients of one message with the receipt/status the human's recall must
-/// act on: queued recipients are withdrawn, delivered ones may need an interrupt.
 export function messageRecipients(message) {
   if (!message) return [];
-  if (message.to_id === 'all' && message.receipts_json) {
-    return Object.entries(safeJsonParse(message.receipts_json, {}))
-      .map(([member, state]) => ({ member, state }));
-  }
-  if (['all', 'human', 'user', 'system'].includes(message.to_id)) return [];
-  return [{ member: message.to_id, state: message.status }];
+  const side = Object.entries(safeJsonParse(message.receipts_json, {})).filter(([member]) => member !== message.to_id).map(([member, state]) => ({ member, state }));
+  if (message.to_id === 'all' || ['human', 'user', 'system'].includes(message.to_id)) return side;
+  return [{ member: message.to_id, state: message.status }, ...side];
 }
 
 export class OrchStore {
@@ -1400,6 +1395,9 @@ export class OrchStore {
       recipients = roster.filter(id => mentions.has(id) && id !== 'approver');
       if (broadcast) recipients = eligible;
       else if (target && !group.members.some(m => mentions.has(m.id))) to_id = target;
+    } else if (!recipients && ['chat', 'reply'].includes(kind) && !['human', 'user', 'system'].includes(from_id) && this.getMember(from_id)) {
+      const known = this.groupRoster().members.map(member => member.id), protocol = this.db.prepare("SELECT participants_json FROM thread_protocols WHERE thread_id = ? AND state NOT IN ('aborted','archived')").get(thread_id);
+      if (!(recipients = sideMentionIds(body, known, protocol ? Object.keys(JSON.parse(protocol.participants_json || "{}")) : known, from_id, to_id)).length) recipients = undefined;
     }
     const ctx = ['human', 'user', 'system'].includes(from_id) ? null : senderContext ?? this.senderContext?.(from_id);
     this.db
@@ -1409,7 +1407,7 @@ export class OrchStore {
       )
       .run(msgId, thread_id, String(from_id), String(to_id), kind, String(body), JSON.stringify(attachments || []), reply_to, actionable === 0 ? 0 : 1, ts,
         ctx?.last_input_tokens ?? null, ctx?.context_limit_tokens ?? null, card_json, card_result_json);
-    if (to_id === 'all' && recipients) {
+    if ((to_id === 'all' && recipients) || recipients?.length) {
       this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?')
         .run(JSON.stringify(Object.fromEntries(recipients.map(id => [id, 'queued']))), msgId);
     }
@@ -1503,7 +1501,7 @@ export class OrchStore {
   skipOldBroadcasts(now, starts = new Map()) {
     const cutoff = new Date(now - 30 * 60_000).toISOString();
     const rows = this.db.prepare(`SELECT m.id, m.created_at, r.key FROM messages m, json_each(m.receipts_json) r
-      WHERE m.to_id = 'all' AND m.acked_at IS NULL AND r.value IN ('queued','delivered')
+      WHERE m.acked_at IS NULL AND r.value IN ('queued','delivered') AND r.key <> m.to_id
         AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)`).all();
     const skip = this.db.prepare(`UPDATE messages SET receipts_json = json_patch(receipts_json, json_object(?, 'skipped')) WHERE id = ?`);
     for (const row of rows) {
@@ -1618,8 +1616,8 @@ export class OrchStore {
           AND NOT EXISTS (SELECT 1 FROM obligations o WHERE o.kind = 'ask' AND o.subject_id = m.id)
         ORDER BY m.rowid ASC`).all(cutpoint);
       for (const row of directRows) addCandidate(row.to_id, { message_id: row.id, thread_id: row.thread_id, broadcast: false });
-      const broadcastRows = this.db.prepare(`SELECT m.id, m.thread_id, m.receipts_json FROM messages m
-        WHERE m.rowid <= ? AND m.to_id = 'all' AND m.actionable = 1
+      const broadcastRows = this.db.prepare(`SELECT m.id, m.thread_id, m.to_id, m.receipts_json FROM messages m
+        WHERE m.rowid <= ? AND m.actionable = 1
           AND m.kind IN ('chat','reply','steer') AND m.revoked_at IS NULL AND m.receipts_json IS NOT NULL
           AND m.card_json IS NULL AND m.card_result_json IS NULL AND ${systemSenders}
           AND NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
@@ -1628,7 +1626,7 @@ export class OrchStore {
       for (const row of broadcastRows) {
         const receipts = safeJsonParse(row.receipts_json, {});
         for (const [memberId, state] of Object.entries(receipts)) {
-          if (state === "queued") addCandidate(memberId, { message_id: row.id, thread_id: row.thread_id, broadcast: true });
+          if (state === "queued" && memberId !== row.to_id) addCandidate(memberId, { message_id: row.id, thread_id: row.thread_id, broadcast: true });
         }
       }
       const directHold = this.db.prepare("UPDATE messages SET status = 'held' WHERE id = ? AND status = 'queued' AND revoked_at IS NULL");
@@ -2266,9 +2264,9 @@ export class OrchStore {
       throw Object.assign(new Error("ack_recipient_mismatch"), { code: "ack_recipient_mismatch" });
     }
     let eligible = original.to_id === memberId && original.status !== "held";
-    if (!eligible && original.to_id === "all") {
+    if (!eligible && original.receipts_json) {
       const receipts = safeJsonParse(original.receipts_json, null);
-      eligible = Boolean(receipts && Object.hasOwn(receipts, memberId) && !["skipped", "held"].includes(receipts[memberId]));
+      eligible = Boolean(receipts && Object.hasOwn(receipts, memberId) && original.to_id !== memberId && !["skipped", "held"].includes(receipts[memberId]));
     }
     if (!eligible) throw Object.assign(new Error("not_recipient"), { code: "not_recipient", status: 403 });
     const allowed = allowedAckDeliveryIds(memberId, original);
@@ -2309,11 +2307,11 @@ export class OrchStore {
 
   _ackMessage(emit, msgId, actorId, ts) {
     const original = this.getMessage(msgId);
-    if (original?.to_id === 'all' && original.receipts_json) {
+    if (original?.receipts_json && (original.to_id === 'all' || (actorId && actorId !== original.to_id && Object.hasOwn(safeJsonParse(original.receipts_json, {}), actorId)))) {
       const receipts = JSON.parse(original.receipts_json);
       if (!Object.hasOwn(receipts, actorId) || ['acked', 'skipped', 'held'].includes(receipts[actorId])) return original;
       receipts[actorId] = 'acked';
-      const done = Object.values(receipts).every(s => ['acked', 'skipped'].includes(s));
+      const done = original.to_id === 'all' && Object.values(receipts).every(s => ['acked', 'skipped'].includes(s));
       this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'acked' ELSE status END,
         acked_at = CASE WHEN ? THEN ? ELSE acked_at END WHERE id = ?`).run(JSON.stringify(receipts), +done, +done, ts, msgId);
       const saved = this.getMessage(msgId, actorId);
@@ -2437,6 +2435,7 @@ export class OrchStore {
               outcomes.push({ member_id: member, outcome: 'revoked' });
             }
           }
+          if (original.receipts_json && original.to_id !== 'all') this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?').run(JSON.stringify(revokeQueuedSideReceipts(safeJsonParse(original.receipts_json, {}), original.to_id)), msgId);
           this.db.prepare('UPDATE messages SET status = ?, revoked_at = ?, revoke_json = ? WHERE id = ?')
             .run('revoked', ts, JSON.stringify({ actor, outcomes }), msgId);
         } else {
@@ -2444,6 +2443,7 @@ export class OrchStore {
             outcomes.push({ member_id: member, outcome: 'stop_pending' });
             pending.push(member);
           }
+          if (original.receipts_json && original.to_id !== 'all') this.db.prepare('UPDATE messages SET receipts_json = ? WHERE id = ?').run(JSON.stringify(revokeQueuedSideReceipts(safeJsonParse(original.receipts_json, {}), original.to_id)), msgId);
           this.db.prepare('UPDATE messages SET revoked_at = ?, revoke_json = ? WHERE id = ?')
             .run(ts, JSON.stringify({ actor, outcomes }), msgId);
         }
@@ -2967,14 +2967,14 @@ export class OrchStore {
     const inboxStatuses = include_acked ? ["queued", "delivered", "seen", "acked"] : statuses;
     const read = () => this.listInbox(mid, { statuses: inboxStatuses, thread_id, currentJointOnly: true });
     const messages = mark_seen ? this.withTx((emit) => read().map((message) => {
-      if (message.to_id === 'all') {
+      if (message.to_id === 'all' || (message.to_id !== mid && message.receipts_json && Object.hasOwn(safeJsonParse(message.receipts_json, {}), mid))) {
         const receipts = JSON.parse(message.receipts_json);
         if (!['queued', 'delivered'].includes(receipts[mid])) return message;
         receipts[mid] = 'seen';
-        const allSeen = Object.values(receipts).every(s => ['seen', 'acked', 'skipped'].includes(s));
+        const allSeen = message.to_id === 'all' && Object.values(receipts).every(s => ['seen', 'acked', 'skipped'].includes(s));
         this.db.prepare(`UPDATE messages SET receipts_json = ?, status = CASE WHEN ? THEN 'seen' ELSE status END WHERE id = ?`)
           .run(JSON.stringify(receipts), Number(allSeen), message.id);
-        return { ...message, receipts_json: JSON.stringify(receipts), status: 'seen' };
+        return { ...message, receipts_json: JSON.stringify(receipts), status: allSeen ? 'seen' : message.status };
       }
       const saved = this.db.prepare("UPDATE messages SET status = 'seen' WHERE id = ? AND status IN ('queued','delivered')")
         .run(message.id);

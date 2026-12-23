@@ -167,3 +167,61 @@ test("joint review uses scanned mention order and treats protected broadcast tex
   assert.equal(unicodeOwner.joint_review.owner_id, "张三");
   assert.deepEqual(unicodeOwner.joint_review.reviewers, ["dev"]);
 });
+
+test("agent chat mentions wake each permitted teammate once without taking the direct target", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "approver"]);
+  store.upsertMember({ id: "qa", role: "qa", cli: "pi", state: "offline", pane_id: null });
+  const send = (body, extra = {}) => store.sendMessage({
+    thread_id: "general", from_id: "dev", to_id: "human", kind: "chat", body, ...extra,
+  });
+  const message = send("请@pm @pm @dev @approver @qa 看一下");
+  assert.equal(message.to_id, "human");
+  assert.deepEqual(receipts(store, message), { pm: "queued", qa: "queued" });
+  assert.deepEqual(due(store, message.id), ["human", "pm", "qa"]);
+
+  assert.equal(receipts(store, send("`@pm` \\@qa https://x.test/@pm pm@example.com")), null);
+  assert.equal(receipts(store, send("@all @全员 @所有人")), null);
+  assert.equal(receipts(store, send("@pm", { kind: "dispatch" })), null);
+  assert.equal(receipts(store, send("@pm", { kind: "wake" })), null);
+  assert.equal(receipts(store, send("@pm", { kind: "system" })), null);
+
+  const direct = store.sendMessage({
+    thread_id: "general", from_id: "dev", to_id: "pm", kind: "reply", body: "@pm @qa @unknown",
+  });
+  assert.equal(direct.to_id, "pm");
+  assert.deepEqual(receipts(store, direct), { qa: "queued" });
+  assert.deepEqual(due(store, direct.id), ["pm", "qa"]);
+
+  store.ackMessage(message.id, "pm");
+  assert.equal(store.getMessage(message.id).status, "queued");
+  assert.equal(store.getMessage(message.id).acked_at, null);
+  assert.equal(JSON.parse(store.getMessage(message.id).receipts_json).pm, "acked");
+  assert.deepEqual(due(store, message.id), ["human", "qa"]);
+  store.packageInbox("qa", { mark_seen: true });
+  assert.equal(store.getMessage(direct.id).status, "queued");
+  assert.equal(JSON.parse(store.getMessage(direct.id).receipts_json).qa, "seen");
+  assert.deepEqual(due(store, message.id), ["human"]);
+
+  const human = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "all", body: "@pm @qa" });
+  assert.deepEqual(receipts(store, human), { pm: "queued", qa: "queued" });
+});
+
+test("agent mentions stay inside an active thread protocol", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "outside"]);
+  store.ensureThread({ id: "group", kind: "chat" });
+  const collaboration = new Collaboration(store, { route: () => "pm" });
+  collaboration.protocol.override("group", { revision: 0, participants: { pm: "member", qa: "member" } });
+  assert.throws(() => collaboration.send("pm", { to: "human", thread_id: "group", body: "请@outside" }),
+    (error) => error.code === "thread_membership_required");
+  const message = collaboration.send("pm", { to: "human", thread_id: "group", body: "请@qa @pm" });
+  assert.equal(message.to_id, "human");
+  assert.deepEqual(receipts(store, message), { qa: "queued" });
+  assert.deepEqual(due(store, message.id), ["human", "qa"]);
+  store.beginRevocation(message.id, { actor: "pm" });
+  assert.deepEqual(due(store, message.id), []);
+});
+
+function due(store, messageId) {
+  return store.db.prepare("SELECT member_id FROM delivery_work WHERE item_id = ? ORDER BY member_id")
+    .all(messageId).map((row) => row.member_id);
+}
