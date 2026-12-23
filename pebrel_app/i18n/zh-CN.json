@@ -2063,6 +2063,7 @@
       "chat_thread_created": "讨论群已创建",
       "chat_thread_need_two": "请至少选择 2 人",
       "chat_thread_need_one": "请至少选择 1 人",
+      "chat_new_thread_roster_unavailable": "暂无可邀请的团队成员，请重试。",
       "chat_thread_need_title": "请输入主题",
       "chat_target_all": "全群",
       "chat_decide": "拍板",

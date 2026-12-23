@@ -227,18 +227,18 @@ impl TeamsPanel {
                     _ => project.id.clone(),
                 }
             });
-            let row = self.workspace_team_row(project, selected, root_label, cx);
-            rows = if selected {
-                rows.child(v_flex().w_full().min_w_0().gap_1().p_1().rounded_md()
-                    .bg(group_bg).border_1().border_color(group_border)
-                    .debug_selector(|| "teams-workspace-active-group".into())
+            let expanded = self.discussion_sidebar.is_expanded(&project.id);
+            let row = self.workspace_team_row(project, selected, expanded, root_label, cx);
+            rows = rows.child(
+                v_flex().w_full().min_w_0().gap_1()
+                    .when(selected, |group| group.p_1().rounded_md()
+                        .bg(group_bg).border_1().border_color(group_border)
+                        .debug_selector(|| "teams-workspace-active-group".into()))
                     .child(row)
-                    .when(self.data.project.as_ref().is_some_and(|bound| bound.id == project.id), |group| {
-                        group.child(div().pl_3().min_w_0().child(self.render_discussions(cx)))
-                    }))
-            } else {
-                rows.child(row)
-            };
+                    .when(expanded, |group| group.child(
+                        div().pl_3().min_w_0().child(self.render_discussions(project, cx)),
+                    )),
+            );
         }
         v_flex()
             .size_full()
@@ -275,6 +275,7 @@ impl TeamsPanel {
         &self,
         project: &ProjectSummary,
         selected: bool,
+        expanded: bool,
         root_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -293,11 +294,32 @@ impl TeamsPanel {
         let name = project_name(project).to_owned();
         let id = project.id.clone();
         let selector = format!("teams-workspace-project-{id}");
+        let disclosure_selector = format!("teams-workspace-disclosure-{id}");
+        let disclosure_id = id.clone();
+        let verb = language.text(if expanded {
+            Message::WorkspaceTeamsCollapse
+        } else {
+            Message::WorkspaceTeamsExpand
+        });
+        let disclosure_label = format!("{verb} · {name}");
         let state_color = format::state_color(cx.theme(), &project.state);
         h_flex()
             .gap_1()
             .w_full()
             .min_w_0()
+            .child(
+                Button::new(SharedString::from(disclosure_selector.clone()))
+                    .small()
+                    .ghost()
+                    .flex_shrink_0()
+                    .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .aria_label(disclosure_label.clone())
+                    .tooltip(disclosure_label)
+                    .debug_selector(move || disclosure_selector.clone())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.toggle_project_discussions(&disclosure_id, cx);
+                    })),
+            )
             .child(
                 selectors::selectable_chip(selector.clone(), selected)
                     .flex_1()
@@ -328,7 +350,9 @@ impl TeamsPanel {
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.close_workspace_overlays(cx);
                         panel.workspace_team_list_open = false;
+                        panel.workspace_team_search_pending = false;
                         panel.workspace_conversation_focus_pending = true;
+                        panel.discussion_sidebar.expand(&id);
                         panel.switch_project(id.clone(), cx);
                     })),
             )

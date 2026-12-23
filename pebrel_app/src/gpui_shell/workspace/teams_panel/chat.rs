@@ -461,7 +461,7 @@ impl TeamsPanel {
         if current.is_empty() || current == "general" {
             return "general".to_owned();
         }
-        if self.data.threads.is_empty()
+        if self.data.discussion_list_failed || self.data.threads.is_empty()
             || self.data.threads.iter().any(|thread| thread.id == current) {
             current.to_owned()
         } else {
@@ -469,11 +469,19 @@ impl TeamsPanel {
         }
     }
 
-    pub(super) fn available_threads(&self) -> Vec<ThreadInfo> {
-        let mut list = self.data.threads.clone();
+    pub(super) fn available_threads(&self) -> Vec<&ThreadInfo> {
+        self.sorted_discussions(&self.data.threads, true)
+    }
+
+    fn sorted_discussions<'a>(&self, threads: &'a [ThreadInfo], bound: bool) -> Vec<&'a ThreadInfo> {
+        let mut list: Vec<_> = threads.iter().collect();
+        let rank = |thread: &ThreadInfo| {
+            let protocol = bound.then(|| self.protocol_for_thread(&thread.id)).flatten();
+            thread_sort_rank(thread, protocol)
+        };
         list.sort_by(|left, right| {
-            let left_rank = thread_sort_rank(left, self.protocol_for_thread(&left.id));
-            let right_rank = thread_sort_rank(right, self.protocol_for_thread(&right.id));
+            let left_rank = rank(left);
+            let right_rank = rank(right);
             left_rank
                 .cmp(&right_rank)
                 .then_with(|| {
@@ -493,6 +501,7 @@ impl TeamsPanel {
     }
 
     pub(super) fn select_thread(&mut self, thread_id: String, cx: &mut Context<'_, Self>) {
+        self.discussion_sidebar.new_discussion_project = None;
         if self.select_channel(thread_id, cx) {
             self.sync_chat_feed(cx);
             self.start_fetch(cx);
@@ -699,7 +708,10 @@ impl TeamsPanel {
         let content = if self.wide_chat || self.in_conversation {
             self.render_conversation(composer_width, cx)
         } else {
-            self.render_discussions(cx)
+            self.data.project.as_ref().map_or_else(
+                || div().into_any_element(),
+                |project| self.render_discussions(project, cx),
+            )
         };
         div()
             .flex_1()
@@ -756,20 +768,60 @@ impl TeamsPanel {
         row.into_any_element()
     }
 
-    pub(super) fn render_discussions(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
+    pub(super) fn render_discussions(
+        &self,
+        project: &ProjectSummary,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::AnyElement {
+        use super::discussion_sidebar::{DiscussionList, discussion_daemon_available};
+
         let language = crate::gpui_shell::config::ui_language(cx);
+        let bound = self.data.project.as_ref().is_some_and(|active| active.id == project.id);
         let mut list = v_flex().w_full().gap_2().pr_2();
-        for thread in self.available_threads() {
+        let threads = match self.discussion_list(project) {
+            DiscussionList::Ready(threads) if threads.is_empty() => {
+                list = list.child(language.text(Message::CommonNoResults));
+                Vec::new()
+            },
+            DiscussionList::Ready(_) if bound && !self.data.threads.is_empty()
+                && !self.data.discussion_list_failed => self.available_threads(),
+            DiscussionList::Ready(threads) => self.sorted_discussions(threads, false),
+            DiscussionList::Loading => {
+                list = list.child(language.text(Message::CommonLoading));
+                Vec::new()
+            },
+            DiscussionList::Unavailable => {
+                list = list.child(language.text(Message::WorkspaceTeamsWorkspaceOffline));
+                Vec::new()
+            },
+            DiscussionList::Failed => {
+                let target = project.id.clone();
+                let selector = format!("teams-retry-discussions-{target}");
+                list = list.child(Button::new(SharedString::from(selector.clone()))
+                    .small()
+                    .debug_selector(move || selector.clone())
+                    .label(language.text(Message::CommonRetry))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        if panel.data.project.as_ref().is_some_and(|project| project.id == target) {
+                            panel.start_fetch(cx);
+                        } else {
+                            panel.refresh_project_discussions(&target, cx);
+                        }
+                    })));
+                Vec::new()
+            },
+        };
+        for thread in threads {
             let tid = thread.id.clone();
-            let protocol = self.protocol_for_thread(&tid);
-            let title = thread_display_title(language, &thread, protocol);
+            let protocol = bound.then(|| self.protocol_for_thread(&tid)).flatten();
+            let title = thread_display_title(language, thread, protocol);
             let badge = protocol.map(|p| format::protocol_short_badge(language, p).0);
             let preview = thread
                 .last_message_preview
                 .clone()
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    self.messages(&tid)
+                    bound.then(|| self.messages(&tid)
                         .rev()
                         .find(|m| !format::is_noise_message(m, language))
                         .map(|m| {
@@ -784,7 +836,7 @@ impl TeamsPanel {
                                     .take(70)
                                     .collect::<String>()
                             )
-                        })
+                        })).flatten()
                         .or_else(|| {
                             thread
                                 .last_activity_at
@@ -795,18 +847,23 @@ impl TeamsPanel {
                         })
                 })
                 .unwrap_or_else(|| language.text(Message::WorkspaceTeamsChatEmptyStream).into());
-            let selector = format!("teams-chat-thread-{tid}");
-            let selected = tid == self.selected_thread_id;
+            let project_id = project.id.clone();
+            let selector = if bound {
+                format!("teams-chat-thread-{tid}")
+            } else {
+                format!("teams-chat-thread-{project_id}-{tid}")
+            };
+            let selected = bound && tid == self.selected_thread_id;
             let menu_id = tid.clone();
             list = list.child(
                 div()
-                    .on_mouse_down(
+                    .when(bound, |row| row.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             panel.open_group_menu(menu_id.clone(), event.position, window, cx);
                         }),
-                    )
+                    ))
                     .child(
                         selectors::selectable_chip(selector.clone(), selected)
                             .w_full()
@@ -845,33 +902,34 @@ impl TeamsPanel {
                                     ),
                             )
                             .on_click(cx.listener(move |panel, _, _, cx| {
-                                panel.workspace_team_list_open = false;
-                                panel.pending_approval_focus = None;
-                                panel.workspace_conversation_focus_pending = panel.wide_chat;
-                                panel.select_thread(tid.clone(), cx)
+                                panel.open_project_discussion(project_id.clone(), tid.clone(), cx);
                             })),
                     ),
             );
         }
-        let disabled = !self.online
-            || self.data.daemon_offline
-            || self.data.project.is_none()
-            || self.creating_thread;
+        let disabled = !self.online || self.creating_thread
+            || if bound { self.data.daemon_offline } else { !discussion_daemon_available(project) };
+        let project_id = project.id.clone();
+        let new_selector = if bound {
+            "teams-chat-new-thread".to_owned()
+        } else {
+            format!("teams-chat-new-thread-{project_id}")
+        };
         v_flex()
             .w_full()
             .when(!self.wide_chat, |list| list.h_full())
             .gap_2()
             .debug_selector(|| "teams-chat-threads".into())
             .child(
-                Button::new("teams-chat-new-thread")
+                Button::new(SharedString::from(new_selector.clone()))
                     .small()
                     .icon(IconName::Plus)
                     .label(language.text(Message::WorkspaceTeamsChatNewThread))
-                    .debug_selector(|| "teams-chat-new-thread".into())
+                    .debug_selector(move || new_selector.clone())
                     .disabled(disabled)
                     .on_click(
-                        cx.listener(|panel, _, window, cx| {
-                            panel.open_new_thread_dialog(window, cx)
+                        cx.listener(move |panel, _, window, cx| {
+                            panel.open_project_new_discussion(project_id.clone(), window, cx);
                         }),
                     ),
             )

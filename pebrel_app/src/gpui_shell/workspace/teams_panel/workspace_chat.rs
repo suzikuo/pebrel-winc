@@ -135,6 +135,21 @@ impl TeamsPanel {
         if self.loading || (window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx)) {
             return;
         }
+        if self.discussion_sidebar.new_discussion_project.as_deref().is_some_and(|target| {
+            !self.creating_thread && self.can_create_discussion(target)
+        }) {
+            cx.defer_in(window, |panel, window, cx| {
+                if !panel.loading && !panel.creating_thread
+                    && panel.discussion_sidebar.new_discussion_project.as_deref()
+                        .is_some_and(|target| panel.can_create_discussion(target))
+                {
+                    panel.discussion_sidebar.new_discussion_project = None;
+                    panel.workspace_conversation_focus_pending = false;
+                    panel.open_new_thread_dialog(window, cx);
+                }
+            });
+            return;
+        }
         if self.pending_approval_focus.as_ref().is_some_and(|target| {
             self.data.project.as_ref().is_some_and(|project| &project.id == target)
         }) {
@@ -153,6 +168,7 @@ impl TeamsPanel {
     /// Clear views that can cover explicit workspace navigation and route feedback.
     pub(super) fn close_workspace_overlays(&mut self, cx: &App) {
         self.close_command_center();
+        self.discussion_sidebar.new_discussion_project = None;
         self.pending_approval_focus = None;
         self.release_agent_stream(cx);
         self.sidebar_member_detail = None;

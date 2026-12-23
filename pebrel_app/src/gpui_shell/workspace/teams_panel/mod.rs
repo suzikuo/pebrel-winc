@@ -52,6 +52,7 @@ mod chat_follow;
 mod chat_files;
 mod chat_manage;
 mod chat_workspace;
+mod discussion_sidebar;
 mod member_editor;
 mod pending;
 mod clear_history;
@@ -240,6 +241,7 @@ pub(super) struct TeamsPanel {
     pub(super) segment: Segment,
     workspace_bounds: Option<gpui::Size<gpui::Pixels>>,
     workspace_team_list_open: bool,
+    discussion_sidebar: discussion_sidebar::DiscussionSidebar,
     workspace_team_toggle_focus: gpui::FocusHandle,
     workspace_team_search_pending: bool,
     workspace_conversation_focus_pending: bool,
@@ -447,6 +449,7 @@ impl TeamsPanel {
             segment: Segment::Messages,
             workspace_bounds: None,
             workspace_team_list_open: false,
+            discussion_sidebar: Default::default(),
             workspace_team_toggle_focus: cx.focus_handle(),
             workspace_team_search_pending: false,
             workspace_conversation_focus_pending: false,
@@ -613,6 +616,8 @@ impl TeamsPanel {
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
+            self.discussion_sidebar.new_discussion_project = None;
+            self.discussion_sidebar.pause();
             self.chat_detail.report_task = None;
             self.reports_task = None;
             self.reports_loading = false;
@@ -627,31 +632,8 @@ impl TeamsPanel {
         }
     }
 
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self.poll_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL_INTERVAL).await;
-                let keep = this
-                    .update(cx, |panel, cx| {
-                        if !panel.active || panel.generation != generation {
-                            return false;
-                        }
-                        if !panel.loading {
-                            panel.start_fetch(cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
-        }));
-    }
-
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_expanded_discussions(cx);
         self.start_fetch(cx);
         if self.segment == Segment::Reports {
             self.load_reports(cx);
@@ -665,12 +647,18 @@ impl TeamsPanel {
         let mut changed = false;
         if let Some(endpoint) = outcome.endpoint {
             if self.endpoint.as_ref() != Some(&endpoint) {
+                self.data.project_snapshot_unavailable = true;
+                self.discussion_sidebar.pause();
                 self.endpoint = Some(endpoint);
                 changed = true;
             }
         }
         if self.online != outcome.online {
             self.online = outcome.online;
+            if !self.online {
+                self.data.project_snapshot_unavailable = true;
+                self.discussion_sidebar.pause();
+            }
             changed = true;
         }
         if self.wide_chat && !self.online {
@@ -683,11 +671,14 @@ impl TeamsPanel {
                     self.remember_pane_owner(&snapshot);
                 }
                 snapshot.sort_projects();
-                fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
+                if !snapshot.discussion_list_failed {
+                    fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
+                }
                 // Stash the leaving team's draft before the snapshot swaps it out.
                 if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
                     self.begin_team_switch(cx);
-                } else if !snapshot.threads.is_empty()
+                } else if !snapshot.discussion_list_failed
+                    && !snapshot.threads.is_empty()
                     && self.selected_thread_id != "general"
                     && !snapshot.threads.iter().any(|thread| thread.id == self.selected_thread_id)
                 {
@@ -700,6 +691,9 @@ impl TeamsPanel {
                     changed = true;
                 }
                 let next = self.data.project.as_ref().map(|project| project.id.clone());
+                if self.wide_chat && self.online {
+                    changed |= self.update_discussion_sidebar();
+                }
                 // Reports and expanded details belong to one project; drop them
                 // when the bound team changes so no stale report is shown.
                 if next != previous {
@@ -737,7 +731,7 @@ impl TeamsPanel {
                     self.report_run_toggled.clear();
                     self.approvals_expanded = false;
                     self.watchers_toggled = false;
-                    self.finish_team_switch(next.is_some(), cx);
+                    self.finish_team_switch(next.is_some(), None, cx);
                     changed = true;
                 }
                 changed |= self.reconcile_agent_stream(cx);
@@ -782,6 +776,8 @@ impl TeamsPanel {
                 }
             },
             Err(message) => {
+                changed |= !self.data.project_snapshot_unavailable;
+                self.data.project_snapshot_unavailable = true;
                 changed |= self.reconcile_agent_stream(cx);
                 // Keep the previous lists so a transient outage does not erase
                 // approvals or members the user was looking at.
@@ -1410,6 +1406,8 @@ impl TeamsPanel {
     /// Drop everything bound to a disbanded project so the panel falls back to
     /// the next matched repo (or the empty state) after the refresh.
     fn after_disband(&mut self, project_id: &str) {
+        self.discussion_sidebar.remove(project_id);
+        self.last_channels.remove(project_id);
         self.matches.retain(|matched| matched.project_id != project_id);
         self.selected_project = None;
         self.project_pinned = false;
