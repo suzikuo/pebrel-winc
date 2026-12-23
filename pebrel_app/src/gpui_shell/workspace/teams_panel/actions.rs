@@ -172,10 +172,6 @@ impl TeamsPanel {
         }
         self.chat_sending = true;
         let send_thread = self.send_thread_message_fn.clone();
-        // Capture the draft's project root before sending: if the user switches
-        // teams while the request is in flight, ownership of the hosted files
-        // must still transfer against the origin project.
-        let origin_root = root.clone();
         let task = cx.background_executor().spawn(async move {
             if let Some(file) = attachments.iter().find(|file| !root.join(file).is_file()) {
                 return Err(format!("附件无法访问，请移除或重新选择：{file}"));
@@ -191,7 +187,6 @@ impl TeamsPanel {
                 match result {
                     Ok(created) => {
                         panel.acknowledge_draft_send(&key, &submitted, cx);
-                        chat_files::commit_sent_attachments(&origin_root, &submitted.files);
                         if !still_visible {
                             cx.notify();
                             return;

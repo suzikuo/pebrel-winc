@@ -178,44 +178,15 @@ pub(super) fn host_pasted_image(root: &Path, bytes: &[u8]) -> Result<String, Str
         }
         return Err(error);
     }
-    if created_new {
-        mark_unsent(&normalized_key(&target));
-    }
     Ok(relative)
 }
 
-fn normalized_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Hosted files created by a paste in this app session and not sent yet.
-/// Sending transfers ownership to the stored message; removing an unsent draft
-/// releases it. Files that already existed before a paste are never tracked.
-fn unsent_registry() -> &'static Mutex<HashSet<PathBuf>> {
-    static UNSENT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    UNSENT.get_or_init(Default::default)
-}
-
-fn mark_unsent(key: &Path) {
-    let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
-    unsent.insert(key.to_path_buf());
-}
-
-/// Ownership of sent attachments moves from the draft to the message.
-pub(super) fn commit_sent_attachments(root: &Path, files: &[String]) {
-    let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
-    for file in files {
-        if let Some(path) = attachment_path(file, root) {
-            unsent.remove(&normalized_key(&path));
-        }
-    }
-}
-
-/// Drop one attachment from an unsent draft. Acquires the cross-process
-/// attachments lock before releasing the draft lease and only unlinks a hosted
-/// paste owned by this session when no other in-process panel or external
-/// holder references it and the lease sidecar is readable. User-picked files,
-/// restored sent attachments, legacy Temp paths, and contested files are kept.
+/// Drop one attachment from an unsent draft. Releases this process's draft
+/// lease under the shared generation-fenced lock unless another draft in the
+/// same project still references it. Physical deletion of hosted files is
+/// delegated exclusively to `v2/gc.mjs` (`bus_gc`), which checks authoritative
+/// persistent message references in SQLite under the same lock so a creator
+/// can never unlink a file reused and sent by another holder.
 pub(super) fn release_draft_attachment(root: &Path, file: &str, still_referenced: bool) {
     release_draft_attachment_for_panel(root, file, still_referenced, None);
 }
@@ -229,16 +200,7 @@ fn release_draft_attachment_for_panel(
     if still_referenced {
         return;
     }
-    let Some(path) = attachment_path(file, root) else { return };
-    let key = normalized_key(&path);
-    lease::release_draft_ref_and_maybe_delete(root, file, exclude_panel, || {
-        let mut unsent = unsent_registry().lock().unwrap_or_else(|error| error.into_inner());
-        if !unsent.remove(&key) {
-            return;
-        }
-        drop(unsent);
-        let _ = std::fs::remove_file(&path);
-    });
+    lease::release_draft_ref(root, file, exclude_panel);
 }
 
 #[cfg(test)]
@@ -249,12 +211,6 @@ pub(super) fn clear_draft_leases() {
 #[cfg(test)]
 pub(super) fn draft_ref_names(root: &Path) -> HashSet<String> {
     lease::draft_ref_names(root)
-}
-
-/// Test seam: forget all session-local unsent ownership.
-#[cfg(test)]
-pub(super) fn clear_unsent_attachments() {
-    unsent_registry().lock().unwrap_or_else(|error| error.into_inner()).clear();
 }
 
 // ---------------- Bounded background thumbnail cache ----------------
@@ -1033,10 +989,10 @@ impl TeamsPanel {
         .detach();
     }
 
-    /// Remove one attachment from the visible draft. Hosted pastes owned by
-    /// this unsent draft are deleted at once unless another draft in the *same*
-    /// project still references them; drafts in other projects sharing the same
-    /// content-addressed relative path never block cleanup.
+    /// Remove one attachment from the visible draft. Releases the draft lease
+    /// unless another draft in the *same* project still references it; actual
+    /// deletion of hosted files is left to `v2/gc.mjs` (`bus_gc`) under the
+    /// shared lock with authoritative persistent message references.
     pub(super) fn remove_draft_file(&mut self, file: &str, cx: &mut Context<Self>) {
         self.chat_files.retain(|item| item != file);
         if let Some(project) = &self.data.project {

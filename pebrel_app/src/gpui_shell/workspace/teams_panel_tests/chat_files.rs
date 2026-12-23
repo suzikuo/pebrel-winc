@@ -21,10 +21,9 @@ fn project_snapshot(id: &str, root: &str) -> TeamsSnapshot {
 }
 
 #[gpui::test]
-fn draft_removal_deletes_unsent_hosted_paste_and_keeps_shared_or_legacy_files(
+fn draft_removal_releases_hosted_lease_for_gc_and_keeps_shared_or_legacy_files(
     cx: &mut TestAppContext,
 ) {
-    super::super::chat_files::clear_unsent_attachments();
     super::super::chat_files::clear_draft_leases();
     let (panel, window) = open(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -34,6 +33,7 @@ fn draft_removal_deletes_unsent_hosted_paste_and_keeps_shared_or_legacy_files(
     let shared =
         super::super::chat_files::host_pasted_image(dir.path(), &png(8, 8, [0, 255, 0, 255])).unwrap();
     let unsent_path = dir.path().join(&unsent);
+    let unsent_name = unsent_path.file_name().unwrap().to_string_lossy().into_owned();
     let shared_path = dir.path().join(&shared);
     let legacy = dir.path().join("pebrel-chat-legacy.png");
     std::fs::write(&legacy, b"legacy temp").unwrap();
@@ -49,7 +49,11 @@ fn draft_removal_deletes_unsent_hosted_paste_and_keeps_shared_or_legacy_files(
     });
 
     panel.update(window, |panel, cx| panel.remove_draft_file(&unsent, cx));
-    assert!(!unsent_path.exists(), "unsent hosted paste is deleted immediately");
+    assert!(
+        !super::super::chat_files::draft_ref_names(dir.path()).contains(&unsent_name),
+        "removed draft releases its GC lease immediately"
+    );
+    assert!(unsent_path.exists(), "physical unlink is delegated to GC with SQLite refs");
     panel.update(window, |panel, cx| panel.remove_draft_file(&shared, cx));
     assert!(shared_path.exists(), "a paste still held by another draft in the same project is kept");
     let shared_name = shared_path.file_name().unwrap().to_string_lossy().into_owned();
@@ -61,12 +65,10 @@ fn draft_removal_deletes_unsent_hosted_paste_and_keeps_shared_or_legacy_files(
     assert!(legacy.exists(), "legacy Temp paths are never deleted from the draft");
     panel.update(window, |panel, _| assert!(panel.chat_files.is_empty()));
     super::super::chat_files::clear_draft_leases();
-    super::super::chat_files::clear_unsent_attachments();
 }
 
 #[gpui::test]
 fn other_project_draft_with_same_relative_path_does_not_block_cleanup(cx: &mut TestAppContext) {
-    super::super::chat_files::clear_unsent_attachments();
     super::super::chat_files::clear_draft_leases();
     let (panel, window) = open(cx);
     let proj_a_dir = tempfile::tempdir().unwrap();
@@ -95,11 +97,11 @@ fn other_project_draft_with_same_relative_path_does_not_block_cleanup(cx: &mut T
     });
 
     panel.update(window, |panel, cx| panel.remove_draft_file(&rel_b, cx));
-    assert!(!file_b.exists(), "project B's unsent file must be deleted despite project A's draft");
     assert!(
         super::super::chat_files::draft_ref_names(proj_b_dir.path()).is_empty(),
-        "project B's draft lease must be cleared"
+        "project B's draft lease must be cleared despite project A's draft"
     );
+    assert!(file_b.exists(), "physical unlink of project B's file is delegated to GC");
     assert!(file_a.exists(), "project A's hosted file must remain untouched");
     let name_a = file_a.file_name().unwrap().to_string_lossy().into_owned();
     assert!(
@@ -107,12 +109,10 @@ fn other_project_draft_with_same_relative_path_does_not_block_cleanup(cx: &mut T
         "project A's draft lease must stay protected"
     );
     super::super::chat_files::clear_draft_leases();
-    super::super::chat_files::clear_unsent_attachments();
 }
 
 #[gpui::test]
 fn send_success_transfers_hosted_attachment_ownership_to_the_message(cx: &mut TestAppContext) {
-    super::super::chat_files::clear_unsent_attachments();
     super::super::chat_files::clear_draft_leases();
     let (panel, window) = open(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -149,17 +149,13 @@ fn send_success_transfers_hosted_attachment_ownership_to_the_message(cx: &mut Te
         super::super::chat_files::draft_ref_names(dir.path()).is_empty(),
         "draft lease is released once sent (message reference takes over)"
     );
-    // A later removal or a restored "继续编辑" draft must not delete the file:
-    // ownership already moved to the stored message.
     panel.update(window, |panel, cx| panel.remove_draft_file(&relative, cx));
     assert!(hosted.exists(), "sent attachment survives later draft removal");
     super::super::chat_files::clear_draft_leases();
-    super::super::chat_files::clear_unsent_attachments();
 }
 
 #[gpui::test]
-fn send_failure_keeps_ownership_so_removing_the_draft_cleans_the_paste(cx: &mut TestAppContext) {
-    super::super::chat_files::clear_unsent_attachments();
+fn send_failure_keeps_draft_lease_until_removed_for_gc(cx: &mut TestAppContext) {
     super::super::chat_files::clear_draft_leases();
     let (panel, window) = open(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -167,6 +163,7 @@ fn send_failure_keeps_ownership_so_removing_the_draft_cleans_the_paste(cx: &mut 
     let relative =
         super::super::chat_files::host_pasted_image(dir.path(), &png(10, 10, [9, 9, 0, 255])).unwrap();
     let hosted = dir.path().join(&relative);
+    let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
 
     window.update(|window, cx| {
         panel.update(cx, |panel, cx| {
@@ -185,12 +182,12 @@ fn send_failure_keeps_ownership_so_removing_the_draft_cleans_the_paste(cx: &mut 
     panel.update(window, |panel, cx| {
         assert!(!panel.chat_sending);
         assert_eq!(panel.chat_files, [relative.clone()], "failed send keeps the draft");
+        assert!(super::super::chat_files::draft_ref_names(dir.path()).contains(&name));
         panel.remove_draft_file(&relative, cx);
     });
-    assert!(!hosted.exists(), "unsent paste is cleaned once removed from the draft");
     assert!(super::super::chat_files::draft_ref_names(dir.path()).is_empty());
+    assert!(hosted.exists(), "physical unlink is delegated to GC");
     super::super::chat_files::clear_draft_leases();
-    super::super::chat_files::clear_unsent_attachments();
 }
 
 #[gpui::test]
@@ -209,8 +206,7 @@ fn removing_a_draft_attachment_restores_deferred_terminal_follow(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn switching_channels_restores_the_hosted_draft_and_removal_still_cleans_it(cx: &mut TestAppContext) {
-    super::super::chat_files::clear_unsent_attachments();
+fn switching_channels_restores_the_hosted_draft_and_removal_releases_its_lease(cx: &mut TestAppContext) {
     super::super::chat_files::clear_draft_leases();
     let (panel, window) = open(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -256,10 +252,9 @@ fn switching_channels_restores_the_hosted_draft_and_removal_still_cleans_it(cx: 
         assert!(!panel.drafts.contains_key(&("proj".to_owned(), "general".to_owned())));
         panel.remove_draft_file(&relative, cx);
     });
-    assert!(!hosted.exists(), "restored draft paste is still owned by the unsent draft");
     assert!(super::super::chat_files::draft_ref_names(dir.path()).is_empty());
+    assert!(hosted.exists(), "physical unlink is delegated to GC");
     super::super::chat_files::clear_draft_leases();
-    super::super::chat_files::clear_unsent_attachments();
 }
 
 #[gpui::test]

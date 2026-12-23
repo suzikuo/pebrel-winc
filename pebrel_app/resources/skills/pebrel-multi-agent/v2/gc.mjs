@@ -438,14 +438,16 @@ function gcOldAttachmentLockGenerations(dir, state, myGen) {
 }
 
 // Generation-fenced cross-process lock shared with `chat_files_lease.rs`.
-// Uses immutable `.attachments.lock.g.<N>` files (atomic O_EXCL create) and
-// `.attachments.lock.g.<N>.rel` release markers with zero check-then-unlink on
-// active lock paths and zero age-based eviction of slow live holders.
+// Publishes complete, fsynced JSON owner metadata into immutable
+// `.attachments.lock.g.<N>` files via stage file + atomic hardlink (EEXIST),
+// and releases via `.attachments.lock.g.<N>.rel` markers. Zero create-then-write
+// window, zero check-then-unlink on active lock paths, and zero age-based
+// eviction of slow live holders.
 // Returns `{ acquired: true, value }` or `{ acquired: false }` so callers fail closed.
 export function withAttachmentsLock(
   busDir,
   fn,
-  { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS, afterCreate = null } = {},
+  { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS, beforePublish = null, afterCreate = null } = {},
 ) {
   const dir = path.join(busDir, "attachments");
   try {
@@ -472,24 +474,39 @@ export function withAttachmentsLock(
     if (canAttempt) {
       const nextGen = state.maxSeen + 1n;
       const genPath = lockGenPath(dir, nextGen);
-      let fd = -1;
+      const stagePath = path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.stage.${token}`);
+      const payload = JSON.stringify({
+        pid: process.pid,
+        host,
+        platform: process.platform,
+        token,
+        created_at: Date.now(),
+        gen: String(nextGen),
+      });
+      let stageCreated = false;
+      let published = false;
       try {
-        fd = fs.openSync(genPath, "wx");
+        const fd = fs.openSync(stagePath, "wx");
+        stageCreated = true;
         try {
-          fs.writeFileSync(
-            fd,
-            JSON.stringify({
-              pid: process.pid,
-              host,
-              platform: process.platform,
-              token,
-              created_at: Date.now(),
-              gen: String(nextGen),
-            }),
-          );
+          fs.writeFileSync(fd, payload);
+          fs.fsyncSync(fd);
         } finally {
           fs.closeSync(fd);
         }
+        if (typeof beforePublish === "function") beforePublish(nextGen, stagePath);
+        fs.linkSync(stagePath, genPath);
+        published = true;
+      } catch (err) {
+        if (err?.code !== "EEXIST") return { acquired: false };
+      } finally {
+        if (stageCreated) {
+          try {
+            fs.unlinkSync(stagePath);
+          } catch {}
+        }
+      }
+      if (published) {
         if (typeof afterCreate === "function") afterCreate(nextGen);
         const after = listAttachmentLockGenerations(dir);
         if (after && after.maxGen === nextGen && after.maxSeen === nextGen) {
@@ -499,8 +516,6 @@ export function withAttachmentsLock(
         }
         // A newer generation appeared concurrently; yield without releasing or
         // touching any other generation file.
-      } catch (err) {
-        if (err?.code !== "EEXIST") return { acquired: false };
       }
     }
     if (Date.now() >= deadline) return { acquired: false };

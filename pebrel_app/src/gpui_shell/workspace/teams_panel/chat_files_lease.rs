@@ -5,14 +5,14 @@
 //! `{ "holders": { "<id>": { "updated_at": <epoch_ms>, "files": ["paste-....png"] } } }`.
 //!
 //! Every sidecar read-modify-write, every `host_pasted_image` reuse/publish
-//! check, every immediate draft unlink, and every `v2/gc.mjs` per-file
+//! check, every draft-lease release, and every `v2/gc.mjs` per-file
 //! verify+unlink is serialized by the generation-fenced cross-process lock
-//! `<project>/.agent-bus/attachments/.attachments.lock.g.<N>` (atomic
-//! `create_new` / `O_EXCL`) with `.attachments.lock.g.<N>.rel` release markers.
-//! No active lock file is ever unlinked via check-then-unlink and no lock is
-//! ever reclaimed solely by age. Because image files' own mtimes are never
-//! mutated, thumbnail caches stay hot while long-lived drafts and same-content
-//! reuses stay protected from GC.
+//! `<project>/.agent-bus/attachments/.attachments.lock.g.<N>` (complete flushed
+//! stage file published via atomic hardlink) with `.attachments.lock.g.<N>.rel`
+//! release markers. There is no create-then-write window, no active lock file
+//! is ever unlinked via check-then-unlink, and no lock is ever reclaimed solely
+//! by age. Because image files' own mtimes are never mutated, thumbnail caches
+//! stay hot while long-lived drafts and same-content reuses stay protected from GC.
 
 use super::{attachments_dir, unique_suffix};
 use std::collections::{HashMap, HashSet};
@@ -262,12 +262,32 @@ impl Drop for AttachmentsLockGuard {
 /// Acquire the generation-fenced cross-process attachments lock (same contract
 /// as `gc.mjs`). Returns `Err` on timeout or I/O error so callers fail closed.
 pub(super) fn acquire_attachments_lock(root: &Path) -> Result<AttachmentsLockGuard, String> {
-    acquire_attachments_lock_with_timeout(root, LOCK_TIMEOUT, None)
+    acquire_attachments_lock_with_timeout(root, LOCK_TIMEOUT, None, None)
+}
+
+fn write_lock_stage(stage_path: &Path, payload: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(stage_path)
+        .map_err(|error| error.to_string())?;
+    let write_result = file
+        .write_all(&bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(stage_path);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 fn acquire_attachments_lock_with_timeout(
     root: &Path,
     timeout: Duration,
+    before_publish: Option<&dyn Fn(u64, &Path)>,
     after_create: Option<&dyn Fn(u64)>,
 ) -> Result<AttachmentsLockGuard, String> {
     let dir = attachments_dir(root);
@@ -291,21 +311,23 @@ fn acquire_attachments_lock_with_timeout(
                 return Err("附件锁代号溢出".into());
             };
             let gen_path = lock_gen_path(&dir, next_gen);
-            match OpenOptions::new().write(true).create_new(true).open(&gen_path) {
-                Ok(mut file) => {
-                    let payload = serde_json::json!({
-                        "pid": std::process::id(),
-                        "host": host,
-                        "platform": platform,
-                        "token": token,
-                        "created_at": epoch_millis(),
-                        "gen": next_gen.to_string(),
-                    });
-                    if let Ok(bytes) = serde_json::to_vec(&payload) {
-                        let _ = file.write_all(&bytes);
-                        let _ = file.flush();
-                    }
-                    drop(file);
+            let stage_path = dir.join(format!("{ATTACHMENTS_LOCK_PREFIX}.stage.{token}"));
+            let payload = serde_json::json!({
+                "pid": std::process::id(),
+                "host": host,
+                "platform": platform,
+                "token": token,
+                "created_at": epoch_millis(),
+                "gen": next_gen.to_string(),
+            });
+            write_lock_stage(&stage_path, &payload)?;
+            if let Some(hook) = before_publish {
+                hook(next_gen, &stage_path);
+            }
+            let link_result = std::fs::hard_link(&stage_path, &gen_path);
+            let _ = std::fs::remove_file(&stage_path);
+            match link_result {
+                Ok(()) => {
                     if let Some(hook) = after_create {
                         hook(next_gen);
                     }
@@ -493,28 +515,11 @@ fn register_draft_ref_for_holder_locked(
     write_holders(root, &holders)
 }
 
-fn holder_references_name(entry: &serde_json::Value, name: &str) -> bool {
-    let Some(object) = entry.as_object() else {
-        // Unparseable holder entry: fail closed and assume it may reference `name`.
-        return true;
-    };
-    let Some(files) = object.get("files").and_then(serde_json::Value::as_array) else {
-        return true;
-    };
-    files.iter().filter_map(serde_json::Value::as_str).filter_map(hosted_basename).any(|item| item == name)
-}
-
-/// Release `file` from this process's lease (unless another in-process panel
-/// still references it) and run `on_safe_to_delete` while holding the
-/// cross-process attachments lock ONLY when safety is confirmed (lock held,
-/// `.draft-refs.json` readable, and no other in-process panel or external
-/// holder references the file).
-pub(super) fn release_draft_ref_and_maybe_delete(
-    root: &Path,
-    file: &str,
-    exclude_panel: Option<gpui::EntityId>,
-    on_safe_to_delete: impl FnOnce(),
-) {
+/// Release `file` from this process's draft lease under the cross-process
+/// attachments lock (unless another in-process panel still references it).
+/// Physical deletion is never performed by the desktop app because persistent
+/// message references in `state.sqlite` are owned by the Hub / `v2/gc.mjs`.
+pub(super) fn release_draft_ref(root: &Path, file: &str, exclude_panel: Option<gpui::EntityId>) {
     let Some(name) = hosted_basename(file) else { return };
     let (holder_id, other_panel_holds) = {
         let state = lease_state().lock().unwrap_or_else(|error| error.into_inner());
@@ -524,63 +529,46 @@ pub(super) fn release_draft_ref_and_maybe_delete(
         });
         (state.holder_id.clone(), other)
     };
-    let Ok(_guard) = acquire_attachments_lock(root) else {
-        // Lock busy or unreadable: never delete immediately; leave to GC.
-        return;
-    };
-    let path = draft_refs_path(root);
-    let Some(mut holders) = read_holders(&path) else {
-        // Corrupt/unreadable sidecar: fail closed and keep file for GC.
-        return;
-    };
-    if !other_panel_holds {
-        let should_write = if let Some(mut files) = holders
-            .get(&holder_id)
-            .and_then(|entry| entry.get("files"))
-            .and_then(serde_json::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter_map(hosted_basename)
-                    .collect::<HashSet<_>>()
-            })
-        {
-            if files.remove(&name) {
-                if files.is_empty() {
-                    holders.remove(&holder_id);
-                } else {
-                    let mut list: Vec<String> = files.into_iter().collect();
-                    list.sort();
-                    holders.insert(
-                        holder_id.clone(),
-                        serde_json::json!({
-                            "updated_at": epoch_millis(),
-                            "files": list,
-                        }),
-                    );
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if should_write && write_holders(root, &holders).is_err() {
-            // Could not persist lease update: fail closed and keep file on disk.
-            return;
-        }
-    }
     if other_panel_holds {
         return;
     }
-    let other_holder_refs = holders
-        .iter()
-        .any(|(id, entry)| id != &holder_id && holder_references_name(entry, &name));
-    if !other_holder_refs {
-        on_safe_to_delete();
+    let path = draft_refs_path(root);
+    if !path.exists() {
+        return;
     }
+    let Ok(_guard) = acquire_attachments_lock(root) else { return };
+    let Some(mut holders) = read_holders(&path) else { return };
+    let Some(mut files) = holders
+        .get(&holder_id)
+        .and_then(|entry| entry.get("files"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(hosted_basename)
+                .collect::<HashSet<_>>()
+        })
+    else {
+        return;
+    };
+    if !files.remove(&name) {
+        return;
+    }
+    if files.is_empty() {
+        holders.remove(&holder_id);
+    } else {
+        let mut list: Vec<String> = files.into_iter().collect();
+        list.sort();
+        holders.insert(
+            holder_id,
+            serde_json::json!({
+                "updated_at": epoch_millis(),
+                "files": list,
+            }),
+        );
+    }
+    let _ = write_holders(root, &holders);
 }
 
 /// Reconcile this panel's live + stashed hosted draft attachments to each
@@ -681,7 +669,16 @@ pub(super) fn acquire_lock_with_hook_for_test(
     timeout: Duration,
     after_create: &dyn Fn(u64),
 ) -> Result<AttachmentsLockGuard, String> {
-    acquire_attachments_lock_with_timeout(root, timeout, Some(after_create))
+    acquire_attachments_lock_with_timeout(root, timeout, None, Some(after_create))
+}
+
+#[cfg(test)]
+pub(super) fn acquire_lock_with_before_publish_for_test(
+    root: &Path,
+    timeout: Duration,
+    before_publish: &dyn Fn(u64, &Path),
+) -> Result<AttachmentsLockGuard, String> {
+    acquire_attachments_lock_with_timeout(root, timeout, Some(before_publish), None)
 }
 
 #[cfg(test)]

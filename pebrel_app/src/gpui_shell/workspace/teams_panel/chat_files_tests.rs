@@ -19,7 +19,6 @@ mod hosted_attachment_tests {
 
     #[test]
     fn pasted_bmp_is_hosted_as_a_compact_png_under_the_project_bus() {
-        clear_unsent_attachments();
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let bmp = encoded(64, 48, [255, 0, 0, 255], image::ImageFormat::Bmp);
@@ -52,12 +51,10 @@ mod hosted_attachment_tests {
             .count();
         assert_eq!(visible, 1);
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 
     #[test]
     fn png_paste_keeps_original_bytes_and_image_attachment_detection_is_by_extension() {
-        clear_unsent_attachments();
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let png = png_bytes(16, 8, [0, 255, 0, 255]);
@@ -71,52 +68,39 @@ mod hosted_attachment_tests {
         assert!(!is_image_attachment("report.pdf"));
         assert!(!is_image_attachment("notes.md"));
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 
     #[test]
-    fn unsent_removal_deletes_only_hosted_files_owned_by_the_draft() {
-        clear_unsent_attachments();
+    fn draft_removal_releases_lease_and_leaves_deletion_to_gc() {
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
-        // Unsent hosted paste: removed from the draft, deleted at once and lease dropped.
+        // Hosted paste removed from draft: lease is dropped immediately, while
+        // physical deletion is delegated to GC (which sees persistent SQLite refs).
         let unsent = host_pasted_image(root, &png_bytes(8, 8, [1, 2, 3, 255])).unwrap();
         let unsent_path = attachment_path(&unsent, root).unwrap();
         let unsent_name = unsent_path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(draft_ref_names(root).contains(&unsent_name));
         release_draft_attachment(root, &unsent, false);
-        assert!(!unsent_path.exists(), "unsent hosted paste is deleted immediately");
         assert!(!draft_ref_names(root).contains(&unsent_name));
-        // Still referenced by another draft: keep the shared file and lease.
+        assert!(unsent_path.exists(), "desktop app delegates physical unlink to GC");
+        // Still referenced by another draft: keep both the file and lease.
         let shared = host_pasted_image(root, &png_bytes(8, 8, [4, 5, 6, 255])).unwrap();
         let shared_path = attachment_path(&shared, root).unwrap();
+        let shared_name = shared_path.file_name().unwrap().to_string_lossy().into_owned();
         release_draft_attachment(root, &shared, true);
         assert!(shared_path.exists());
-        // Sending transfers ownership to the message: a later draft removal or
-        // a restored "继续编辑" attachment must never delete the file.
-        commit_sent_attachments(root, std::slice::from_ref(&shared));
-        release_draft_attachment(root, &shared, false);
-        assert!(shared_path.exists(), "sent message reference survives draft removal");
-        // A file that existed before this paste (previous session / old
-        // message) is never claimed as unsent by the new draft.
-        let preexisting = host_pasted_image(root, &png_bytes(8, 8, [7, 8, 9, 255])).unwrap();
-        let preexisting_path = attachment_path(&preexisting, root).unwrap();
-        clear_unsent_attachments();
-        release_draft_attachment(root, &preexisting, false);
-        assert!(preexisting_path.exists());
+        assert!(draft_ref_names(root).contains(&shared_name));
         // Legacy Temp paths and user-picked files live outside the bus.
         let legacy = root.join("legacy-temp.png");
         std::fs::write(&legacy, b"legacy").unwrap();
         release_draft_attachment(root, legacy.to_str().unwrap(), false);
         assert!(legacy.exists());
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 
     #[test]
     fn reusing_an_expired_orphan_registers_a_draft_lease_without_touching_mtime() {
-        clear_unsent_attachments();
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
@@ -125,7 +109,6 @@ mod hosted_attachment_tests {
         let hosted = attachment_path(&relative, root).unwrap();
         let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
         // Simulate a previous session closing and the file aging past 24h.
-        clear_unsent_attachments();
         clear_draft_leases();
         let _ = std::fs::remove_file(attachments_dir(root).join(lease::DRAFT_REFS_FILE));
         let old = SystemTime::now() - std::time::Duration::from_secs(72 * 3600);
@@ -138,13 +121,11 @@ mod hosted_attachment_tests {
         assert!(draft_ref_names(root).contains(&name));
         assert_eq!(std::fs::metadata(&hosted).unwrap().modified().unwrap(), old_mtime);
 
-        // Removing the reused draft drops the lease (without deleting the
-        // pre-existing file) so GC can reclaim it again.
+        // Removing the reused draft drops the lease so GC can reclaim it again.
         release_draft_attachment(root, &relative, false);
         assert!(!draft_ref_names(root).contains(&name));
         assert!(hosted.exists());
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 
     #[test]
@@ -164,34 +145,46 @@ mod hosted_attachment_tests {
     }
 
     #[test]
-    fn cross_holder_lease_and_corrupt_sidecar_prevent_immediate_deletion() {
-        clear_unsent_attachments();
+    fn creator_removing_draft_after_another_holder_sent_it_keeps_the_file_for_gc() {
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
+        // Holder A creates the hosted image (gets holder A's draft lease).
         let relative = host_pasted_image(root, &png_bytes(8, 8, [33, 44, 55, 255])).unwrap();
         let hosted = attachment_path(&relative, root).unwrap();
         let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
 
-        // Simulate process B pasting identical content and holding its own lease.
+        // Holder B reuses the same content-addressed image, sends it (persisted
+        // in SQLite outside this desktop process), and releases B's draft lease.
         lease::register_draft_ref_for_holder(root, "process-b", &relative);
-        release_draft_attachment(root, &relative, false);
-        assert!(hosted.exists(), "process B's active lease must block process A's immediate delete");
-        assert!(draft_ref_names(root).contains(&name), "process B's lease must survive");
+        let refs_path = attachments_dir(root).join(lease::DRAFT_REFS_FILE);
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&refs_path).unwrap()).unwrap();
+        parsed.get_mut("holders").unwrap().as_object_mut().unwrap().remove("process-b");
+        std::fs::write(&refs_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
 
-        // Corrupt sidecar: release must fail closed and leave the file on disk.
+        // Now creator A removes the draft: A's draft lease is cleared, and the
+        // file MUST stay on disk so GC (which sees B's persisted SQLite message
+        // reference under the shared lock) preserves it.
+        release_draft_attachment(root, &relative, false);
+        assert!(!draft_ref_names(root).contains(&name), "creator's draft lease is released");
+        assert!(
+            hosted.exists(),
+            "creator must never unlink a hosted file that another holder may have sent"
+        );
+
+        // Corrupt sidecar: release must fail closed without touching the sidecar or file.
         let other = host_pasted_image(root, &png_bytes(8, 8, [66, 77, 88, 255])).unwrap();
         let other_path = attachment_path(&other, root).unwrap();
-        std::fs::write(attachments_dir(root).join(lease::DRAFT_REFS_FILE), "{corrupt").unwrap();
+        std::fs::write(&refs_path, "{corrupt").unwrap();
         release_draft_attachment(root, &other, false);
-        assert!(other_path.exists(), "corrupt sidecar must prevent immediate deletion");
+        assert!(other_path.exists());
+        assert_eq!(std::fs::read_to_string(&refs_path).unwrap(), "{corrupt");
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 
     #[test]
     fn host_pasted_image_and_refresh_surface_lease_errors() {
-        clear_unsent_attachments();
         clear_draft_leases();
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
@@ -234,7 +227,40 @@ mod hosted_attachment_tests {
         );
         assert_eq!(lease::test_last_refreshed(root), Some(stale_ts));
         clear_draft_leases();
-        clear_unsent_attachments();
+    }
+
+    #[test]
+    fn lock_stage_is_complete_before_atomic_hardlink_publish() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let dir = attachments_dir(root);
+        let saw_complete_stage = std::cell::Cell::new(false);
+        let (host, platform) = lease::test_host_and_platform();
+        let guard = lease::acquire_lock_with_before_publish_for_test(
+            root,
+            Duration::from_millis(200),
+            &|generation, stage_path| {
+                assert_eq!(generation, 1);
+                let text = std::fs::read_to_string(stage_path).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed["pid"].as_u64(), Some(std::process::id() as u64));
+                assert_eq!(parsed["host"].as_str(), Some(host.as_str()));
+                assert_eq!(parsed["platform"].as_str(), Some(platform));
+                assert!(!dir.join(".attachments.lock.g.1").exists());
+                saw_complete_stage.set(true);
+            },
+        )
+        .unwrap();
+        assert!(saw_complete_stage.get());
+        let stage_leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".attachments.lock.stage."))
+            .collect();
+        assert!(stage_leftovers.is_empty(), "stage file must be removed: {stage_leftovers:?}");
+        drop(guard);
+        assert!(dir.join(".attachments.lock.g.1.rel").exists());
     }
 
     #[test]
@@ -338,14 +364,12 @@ mod hosted_attachment_tests {
 
     #[test]
     fn hosted_paste_survives_reopen_and_legacy_temp_paths_still_resolve() {
-        clear_unsent_attachments();
         clear_draft_leases();
         clear_thumbnail_cache();
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         let relative = host_pasted_image(root, &png_bytes(24, 16, [5, 6, 7, 255])).unwrap();
-        // Simulate an app restart: session ownership and caches are gone.
-        clear_unsent_attachments();
+        // Simulate an app restart: leases and caches are gone.
         clear_draft_leases();
         clear_thumbnail_cache();
         let reopened = attachment_path(&relative, root).unwrap();
@@ -363,7 +387,6 @@ mod hosted_attachment_tests {
         assert_eq!((legacy_thumbnail.width, legacy_thumbnail.height), (10, 10));
         clear_thumbnail_cache();
         clear_draft_leases();
-        clear_unsent_attachments();
     }
 }
 

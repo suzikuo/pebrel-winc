@@ -388,6 +388,57 @@ test("GC skips deletion (fail-closed) when a slow live holder or unverified lock
   assert.equal(fs.existsSync(path.join(attachments, ".attachments.lock.g.2.rel")), true);
 });
 
+test("real subprocess crash before or after atomic hardlink publish never wedges the lock", async (t) => {
+  const { bus, store, attachments } = busFixture(t);
+  const orphan = writeAttachment(attachments, "paste-ffffffffffffffff.png", { ageHours: 72 });
+  const runCrasher = (hookName) =>
+    new Promise((resolve, reject) => {
+      const code = `
+        import { withAttachmentsLock } from ${JSON.stringify(GC_MODULE_URL)};
+        withAttachmentsLock(process.argv[1], () => {}, {
+          ${hookName}: () => process.exit(99),
+        });
+      `;
+      const child = spawn(process.execPath, ["--input-type=module", "-e", code, bus], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on("error", reject);
+      child.on("exit", (exitCode) => resolve({ exitCode, stderr, pid: child.pid }));
+    });
+
+  // 1. Crash right after writing + fsyncing the stage file, BEFORE hardlink publish.
+  const preCrash = await runCrasher("beforePublish");
+  assert.equal(preCrash.exitCode, 99, preCrash.stderr);
+  const genFilesAfterPreCrash = fs
+    .readdirSync(attachments)
+    .filter((name) => /^\.attachments\.lock\.g\.[1-9][0-9]*$/.test(name));
+  assert.deepEqual(genFilesAfterPreCrash, [], "pre-publish crash must never expose a partial or 0-byte generation file");
+
+  // A fresh process acquires cleanly right away.
+  const afterPre = withAttachmentsLock(bus, () => "recovered-pre", { timeoutMs: 200 });
+  assert.equal(afterPre.acquired, true);
+  assert.equal(afterPre.value, "recovered-pre");
+
+  // 2. Crash immediately AFTER hardlink publish (while holding g.2).
+  const postCrash = await runCrasher("afterCreate");
+  assert.equal(postCrash.exitCode, 99, postCrash.stderr);
+  const g2Path = path.join(attachments, ".attachments.lock.g.2");
+  const g2Payload = JSON.parse(fs.readFileSync(g2Path, "utf8"));
+  assert.equal(g2Payload.pid, postCrash.pid, "published lock file must already contain complete owner metadata");
+  assert.equal(g2Payload.host, os.hostname().toLowerCase());
+  assert.equal(g2Payload.platform, process.platform);
+
+  // Next GC run confirms the crashed owner PID is dead, reclaims via g.3, and collects the orphan.
+  const gc = runGc({ busDir: bus, store, policy: { offline: true }, dryRun: false });
+  assert.deepEqual(gc.attachments.removed, ["attachments/paste-ffffffffffffffff.png"]);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.existsSync(path.join(attachments, ".attachments.lock.g.3.rel")), true);
+});
+
 test("reclaimer yields without touching disk when a newer generation fences its stale create", async (t) => {
   const { bus, attachments } = busFixture(t);
   const deadPid = await spawnExitedPid();
