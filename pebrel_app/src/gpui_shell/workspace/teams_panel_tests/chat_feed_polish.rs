@@ -496,11 +496,13 @@ fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut T
     let image = image::RgbImage::from_pixel(48, 24, image::Rgb([40, 120, 210]));
     image.save(&png).unwrap();
     image.save(root.path().join("second.bmp")).unwrap();
+    std::fs::create_dir(root.path().join(".agent-bus")).unwrap();
+    image.save(root.path().join(".agent-bus/linked.png")).unwrap();
     std::fs::write(root.path().join("broken.png"), "not an image").unwrap();
     std::fs::write(root.path().join("report.txt"), "report").unwrap();
     let mut data = sample_snapshot();
     data.project.as_mut().unwrap().root = root.path().to_string_lossy().into_owned();
-    let mut msg = plain_msg("media", "general", "dev", "图片与附件", 1);
+    let mut msg = plain_msg("media", "general", "dev", "图片与附件 `.agent-bus/linked.png`", 1);
     msg.attachments = ["preview.png", "missing.png", "broken.png", "report.txt", "second.bmp"]
         .map(str::to_owned).to_vec();
     data.recent_messages = vec![msg];
@@ -522,7 +524,7 @@ fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut T
     let second = window.debug_bounds("teams-attachment-thumbnail-media-4").unwrap();
     assert!(first.size.width <= px(144.) && second.size.height <= px(96.));
     assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_some());
-    for index in 1..=3 {
+    for index in [1, 2, 3, 5] {
         assert!(window.debug_bounds(&format!("teams-attachment-file-media-{index}")).is_some());
         assert!(window.debug_bounds(&format!("teams-attachment-thumbnail-media-{index}")).is_none());
     }

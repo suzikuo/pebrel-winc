@@ -541,7 +541,15 @@ fn chat_message_card(
                     .min_w_0()
                     .debug_selector(move || format!("teams-message-files-{id}"))
                     .child(attachment_tiles(
-                        &files, project, AttachmentLocation::Message(&message.id), thumbnails, panel, cx,
+                        &files,
+                        project,
+                        AttachmentLocation::Message {
+                            id: &message.id,
+                            attachment_count: message.attachments.len(),
+                        },
+                        thumbnails,
+                        panel,
+                        cx,
                     )),
             );
         }
@@ -680,7 +688,7 @@ fn chat_message_card(
 
 #[derive(Clone, Copy)]
 pub(super) enum AttachmentLocation<'a> {
-    Message(&'a str),
+    Message { id: &'a str, attachment_count: usize },
     Draft { thread: &'a str, sending: bool },
 }
 
@@ -692,9 +700,9 @@ pub(super) fn attachment_tiles<T: 'static>(
     panel: &gpui::WeakEntity<TeamsPanel>,
     cx: &mut Context<T>,
 ) -> gpui::AnyElement {
-    let (key, height, max_width) = match location {
-        AttachmentLocation::Message(id) => (id, 96., 144.),
-        AttachmentLocation::Draft { .. } => ("draft", 44., 72.),
+    let (key, inline_count, height, max_width) = match location {
+        AttachmentLocation::Message { id, attachment_count } => (id, attachment_count, 96., 144.),
+        AttachmentLocation::Draft { .. } => ("draft", files.len(), 44., 72.),
     };
     let mut row = h_flex().w_full().min_w_0().flex_wrap().gap_1().items_center();
     for (index, file) in files.iter().enumerate() {
@@ -717,7 +725,8 @@ pub(super) fn attachment_tiles<T: 'static>(
                     panel.open_chat_path(&open, cx);
                 }
             }));
-        let tile = if is_image
+        // Bare paths in the message body retain their existing click-to-open behavior.
+        let tile = if index < inline_count && is_image
             && let chat_files::ThumbnailState::Ready(thumbnail) = thumbnails.resolve(file, root, cx)
         {
             let width = (height * thumbnail.width as f32 / thumbnail.height.max(1) as f32)
