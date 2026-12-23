@@ -47,6 +47,167 @@ fn click(window: &mut VisualTestContext, selector: &'static str) {
     draw(window);
 }
 
+fn open_discussion_sidebar(
+    cx: &mut TestAppContext,
+    list_threads: impl Fn(&str) -> Result<Vec<crate::teams::ThreadInfo>, crate::teams::HubError>
+        + Send + Sync + 'static,
+    fetches: Arc<std::sync::Mutex<Vec<TeamsFetchQuery>>>,
+) -> (Entity<TeamsPanel>, &mut VisualTestContext) {
+    let (panel, window) = open_default(cx);
+    window.simulate_resize(size(px(1200.), px(900.)));
+    let mut alpha = workspace_snapshot();
+    let mut alpha_project = alpha.project.clone().unwrap();
+    alpha_project.name = "Alpha".into();
+    let beta_project = project("beta", "/work/beta");
+    alpha.project = Some(alpha_project.clone());
+    alpha.all_projects = vec![alpha_project, beta_project.clone()];
+    let mut beta = alpha.clone();
+    beta.project = Some(beta_project);
+    beta.members[0].id = "beta-member".into();
+    beta.threads.push(crate::teams::ThreadInfo {
+        id: "beta-topic".into(),
+        title: "Beta topic".into(),
+        ..Default::default()
+    });
+    beta.threads.push(crate::teams::ThreadInfo {
+        id: "created".into(),
+        ..Default::default()
+    });
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.discussion_sidebar.list_threads = Arc::new(move |_, id| list_threads(id));
+        panel.fetch = Arc::new(move |query| {
+            let snapshot = if query.project_id.as_deref() == Some("beta") {
+                beta.clone()
+            } else {
+                alpha.clone()
+            };
+            fetches.lock().unwrap().push(query);
+            TeamsFetchResult { endpoint: Some(endpoint()), online: true, snapshot: Ok(snapshot), matches: Vec::new() }
+        });
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    (panel, window)
+}
+
+#[gpui::test]
+fn discussion_sidebar_expands_independently_and_retries_without_changing_conversation(
+    cx: &mut TestAppContext,
+) {
+    let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lists = Arc::new(AtomicUsize::new(0));
+    let requests = lists.clone();
+    let (panel, window) = open_discussion_sidebar(cx, move |id| {
+        assert_eq!(id, "beta", "the selected team comes from the snapshot");
+        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(crate::teams::HubError::Decode("fixture unavailable".into()));
+        }
+        Ok(vec![crate::teams::ThreadInfo { id: "review".into(), ..Default::default() }])
+    }, fetches.clone());
+
+    assert!(window.debug_bounds("teams-chat-thread-review").is_some());
+    click(window, "teams-workspace-disclosure-beta");
+    assert!(window.debug_bounds("teams-chat-thread-review").is_some());
+    assert!(window.debug_bounds("teams-chat-thread-beta-review").is_none());
+    click(window, "teams-retry-discussions-beta");
+    assert!(window.debug_bounds("teams-chat-thread-beta-review").is_some());
+    click(window, "teams-workspace-disclosure-proj");
+    assert!(window.debug_bounds("teams-chat-thread-review").is_none());
+    assert!(window.debug_bounds("teams-chat-thread-beta-review").is_some());
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
+
+    window.simulate_resize(size(px(520.), px(850.)));
+    draw(window);
+    draw(window);
+    click(window, "teams-workspace-list-toggle");
+    window.simulate_keystrokes("tab");
+    draw(window);
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    window.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    window.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+    draw(window);
+    assert!(window.debug_bounds("teams-chat-thread-review").is_some());
+    assert!(window.debug_bounds("teams-workspace-list").is_some());
+    click(window, "teams-workspace-disclosure-beta");
+    assert!(window.debug_bounds("teams-workspace-list").is_some());
+    assert!(window.debug_bounds("teams-chat-thread-beta-review").is_none());
+    assert_eq!(fetches.lock().unwrap().len(), 1);
+    assert_eq!(lists.load(Ordering::SeqCst), 2);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("proj"));
+        assert_eq!(panel.selected_thread_id, "general");
+    });
+    window.executor().advance_clock(POLL_INTERVAL);
+    draw(window);
+    assert_eq!(lists.load(Ordering::SeqCst), 2, "collapsed teams do not poll");
+}
+
+#[gpui::test]
+fn discussion_sidebar_targets_channels_and_creation_in_the_clicked_team(cx: &mut TestAppContext) {
+    let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (panel, window) = open_discussion_sidebar(cx, |_| {
+        Ok(["review", "beta-topic"].map(|id| crate::teams::ThreadInfo {
+            id: id.into(),
+            ..Default::default()
+        }).to_vec())
+    }, fetches.clone());
+    click(window, "teams-chat-thread-review");
+    click(window, "teams-workspace-disclosure-beta");
+
+    let before = fetches.lock().unwrap().len();
+    click(window, "teams-chat-thread-beta-beta-topic");
+    let fetches_after_switch = fetches.lock().unwrap();
+    let [query] = &fetches_after_switch[before..] else {
+        panic!("expected one fetch for the clicked destination");
+    };
+    assert_eq!(query.project_id.as_deref(), Some("beta"));
+    assert_eq!(query.thread_id.as_deref(), Some("beta-topic"));
+    drop(fetches_after_switch);
+
+    click(window, "teams-workspace-project-proj");
+    assert_eq!(panel.read_with(window, |panel, _| panel.selected_thread_id.clone()), "review");
+    click(window, "teams-workspace-project-beta");
+    assert_eq!(panel.read_with(window, |panel, _| panel.selected_thread_id.clone()), "beta-topic");
+    click(window, "teams-workspace-project-proj");
+
+    let created = Arc::new(std::sync::Mutex::new(None));
+    let outcome = created.clone();
+    panel.update(window, |panel, _| {
+        panel.create_thread_fn = Arc::new(move |project, request, roster| {
+            *outcome.lock().unwrap() = Some((
+                project.to_owned(),
+                request.participant_ids,
+                roster.iter().map(|member| member.id.clone()).collect::<Vec<_>>(),
+            ));
+            Ok(crate::teams::CreateThreadOutcome {
+                thread: crate::teams::ThreadInfo { id: "created".into(), title: request.title, ..Default::default() },
+                protocol: None,
+            })
+        });
+    });
+    click(window, "teams-chat-new-thread-beta");
+    draw(window);
+    assert!(window.debug_bounds("teams-new-thread-dialog").is_some());
+    assert!(window.debug_bounds("teams-new-thread-member-m1").is_none());
+    window.simulate_input("New discussion");
+    click(window, "teams-new-thread-member-beta-member");
+    click(window, "teams-new-thread-confirm");
+    assert_eq!(*created.lock().unwrap(), Some((
+        "beta".to_owned(),
+        vec!["beta-member".to_owned()],
+        vec!["beta-member".to_owned()],
+    )));
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_project.as_deref(), Some("beta"));
+        assert_eq!(panel.selected_thread_id, "created");
+    });
+}
+
 #[gpui::test]
 fn workspace_drawer_overlays_the_conversation_and_reopens_at_the_roster(cx: &mut TestAppContext) {
     use super::super::chat_details::ChatDetailView;

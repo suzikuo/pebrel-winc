@@ -224,11 +224,13 @@ impl TeamsPanel {
 
     /// Restore the last channel and its draft for the team now bound to the
     /// panel. Runs after a team snapshot (or explicit switch) is installed.
-    pub(super) fn restore_team_channel_draft(&mut self, reset_input: bool, cx: &mut Context<Self>) {
+    fn restore_team_channel_draft(&mut self, destination: Option<String>, cx: &mut Context<Self>) {
         let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
             return;
         };
-        let saved = self.last_channels.get(&project_id).cloned().unwrap_or_default();
+        let saved = destination
+            .or_else(|| self.last_channels.get(&project_id).cloned())
+            .unwrap_or_default();
         let thread_id = if saved.is_empty() {
             "general".to_owned()
         } else if saved == "general"
@@ -241,19 +243,22 @@ impl TeamsPanel {
         } else {
             "general".to_owned()
         };
-        self.selected_thread_id = thread_id.clone();
-        if reset_input {
-            self.reset_chat_input();
-        }
+        self.selected_thread_id = thread_id;
+        self.reset_chat_input();
         self.load_current_draft();
         self.restore_channel_view(cx);
     }
 
     /// After a team switch: restore the target team's channel and draft, or
     /// reset the composer when no team is bound anymore.
-    pub(super) fn finish_team_switch(&mut self, has_team: bool, cx: &mut Context<Self>) {
+    pub(super) fn finish_team_switch(
+        &mut self,
+        has_team: bool,
+        destination: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if has_team {
-            self.restore_team_channel_draft(true, cx);
+            self.restore_team_channel_draft(destination, cx);
         } else {
             self.reset_chat_input();
             self.selected_thread_id = "general".to_owned();
@@ -316,6 +321,19 @@ impl TeamsPanel {
     /// Reset per-project panel state without starting the network poll, so a
     /// targeted channel jump can install its pending destination first.
     pub(super) fn reset_for_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.reset_for_project_channel(project_id, None, cx);
+    }
+
+    pub(super) fn reset_for_project_channel(
+        &mut self,
+        project_id: String,
+        destination: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.discussion_sidebar.new_discussion_project = None;
+        if self.wide_chat {
+            self.discussion_sidebar.bind(&project_id);
+        }
         self.project_picker_open = false;
         self.project_pinned = true;
         self.follow_deferred = false;
@@ -350,7 +368,11 @@ impl TeamsPanel {
         self.chat_read_tail = None;
         self.pending_reminder_jump = None;
         self.card_ui = Default::default();
-        self.finish_team_switch(self.data.project.is_some(), cx);
+        let targeted = destination.is_some();
+        self.finish_team_switch(self.data.project.is_some(), destination, cx);
+        if targeted {
+            self.remember_channel();
+        }
         self.decide_dialog_error = None;
         self.offline_members_expanded = false;
         self.settings_feedback = None;

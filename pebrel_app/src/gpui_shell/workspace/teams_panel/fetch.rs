@@ -34,6 +34,8 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub runs: Vec<Run>,
     pub recent_messages: Vec<TeamMessage>,
     pub threads: Vec<ThreadInfo>,
+    /// Neither the project snapshot nor the lightweight endpoint returned a list.
+    pub discussion_list_failed: bool,
     pub protocols: Vec<ThreadProtocol>,
     pub joint_reviews: Vec<crate::teams::JointReview>,
     pub thread_messages: Vec<TeamMessage>,
@@ -219,6 +221,31 @@ pub(in crate::gpui_shell::workspace) type TeamsResetRecovery =
     Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 impl TeamsPanel {
+    pub(super) fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let keep = this
+                    .update(cx, |panel, cx| {
+                        if !panel.active || panel.generation != generation {
+                            return false;
+                        }
+                        panel.refresh_expanded_discussions(cx);
+                        if !panel.loading {
+                            panel.start_fetch(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub(super) fn start_fetch(&mut self, cx: &mut Context<Self>) {
         if self.command_center.is_some() {
             self.fetch_command_center(cx);
@@ -362,6 +389,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             .filter(|approval| project.as_ref().is_some_and(|p| p.id == approval.project_id))
             .cloned()
             .collect();
+        let mut discussion_list_failed = false;
         let (
             pending_held,
             members,
@@ -417,24 +445,27 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     degraded,
                     degradation,
                 ),
-                Err(_) => (
-                    crate::teams::HeldSummary::default(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    RecoverySummary::default(),
-                    ScriptsSummary::default(),
-                    Vec::new(),
-                    String::new(),
-                    false,
-                    String::new(),
-                    false,
-                    Vec::new(),
-                ),
+                Err(_) => {
+                    discussion_list_failed = true;
+                    (
+                        crate::teams::HeldSummary::default(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        RecoverySummary::default(),
+                        ScriptsSummary::default(),
+                        Vec::new(),
+                        String::new(),
+                        false,
+                        String::new(),
+                        false,
+                        Vec::new(),
+                    )
+                },
             },
             None => (
                 crate::teams::HeldSummary::default(),
@@ -461,6 +492,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
         if let Some(project) = &project {
             if !daemon_offline {
                 if let Ok(extra_threads) = client.list_threads(&project.id) {
+                    discussion_list_failed = false;
                     for thread in extra_threads {
                         if !threads.iter().any(|existing| existing.id == thread.id) {
                             threads.push(thread);
@@ -469,7 +501,9 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                 }
             }
         }
-        normalize_discussions(&mut threads, &mut protocols);
+        if !discussion_list_failed {
+            normalize_discussions(&mut threads, &mut protocols);
+        }
         let active_thread_id =
             query.thread_id.clone().filter(|id| threads.iter().any(|t| t.id == *id));
         let thread_messages = match (&project, active_thread_id.as_deref()) {
@@ -503,6 +537,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             runs,
             recent_messages,
             threads,
+            discussion_list_failed,
             protocols,
             joint_reviews,
             thread_messages,
@@ -844,17 +879,12 @@ pub(super) fn normalize_discussions(
     threads: &mut Vec<ThreadInfo>,
     protocols: &mut Vec<ThreadProtocol>,
 ) {
-    let visible = |id: &str| !id.trim().is_empty() && !id.trim().starts_with("run:");
-    let discussion = |thread: &ThreadInfo| {
-        visible(&thread.id)
-            && matches!(thread.kind.as_str(), "team" | "protocol" | "discussion" | "chat" | "")
-    };
     protocols.retain(|protocol| {
-        visible(&protocol.thread_id)
-            && !threads.iter().any(|t| t.id == protocol.thread_id && !discussion(t))
+        visible_discussion_id(&protocol.thread_id)
+            && !threads.iter().any(|t| t.id == protocol.thread_id && !is_discussion(t))
     });
     threads.retain(|thread| {
-        discussion(thread)
+        is_discussion(thread)
             && !protocols.iter().any(|p| {
                 p.thread_id == thread.id && matches!(p.state.as_str(), "aborted" | "archived")
             })
@@ -871,6 +901,15 @@ pub(super) fn normalize_discussions(
             });
         }
     }
+}
+
+fn visible_discussion_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.trim().starts_with("run:")
+}
+
+pub(super) fn is_discussion(thread: &ThreadInfo) -> bool {
+    visible_discussion_id(&thread.id)
+        && matches!(thread.kind.as_str(), "team" | "protocol" | "discussion" | "chat" | "")
 }
 
 fn ensure_general_thread(threads: &mut Vec<ThreadInfo>) {

@@ -9,6 +9,9 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
+            return;
+        };
         if self.creating_thread || !self.online || self.data.daemon_offline {
             return;
         }
@@ -35,9 +38,10 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
         let selection = selected_cell.clone();
         let generation = self.generation;
+        let enter_project = project_id.clone();
         cx.subscribe_in(&title_input, window, move |panel, input, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && panel.generation == generation {
-                panel.submit_group(input.read(cx).value().trim().to_owned(), selection.borrow().clone(), window, cx);
+                panel.submit_group(&enter_project, input.read(cx).value().trim().to_owned(), selection.borrow().clone(), window, cx);
             }
         }).detach();
         let focus = title_input.clone();
@@ -84,6 +88,7 @@ impl TeamsPanel {
             }
 
             let confirm_owner = owner.clone();
+            let confirm_project = project_id.clone();
             let confirm_title = title_input.clone();
             let confirm_selected = selected_cell.clone();
 
@@ -148,7 +153,7 @@ impl TeamsPanel {
                                     let topic = confirm_title.read(cx).value().trim().to_owned();
                                     if let Some(panel) = confirm_owner.upgrade() {
                                         panel.update(cx, |panel, cx| {
-                                            if panel.generation == generation { panel.submit_group(topic, confirm_selected.borrow().clone(), window, cx); }
+                                            if panel.generation == generation { panel.submit_group(&confirm_project, topic, confirm_selected.borrow().clone(), window, cx); }
                                         });
                                     }
                                 }),
@@ -159,13 +164,22 @@ impl TeamsPanel {
         focus.update(cx, |input, cx| input.focus(window, cx));
     }
 
-    fn submit_group(&mut self, title: String, participant_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating_thread || title.is_empty() || participant_ids.is_empty() { return; }
+    fn submit_group(
+        &mut self,
+        project_id: &str,
+        title: String,
+        participant_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.creating_thread || title.is_empty() || participant_ids.is_empty()
+            || self.data.project.as_ref().is_none_or(|project| project.id != project_id)
+        {
+            return;
+        }
+        let project_id = project_id.to_owned();
         let request = CreateThreadRequest { title, participant_ids };
         window.close_dialog(cx);
-        let Some(project_id) = self.data.project.as_ref().map(|project| project.id.clone()) else {
-            return;
-        };
         if self.feedback.is_some() {
             self.feedback = None;
         }
@@ -175,12 +189,17 @@ impl TeamsPanel {
         let generation = self.generation;
         let task = cx
             .background_executor()
-            .spawn(async move { (create_fn)(&project_id, request, roster) });
+            .spawn({
+                let project_id = project_id.clone();
+                async move { (create_fn)(&project_id, request, roster) }
+            });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.creating_thread = false;
-                if panel.generation != generation {
+                if panel.generation != generation
+                    || panel.data.project.as_ref().is_none_or(|project| project.id != project_id)
+                {
                     cx.notify();
                     return;
                 }
