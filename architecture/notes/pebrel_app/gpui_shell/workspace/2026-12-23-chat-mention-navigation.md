@@ -25,8 +25,10 @@ runtime's lexical exclusions. The composer sends the same source it scans,
 including leading indentation. Known handles in Markdown links and file
 paths can continue to address a recipient. Only the body rewrite consults
 Markdown source positions and recognized attachment paths to preserve
-existing formatting and link destinations. Otherwise, the transcript converts
-matched IDs to internal links and keeps the displayed handle. Both those links and the
+existing formatting and link destinations. Protocol-field cleanup carries
+the original mention ranges through its edits so it cannot turn protected
+source text into a member link. The transcript converts surviving matches to
+internal links and keeps the displayed handle. Both those links and the
 header buttons validate the project and current roster before opening the
 existing member drawer.
 

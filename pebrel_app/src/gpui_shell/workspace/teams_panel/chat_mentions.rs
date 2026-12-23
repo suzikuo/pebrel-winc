@@ -5,6 +5,7 @@
 //! the keyboard/IME priority rules can be unit tested directly.
 
 use super::format;
+use crate::i18n::UiLanguage;
 use crate::teams::{Member, Message as TeamMessage};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use markdown::mdast::Node;
@@ -212,10 +213,7 @@ pub(super) fn mention_tokens(text: &str, targets: &[Member], allow_all: bool) ->
     mentioned
 }
 
-pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) -> Cow<'a, str> {
-    if mentions.is_empty() {
-        return Cow::Borrowed(body);
-    }
+fn display_protection(body: &str) -> Vec<bool> {
     // Routing accepts known handles in ordinary Markdown labels or paths.
     // Keep existing markup and file navigation when rendering those handles.
     let mut protected = vec![false; body.len()];
@@ -226,6 +224,38 @@ pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) ->
         let start = path.as_ptr() as usize - body.as_ptr() as usize;
         protected[start..start + path.len()].fill(true);
     }
+    protected
+}
+
+pub(super) fn sanitize_body<'a>(
+    source: &str,
+    language: UiLanguage,
+    mut mentions: Vec<Mention<'a>>,
+) -> (String, Vec<Mention<'a>>) {
+    let mut ranges: Vec<_> = mentions.iter().map(|mention| mention.span.clone()).collect();
+    let body = format::sanitize_message_body_with_ranges(source, language, &mut ranges);
+    if body != source && !mentions.is_empty() {
+        // Cleanup can remove syntax or indentation that protected text in
+        // the source. Carry only original, intact mentions to the renderer.
+        let protected = display_protection(source);
+        let mut mapped = ranges.into_iter();
+        mentions.retain_mut(|mention| {
+            let range = mapped.next().unwrap();
+            if range.is_empty() || protected[mention.span.clone()].iter().any(|&byte| byte) {
+                return false;
+            }
+            mention.span = range;
+            true
+        });
+    }
+    (body, mentions)
+}
+
+pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) -> Cow<'a, str> {
+    if mentions.is_empty() {
+        return Cow::Borrowed(body);
+    }
+    let protected = display_protection(body);
     let mut output = String::with_capacity(body.len());
     let mut copied = 0;
     for mention in mentions {
@@ -488,6 +518,42 @@ mod tests {
                 joint,
                 "{body:?}",
             );
+        }
+    }
+
+    #[test]
+    fn mention_rendering_preserves_source_eligibility_after_protocol_cleanup() {
+        let members = [member("pm", ""), member("qa", "")];
+        for (source, expected_body) in [
+            (
+                "    @pm revision=1\n\n@qa",
+                "@pm\n\n@qa",
+            ),
+            (
+                "    @pm revision=1\r\n\r\nrevision=@qa 🧪  !@qa",
+                "@pm\n\n🧪 !@qa",
+            ),
+            (
+                "[@pm](revision=1) @qa",
+                "[@pm] @qa",
+            ),
+        ] {
+            let source_mentions = scan_mentions(source, &members);
+            let (body, mentions) = sanitize_body(source, UiLanguage::ZhCn, source_mentions);
+            assert_eq!(body, expected_body);
+            assert_eq!(mentions.len(), 1);
+            assert_eq!(&body[mentions[0].span.clone()], "@qa");
+            let rendered = mentioned_markdown(&body, &mentions);
+            let ast = markdown::to_mdast(&rendered, &markdown::ParseOptions::gfm()).unwrap();
+            let links: Vec<_> = ast.children().unwrap().iter()
+                .flat_map(|node| node.children().into_iter().flatten())
+                .filter_map(|node| {
+                    let Node::Link(link) = node else { return None };
+                    member_link_id(&link.url)
+                })
+                .collect();
+            assert_eq!(links, ["qa"], "{rendered}");
+            assert!(!rendered.contains("revision"), "{rendered}");
         }
     }
 

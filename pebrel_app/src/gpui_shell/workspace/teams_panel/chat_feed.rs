@@ -132,13 +132,14 @@ fn chat_message_card(
 ) -> gpui::AnyElement {
     let theme = cx.theme().clone();
     let from = participant_label(language, &model.members, &message.from_id);
-    let body = sanitize_message_body(&message.body, language);
     let mentions = chat_mentions::scan_mentions(&message.body, &model.members);
     let targets = match message.to_id.trim() {
         "" | "human" | "user" => Vec::new(),
         "all" => chat_mentions::group_target_ids(message, &mentions),
         id => vec![id],
     };
+    let display_mentions = if message.card.is_none() { mentions } else { Vec::new() };
+    let (body, display_mentions) = chat_mentions::sanitize_body(&message.body, language, display_mentions);
     let kind_lower = message.kind.trim().to_ascii_lowercase();
     let show_kind = !matches!(kind_lower.as_str(), "" | "chat" | "reply");
     let kind_label = message_kind_label(language, &message.kind);
@@ -311,12 +312,7 @@ fn chat_message_card(
         );
     } else {
         let project_id = model.project_id.clone();
-        let displayed_mentions = if body == message.body {
-            mentions
-        } else {
-            chat_mentions::scan_mentions(&body, &model.members)
-        };
-        let markdown = chat_mentions::mentioned_markdown(&body, &displayed_mentions).into_owned();
+        let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
         card = card.child(
             div()
                 .w_full()

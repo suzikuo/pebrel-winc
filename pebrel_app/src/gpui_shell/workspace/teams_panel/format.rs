@@ -7,6 +7,7 @@ use crate::teams::{
     ApprovalConfig, DisbandResult, Job, Member, Message as TeamMessage, Run, ScriptItem,
     ThreadProtocol,
 };
+use std::ops::Range;
 
 pub(super) fn state_color(theme: &gpui_component::Theme, state: &str) -> gpui::Hsla {
     match state {
@@ -509,7 +510,7 @@ fn find_internal_term(lower: &str) -> Option<(usize, usize)> {
     best
 }
 
-fn strip_internal_terms(line: &str) -> String {
+fn strip_internal_terms(line: &str, mut edit: impl FnMut(Range<usize>, usize)) -> String {
     let mut current = line.to_owned();
     loop {
         let lower = current.to_ascii_lowercase();
@@ -543,24 +544,96 @@ fn strip_internal_terms(line: &str) -> String {
                 cursor += ch.len_utf8();
             }
         }
+        edit(start..cursor, 0);
         current.replace_range(start..cursor, "");
     }
     if current == line {
         return current;
     }
-    let mut cleaned = current.split_whitespace().collect::<Vec<_>>().join(" ");
-    for pair in ["()", "（）", "[]", "【】"] {
-        cleaned = cleaned.replace(pair, "");
+
+    let mut cleaned = String::with_capacity(current.len());
+    let mut previous_end = 0;
+    for word in current.split_whitespace() {
+        let start = word.as_ptr() as usize - current.as_ptr() as usize;
+        let separator = if cleaned.is_empty() { "" } else { " " };
+        let gap_end = cleaned.len() + start - previous_end;
+        if &current[previous_end..start] != separator {
+            edit(cleaned.len()..gap_end, separator.len());
+        }
+        cleaned.push_str(separator);
+        cleaned.push_str(word);
+        previous_end = start + word.len();
     }
-    cleaned.trim().to_owned()
+    edit(cleaned.len()..cleaned.len() + current.len() - previous_end, 0);
+
+    for pair in ["()", "（）", "[]", "【】"] {
+        let starts: Vec<_> = cleaned.rmatch_indices(pair).map(|(start, _)| start).collect();
+        for start in starts {
+            let range = start..start + pair.len();
+            edit(range.clone(), 0);
+            cleaned.replace_range(range, "");
+        }
+    }
+    let end = cleaned.trim_end().len();
+    edit(end..cleaned.len(), 0);
+    cleaned.truncate(end);
+    let start = cleaned.len() - cleaned.trim_start().len();
+    edit(0..start, 0);
+    cleaned.drain(..start);
+    cleaned
 }
 
 /// Hide internal protocol field names from message bodies without touching the
 /// snapshot data itself.
 pub(super) fn sanitize_message_body(body: &str, language: UiLanguage) -> String {
-    let lines: Vec<String> = body.lines().map(strip_internal_terms).collect();
-    let cleaned = lines.join("\n");
+    sanitize_message_body_with_ranges(body, language, &mut [])
+}
+
+/// Update source ranges through the exact edits used for display. A range
+/// touched by a deletion or replacement becomes empty.
+pub(super) fn sanitize_message_body_with_ranges(
+    body: &str,
+    language: UiLanguage,
+    ranges: &mut [Range<usize>],
+) -> String {
+    let mut cleaned = String::with_capacity(body.len());
+    let mut source_end = 0;
+    let mut remap = |edit: Range<usize>, replacement_len: usize| {
+        if edit.is_empty() {
+            return;
+        }
+        for range in ranges.iter_mut() {
+            if range.start == range.end || range.end <= edit.start {
+                continue;
+            }
+            if range.start >= edit.end {
+                range.start = range.start - edit.len() + replacement_len;
+                range.end = range.end - edit.len() + replacement_len;
+            } else {
+                *range = 0..0;
+            }
+        }
+    };
+    for (index, line) in body.lines().enumerate() {
+        let source_start = line.as_ptr() as usize - body.as_ptr() as usize;
+        let gap_len = source_start - source_end;
+        if index != 0 {
+            if gap_len != 1 {
+                remap(cleaned.len()..cleaned.len() + gap_len, 1);
+            }
+            cleaned.push('\n');
+        }
+        let start = cleaned.len();
+        let line_display = strip_internal_terms(line, |edit, replacement_len| {
+            remap(start + edit.start..start + edit.end, replacement_len);
+        });
+        cleaned.push_str(&line_display);
+        source_end = source_start + line.len();
+    }
+    remap(cleaned.len()..cleaned.len() + body.len() - source_end, 0);
+
     if cleaned.trim().is_empty() && !body.trim().is_empty() {
+        remap(0..cleaned.len(), 0);
         language.text(Message::WorkspaceTeamsMessageHidden).to_owned()
     } else {
         cleaned

@@ -57,6 +57,7 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
     let (panel, window) = open_conversation(cx);
     panel.update(window, |panel, cx| {
         let mut data = chat_with_details();
+        data.members.push(Member { id: "qa".into(), ..Default::default() });
         data.recent_messages = vec![
             TeamMessage {
                 id: "direct-mention".into(),
@@ -85,6 +86,16 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
                 kind: "chat".into(),
                 body: "@全员 @m1".into(),
                 receipts_json: Some(r#"{"m1":"seen"}"#.into()),
+                ..Default::default()
+            },
+            TeamMessage {
+                id: "cleaned-mention".into(),
+                thread_id: "general".into(),
+                from_id: "human".into(),
+                to_id: "all".into(),
+                kind: "chat".into(),
+                body: "    @m1 revision=1\n\n@qa".into(),
+                receipts_json: Some(r#"{"qa":"seen"}"#.into()),
                 ..Default::default()
             },
         ];
@@ -122,6 +133,7 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
 
         for (selector, opens) in [
             ("teams-message-full-broadcast-mention", false),
+            ("teams-message-full-cleaned-mention", false),
             ("teams-message-full-group-mention", true),
         ] {
             let body = window.debug_bounds(selector).unwrap();
