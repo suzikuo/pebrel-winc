@@ -7,6 +7,7 @@
 use super::chat_mentions;
 use crate::teams::Message as TeamMessage;
 use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 pub(super) const FOLD_LINE_THRESHOLD: usize = 14;
@@ -161,6 +162,9 @@ pub(super) fn plan_message_fold(
         };
     }
     let (cut_end, suffix, remaining_lines) = truncate_preview(sanitized_body, display_mentions);
+    if cut_end >= sanitized_body.len() {
+        return FoldPlan::None;
+    }
     FoldPlan::LongText { expanded: false, cut_end, suffix, remaining_lines }
 }
 
@@ -210,18 +214,19 @@ fn update_fence_state(line: &str, open_fence: &mut Option<(char, usize)>) {
 }
 
 /// Build a safe preview prefix for `body` capped at `PREVIEW_MAX_LINES` wrapped
-/// visual lines (at `WRAP_COLS` display columns per line).
+/// visual lines (at `WRAP_COLS` display columns per line) and
+/// `PREVIEW_MAX_DISPLAY_COLS` Unicode scalar values so low-width high-scalar
+/// bodies (e.g. combining marks) also hide content when folded.
 ///
 /// Both preview truncation and remaining-line counting share the same
 /// `unicode-width` wrapping model:
 /// - Every complete logical line consumes `max(1, ceil(display_width / WRAP_COLS))`
 ///   visual lines (so normal short lines <= 60 display cols count as 1 line each).
-/// - When a logical line would exceed the remaining visual-line budget, it is cut
-///   on a UTF-8 character boundary within `line_budget * WRAP_COLS` display columns
-///   (and pulled back before any split `@member` mention span).
+/// - Mid-line cuts occur strictly on UAX #29 grapheme cluster boundaries (never
+///   splitting combining marks or ZWJ sequences) and pull back before any split
+///   `@member` mention span.
 /// - The hidden suffix of a cut line contributes `ceil(hidden_display_width / WRAP_COLS)`
-///   lines; total remaining lines is clamped to at least `1` so a folded message
-///   never reads "余 0 行".
+///   lines; total remaining lines is clamped to at least `1` when content is hidden.
 pub(super) fn truncate_preview(
     body: &str,
     mentions: &[chat_mentions::Mention<'_>],
@@ -229,6 +234,7 @@ pub(super) fn truncate_preview(
     let lines: Vec<&str> = body.lines().collect();
     let mut open_fence: Option<(char, usize)> = None;
     let mut visual_lines_used = 0usize;
+    let mut chars_used = 0usize;
     let mut cut_end = 0usize;
     let mut cut_mid_line = false;
     let mut stopped_at_line = lines.len();
@@ -242,19 +248,33 @@ pub(super) fn truncate_preview(
             break;
         }
 
+        let sep_chars = if index > 0 { 1 } else { 0 };
+        let line_chars = line.chars().count();
         let line_cols = display_width(line);
         let line_visual_lines = wrapped_lines(line_cols);
-        if line_visual_lines > line_budget {
+        let needs_wrap_cut = line_visual_lines > line_budget;
+        let needs_char_cut = chars_used + sep_chars + line_chars > PREVIEW_MAX_DISPLAY_COLS;
+        if needs_wrap_cut || needs_char_cut {
+            let char_budget = PREVIEW_MAX_DISPLAY_COLS.saturating_sub(chars_used + sep_chars);
+            if index > 0 && needs_char_cut && !needs_wrap_cut && char_budget == 0 {
+                stopped_at_line = index;
+                break;
+            }
             let col_budget = line_budget * WRAP_COLS;
             let mut local_end = line_start;
             let mut used_cols = 0usize;
-            for (byte_offset, ch) in line.char_indices() {
-                let ch_width = ch.width().unwrap_or(0);
-                if used_cols + ch_width > col_budget {
+            let mut used_chars = 0usize;
+            for (byte_offset, grapheme) in line.grapheme_indices(true) {
+                let g_width = display_width(grapheme);
+                let g_chars = grapheme.chars().count();
+                if (needs_wrap_cut && used_cols + g_width > col_budget)
+                    || (needs_char_cut && used_chars + g_chars > char_budget)
+                {
                     break;
                 }
-                local_end = line_start + byte_offset + ch.len_utf8();
-                used_cols += ch_width;
+                local_end = line_start + byte_offset + grapheme.len();
+                used_cols += g_width;
+                used_chars += g_chars;
             }
             // Pull back if a mid-line cut landed inside an `@member` span.
             for mention in mentions {
@@ -274,7 +294,7 @@ pub(super) fn truncate_preview(
             } else if index > 0 {
                 stopped_at_line = index;
             } else {
-                // Single mention wider than budget: keep at least the first line start.
+                // Single grapheme cluster or mention wider than budget.
                 cut_end = line_start;
                 remaining_partial_cols = line_cols;
                 cut_mid_line = true;
@@ -286,6 +306,7 @@ pub(super) fn truncate_preview(
         update_fence_state(line, &mut open_fence);
         cut_end = line_start + line.len();
         visual_lines_used += line_visual_lines;
+        chars_used += sep_chars + line_chars;
     }
 
     let mut remaining_lines = if remaining_partial_cols > 0 {
@@ -491,6 +512,84 @@ mod tests {
         assert!(!preview.contains("@dev"));
         assert_eq!(suffix, "…");
         assert_eq!(visual_line_count(preview) + remaining, visual_line_count(&body));
+    }
+
+    #[test]
+    fn combining_marks_hide_content_without_splitting_clusters_or_mentions() {
+        // 401 combining pairs = 802 scalars (> 800) but only 401 display cols (7 wrapped lines).
+        let combining = "e\u{301}".repeat(401);
+        assert!(should_fold_text(&combining));
+        let msg = plain_message("comb", &combining);
+        match plan_message_fold(&msg, &combining, &[], false, None) {
+            FoldPlan::LongText { expanded, cut_end, suffix, remaining_lines } => {
+                assert!(!expanded);
+                assert!(combining.is_char_boundary(cut_end));
+                assert!(cut_end < combining.len(), "folded state must actually hide content");
+                let preview = &combining[..cut_end];
+                let hidden = &combining[cut_end..];
+                assert_eq!(preview.graphemes(true).count(), 270);
+                assert_eq!(hidden.graphemes(true).count(), 131);
+                assert!(preview.ends_with('\u{301}'));
+                assert!(hidden.starts_with('e'));
+                assert_eq!(suffix, "…");
+                // 131 hidden display cols -> ceil(131 / 60) = 3 lines.
+                assert_eq!(remaining_lines, display_width(hidden).div_ceil(WRAP_COLS));
+                assert_eq!(remaining_lines, 3);
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+
+        // Offset by 1 ASCII char so scalar limit 540 lands between 'e' and '\u{301}'.
+        let offset_combining = format!("a{}", "e\u{301}".repeat(401));
+        let offset_msg = plain_message("comb-off", &offset_combining);
+        match plan_message_fold(&offset_msg, &offset_combining, &[], false, None) {
+            FoldPlan::LongText { cut_end, remaining_lines, .. } => {
+                assert!(cut_end < offset_combining.len());
+                let preview = &offset_combining[..cut_end];
+                let hidden = &offset_combining[cut_end..];
+                // Must pull back before 'e' instead of splitting 'e' + '\u{301}'.
+                assert_eq!(preview.chars().count(), 539);
+                assert!(preview.ends_with('\u{301}'));
+                assert!(hidden.starts_with('e'));
+                assert_eq!(remaining_lines, display_width(hidden).div_ceil(WRAP_COLS));
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+
+        // Multi-line low-width combining text (2 lines = 8 wrapped lines <= 9, 805 scalars > 800).
+        let multi_combining = format!("{}\n{}", "e\u{301}".repeat(201), "e\u{301}".repeat(201));
+        let multi_msg = plain_message("comb-multi", &multi_combining);
+        match plan_message_fold(&multi_msg, &multi_combining, &[], false, None) {
+            FoldPlan::LongText { cut_end, remaining_lines, .. } => {
+                assert!(cut_end < multi_combining.len());
+                let preview = &multi_combining[..cut_end];
+                let hidden = &multi_combining[cut_end..];
+                assert!(preview.ends_with('\u{301}'));
+                assert!(hidden.starts_with('e'));
+                assert_eq!(preview.lines().count(), 2);
+                assert_eq!(remaining_lines, display_width(hidden).div_ceil(WRAP_COLS));
+            },
+            other => panic!("expected folded LongText, got {other:?}"),
+        }
+
+        // Combining prefix where an `@mention` straddles the scalar cut boundary
+        // even though total display width (540 cols) stays within 9 wrapped lines.
+        let members = vec![Member {
+            id: "developer".to_owned(),
+            role: "dev".to_owned(),
+            ..Default::default()
+        }];
+        let prefix = format!("{} ", "e\u{301}".repeat(268));
+        let body = format!("{prefix}@developer {}", "z".repeat(260));
+        assert!(should_fold_text(&body));
+        assert!(display_width(&body) <= PREVIEW_MAX_DISPLAY_COLS);
+        let mentions = chat_mentions::scan_mentions(&body, &members);
+        assert_eq!(mentions.len(), 1);
+        let (cut_end, suffix, remaining) = truncate_preview(&body, &mentions);
+        assert!(cut_end < body.len());
+        assert_eq!(&body[..cut_end], prefix.as_str());
+        assert_eq!(suffix, "…");
+        assert_eq!(remaining, display_width(&body[cut_end..]).div_ceil(WRAP_COLS));
     }
 
     #[test]
