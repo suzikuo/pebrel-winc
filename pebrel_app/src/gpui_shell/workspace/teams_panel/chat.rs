@@ -618,6 +618,7 @@ impl TeamsPanel {
         }
         super::chat_feed::ChatFeedModel {
             project_id,
+            project_root: self.data.project.as_ref().map(|project| PathBuf::from(&project.root)),
             thread_id: id,
             members: self.data.members.clone(),
             messages,
@@ -927,6 +928,7 @@ impl TeamsPanel {
                             .h_auto()
                             .py_1()
                             .overflow_hidden()
+                            .aria_label(title.clone())
                             .debug_selector(move || selector.clone())
                             .child(
                                 v_flex()
@@ -1174,6 +1176,8 @@ impl TeamsPanel {
             feed.clone().cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full());
         let theme = cx.theme();
         let theme_secondary = theme.secondary;
+        let theme_secondary_foreground = theme.secondary_foreground;
+        let font = theme.font_size;
         let active_protocol = self.protocol_for_thread(&self.active_thread_id()).cloned();
         self.prepare_chat_scroll(latest.clone(), &feed, cx);
         let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
@@ -1190,7 +1194,9 @@ impl TeamsPanel {
                         .bg(theme_secondary)
                         .px_2()
                         .py_1()
-                        .text_xs()
+                        .text_size(font * (12. / 14.))
+                        .line_height(font * (16. / 14.))
+                        .text_color(theme_secondary_foreground)
                         .debug_selector(|| "teams-chat-toast".into())
                         .child("✓ 已发送"),
                 )
@@ -1206,7 +1212,7 @@ impl TeamsPanel {
             .when_some(self.collaboration_capsule(cx), |view, capsule| {
                 view.child(h_flex().w_full().min_w_0().flex_shrink_0().child(capsule))
             })
-            .child(self.render_group_chat_composer(active_protocol.as_ref(), composer_width, cx))
+            .child(self.render_group_chat_composer(&feed, active_protocol.as_ref(), composer_width, cx))
             .into_any_element();
         self.maybe_advance_thread_read(rendered_tail, cx);
         element
@@ -1214,15 +1220,31 @@ impl TeamsPanel {
 
     fn render_group_chat_composer(
         &self,
+        feed: &Entity<chat_feed::ChatFeed>,
         active_protocol: Option<&ThreadProtocol>,
         composer_width: gpui::Pixels,
         cx: &mut Context<'_, Self>,
     ) -> gpui::AnyElement {
         use gpui_component::menu::PopupMenuItem;
 
+        let files = self.data.project.as_ref().filter(|_| !self.chat_files.is_empty()).map(|project| {
+            let panel = cx.entity().downgrade();
+            let thread = self.active_thread_id();
+            let thumbnails = feed.read(cx).draft_thumbnails.clone();
+            chat_feed::attachment_tiles(
+                &self.chat_files,
+                (&project.id, Path::new(&project.root)),
+                chat_feed::AttachmentLocation::Draft { thread: &thread, sending: self.chat_sending },
+                &thumbnails,
+                &panel,
+                cx,
+            )
+        });
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let font = theme.font_size;
+        let meta_size = font * (12. / 14.);
+        let meta_line = font * (16. / 14.);
         let draft = self.chat_draft.clone();
         let candidates = draft.candidates.clone();
         let picker_open = draft.picker_open;
@@ -1320,7 +1342,8 @@ impl TeamsPanel {
                 }))
             })
             .when_some(self.reply.as_ref(), |column, (_, line)| column.child(h_flex()
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(line.clone()))
+                .child(div().flex_1().min_w_0().truncate()
+                    .text_size(meta_size).line_height(meta_line).child(line.clone()))
                 .child(Button::new("cancel-reply").small().ghost().label("×").on_click(cx.listener(|panel, _, _, cx| {
                     panel.reply = None;
                     if panel.release_deferred_follow(cx) {
@@ -1340,8 +1363,8 @@ impl TeamsPanel {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
-                            .text_color(muted)
+                            .text_size(meta_size)
+                            .line_height(meta_line)
                             .child(format!(
                                 "草稿已有内容，撤销的内容不会覆盖：{}",
                                 single_line_preview(&pending.text)
@@ -1365,8 +1388,12 @@ impl TeamsPanel {
                             })),
                     ),
             ));
-        if !self.chat_files.is_empty() {
-            composer = composer.child(self.file_chips(&self.chat_files, "draft", true, cx));
+        if let Some(files) = files {
+            composer = composer.child(div()
+                .id("teams-draft-attachments")
+                .max_h(px(100.))
+                .overflow_y_scroll()
+                .child(files));
         }
         if !draft.mentioned.is_empty() {
             let recipients: Vec<_> = draft.mentioned.iter().map(|id| {
@@ -1382,7 +1409,7 @@ impl TeamsPanel {
             let visible = recipients.len().min(if stacked || show_joint_mode { 1 } else { 2 });
             let mut summary = h_flex().gap_1().flex_1().min_w_0()
                 .debug_selector(|| "teams-chat-recipients".into())
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted)
+                .child(div().flex_1().min_w_0().truncate().text_size(meta_size).line_height(meta_line)
                     .child(recipients[..visible].join("、")));
             if recipients.len() > visible {
                 summary = summary.child(
@@ -1435,8 +1462,8 @@ impl TeamsPanel {
                     div()
                         .px_2()
                         .py_1()
-                        .text_xs()
-                        .text_color(muted)
+                        .text_size(meta_size)
+                        .line_height(meta_line)
                         .debug_selector(|| "teams-mention-empty".to_owned())
                         .child("没有匹配的成员"),
                 );
@@ -1449,8 +1476,8 @@ impl TeamsPanel {
                         div()
                             .px_2()
                             .pt_1()
-                            .text_xs()
-                            .text_color(muted)
+                            .text_size(meta_size)
+                            .line_height(meta_line)
                             .child("会话内成员"),
                     );
                 }
@@ -1478,8 +1505,8 @@ impl TeamsPanel {
                         .justify_center()
                         .rounded_full()
                         .bg(theme.primary.opacity(0.15))
-                        .text_color(theme.primary)
-                        .text_xs()
+                        .text_size(meta_size)
+                        .line_height(meta_line)
                         .child("全")
                 } else {
                     member_identity::avatar(&candidate.id, 22.0)
@@ -1508,12 +1535,14 @@ impl TeamsPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().truncate().text_sm().child(name))
+                                .child(div().truncate().text_size(font * (13. / 14.))
+                                    .line_height(font * (20. / 14.))
+                                    .font_weight(gpui::FontWeight::MEDIUM).child(name))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_xs()
-                                        .text_color(muted)
+                                        .text_size(meta_size)
+                                        .line_height(meta_line)
                                         .child(detail),
                                 ),
                         )
@@ -1521,8 +1550,8 @@ impl TeamsPanel {
                             row.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(theme.primary)
+                                    .text_size(font * (11. / 14.))
+                                    .line_height(meta_line)
                                     .debug_selector(move || checked_selector.clone())
                                     .child("↵"),
                             )

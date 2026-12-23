@@ -18,6 +18,7 @@ pub(super) const MODEL_BADGE_MIN_WIDTH: f32 = 420.0;
 #[derive(Default, PartialEq)]
 pub(super) struct ChatFeedModel {
     pub(super) project_id: Option<String>,
+    pub(super) project_root: Option<PathBuf>,
     pub(super) thread_id: String,
     pub(super) members: Vec<Member>,
     /// Visible messages in render order (oldest first).
@@ -52,6 +53,9 @@ pub(super) struct ChatFeed {
     panel: gpui::WeakEntity<TeamsPanel>,
     scroll: gpui::ScrollHandle,
     model: ChatFeedModel,
+    thumbnails: chat_files::ThumbnailRegistry,
+    // Decode completion must notify the composer independently of the cached transcript.
+    pub(super) draft_thumbnails: chat_files::ThumbnailRegistry,
     #[cfg(all(test, feature = "gpui-test-support"))]
     pub(super) render_count: usize,
 }
@@ -62,6 +66,8 @@ impl ChatFeed {
             panel,
             scroll,
             model: ChatFeedModel::default(),
+            thumbnails: chat_files::ThumbnailRegistry::default(),
+            draft_thumbnails: chat_files::ThumbnailRegistry::default(),
             #[cfg(all(test, feature = "gpui-test-support"))]
             render_count: 0,
         }
@@ -100,7 +106,8 @@ impl Render for ChatFeed {
                 div()
                     .py_3()
                     .px_2()
-                    .text_xs()
+                    .text_size(cx.theme().font_size * (12. / 14.))
+                    .line_height(cx.theme().font_size * (16. / 14.))
                     .text_color(cx.theme().muted_foreground)
                     .debug_selector(|| "teams-messages-empty".to_owned())
                     .child(language.text(Message::WorkspaceTeamsChatEmptyStream)),
@@ -114,6 +121,7 @@ impl Render for ChatFeed {
                     is_latest_plain,
                     &self.model,
                     &self.panel,
+                    &self.thumbnails,
                     language,
                     window,
                     cx,
@@ -143,6 +151,7 @@ fn chat_message_card(
     is_latest: bool,
     model: &ChatFeedModel,
     panel: &gpui::WeakEntity<TeamsPanel>,
+    thumbnails: &chat_files::ThumbnailRegistry,
     language: UiLanguage,
     window: &mut Window,
     cx: &mut Context<ChatFeed>,
@@ -192,6 +201,7 @@ fn chat_message_card(
     // give Markdown a preferred width larger than its padded content box.
     let card_message = message.card.is_some();
     let compact = !card_message
+        && message.attachments.is_empty()
         && !fold_plan.is_foldable()
         && body.chars().take(5).count() <= 4
         && body.chars().all(char::is_alphanumeric);
@@ -233,7 +243,6 @@ fn chat_message_card(
                 .items_center()
                 .gap_1()
                 .min_w_0()
-                .flex_wrap()
                 .text_size(meta_size)
                 .line_height(meta_line)
                 .child(
@@ -522,14 +531,18 @@ fn chat_message_card(
                 files.push(path);
             }
         }
-        if !files.is_empty() {
+        if !files.is_empty()
+            && let Some(project) = model.project_id.as_deref().zip(model.project_root.as_deref())
+        {
             let id = message.id.clone();
             card = card.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .debug_selector(move || format!("teams-message-files-{id}"))
-                    .child(chat_files::file_chips_element(&files, &message.id, false, panel)),
+                    .child(attachment_tiles(
+                        &files, project, AttachmentLocation::Message(&message.id), thumbnails, panel, cx,
+                    )),
             );
         }
     }
@@ -663,6 +676,95 @@ fn chat_message_card(
         })
         .child(card)
         .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AttachmentLocation<'a> {
+    Message(&'a str),
+    Draft { thread: &'a str, sending: bool },
+}
+
+pub(super) fn attachment_tiles<T: 'static>(
+    files: &[String],
+    (project_id, root): (&str, &Path),
+    location: AttachmentLocation<'_>,
+    thumbnails: &chat_files::ThumbnailRegistry,
+    panel: &gpui::WeakEntity<TeamsPanel>,
+    cx: &mut Context<T>,
+) -> gpui::AnyElement {
+    let (key, height, max_width) = match location {
+        AttachmentLocation::Message(id) => (id, 96., 144.),
+        AttachmentLocation::Draft { .. } => ("draft", 44., 72.),
+    };
+    let mut row = h_flex().w_full().min_w_0().flex_wrap().gap_1().items_center();
+    for (index, file) in files.iter().enumerate() {
+        let is_image = chat_files::is_image_attachment(file);
+        let name = Path::new(file)
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or(std::borrow::Cow::Borrowed(file));
+        let open = file.clone();
+        let bound_project = project_id.to_owned();
+        let id = format!("{key}-{index}");
+        let button = Button::new(SharedString::from(format!("file-{id}")))
+            .small()
+            .min_w_0()
+            .flex_shrink(1.)
+            .tooltip(name.to_string())
+            .aria_label(format!("打开 {name}"))
+            .on_click(chat_listener(panel, move |panel, _, _, cx| {
+                if panel.data.project.as_ref().is_some_and(|project| project.id == bound_project) {
+                    panel.open_chat_path(&open, cx);
+                }
+            }));
+        let tile = if is_image
+            && let chat_files::ThumbnailState::Ready(thumbnail) = thumbnails.resolve(file, root, cx)
+        {
+            let width = (height * thumbnail.width as f32 / thumbnail.height.max(1) as f32)
+                .clamp(32., max_width);
+            let selector = format!("teams-attachment-thumbnail-{id}");
+            button
+                .ghost()
+                .px_0()
+                .py_0()
+                .h(px(height))
+                .w(px(width))
+                .max_w(gpui::relative(1.))
+                .debug_selector(move || selector.clone())
+                .child(gpui::img(thumbnail.image.clone())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .rounded_md())
+        } else {
+            let selector = format!("teams-attachment-file-{id}");
+            let icon = if is_image { "▧" } else { "↗" };
+            button
+                .max_w(gpui::relative(1.))
+                .debug_selector(move || selector.clone())
+                .child(div().min_w_0().truncate().child(format!("{icon} {name}")))
+        };
+        let mut item = h_flex().min_w_0().max_w(gpui::relative(1.)).gap_1().child(tile);
+        if let AttachmentLocation::Draft { thread, sending } = location {
+            let remove = file.clone();
+            let draft_key = (project_id.to_owned(), thread.to_owned());
+            let selector = format!("remove-file-{index}");
+            item = item.child(Button::new(SharedString::from(selector.clone()))
+                .small()
+                .ghost()
+                .flex_shrink_0()
+                .disabled(sending)
+                .label("×")
+                .aria_label(format!("移除 {name}"))
+                .debug_selector(move || selector.clone())
+                .on_click(chat_listener(panel, move |panel, _, _, cx| {
+                    if !panel.chat_sending && panel.draft_key().as_ref() == Some(&draft_key) {
+                        panel.remove_draft_file(&remove, cx);
+                    }
+                }));
+        }
+        row = row.child(item);
+    }
+    row.into_any_element()
 }
 
 fn joint_review_block(

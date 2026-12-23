@@ -464,3 +464,75 @@ fn message_header_shows_short_model_on_wide_hides_on_narrow_and_keeps_ctx_and_ti
     assert!(window.debug_bounds("teams-message-ctx-m-dev").is_some());
     assert!(window.debug_bounds("teams-message-time-m-dev").is_some());
 }
+
+#[gpui::test]
+fn collaboration_capsule_opens_the_same_roster_as_details(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    window.simulate_resize(size(px(900.), px(640.)));
+    let mut data = sample_snapshot();
+    data.members[0].state = "running".into();
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+
+    assert!(window.debug_bounds("teams-detail-close").is_none());
+    click_control(window, "teams-chat-processing");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Members));
+    });
+    assert!(window.debug_bounds("teams-detail-close").is_some());
+}
+
+#[gpui::test]
+fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    window.simulate_resize(size(px(1050.), px(740.)));
+    let root = tempfile::tempdir().unwrap();
+    let png = root.path().join("preview.png");
+    let image = image::RgbImage::from_pixel(48, 24, image::Rgb([40, 120, 210]));
+    image.save(&png).unwrap();
+    image.save(root.path().join("second.bmp")).unwrap();
+    std::fs::write(root.path().join("broken.png"), "not an image").unwrap();
+    std::fs::write(root.path().join("report.txt"), "report").unwrap();
+    let mut data = sample_snapshot();
+    data.project.as_mut().unwrap().root = root.path().to_string_lossy().into_owned();
+    let mut msg = plain_msg("media", "general", "dev", "图片与附件", 1);
+    msg.attachments = ["preview.png", "missing.png", "broken.png", "report.txt", "second.bmp"]
+        .map(str::to_owned).to_vec();
+    data.recent_messages = vec![msg];
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.chat_files.push("preview.png".into());
+        cx.notify();
+    });
+    draw(window);
+    window.run_until_parked();
+    draw(window);
+
+    let first = window.debug_bounds("teams-attachment-thumbnail-media-0").unwrap();
+    let second = window.debug_bounds("teams-attachment-thumbnail-media-4").unwrap();
+    assert!(first.size.width <= px(144.) && second.size.height <= px(96.));
+    assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_some());
+    for index in 1..=3 {
+        assert!(window.debug_bounds(&format!("teams-attachment-file-media-{index}")).is_some());
+        assert!(window.debug_bounds(&format!("teams-attachment-thumbnail-media-{index}")).is_none());
+    }
+
+    click_control(window, "remove-file-0");
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(panel.chat_files.is_empty()));
+    assert!(png.is_file());
+    assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_none());
+    click_control(window, "teams-attachment-thumbnail-media-0");
+    window.run_until_parked();
+    panel.read_with(window, |panel, _| assert_eq!(panel.local_preview.as_ref(), Some(&png)));
+}

@@ -325,6 +325,7 @@ impl TeamsPanel {
                     .flex_1()
                     .min_w_0()
                     .debug_selector(move || selector.clone())
+                    .aria_label(format!("{name} · {status}"))
                     .tooltip(if root_label.is_some() {
                         format!("{name} · {status}\n{}", project.root)
                     } else {
