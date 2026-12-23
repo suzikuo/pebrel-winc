@@ -20,7 +20,7 @@ import { OrchStore, newId, appendAuditMirror } from "./db.mjs";
 import { daemonInboxPage, replyToInbox } from "./command-inbox.mjs";
 import { Collaboration, COLLABORATION_TOOLS, COMPOUND_ACTIONS, resolveCollaborationRoute } from "./collaboration.mjs";
 import { headlessGuard } from './headless-guard.mjs';
-import { collaborationError } from "./turn-ledger.mjs";
+import { collaborationError, createLiveDeliverability, createRelayNoticePump, resolvePendingNotices } from "./turn-ledger.mjs";
 import { advanceJointWakes, deliverRunning, directReplyPlan, formatDispatch, formatWake, jointWakeCurrent, listDueWakes, pruneClosedWakes, recordWakeAttempt, retryPaneTransport, wakeBackoff } from "./delivery.mjs";
 import { jointDeliveryDue } from "./joint-review-store.mjs";
 import {
@@ -594,7 +594,7 @@ export async function startDaemon({
     return { ok: true, via: 'pane_key' };
   };
   const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
-  const collaboration = new Collaboration(store, { route, now: nowFn, prepareCompletion, applyCompletion, afterCompletion });
+  const collaboration = new Collaboration(store, { route, now: nowFn, deliverability: createLiveDeliverability({ store, activeTurn: (id) => ledger.active(id), paneMap: () => latestPaneById, settled: !enablePebrel }), prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
   const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn, policyLimit: config.contextLimitTokens });
   let contextRoster = Array.isArray(config.team?.members) ? config.team.members : [];
@@ -2756,7 +2756,7 @@ export async function startDaemon({
       const bindings = memberManagement.revision;
       const panes = rpcSessions ? await rpcSessions.decorate([...paneMap.values()]) : paneMap;
       if (revision !== observation || bindings !== memberManagement.revision) return;
-      rememberPaneSnapshot(panes, instance);
+      rememberPaneSnapshot(panes, instance); ledger.deliverability.setSettled(completeSnapshot);
       reconcileAcpPermissions(latestPaneById);
       await observeQuotaPanes(latestPaneById, instance);
       if (revision !== observation) return;
@@ -3931,7 +3931,7 @@ export async function startDaemon({
   // reminder is sent even for clean runs (no candidates, no rework) and is
   // persisted with a deterministic id so restarts/duplicate events cannot
   // wake the curator twice.
-  function maybeNotifyRunDistill(runId) {
+  function maybeNotifyRunDistill(runId, payload = null) {
     const id = String(runId || "").trim();
     if (!id) return;
     let run = null;
@@ -3941,7 +3941,7 @@ export async function startDaemon({
     if (!run || run.distilled_at) return;
     // A replayed run.finished can be stale after the run was reopened by a
     // rework; only the currently terminal run may consume the dedupe key.
-    if (!["done", "failed", "cancelled"].includes(run.state)) return;
+    const round = Number(run.completion_round || 0); if (!["done", "failed", "cancelled"].includes(run.state)) return; if (payload && Number.isFinite(Number(payload.completion_round)) && Number(payload.completion_round) !== round) return;
     const candidateCount = Number(
       store.db.prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'candidate'").get()?.c || 0,
     );
@@ -3953,7 +3953,7 @@ export async function startDaemon({
     // No local try/catch: a failed durable write must leave the cursor behind
     // so the notice is replayed instead of being silently lost.
     store.sendNotice({
-      dedupe_key: `run-distill:${id}`,
+      dedupe_key: `run-distill:${id}:${round}`,
       thread_id: `run:${id}`,
       from_id: "system",
       to_id: curator,
@@ -3967,13 +3967,13 @@ export async function startDaemon({
   // is enqueued, so a failed write or a crash right after COMMIT retries on the
   // next event, reconcile round, or daemon restart without double-sending.
   function handleNoticeEvent(ev) {
-    if (ev?.kind === "run.finished") maybeNotifyRunDistill(ev.entity_id);
+    if (ev?.kind === "run.finished") maybeNotifyRunDistill(ev.entity_id, ev.payload);
     else if (ev?.kind === "job.failed") {
       notifyJobFailure(ev.payload?.job || store.getJob(ev.entity_id), ev.payload?.actor || null);
     }
   }
 
-  let noticeSeq = store.getNoticeCursor("notices") ?? store.latestSeq();
+  const relayNotices = createRelayNoticePump(store, { route, probe: ledger.deliverability }); let noticeSeq = store.getNoticeCursor("notices") ?? store.latestSeq();
   let noticePumping = false;
   function pumpNotices() {
     if (noticePumping) return;
@@ -3995,11 +3995,11 @@ export async function startDaemon({
 
   const unsubNotices = store.onEvent(() => {
     try {
-      pumpNotices();
+      pumpNotices(); relayNotices.pump();
     } catch {}
   });
   try {
-    pumpNotices();
+    pumpNotices(); relayNotices.pump();
   } catch {}
 
   function pickMemoryListArgs(src) {
@@ -4298,7 +4298,7 @@ export async function startDaemon({
     try {
       // 0. Retry any notice left behind by a failed durable write.
       try {
-        pumpNotices();
+        pumpNotices(); relayNotices.pump();
       } catch {}
       // 0. Two-phase leases: expire stale `assigned` jobs first (same round may re-dispatch).
       store.expireLeases();
@@ -4307,7 +4307,7 @@ export async function startDaemon({
       let paneScanOk = false;
       if (enablePebrel && scanPanes) {
         const bindings = memberManagement.revision;
-        const pr = await listPanes();
+        const pr = await listPanes(); ledger.deliverability.setSettled(pr?.ok && Array.isArray(pr.result?.panes) && !pr.result.partial);
         if (bindings !== memberManagement.revision) {
           reconcilePending = true;
           pendingPaneScan = true;
@@ -4389,7 +4389,7 @@ export async function startDaemon({
           m.pane_id = saved.pane_id;
           m.window_id = saved.window_id;
         }
-        tickResidentRecovery();
+        tickResidentRecovery(); try { resolvePendingNotices(store, ledger.deliverability); } catch {}
       }
 
       // 2. Reserve one dispatchable job per eligible member in priority order.
@@ -6735,7 +6735,7 @@ export async function startDaemon({
       if (fullScan) pruneClosedWakes(store);
       const activeTurns = store.db.prepare("SELECT 1 FROM turns WHERE ended_at IS NULL LIMIT 1").get();
       const activeProtocols = store.db.prepare("SELECT 1 FROM thread_protocols WHERE paused = 0 LIMIT 1").get();
-      if (fullScan || activeTurns || activeProtocols || jointDeliveryDue(store.db, nowFn()) || dueWakes(null, 1).length) {
+      if (fullScan || activeTurns || activeProtocols || store.db.prepare("SELECT 1 FROM notice_routes WHERE state = 'pending' LIMIT 1").get() || jointDeliveryDue(store.db, nowFn()) || dueWakes(null, 1).length) {
         reconcile({ scanPanes: enablePebrel }).catch(() => {});
       }
     } catch (err) {

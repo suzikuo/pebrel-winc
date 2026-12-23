@@ -83,7 +83,7 @@ const generationFor = (job) => JSON.stringify([job.created_at, job.assigned_at, 
 const jobKind = (job) => job?.state === "review" ? "job_review" : job?.state === "running" ? "job_artifact" : null;
 
 export class Collaboration {
-  constructor(store, { route, now, prepareCompletion = async () => null, applyCompletion, afterCompletion = () => {} }) {
+  constructor(store, { route, now, deliverability = null, prepareCompletion = async () => null, applyCompletion, afterCompletion = () => {} }) {
     this.store = store;
     this.db = store.db;
     this.route = route;
@@ -92,7 +92,7 @@ export class Collaboration {
         return store.listMembers().find((member) => member.role === preferred.slice(5))?.id ?? route("escalation");
       }
       return preferred && store.getMember(preferred) ? preferred : route("escalation");
-    }, now });
+    }, deliverability, now });
     this.protocol = new ProtocolEngine(store, this.ledger);
     this.prepareCompletion = prepareCompletion;
     this.applyCompletion = applyCompletion ?? ((emit, job, body) => store._completeJob(emit, job.id, body));

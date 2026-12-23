@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { escalationNoticeInput, routeNotice } from "./notice-routing.mjs";
+export { createLiveDeliverability, createRelayNoticePump, resolvePendingNotices } from "./notice-routing.mjs";
 
 export const TURN_SCHEMA = `
 CREATE TABLE IF NOT EXISTS turns (
@@ -45,10 +47,11 @@ export function collaborationError(code, status = 409) {
 }
 
 export class TurnLedger {
-  constructor(store, { escalate, now = Date.now } = {}) {
+  constructor(store, { escalate, deliverability = null, now = Date.now } = {}) {
     this.store = store;
     this.db = store.db;
     this.escalate = escalate ?? (() => null);
+    this.deliverability = deliverability;
     this.now = now;
   }
 
@@ -208,7 +211,7 @@ export class TurnLedger {
   notifyEscalation(emit, row, body) {
     const to = this.escalate(row.escalation_target);
     if (!to || !this.store.getMember(to)) return;
-    this.message(emit, { thread_id: row.thread_id, from_id: "scheduler:obligations", to_id: to, kind: "alert", body });
+    routeNotice(this.store, emit, { ...escalationNoticeInput(row, to, body), probe: this.deliverability ?? undefined });
   }
 
   message(emit, args) {

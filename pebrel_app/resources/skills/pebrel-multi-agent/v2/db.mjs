@@ -14,6 +14,7 @@ import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
 import { jointReviewCanRespond, jointReviewView, jointSubmittedMembers, listJointReviews, openJointMessageReview } from "./joint-review-store.mjs";
 import { mentionTargets } from "./mentions.mjs";
+import { TERMINAL_RUN_STATES, ensureNoticeSchema } from "./notice-routing.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
@@ -711,8 +712,6 @@ export class OrchStore {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (thread_id, viewer)
     );`);
-    const runCols = new Set(this.db.prepare("PRAGMA table_info(runs)").all().map((c) => c.name));
-    if (!runCols.has("distilled_at")) this.db.exec("ALTER TABLE runs ADD COLUMN distilled_at TEXT");
     const auditCols = new Set(this.db.prepare("PRAGMA table_info(audit_log)").all().map((c) => c.name));
     if (!auditCols.has("mode")) this.db.exec("ALTER TABLE audit_log ADD COLUMN mode TEXT DEFAULT ''");
     if (!auditCols.has("layer")) this.db.exec("ALTER TABLE audit_log ADD COLUMN layer TEXT DEFAULT ''");
@@ -761,11 +760,9 @@ export class OrchStore {
       this._ftsEnabled = false;
     }
     this._listeners = new Set();
-    // Seed the durable notice cursor before reconciliation emits run.finished so
+    // Seed durable notice cursors before reconciliation emits run.finished so
     // restarts replay offline completions without flooding on ancient history.
-    this.db
-      .prepare("INSERT OR IGNORE INTO notice_cursors (name, seq, updated_at) VALUES ('notices', ?, ?)")
-      .run(this.latestSeq(), nowIso());
+    ensureNoticeSchema(this.db);
     this.reconcileRunStates();
   }
 
@@ -3007,7 +3004,7 @@ export class OrchStore {
         const state = this._runCompletionState(row.id);
         if (!state) continue;
         const res = this.db
-          .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+          .prepare("UPDATE runs SET state = ?, completion_round = completion_round + 1, updated_at = ? WHERE id = ? AND state = 'running'")
           .run(state, ts, row.id);
         if (res.changes > 0) {
           fixed += 1;
@@ -3018,7 +3015,7 @@ export class OrchStore {
       for (const row of closed) {
         if (this._runCompletionState(row.id) !== null) continue;
         const res = this.db
-          .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+          .prepare("UPDATE runs SET state = 'running', distilled_at = NULL, updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
           .run(ts, row.id);
         if (res.changes > 0) fixed += 1;
       }
@@ -3046,7 +3043,7 @@ export class OrchStore {
     const runState = this._runCompletionState(job.run_id);
     if (runState) {
       const res = this.db
-        .prepare("UPDATE runs SET state = ?, updated_at = ? WHERE id = ? AND state = 'running'")
+        .prepare("UPDATE runs SET state = ?, completion_round = completion_round + 1, updated_at = ? WHERE id = ? AND state = 'running'")
         .run(runState, ts, job.run_id);
       if (res.changes > 0) emit("run.finished", "run", job.run_id, this.getRun(job.run_id));
     }
@@ -3084,7 +3081,7 @@ export class OrchStore {
     // has live work again, even when it was already reported done/failed.
     // Archived runs keep their archived state.
     const reopened = this.db
-      .prepare("UPDATE runs SET state = 'running', updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
+      .prepare("UPDATE runs SET state = 'running', distilled_at = NULL, updated_at = ? WHERE id = ? AND state IN ('done', 'failed')")
       .run(ts, job.run_id);
     if (reopened.changes > 0) emit("run.reopened", "run", job.run_id, this.getRun(job.run_id));
     if (job.assigned_to) {
@@ -4018,14 +4015,17 @@ export class OrchStore {
     }).result;
   }
 
+  // First effective distillation of a terminal run emits run.distilled once per round.
   markRunDistilled(runId) {
     const id = String(runId || "").trim();
     if (!id) throw memoryError("run_id_required");
     return this.withTx((emit) => {
       const run = this.getRun(id);
       if (!run) throw memoryError("run_not_found", { status: 404 });
+      if (!TERMINAL_RUN_STATES.has(String(run.state || ""))) throw memoryError("run_not_terminal", { status: 409 });
+      if (run.distilled_at) return run;
       const ts = nowIso();
-      this.db.prepare("UPDATE runs SET distilled_at = ?, updated_at = ? WHERE id = ?").run(ts, ts, id);
+      this.db.prepare("UPDATE runs SET distilled_at = ?, updated_at = ? WHERE id = ? AND distilled_at IS NULL").run(ts, ts, id);
       const saved = this.getRun(id);
       emit("run.distilled", "run", id, saved);
       return saved;
