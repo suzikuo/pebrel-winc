@@ -120,9 +120,11 @@ impl NebulaWorkspace {
         self.sync_settings_layout(tab_reveal_instant(cx));
 
         self.settings_restore_side_panel_open = self.side_panel.open;
+        // Settings replaces the workspace row, so the hidden right slot must
+        // not keep an old slide animation armed for the return frame.
+        self.side_panel_anim_armed = false;
         if self.side_panel.open {
             self.side_panel.toggle(self.side_panel.view);
-            self.side_panel_anim_armed = !tab_reveal_instant(cx);
             self.file_tree_menu = None;
         }
 
@@ -190,6 +192,8 @@ impl NebulaWorkspace {
         if restore_panel && !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
+        // Returning from Settings applies the real open state in place.
+        self.side_panel_anim_armed = false;
         self.focus_active(window, cx);
         cx.notify();
     }

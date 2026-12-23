@@ -457,6 +457,141 @@ fn teams_toolbar_opens_one_tab_and_restores_the_terminal_drawer(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn terminal_returns_apply_real_side_panel_state_without_replaying_animation(
+    cx: &mut TestAppContext,
+) {
+    use crate::gpui_shell::config::Settings;
+    use pebrel_settings::TabRevealName;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (workspace, mut cx, _) = super::super::pane_header::native_tests::open_split_fixture(
+        cx,
+        pebrel_settings::TabsPositionName::Top,
+        directory.path(),
+    );
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    cx.update(|_, cx| {
+        cx.set_global(Settings::load(pebrel_settings::ThemeName::Nord));
+        cx.global_mut::<Settings>().tab_reveal = TabRevealName::Slide;
+        cx.set_reduce_motion(false);
+    });
+    let terminal = workspace.read_with(&cx, |view, _| view.active);
+    workspace.update(&mut cx, |view, cx| {
+        view.side_panel.open = true;
+        view.details_panel.width = 320.0;
+        cx.notify();
+    });
+    draw_single_frame(&mut cx);
+    let open_width = cx.debug_bounds("workspace-details-slot").unwrap().size.width;
+    assert_eq!(open_width, px(320.0));
+
+    // Explicit close arms the 240 ms close slide; Teams unmounts the slot.
+    // Returning to the terminal must keep the full width on frame one.
+    workspace.update(&mut cx, |view, cx| {
+        view.toggle_side_panel(view.side_panel.view, cx);
+        assert!(!view.side_panel.open);
+        assert!(view.side_panel_anim_armed);
+    });
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+    draw_single_frame(&mut cx);
+    assert!(workspace.read_with(&cx, |view, _| view.chat_in_main()));
+    assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| view.activate_tab(terminal, window, cx))
+        });
+        draw_single_frame(&mut cx);
+        assert!(
+            cx.debug_bounds("workspace-details-slot").is_none(),
+            "closed panel must not replay the close animation after Teams"
+        );
+        assert!(!workspace.read_with(&cx, |view, _| view.side_panel_anim_armed));
+        cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+        draw_single_frame(&mut cx);
+        assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    }
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.activate_tab(terminal, window, cx)));
+    draw_single_frame(&mut cx);
+
+    // Explicit open arms the slide; returning from Teams shows the target
+    // width immediately instead of restarting from zero width.
+    workspace.update(&mut cx, |view, cx| {
+        view.toggle_side_panel(view.side_panel.view, cx);
+        assert!(view.side_panel.open);
+        assert!(view.side_panel_anim_armed);
+    });
+    for _ in 0..2 {
+        cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_chat_tab(window, cx)));
+        draw_single_frame(&mut cx);
+        assert!(cx.debug_bounds("workspace-details-slot").is_none());
+        cx.update(|window, cx| {
+            workspace.update(cx, |view, cx| view.activate_tab(terminal, window, cx))
+        });
+        draw_single_frame(&mut cx);
+        assert_eq!(
+            cx.debug_bounds("workspace-details-slot").unwrap().size.width,
+            open_width,
+            "open panel must return at its target width on frame one"
+        );
+    }
+
+    // Settings round trips: a closed panel stays full width, an open panel is
+    // restored at its target width on the first frame back.
+    workspace.update(&mut cx, |view, cx| {
+        view.toggle_side_panel(view.side_panel.view, cx);
+        assert!(!view.side_panel.open && view.side_panel_anim_armed);
+    });
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_settings(window, cx)));
+    draw_single_frame(&mut cx);
+    assert!(workspace.read_with(&cx, |view, _| view.settings_open));
+    assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.leave_settings(window, cx)));
+    draw_single_frame(&mut cx);
+    assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    assert!(!workspace.read_with(&cx, |view, _| view.side_panel_anim_armed));
+
+    workspace.update(&mut cx, |view, cx| {
+        view.toggle_side_panel(view.side_panel.view, cx);
+        assert!(view.side_panel.open);
+    });
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.open_settings(window, cx)));
+    draw_single_frame(&mut cx);
+    assert!(cx.debug_bounds("workspace-details-slot").is_none());
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.leave_settings(window, cx)));
+    draw_single_frame(&mut cx);
+    assert_eq!(
+        cx.debug_bounds("workspace-details-slot").unwrap().size.width,
+        open_width,
+        "settings return restores the open panel in place"
+    );
+
+    // Manual toggles still animate from the explicit edge.
+    workspace.update(&mut cx, |view, cx| {
+        view.toggle_side_panel(view.side_panel.view, cx);
+        assert!(!view.side_panel.open && view.side_panel_anim_armed);
+    });
+    draw_single_frame(&mut cx);
+    let closing = cx.debug_bounds("workspace-details-slot").unwrap().size.width;
+    assert!(
+        closing > px(0.0) && closing < open_width,
+        "explicit close must still animate: {closing:?}"
+    );
+    workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
+    draw_single_frame(&mut cx);
+    let opening = cx.debug_bounds("workspace-details-slot").unwrap().size.width;
+    assert!(
+        opening < open_width,
+        "explicit open must still animate from zero: {opening:?}"
+    );
+}
+
+fn draw_single_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui::test]
 fn teams_toolbar_approval_jumps_to_the_owning_team(cx: &mut TestAppContext) {
     use super::super::teams_panel::{TeamsFetchResult, TeamsSnapshot};
     use crate::teams::{Approval, ProjectSummary};

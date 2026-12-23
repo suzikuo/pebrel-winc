@@ -145,6 +145,7 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn open_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.side_panel_anim_armed = false;
         if let Some(index) =
             self.tabs.iter().position(|tab| matches!(tab, WorkspaceTab::Chat { .. }))
         {
