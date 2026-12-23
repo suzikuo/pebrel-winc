@@ -78,6 +78,13 @@ impl ChatFeed {
     }
 
     pub(super) fn set_model(&mut self, model: ChatFeedModel) {
+        if self.model.project_id != model.project_id
+            || self.model.project_root != model.project_root
+            || self.model.thread_id != model.thread_id
+        {
+            self.thumbnails.clear();
+            self.draft_thumbnails.clear();
+        }
         self.model = model;
     }
 }
