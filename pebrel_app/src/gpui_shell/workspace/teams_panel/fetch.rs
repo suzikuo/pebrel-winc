@@ -909,6 +909,37 @@ pub(super) fn default_add_member(project_id: &str, member: NewTeamMember) -> Res
     default_hub_client().add_team_member(project_id, &member).map_err(|error| error.to_string())
 }
 
+/// The GPUI test scheduler runs background tasks inline. Keep fixture HTTP
+/// off that scheduler so tests can drive navigation with a response held open.
+pub(super) fn spawn_polish_request<T: Send + 'static>(
+    cx: &Context<TeamsPanel>,
+    request: impl FnOnce() -> Result<T, crate::teams::HubError> + Send + 'static,
+) -> Task<Result<T, crate::teams::HubError>> {
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    {
+        use std::sync::mpsc::{TryRecvError, channel};
+        let (send, receive) = channel();
+        std::thread::spawn(move || {
+            let _ = send.send(request());
+        });
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            // Only the test thread may wake tasks on GPUI's simulated scheduler.
+            loop {
+                match receive.try_recv() {
+                    Ok(result) => return result,
+                    Err(TryRecvError::Empty) => executor.timer(Duration::from_millis(1)).await,
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(crate::teams::HubError::Unavailable("fixture request cancelled".into()));
+                    },
+                }
+            }
+        })
+    }
+    #[cfg(not(all(test, feature = "gpui-test-support")))]
+    cx.background_executor().spawn(async move { request() })
+}
+
 pub(super) fn default_hub_client() -> HubClient {
     let endpoint = discover_hub(crate::teams::default_home().as_deref())
         .unwrap_or_else(|| HubEndpoint { url: FALLBACK_HUB_URL.to_owned() });

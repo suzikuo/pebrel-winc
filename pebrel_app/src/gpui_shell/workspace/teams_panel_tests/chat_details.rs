@@ -4,6 +4,9 @@ use super::*;
 use crate::gpui_shell::workspace::teams_panel::chat_details::ChatDetailView;
 use gpui::Focusable as _;
 
+#[path = "polish_interactions.rs"]
+mod polish_interactions;
+
 fn chat_with_details() -> TeamsSnapshot {
     let mut data = snapshot();
     data.approvals.clear();

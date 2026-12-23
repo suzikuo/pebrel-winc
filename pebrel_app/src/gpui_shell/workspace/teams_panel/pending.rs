@@ -2,6 +2,7 @@
 use super::chat_details::ChatDetailView;
 use super::*;
 use crate::teams::{HeldMember, HubError, PendingAction, PendingPage, PendingTarget};
+use fetch::spawn_polish_request;
 
 #[derive(Default)]
 pub(super) struct PendingView {
@@ -78,9 +79,9 @@ impl TeamsPanel {
         let member = member.to_owned();
         let lookup = member.clone();
         let request_project = project.clone();
-        let append = cursor.is_some();
+        let previous_batch = cursor.as_ref().and(view.page.as_ref()).map(|page| page.batch_version);
         let endpoint = self.endpoint.clone();
-        let request = cx.background_executor().spawn(async move {
+        let request = spawn_polish_request(cx, move || {
             let client = endpoint
                 .map(crate::teams::HubClient::new)
                 .unwrap_or_else(fetch::default_hub_client);
@@ -96,9 +97,12 @@ impl TeamsPanel {
                 view.task = None;
                 match result {
                     Ok(mut page) if page.member_id == member => {
-                        if append
+                        if previous_batch.is_some_and(|batch| batch != page.batch_version) {
+                            panel.reload_pending_batch(&member, cx);
+                            return;
+                        }
+                        if previous_batch.is_some()
                             && let Some(previous) = view.page.as_mut()
-                            && previous.batch_version == page.batch_version
                         {
                             page.messages.retain(|message| {
                                 !previous.messages.iter().any(|old| old.id == message.id)
@@ -119,6 +123,15 @@ impl TeamsPanel {
             });
         }));
         cx.notify();
+    }
+
+    fn reload_pending_batch(&mut self, member: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.chat_detail.pending.as_mut() {
+            view.page = None;
+            view.expanded = None;
+            view.notice = Some("暂缓批次已变更".into());
+            self.load_pending(member, None, cx);
+        }
     }
 
     fn update_pending_summary(&mut self, member: &str, held_total: u64, batch_version: u64) {
@@ -152,7 +165,7 @@ impl TeamsPanel {
         let lookup = member.clone();
         let request_project = project.clone();
         let endpoint = self.endpoint.clone();
-        let request = cx.background_executor().spawn(async move {
+        let request = spawn_polish_request(cx, move || {
             let client = endpoint
                 .map(crate::teams::HubClient::new)
                 .unwrap_or_else(fetch::default_hub_client);
@@ -193,10 +206,7 @@ impl TeamsPanel {
                     Err(HubError::Rejected { status: 409, message })
                         if message == "stale_batch_version" =>
                     {
-                        view.page = None;
-                        view.expanded = None;
-                        view.notice = Some("暂缓批次已变更，正在重新加载".into());
-                        panel.load_pending(&member, None, cx);
+                        panel.reload_pending_batch(&member, cx);
                     },
                     Ok(_) => view.error = Some("响应中的成员与当前成员不一致".into()),
                     Err(error) => view.error = Some(error.to_string()),
@@ -246,8 +256,11 @@ impl TeamsPanel {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("teams-pending-confirm").danger().label("全部跳过").on_click(
-                            move |_, window, cx| {
+                        Button::new("teams-pending-confirm")
+                            .danger()
+                            .label("全部跳过")
+                            .debug_selector(|| "teams-pending-confirm".into())
+                            .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 if let Some(panel) = owner.upgrade() {
                                     panel.update(cx, |panel, cx| {
@@ -261,8 +274,7 @@ impl TeamsPanel {
                                         }
                                     });
                                 }
-                            },
-                        ),
+                            }),
                     ),
             )
         });
@@ -295,6 +307,7 @@ impl TeamsPanel {
                     Button::new("teams-pending-refresh")
                         .small()
                         .ghost()
+                        .debug_selector(|| "teams-pending-refresh".into())
                         .label(if view.error.is_some() { "重试" } else { "刷新" })
                         .disabled(busy)
                         .on_click(cx.listener(move |panel, _, _, cx| {
@@ -303,11 +316,21 @@ impl TeamsPanel {
                 ),
             );
         if busy {
-            section = section.child(div().text_xs().child("正在处理…"));
+            section = section.child(
+                div()
+                    .text_xs()
+                    .debug_selector(|| "teams-pending-loading".into())
+                    .child("正在处理…"),
+            );
         }
         if let Some(error) = &view.error {
-            section =
-                section.child(div().text_xs().text_color(cx.theme().danger).child(error.clone()));
+            section = section.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .debug_selector(|| "teams-pending-error".into())
+                    .child(error.clone()),
+            );
         }
         if let Some(notice) = &view.notice {
             section = section.child(div().text_xs().child(notice.clone()));
@@ -321,6 +344,7 @@ impl TeamsPanel {
                 Button::new("teams-pending-skip-batch")
                     .small()
                     .outline()
+                    .debug_selector(|| "teams-pending-skip-batch".into())
                     .label(format!("全部跳过 ({count})"))
                     .disabled(busy)
                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -366,6 +390,10 @@ impl TeamsPanel {
                     Button::new(SharedString::from(format!("teams-pending-item-{item}")))
                         .small()
                         .outline()
+                        .debug_selector({
+                            let item = item.clone();
+                            move || format!("teams-pending-item-{item}")
+                        })
                         .label(format!("{status} · {} · {thread}", message.from_id))
                         .on_click(cx.listener(move |panel, _, _, cx| {
                             if let Some(view) = panel.chat_detail.pending.as_mut() {
@@ -413,6 +441,7 @@ impl TeamsPanel {
                 Button::new("teams-pending-more")
                     .small()
                     .ghost()
+                    .debug_selector(|| "teams-pending-more".into())
                     .label("加载更多")
                     .disabled(busy)
                     .on_click(cx.listener(move |panel, _, _, cx| {

@@ -1,6 +1,7 @@
 //! Clear the human view of general through the tail captured for confirmation.
 use super::*;
 use crate::teams::ClearThread;
+use fetch::spawn_polish_request;
 use gpui_component::menu::PopupMenuItem;
 use std::{cell::RefCell, rc::Rc};
 
@@ -16,6 +17,7 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
         let enabled = self.can_clear_general();
         Button::new("teams-chat-channel-title")
+            .debug_selector(|| "teams-chat-channel-title".into())
             .small()
             .ghost()
             .min_w_0()
@@ -58,7 +60,7 @@ impl TeamsPanel {
         let channel = self.active_thread_id();
         let lookup = project.id.clone();
         let endpoint = self.endpoint.clone();
-        let request = cx.background_executor().spawn(async move {
+        let request = spawn_polish_request(cx, move || {
             let client = endpoint
                 .map(crate::teams::HubClient::new)
                 .unwrap_or_else(fetch::default_hub_client);
@@ -180,7 +182,7 @@ impl TeamsPanel {
         error.borrow_mut().take();
         let lookup = project.clone();
         let endpoint = self.endpoint.clone();
-        let request = cx.background_executor().spawn(async move {
+        let request = spawn_polish_request(cx, move || {
             let client = endpoint
                 .map(crate::teams::HubClient::new)
                 .unwrap_or_else(fetch::default_hub_client);
