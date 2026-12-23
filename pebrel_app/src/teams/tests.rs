@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     ThreadChange,
-    ApprovalConfigUpdate, ApprovalDecision, CONNECT_TIMEOUT, DisbandOptions, HubClient,
+    ApprovalConfigUpdate, ApprovalDecision, ApproverModel, CONNECT_TIMEOUT, DisbandOptions, HubClient,
     HubEndpoint, HubError, HttpResponse, NewTeamMember, READ_TIMEOUT, ProjectSummary, StartOptions,
     Transport, WRITE_TIMEOUT, board_tab_command_for, discover_hub, hub_tab_command_for,
     timeouts_for, valid_member_id,
@@ -93,7 +93,14 @@ fn agent_settings_and_clear_use_the_server_projections() {
     let config = client.set_approval_config("p", &ApprovalConfigUpdate {
         approver_model: Some("review".into()), ..Default::default()
     }).unwrap();
-    assert_eq!(config.approver_model.unwrap().apply_timing, "next_start");
+    let model = config.approver_model.unwrap();
+    assert_eq!(model.apply_timing, "next_start");
+    // Old projections without the new fields still deserialize and display.
+    assert_eq!(model.configured_model, None);
+    assert_eq!(model.http_enabled, None);
+    assert_eq!(model.effective_model.as_deref(), Some("review"));
+    assert_eq!(model.effective_runtime_model(), Some("review"));
+    assert_eq!(model.configured_value(), "review");
     let cleared = client.clear_thread("p", "general", 40).unwrap();
     assert_eq!((cleared.cleared_rowid, cleared.read_cursor_rowid, cleared.unread_count), (42, 43, 1));
     let requests = calls.requests();
@@ -105,6 +112,39 @@ fn agent_settings_and_clear_use_the_server_projections() {
     assert_eq!(payload(0), serde_json::json!({"cli":"qodercli","model":"next"}));
     assert_eq!(payload(1), serde_json::json!({"approver_model":"review"}));
     assert_eq!(payload(2), serde_json::json!({"tail_rowid":40}));
+}
+
+#[test]
+fn approver_projection_distinguishes_rules_approval_and_http_effective_model() {
+    let parse = |raw: &str| serde_json::from_str::<ApproverModel>(raw).expect("projection");
+    let rules = parse(r#"{"configured_model":null,"source":"none","http_enabled":false,
+        "effective_model":null,"editable":true,"apply_timing":"hot","env_override":false}"#);
+    assert!(rules.rules_only());
+    assert_eq!(rules.effective_runtime_model(), None);
+    assert_eq!(rules.configured_value(), "");
+    assert!(!rules.has_configured_model());
+
+    let model_only = parse(r#"{"configured_model":"qwen-max","source":"config","http_enabled":false,
+        "effective_model":null,"editable":true,"apply_timing":"next_start","env_override":false}"#);
+    assert!(model_only.rules_only());
+    assert_eq!(model_only.effective_runtime_model(), None);
+    assert_eq!(model_only.configured_value(), "qwen-max");
+    assert!(model_only.has_configured_model());
+    assert_eq!(model_only.apply_timing, "next_start");
+
+    let http_default = parse(r#"{"configured_model":null,"source":"default","http_enabled":true,
+        "effective_model":"deepseek-chat","editable":true,"apply_timing":"hot","env_override":false}"#);
+    assert!(!http_default.rules_only());
+    assert_eq!(http_default.effective_runtime_model(), Some("deepseek-chat"));
+    assert_eq!(http_default.source, "default");
+
+    let env_readonly = parse(r#"{"configured_model":"env-model","source":"env","http_enabled":true,
+        "effective_model":"env-model","editable":false,"apply_timing":"restart","env_override":true}"#);
+    assert!(!env_readonly.rules_only());
+    assert!(!env_readonly.editable);
+    assert!(env_readonly.env_override);
+    assert_eq!(env_readonly.effective_runtime_model(), Some("env-model"));
+    assert_eq!(env_readonly.configured_value(), "env-model");
 }
 
 #[test]

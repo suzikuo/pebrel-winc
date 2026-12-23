@@ -107,11 +107,10 @@ impl TeamsPanel {
         let selector = format!("teams-agent-capsule-{id}");
         let cli = if member.cli.trim().is_empty() { "default" } else { member.cli.trim() };
         let model = model_value(member);
-        let approval = is_approver(member).then(|| {
-            approval_model.map(|model| model.effective_model.clone())
-                .unwrap_or_else(|| "审批模型".into())
-        });
+        let approval = is_approver(member)
+            .then(|| super::settings_dialog::approver_model_capsule_label(approval_model));
         let label = approval.clone().unwrap_or_else(|| format!("{cli} · {model}"));
+        let max_width = if approval.is_some() { 190.0 } else { 115.0 };
         let edit = language.format(
             Message::WorkspaceTeamsWorkspaceEditAgentFor,
             &[("member", &format::member_name(member))],
@@ -119,7 +118,7 @@ impl TeamsPanel {
         Button::new(SharedString::from(selector.clone()))
             .small()
             .outline()
-            .max_w(px(115.))
+            .max_w(px(max_width))
             .min_w_0()
             .flex_shrink_0()
             .child(div().min_w_0().truncate().child(approval.unwrap_or_else(|| cli.to_owned())))

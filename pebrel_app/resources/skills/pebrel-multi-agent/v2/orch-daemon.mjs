@@ -5981,12 +5981,12 @@ export async function startDaemon({
           const applied = approver.config.model === nextApproverModel;
           const afterModel = approverModelProjection(applied ? "hot" : "next_start");
           approverModelApply = { applied, apply_timing: applied ? "hot" : "next_start",
-            effective_model: approver.config.model, previous_model: beforeModel.effective_model };
-          if (beforeModel.effective_model !== approver.config.model) {
+            effective_model: afterModel.effective_model, previous_model: beforeModel.effective_model };
+          if (beforeModel.configured_model !== nextApproverModel) {
             auditApprovalDecision({ actor: "human:approval-config", action: "approver_model_change", target: "approver.json",
-              decision: approver.config.model, rule: `prev=${beforeModel.effective_model}`, layer: "L0-config" });
+              decision: nextApproverModel, rule: `prev=${beforeModel.configured_model ?? "none"}`, layer: "L0-config" });
             emitDaemonEvent("approval.approver_model_changed", "config", "approval", {
-              prev_model: beforeModel.effective_model, model: approver.config.model,
+              prev_model: beforeModel.configured_model, model: nextApproverModel,
               applied, apply_timing: approverModelApply.apply_timing, source: afterModel.source,
             });
           }

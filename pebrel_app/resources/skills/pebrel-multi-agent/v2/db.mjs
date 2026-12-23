@@ -13,6 +13,7 @@ import { createRequire } from "node:module";
 import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
 import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
 import { jointReviewCanRespond, jointReviewView, jointSubmittedMembers, listJointReviews, openJointMessageReview } from "./joint-review-store.mjs";
+import { mentionTargets } from "./mentions.mjs";
 import { TURN_SCHEMA } from "./turn-ledger.mjs";
 import { PROTOCOL_SCHEMA } from "./protocol-engine.mjs";
 import { MEMBER_QUOTA_SCHEMA } from "./member-quota.mjs";
@@ -1393,9 +1394,11 @@ export class OrchStore {
     if (!recipients && to_id === 'all' && ['human', 'user'].includes(from_id) && ['chat', 'reply'].includes(kind)) {
       const group = this.groupRoster();
       const { roster, eligible, target } = this.groupRoute(thread_id, group);
-      const mentions = new Set(Array.from(String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]));
+      const known = group.members.map(member => member.id);
+      const { broadcast, ids } = mentionTargets(body, known);
+      const mentions = new Set(ids);
       recipients = roster.filter(id => mentions.has(id) && id !== 'approver');
-      if (mentions.has('all') || mentions.has('全员')) recipients = eligible;
+      if (broadcast) recipients = eligible;
       else if (target && !group.members.some(m => mentions.has(m.id))) to_id = target;
     }
     const ctx = ['human', 'user', 'system'].includes(from_id) ? null : senderContext ?? this.senderContext?.(from_id);

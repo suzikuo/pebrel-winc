@@ -89,10 +89,13 @@ fn approver_capsule_opens_the_effective_model_in_read_only_mode(cx: &mut TestApp
     panel.update(window, |panel, cx| {
         panel.data.members[0].is_approver = true;
         panel.data.approval_config.approver_model = Some(crate::teams::ApproverModel {
-            effective_model: "env-model".into(),
+            configured_model: Some("env-model".into()),
             source: "env".into(),
+            http_enabled: Some(true),
+            effective_model: Some("env-model".into()),
             editable: false,
             apply_timing: "restart".into(),
+            env_override: true,
         });
         cx.notify();
     });

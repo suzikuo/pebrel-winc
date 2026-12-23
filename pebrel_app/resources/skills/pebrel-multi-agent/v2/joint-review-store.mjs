@@ -1,11 +1,13 @@
+import { mentionTargets } from "./mentions.mjs";
+
 // Joint review state shares the source message's transaction and the delivery queue.
 export function openJointMessageReview(store, emit, message, requestedOwner, receipts) {
   if (!['human', 'user'].includes(message.from_id)) return null;
-  const mentions = Array.from(message.body.matchAll(/@([\p{L}\p{N}_-]+)/gu), match => match[1]);
-  if (mentions.some(id => /^(?:all|全员|所有人)$/iu.test(id))) return null;
   const recipients = receipts.map(entry => entry.member).filter(id => store.getMember(id));
+  const { broadcast, ids } = mentionTargets(message.body, store.listMembers().map(member => member.id));
+  if (broadcast) return null;
   if (recipients.length < 2) return null;
-  const ordered = [...new Set([...mentions.filter(id => recipients.includes(id)), ...recipients])];
+  const ordered = [...new Set([...ids.filter(id => recipients.includes(id)), ...recipients])];
   const owner = recipients.includes(requestedOwner) ? requestedOwner : ordered[0];
   const reviewers = ordered.filter(id => id !== owner);
   store.db.prepare(`INSERT INTO joint_reviews

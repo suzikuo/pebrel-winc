@@ -5073,16 +5073,18 @@ export async function startHub({
           if (!project.bus) return sendJson(res, 503, { ok: false, error: "daemon_offline_team_unavailable" });
           let approverModelApply = null;
           if (approverModel) {
-            const beforeModel = resolveApproverModel({ configPath: path.join(project.bus, "v2", "approver.json"), env: process.env, applyTiming: "next_start" });
+            const configPath = path.join(project.bus, "v2", "approver.json");
+            const beforeModel = resolveApproverModel({ configPath, env: process.env, applyTiming: "next_start" });
             if (beforeModel.env_override) {
               return sendJson(res, 409, { ok: false, error: "approver_model_env_override", approver_model: beforeModel });
             }
             try {
-              writeApproverModelFile(path.join(project.bus, "v2", "approver.json"), approverModel);
+              writeApproverModelFile(configPath, approverModel);
             } catch (err) {
               return sendJson(res, 400, { ok: false, error: "approver_config_write_failed", detail: String(err?.message || err) });
             }
-            approverModelApply = { applied: false, apply_timing: "next_start", effective_model: approverModel, previous_model: beforeModel.effective_model };
+            const afterModel = resolveApproverModel({ configPath, env: process.env, applyTiming: "next_start" });
+            approverModelApply = { applied: false, apply_timing: "next_start", effective_model: afterModel.effective_model, previous_model: beforeModel.effective_model };
           }
           if (mode || policy) {
             try {

@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.24",
+      "version": "2.8.25",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -88,8 +88,8 @@
           "len": 21343
         },
         "v2/approver.mjs": {
-          "sha256": "4bfc2666b7ee46f4f526d058620b6d2a89a25b9ba900ed04248145022fd9a044",
-          "len": 26922
+          "sha256": "cafdb13676dedfed01e844be3be0cf5a00a0a861013dcbd02306d68e678e7f0d",
+          "len": 27258
         },
         "v2/attention-dispatcher.mjs": {
           "sha256": "8681e6532c632cb2e2ca68aa01e3f3703bdd5f971f7fd83cabeb62437e4b8ecc",
@@ -108,8 +108,8 @@
           "len": 16256
         },
         "v2/collaboration.mjs": {
-          "sha256": "cff02dff7dc1844ef0f158b7b0d2bbcd944b277dc0f52719f19341e878df0927",
-          "len": 21439
+          "sha256": "a45cb1e192741297f37fdb885bbe2e19d9843d2881a59be2356c98693bbda88e",
+          "len": 21396
         },
         "v2/command-inbox.mjs": {
           "sha256": "79ef22eb601a917cf202ba3ac283f7b7d8adeb6ea6b77ce29169943434eb47e6",
@@ -120,8 +120,8 @@
           "len": 895
         },
         "v2/db.mjs": {
-          "sha256": "c9bbab0205d3bd2fecd00cde425f779d84308a6acb87ca57310308b5774c1147",
-          "len": 215045
+          "sha256": "10cf2f7e78b71059e8c93bf8754d9ce1de3bd6479972f5f13a16a131d396304f",
+          "len": 215115
         },
         "v2/delivery.mjs": {
           "sha256": "ff37f2e412ef2cbb3f11b52864f33942c74030a053c037290eb5ad91878c62ad",
@@ -144,8 +144,8 @@
           "len": 6347
         },
         "v2/joint-review-store.mjs": {
-          "sha256": "23f242d06af70a83eeec45c987f2d394ee8329e49b02f0ec0f1f4cf0c6db73f5",
-          "len": 4868
+          "sha256": "8b974aef66fcb58707aea2ab3266f96d75394c393037fabc9d9a08df0c70bd1f",
+          "len": 4870
         },
         "v2/keepalive.mjs": {
           "sha256": "8ef7eeca19957d507360af48e8a128ae4e8a4424f4d99422bb110f1c9401c1bb",
@@ -179,6 +179,10 @@
           "sha256": "9ee41734749ba48fd337c66156b3d76b51840c5bb6ab6641de2811e3c210e98b",
           "len": 17802
         },
+        "v2/mentions.mjs": {
+          "sha256": "2899b959976615db9164554a2389429660e0fff82783a74f591be93efaa888b3",
+          "len": 5487
+        },
         "v2/merge-worker.mjs": {
           "sha256": "334e70911ffa947a1e4950f49ac59c7a732a8c05c926cf2f884242996a7b443d",
           "len": 34823
@@ -192,16 +196,16 @@
           "len": 14466
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "55ce9c5ff4e6898554c5d22b4ec364430f9d4254ab5bf60d0398f1fd258c9e9e",
-          "len": 334424
+          "sha256": "2cd3abc9b2e43589388f89a9865e4a1fdbd4d9c6108a3481a8d4f2ab2b0bdf14",
+          "len": 334430
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "cd8419f51f8114040c6edf9270daf24ae210230ad359d25875dc64ab94b867bb",
-          "len": 221703
+          "sha256": "a6472a7d7e4e7dff1ad5d39483d16001f07a88ce7a50ffb6057ad91e480c72e3",
+          "len": 221826
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",

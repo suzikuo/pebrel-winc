@@ -84,12 +84,22 @@ pub struct PendingChange {
     pub status: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ApproverModel {
-    pub effective_model: String,
+    #[serde(default)]
+    pub configured_model: Option<String>,
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub http_enabled: Option<bool>,
+    #[serde(default)]
+    pub effective_model: Option<String>,
+    #[serde(default)]
     pub editable: bool,
+    #[serde(default)]
     pub apply_timing: String,
+    #[serde(default)]
+    pub env_override: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -120,6 +130,33 @@ pub struct ClearThread {
     pub cleared_rowid: u64,
     pub read_cursor_rowid: u64,
     pub unread_count: u64,
+}
+
+impl ApproverModel {
+    /// A projection that explicitly reports HTTP approval disabled still runs the
+    /// built-in rule approver; legacy projections without the flag keep their
+    /// previous effective-model display for deserialization compatibility.
+    pub fn rules_only(&self) -> bool {
+        self.http_enabled == Some(false)
+    }
+
+    pub fn effective_runtime_model(&self) -> Option<&str> {
+        if self.rules_only() {
+            return None;
+        }
+        self.effective_model.as_deref().filter(|model| !model.trim().is_empty())
+    }
+
+    pub fn configured_value(&self) -> &str {
+        self.configured_model
+            .as_deref()
+            .or_else(|| self.http_enabled.is_none().then_some(self.effective_model.as_deref()).flatten())
+            .unwrap_or("")
+    }
+
+    pub fn has_configured_model(&self) -> bool {
+        self.configured_model.as_deref().is_some_and(|model| !model.trim().is_empty())
+    }
 }
 
 impl HubClient {

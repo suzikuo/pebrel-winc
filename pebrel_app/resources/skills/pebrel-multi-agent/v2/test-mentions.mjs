@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { OrchStore } from "./db.mjs";
+import { Collaboration } from "./collaboration.mjs";
+import { mentionTargets, scanMentions } from "./mentions.mjs";
+import { validateTeam } from "./orch-hub.mjs";
+
+function fixture(t, members = ["pm", "dev", "qa"]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-mentions-"));
+  const store = new OrchStore(path.join(dir, "state.sqlite"));
+  members.forEach((id, index) => store.upsertMember({
+    id, role: id, cli: "pi", state: "idle", pane_id: index + 1,
+  }));
+  store.ensureThread({ id: "general", kind: "team" });
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { store, dir };
+}
+
+const receipts = (store, message) => JSON.parse(store.getMessage(message.id).receipts_json);
+
+test("mention scanner preserves ids, Chinese adjacency, longest match and protected spans", () => {
+  const ids = ["pm", "pm2", "dev", "dev-long", "qa", "张三", "张三丰", "all"];
+  assert.deepEqual(mentionTargets("请@pm在吗", ids), { broadcast: false, ids: ["pm"] });
+  assert.deepEqual(mentionTargets("@所有人在吗", ids), { broadcast: true, ids: [] });
+  assert.deepEqual(mentionTargets("@pm@qa 同行相邻", ids), { broadcast: false, ids: ["pm", "qa"] });
+  // ASCII id runs stay whole: known longer id wins, unknown continuation splits nothing.
+  assert.deepEqual(mentionTargets("@pm2 hi", ids), { broadcast: false, ids: ["pm2"] });
+  assert.deepEqual(mentionTargets("@pm-long hi", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(mentionTargets("@dev-longx hi", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(mentionTargets("@dev-long hi", ids), { broadcast: false, ids: ["dev-long"] });
+  // Historical Unicode ids remain matchable, with longest-prefix preference.
+  assert.deepEqual(mentionTargets("@张三在吗", ids), { broadcast: false, ids: ["张三"] });
+  assert.deepEqual(mentionTargets("@张三丰在吗", ids), { broadcast: false, ids: ["张三丰"] });
+  // Case constraints stay exact for both member ids and the `all` alias.
+  assert.deepEqual(mentionTargets("@PM @All @qa", ids), { broadcast: false, ids: ["qa"] });
+  // Protected spans never produce recipients.
+  assert.deepEqual(mentionTargets("`@pm` @qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("```\n@pm @全员\n```\n@dev", ids), { broadcast: false, ids: ["dev"] });
+  assert.deepEqual(mentionTargets("~~~\n@pm\n~~~\n@qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("\\@pm @qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("https://example.com/@pm @qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("mail pm@example.com @qa", ids), { broadcast: false, ids: ["qa"] });
+  assert.deepEqual(mentionTargets("@unknown @pm2x", ids), { broadcast: false, ids: [] });
+  assert.deepEqual(scanMentions("@全员 @pm", ids).map(({ id, broadcast }) => [id, broadcast]), [["全员", true], ["pm", false]]);
+  const aliases = mentionTargets("@all @全员 @所有人", ids);
+  assert.deepEqual(aliases, { broadcast: true, ids: [] });
+});
+
+test("mention scanner keeps legacy Unicode db members supported while config ids stay ASCII", () => {
+  assert.ok(validateTeam({ members: [{ id: "张三", role: "dev", cli: "pi" }] })
+    .some((error) => error.path === "members[0].id"));
+});
+
+test("human group delivery uses one scanner for ordinary, broadcast and unknown mentions", (t) => {
+  const { store } = fixture(t);
+  const send = (body) => store.sendMessage({ thread_id: "general", from_id: "human", to_id: "all", body });
+  assert.deepEqual(receipts(store, send("请@pm在吗")), { pm: "queued" });
+  assert.deepEqual(receipts(store, send("请@pm在吗 @qa")), { pm: "queued", qa: "queued" });
+  // Broadcast wins even when named ids are present.
+  assert.deepEqual(receipts(store, send("@所有人在吗 @pm")), { pm: "queued", dev: "queued", qa: "queued" });
+  assert.deepEqual(receipts(store, send("@全员 同步")), { pm: "queued", dev: "queued", qa: "queued" });
+  assert.deepEqual(receipts(store, send("@all 同步")), { pm: "queued", dev: "queued", qa: "queued" });
+  // Unknown, protected and split ASCII runs do not notify known short ids.
+  assert.equal(receipts(store, send("@unknown @pm2")), null);
+  assert.deepEqual(receipts(store, send("`@pm` \\@pm https://x.test/@pm pm@example.com @qa")), { qa: "queued" });
+});
+
+test("legacy Unicode member ids still resolve in ordinary delivery", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "张三"]);
+  const message = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "all", body: "请@张三在吗" });
+  assert.deepEqual(receipts(store, message), { 张三: "queued" });
+});
+
+test("group protocol delivery limits recipients and checks mentioned protocol members", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "outside"]);
+  store.ensureThread({ id: "group", kind: "chat" });
+  const collaboration = new Collaboration(store, { route: () => "pm" });
+  collaboration.protocol.override("group", { revision: 0, participants: { pm: "member", qa: "member" } });
+  // Human routing only delivers to the protocol participant roster.
+  const message = store.sendMessage({ thread_id: "group", from_id: "human", to_id: "all", body: "请@qa在吗 @dev" });
+  assert.deepEqual(receipts(store, message), { qa: "queued" });
+  // Agent sends validate every known mentioned member against the protocol.
+  assert.throws(() => collaboration.send("pm", { to: "all", thread_id: "group", body: "请@outside在吗" }),
+    (error) => error.code === "thread_membership_required" && error.status === 403);
+  assert.throws(() => collaboration.send("pm", { to: "dev", thread_id: "group", body: "hi" }),
+    (error) => error.code === "thread_membership_required" && error.status === 403);
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "请@qa在吗" }).thread_id, "group");
+  // Broadcast aliases and protected mentions never trigger membership checks.
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "@所有人在吗" }).thread_id, "group");
+  assert.equal(collaboration.send("pm", { to: "all", thread_id: "group", body: "`@outside` @unknown" }).thread_id, "group");
+});
+
+test("joint review uses scanned mention order and treats protected broadcast text literally", (t) => {
+  const { store } = fixture(t, ["pm", "dev", "qa", "张三"]);
+  const sendJoint = (body, extra = {}) => store.sendJointMessage({
+    thread_id: "general", from_id: "human", to_id: "all", body, ...extra,
+  });
+  const first = sendJoint("请@qa在吗 @dev 复核", { joint_owner: "dev" });
+  assert.ok(first.joint_review);
+  assert.equal(first.joint_review.owner_id, "dev");
+  assert.deepEqual(first.joint_review.reviewers, ["qa"]);
+  assert.deepEqual(receipts(store, first.message), { qa: "queued", dev: "queued" });
+
+  const second = sendJoint("`@所有人` 请@qa @dev 复核");
+  assert.ok(second.joint_review);
+  assert.equal(second.joint_review.owner_id, "qa");
+  assert.deepEqual(second.joint_review.reviewers, ["dev"]);
+
+  // A real broadcast stays a channel notification, never a joint review.
+  const broadcast = sendJoint("@所有人在吗 @pm @dev");
+  assert.equal(broadcast.joint_review, null);
+  assert.deepEqual(receipts(store, broadcast.message), { pm: "queued", dev: "queued", qa: "queued", 张三: "queued" });
+
+  // Legacy Unicode member participates in joint ordering like any other id.
+  const unicode = sendJoint("请@张三 @dev 复核", { joint_owner: "dev" });
+  assert.ok(unicode.joint_review);
+  assert.equal(unicode.joint_review.owner_id, "dev");
+  assert.deepEqual(unicode.joint_review.reviewers, ["张三"]);
+  const unicodeOwner = sendJoint("请@张三 @dev 复核");
+  assert.equal(unicodeOwner.joint_review.owner_id, "张三");
+  assert.deepEqual(unicodeOwner.joint_review.reviewers, ["dev"]);
+});

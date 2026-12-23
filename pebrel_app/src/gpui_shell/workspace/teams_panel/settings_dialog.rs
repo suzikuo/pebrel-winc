@@ -5,12 +5,55 @@ use super::*;
 use crate::teams::ApprovalConfigUpdate;
 use pebrel_settings::MultiMentionDefault;
 
-fn approver_model_source(model: &crate::teams::ApproverModel) -> &'static str {
+pub(super) fn approver_model_source(model: &crate::teams::ApproverModel) -> &'static str {
     match model.source.as_str() {
         "env" => "环境变量 ORCH_APPROVER_MODEL",
         "config" => "团队审批配置",
         "default" => "默认值",
+        "none" => "未配置",
         _ => "未知来源",
+    }
+}
+
+fn approver_model_http_label(model: &crate::teams::ApproverModel) -> &'static str {
+    match model.http_enabled {
+        Some(true) => "已启用",
+        Some(false) => "未启用（走内置规则审批）",
+        None => "旧投影未提供",
+    }
+}
+
+fn approver_model_timing_label(model: &crate::teams::ApproverModel) -> String {
+    match model.apply_timing.as_str() {
+        "hot" => "保存后立即生效".into(),
+        "next_start" => "下次启动审批服务时生效".into(),
+        "restart" => "环境变量覆盖，重启服务后生效".into(),
+        "" => "未知".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// Label shared by member capsules and settings so every surface reads the
+/// same projection: rules approval never presents a model as effective.
+pub(super) fn approver_model_capsule_label(
+    model: Option<&crate::teams::ApproverModel>,
+) -> String {
+    let Some(model) = model else {
+        return "审批模型".into();
+    };
+    match model.effective_runtime_model() {
+        Some(effective) if !model.rules_only() => effective.to_owned(),
+        _ if model.has_configured_model() => "规则审批（未启用 HTTP）".into(),
+        _ => "规则审批（未配置模型）".into(),
+    }
+}
+
+fn approver_model_status_label(model: &crate::teams::ApproverModel) -> String {
+    match model.effective_runtime_model() {
+        Some(effective) if !model.rules_only() => {
+            format!("{effective} · {}", approver_model_source(model))
+        }
+        _ => approver_model_capsule_label(Some(model)),
     }
 }
 
@@ -24,7 +67,7 @@ fn approver_model_button(
         .outline()
         .label(model.map_or_else(
             || "审批模型不可用".into(),
-            |model| format!("审批模型 · {} · {}", model.effective_model, approver_model_source(model)),
+            |model| format!("审批模型 · {}", approver_model_status_label(model)),
         ))
         .disabled(model.is_none())
         .on_click(move |_, window, cx| {
@@ -38,7 +81,7 @@ impl TeamsPanel {
     pub(super) fn open_approver_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.data.project.as_ref().map(|project| project.id.clone()) else { return };
         let value = self.data.approval_config.approver_model.as_ref()
-            .map(|model| model.effective_model.as_str()).unwrap_or_default();
+            .map(|model| model.configured_value()).unwrap_or("");
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         self.settings_feedback = None;
@@ -60,16 +103,24 @@ impl TeamsPanel {
                     .close_button(true);
             };
             let muted = cx.theme().muted_foreground;
+            let configured = model.configured_model.as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("未配置")
+                .to_owned();
+            let effective = model.effective_runtime_model()
+                .unwrap_or("无（走内置规则审批）")
+                .to_owned();
             content = content
-                .child(views::detail_row("有效模型", model.effective_model.clone(), muted))
-                .child(views::detail_row("来源", approver_model_source(model).into(), muted));
+                .child(views::detail_row("显式配置模型", configured, muted))
+                .child(views::detail_row("来源", approver_model_source(model).into(), muted))
+                .child(views::detail_row("HTTP 审批", approver_model_http_label(model).into(), muted))
+                .child(views::detail_row("当前有效模型", effective, muted))
+                .child(views::detail_row("生效时间", approver_model_timing_label(model), muted));
             if model.editable {
                 content = content.child(Input::new(&input).w_full().accessibility_id("teams-approver-model"));
-                content = content.child(div().text_xs().child(if model.apply_timing == "next_start" {
-                    "下次启动审批服务时生效"
-                } else {
-                    "保存后立即生效"
-                }));
+                if model.rules_only() {
+                    content = content.child(div().text_xs().child("未启用 HTTP 审批，保存模型后仍走内置规则审批。"));
+                }
             } else {
                 content = content.child(div().text_xs().child("由环境变量覆盖，当前为只读。"));
             }
@@ -81,7 +132,7 @@ impl TeamsPanel {
             }
             let value = input.read(cx).value().trim().to_owned();
             let can_save = model.editable && !panel.approval_saving && panel.online
-                && !value.is_empty() && value.chars().count() <= 200 && value != model.effective_model;
+                && !value.is_empty() && value.chars().count() <= 200 && value != model.configured_value();
             let owner = owner.clone();
             let project = project.clone();
             let mut footer = DialogFooter::new().child(
@@ -556,4 +607,47 @@ impl TeamsPanel {
         cx.notify();
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::teams::ApproverModel;
+
+    fn projection(source: &str, http: Option<bool>, model: Option<&str>, effective: Option<&str>) -> ApproverModel {
+        ApproverModel {
+            configured_model: model.map(str::to_owned),
+            source: source.to_owned(),
+            http_enabled: http,
+            effective_model: effective.map(str::to_owned),
+            editable: source != "env",
+            apply_timing: if source == "env" { "restart".into() } else { "hot".into() },
+            env_override: source == "env",
+        }
+    }
+
+    #[test]
+    fn approver_labels_follow_the_shared_http_projection() {
+        let rules = projection("none", Some(false), None, None);
+        assert_eq!(approver_model_capsule_label(Some(&rules)), "规则审批（未配置模型）");
+        assert_eq!(approver_model_status_label(&rules), "规则审批（未配置模型）");
+
+        let configured_only = projection("config", Some(false), Some("qwen-max"), None);
+        assert_eq!(approver_model_capsule_label(Some(&configured_only)), "规则审批（未启用 HTTP）");
+        assert_eq!(approver_model_source(&configured_only), "团队审批配置");
+
+        let http_default = projection("default", Some(true), None, Some("deepseek-chat"));
+        assert_eq!(approver_model_capsule_label(Some(&http_default)), "deepseek-chat");
+        assert_eq!(approver_model_status_label(&http_default), "deepseek-chat · 默认值");
+
+        let env_rules = projection("env", Some(false), Some("env-model"), None);
+        assert_eq!(approver_model_capsule_label(Some(&env_rules)), "规则审批（未启用 HTTP）");
+        assert!(!env_rules.editable);
+
+        // Legacy projections without the HTTP flag keep their effective display.
+        let legacy = projection("config", None, None, Some("review"));
+        assert_eq!(approver_model_capsule_label(Some(&legacy)), "review");
+        assert_eq!(approver_model_status_label(&legacy), "review · 团队审批配置");
+        assert_eq!(approver_model_capsule_label(None), "审批模型");
+    }
 }

@@ -282,15 +282,66 @@ test("B2 approver model single source and lead pending-agent helpers", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-b2-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const configPath = path.join(dir, "v2", "approver.json");
+  const credential = ["local", "fixture", "credential"].join("-");
+  const writeConfig = (value) => {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(value));
+  };
+  // No config: rules approval, no effective model.
   assert.deepEqual(resolveApproverModel({ configPath, env: {} }), {
-    effective_model: "deepseek-chat", source: "default", editable: true, apply_timing: "hot", env_override: false,
+    configured_model: null, source: "none", http_enabled: false, effective_model: null,
+    editable: true, apply_timing: "hot", env_override: false,
   });
+  // Model-only config stays editable but is not an effective runtime model.
   writeApproverModelFile(configPath, "legacy-x");
-  assert.equal(resolveApproverModel({ configPath, env: {} }).effective_model, "legacy-x");
-  assert.equal(resolveApproverModel({ configPath, env: {} }).source, "config");
+  assert.deepEqual(resolveApproverModel({ configPath, env: {} }), {
+    configured_model: "legacy-x", source: "config", http_enabled: false, effective_model: null,
+    editable: true, apply_timing: "hot", env_override: false,
+  });
+  assert.deepEqual(resolveApproverModel({ configPath, env: {}, applyTiming: "next_start" }), {
+    configured_model: "legacy-x", source: "config", http_enabled: false, effective_model: null,
+    editable: true, apply_timing: "next_start", env_override: false,
+  });
+  // Environment model override stays read-only even without HTTP approval.
   const envView = resolveApproverModel({ configPath, env: { ORCH_APPROVER_MODEL: " env-model " } });
-  assert.deepEqual(envView, { effective_model: "env-model", source: "env", editable: false, apply_timing: "restart", env_override: true });
+  assert.deepEqual(envView, {
+    configured_model: "env-model", source: "env", http_enabled: false, effective_model: null,
+    editable: false, apply_timing: "restart", env_override: true,
+  });
   assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).model, "legacy-x");
+  // Only URL or only credential never enables HTTP approval.
+  writeConfig({ model: "only-url-model", api_base: "http://127.0.0.1:9/v1" });
+  assert.equal(resolveApproverModel({ configPath, env: {} }).http_enabled, false);
+  assert.equal(resolveApproverModel({ configPath, env: {} }).effective_model, null);
+  assert.equal(resolveApproverModel({ configPath, env: {} }).configured_model, "only-url-model");
+  writeConfig({ model: "only-key-model", api_key: credential });
+  assert.equal(resolveApproverModel({ configPath, env: {} }).http_enabled, false);
+  assert.equal(resolveApproverModel({ configPath, env: {} }).effective_model, null);
+  writeConfig({ model: "only-key-model" });
+  assert.equal(resolveApproverModel({ configPath, env: { ORCH_APPROVER_API_BASE: "http://127.0.0.1:9/v1" } }).http_enabled, false);
+  // Base and credential may come from different sources, as loadApproverConfig does.
+  writeConfig({ model: "only-url-model", api_base: "http://127.0.0.1:9/v1" });
+  const crossSource = resolveApproverModel({ configPath, env: { ORCH_APPROVER_API_KEY: credential } });
+  assert.equal(crossSource.http_enabled, true);
+  assert.equal(crossSource.effective_model, "only-url-model");
+  // Real HTTP config makes the explicit model effective, or the default only then.
+  writeConfig({ api_base: "http://127.0.0.1:9/v1", api_key: credential, model: "http-model" });
+  assert.deepEqual(resolveApproverModel({ configPath, env: {} }), {
+    configured_model: "http-model", source: "config", http_enabled: true, effective_model: "http-model",
+    editable: true, apply_timing: "hot", env_override: false,
+  });
+  writeConfig({ api_base: "http://127.0.0.1:9/v1", api_key: credential });
+  assert.deepEqual(resolveApproverModel({ configPath, env: {} }), {
+    configured_model: null, source: "default", http_enabled: true, effective_model: "deepseek-chat",
+    editable: true, apply_timing: "hot", env_override: false,
+  });
+  // Environment HTTP + model wins and is read-only.
+  assert.deepEqual(resolveApproverModel({ configPath, env: {
+    ORCH_APPROVER_API_BASE: "http://127.0.0.1:9/v1", ORCH_APPROVER_API_KEY: credential, ORCH_APPROVER_MODEL: "env-model",
+  } }), {
+    configured_model: "env-model", source: "env", http_enabled: true, effective_model: "env-model",
+    editable: false, apply_timing: "restart", env_override: true,
+  });
   // Legacy team member model / llm_guard never override the canonical approver model.
   const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-polish-legacy-"));
   t.after(() => fs.rmSync(legacyDir, { recursive: true, force: true }));
@@ -298,7 +349,10 @@ test("B2 approver model single source and lead pending-agent helpers", (t) => {
     llm_guard: "agy:gemini-legacy:low",
     members: [{ id: "approver", role: "审批员", is_approver: true, cli: "agy", model: "gemini-legacy" }],
   }));
-  assert.equal(resolveApproverModel({ configPath: path.join(legacyDir, "v2", "approver.json"), env: {} }).effective_model, "deepseek-chat");
+  assert.deepEqual(resolveApproverModel({ configPath: path.join(legacyDir, "v2", "approver.json"), env: {} }), {
+    configured_model: null, source: "none", http_enabled: false, effective_model: null,
+    editable: true, apply_timing: "hot", env_override: false,
+  });
 
   const team = { members: [
     { id: "lead", role: "CEO", cli: "pi", model: "old-model", mode: "auto", effort: "high", is_coordinator: true },
@@ -364,16 +418,20 @@ test("B2 daemon approval model hot apply and env override read-only", async (t) 
   let res = await first.request("/approval/config");
   assert.equal(res.status, 200);
   assert.deepEqual(res.data.approver_model, {
-    effective_model: "deepseek-chat", source: "default", editable: true, apply_timing: "hot", env_override: false,
+    configured_model: null, source: "none", http_enabled: false, effective_model: null,
+    editable: true, apply_timing: "hot", env_override: false,
   });
   res = await first.request("/approval/config", { approver_model: "qwen-max" }, "PUT");
   assert.equal(res.status, 200);
-  assert.equal(res.data.approver_model.effective_model, "qwen-max");
+  assert.equal(res.data.approver_model.configured_model, "qwen-max");
+  assert.equal(res.data.approver_model.effective_model, null);
+  assert.equal(res.data.approver_model.http_enabled, false);
   assert.equal(res.data.approver_model.source, "config");
   assert.equal(res.data.approver_model.env_override, false);
   assert.equal(res.data.approver_model_apply.applied, true);
   assert.equal(res.data.approver_model_apply.apply_timing, "hot");
-  assert.equal(res.data.prev_approver_model, "deepseek-chat");
+  assert.equal(res.data.approver_model_apply.effective_model, null);
+  assert.equal(res.data.prev_approver_model, null);
   assert.equal(first.daemon.approver.config.model, "qwen-max");
   assert.equal(JSON.parse(fs.readFileSync(path.join(first.bus, "v2", "approver.json"), "utf8")).model, "qwen-max");
   assert.ok(first.daemon.store.listAudit(20).some((row) => row.action === "approver_model_change" && row.decision === "qwen-max"));
@@ -384,13 +442,39 @@ test("B2 daemon approval model hot apply and env override read-only", async (t) 
   const second = await daemonFixture(t, { env: { ORCH_APPROVER_MODEL: "env-forced" } });
   res = await second.request("/approval/config");
   assert.deepEqual(res.data.approver_model, {
-    effective_model: "env-forced", source: "env", editable: false, apply_timing: "restart", env_override: true,
+    configured_model: "env-forced", source: "env", http_enabled: false, effective_model: null,
+    editable: false, apply_timing: "restart", env_override: true,
   });
   res = await second.request("/approval/config", { approver_model: "qwen-max" }, "PUT");
   assert.equal(res.status, 409);
   assert.equal(res.data.error, "approver_model_env_override");
   assert.equal(second.daemon.approver.config.model, "env-forced");
   assert.equal(fs.existsSync(path.join(second.bus, "v2", "approver.json")), false, "env override never writes config");
+
+  const credential = ["local", "fixture", "credential"].join("-");
+  const httpFixture = await daemonFixture(t, {
+    env: {},
+    seed({ bus }) {
+      fs.mkdirSync(path.join(bus, "v2"), { recursive: true });
+      fs.writeFileSync(path.join(bus, "v2", "approver.json"), JSON.stringify({
+        api_base: "http://127.0.0.1:9/v1", api_key: credential,
+      }));
+    },
+  });
+  res = await httpFixture.request("/approval/config");
+  assert.deepEqual(res.data.approver_model, {
+    configured_model: null, source: "default", http_enabled: true, effective_model: "deepseek-chat",
+    editable: true, apply_timing: "hot", env_override: false,
+  });
+  res = await httpFixture.request("/approval/config", { approver_model: "qwen-max" }, "PUT");
+  assert.equal(res.status, 200);
+  assert.equal(res.data.approver_model.effective_model, "qwen-max");
+  assert.equal(res.data.approver_model.configured_model, "qwen-max");
+  assert.equal(res.data.approver_model.source, "config");
+  assert.equal(res.data.approver_model_apply.applied, true);
+  assert.equal(res.data.approver_model_apply.effective_model, "qwen-max");
+  assert.equal(res.data.prev_approver_model, "deepseek-chat");
+  assert.equal(httpFixture.daemon.approver.config.model, "qwen-max");
 });
 
 test("B1/B2/B3 daemon HTTP contracts: startup hold gate, pending API, lead next-start, clear watermark", async (t) => {
@@ -611,10 +695,14 @@ test("B2 hub offline/online lead next-start staging and approval model offline",
   res = await request(`/api/projects/${project.id}/approval/config`, { approver_model: "offline-model" }, "PUT");
   assert.equal(res.status, 200);
   assert.equal(res.data.applied, "next_start");
-  assert.equal(res.data.approver_model.effective_model, "offline-model");
+  assert.equal(res.data.approver_model.configured_model, "offline-model");
+  assert.equal(res.data.approver_model.effective_model, null);
+  assert.equal(res.data.approver_model.http_enabled, false);
+  assert.equal(res.data.approver_model.source, "config");
   assert.equal(res.data.approver_model.apply_timing, "next_start");
   assert.equal(res.data.approver_model_apply.applied, false);
   assert.equal(res.data.approver_model_apply.apply_timing, "next_start");
+  assert.equal(res.data.approver_model_apply.effective_model, null);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project.bus, "v2", "approver.json"), "utf8")).model, "offline-model");
   // Full PUT /team with a changed lead config is normalized into pending_agent.
   team = JSON.parse(fs.readFileSync(teamPath, "utf8"));

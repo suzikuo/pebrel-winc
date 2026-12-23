@@ -275,35 +275,27 @@ function readApproverConfigFile(configPath = null) {
 }
 
 // Single source of truth for the approver model projection. Environment override
-// wins and is read-only; otherwise approver.json `model`, then the historical
-// runtime default. Legacy member.model / team.llm_guard are intentionally ignored.
+// wins and is read-only; otherwise approver.json `model`. The model only becomes
+// the effective runtime model when HTTP approval is really enabled (api_base and
+// api_key, from env or approver.json); default model is effective only then.
+// Legacy member.model / team.llm_guard are intentionally ignored.
 export function resolveApproverModel({ configPath = null, env = process.env, applyTiming = "hot" } = {}) {
+  const fileCfg = readApproverConfigFile(configPath);
   const envModel = String(env?.ORCH_APPROVER_MODEL ?? "").trim();
-  if (envModel) {
-    return {
-      effective_model: envModel,
-      source: "env",
-      editable: false,
-      apply_timing: "restart",
-      env_override: true,
-    };
-  }
-  const fileModel = String(readApproverConfigFile(configPath)?.model ?? "").trim();
-  if (fileModel) {
-    return {
-      effective_model: fileModel,
-      source: "config",
-      editable: true,
-      apply_timing: applyTiming,
-      env_override: false,
-    };
-  }
+  const fileModel = String(fileCfg?.model ?? "").trim();
+  const configuredModel = envModel || fileModel || null;
+  const apiBase = (env?.ORCH_APPROVER_API_BASE || fileCfg?.api_base || "").trim().replace(/\/+$/, "");
+  const apiKey = (env?.ORCH_APPROVER_API_KEY || fileCfg?.api_key || "").trim();
+  const httpEnabled = Boolean(apiBase && apiKey);
+  const source = envModel ? "env" : fileModel ? "config" : httpEnabled ? "default" : "none";
   return {
-    effective_model: DEFAULT_APPROVER_MODEL,
-    source: "default",
-    editable: true,
-    apply_timing: applyTiming,
-    env_override: false,
+    configured_model: configuredModel,
+    source,
+    http_enabled: httpEnabled,
+    effective_model: httpEnabled ? configuredModel || DEFAULT_APPROVER_MODEL : null,
+    editable: !envModel,
+    apply_timing: envModel ? "restart" : applyTiming,
+    env_override: Boolean(envModel),
   };
 }
 

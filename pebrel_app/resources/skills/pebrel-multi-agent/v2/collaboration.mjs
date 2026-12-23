@@ -2,6 +2,7 @@ import { collaborationError, TurnLedger } from "./turn-ledger.mjs";
 import { ProtocolEngine } from "./protocol-engine.mjs";
 import { normalizeCardDefinition } from "./cards.mjs";
 import { jointReviewCanRespond } from "./joint-review-store.mjs";
+import { isBroadcastAlias, mentionTargets } from "./mentions.mjs";
 
 export const COMPOUND_ACTIONS = ["reply_ask", "approve_review", "request_rework", "submit_turn_artifact"];
 
@@ -232,9 +233,9 @@ export class Collaboration {
     }
     const threadId = input.thread_id || original?.thread_id || active || 'general';
     if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
-    const mentions = Array.from(String(input.body).matchAll(/@([\p{L}\p{N}_-]+)/gu), m => m[1]);
-    const known = mentions.length ? new Set(this.store.listMembers().map(member => member.id)) : null;
-    this.checkThread(threadId, actor, ...[input.to, ...mentions.filter(id => known.has(id))].filter(id => !['human', 'all', '全员'].includes(id)));
+    const known = this.store.listMembers().map(member => member.id);
+    const { ids } = mentionTargets(input.body, known);
+    this.checkThread(threadId, actor, ...[input.to, ...ids].filter(id => id !== 'human' && !isBroadcastAlias(id)));
     const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
       kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments }, senderContext);
     const wake = this.ledger.wakes.get(turn?.turn_epoch);
