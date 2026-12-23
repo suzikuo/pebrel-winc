@@ -356,7 +356,7 @@ impl SettingsPane {
                 crate::i18n::Message::SettingsKeymapBareDescription,
                 &[("combo", combo.as_str())],
             );
-            window.open_dialog(cx, move |dialog, window, _cx| {
+            crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
                 let pane = pane.clone();
                 let combo = combo.clone();
                 confirm_dialog(

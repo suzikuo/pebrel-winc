@@ -56,7 +56,7 @@ impl SettingsPane {
             return;
         }
         let language = crate::gpui_shell::config::ui_language(cx);
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             confirm_dialog(
                 dialog,
                 window,

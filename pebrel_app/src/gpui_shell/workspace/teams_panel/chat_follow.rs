@@ -218,7 +218,7 @@ impl TeamsPanel {
     /// `self.data` with the new team's snapshot.
     pub(super) fn begin_team_switch(&mut self, cx: &Context<Self>) {
         self.stash_current_draft(cx);
-        self.stash_channel_view();
+        self.stash_channel_view(cx);
         self.remember_channel();
     }
 
@@ -339,7 +339,7 @@ impl TeamsPanel {
         self.report_preview = None;
         self.preview_media = None;
         self.report_task = None;
-        self.agent_stream = None;
+        self.release_agent_stream(cx);
         self.chat_detail = Default::default();
         self.sidebar_member_detail = None;
         self.chat_anchor_rowid = None;

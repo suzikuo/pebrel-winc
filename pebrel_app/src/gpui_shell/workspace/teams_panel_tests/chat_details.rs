@@ -31,7 +31,7 @@ fn chat_with_details() -> TeamsSnapshot {
 fn open_tasks(window: &mut VisualTestContext) {
     click_control(window, "teams-chat-details");
     draw(window);
-    click_control(window, "teams-detail-tasks-tab");
+    click_control(window, "teams-detail-tasks");
     draw(window);
 }
 
@@ -84,6 +84,9 @@ fn detail_navigation_pops_one_level_per_back_and_keeps_the_conversation_mounted(
     );
     click_control(window, "teams-detail-back");
     draw(window);
+    assert!(window.debug_bounds("teams-chat-detail").is_some());
+    click_control(window, "teams-detail-back");
+    draw(window);
     assert!(window.debug_bounds("teams-chat-detail").is_none());
     panel.read_with(window, |panel, _| {
         assert!(!panel.chat_detail.is_open());
@@ -98,7 +101,7 @@ fn browser_back_action_pops_the_stack_and_never_leaves_the_group(cx: &mut TestAp
     panel.update_in(window, |panel, window, cx| {
         assert!(!panel.navigate_chat_detail_back(window, cx));
     });
-    click_control(window, "teams-chat-members");
+    click_control(window, "teams-chat-details");
     draw(window);
     click_control(window, "teams-detail-member-m1");
     draw(window);
@@ -121,12 +124,12 @@ fn members_returns_to_full_roster_and_closing_restores_input_focus(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = open_conversation(cx);
-    click_control(window, "teams-chat-members");
+    click_control(window, "teams-chat-details");
     draw(window);
     click_control(window, "teams-detail-member-m1");
     draw(window);
     // Members always opens the full roster, including from a member detail.
-    click_control(window, "teams-chat-members");
+    click_control(window, "teams-chat-details");
     draw(window);
     panel.read_with(window, |panel, _| {
         assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Members]);
@@ -146,7 +149,7 @@ fn members_returns_to_full_roster_and_closing_restores_input_focus(
 }
 
 #[gpui::test]
-fn wide_chat_places_the_detail_beside_the_conversation(cx: &mut TestAppContext) {
+fn wide_chat_keeps_the_composer_bounds_when_details_open(cx: &mut TestAppContext) {
     let (panel, window) = open_conversation(cx);
     window.simulate_resize(size(px(1200.), px(900.)));
     panel.update(window, |panel, cx| {
@@ -154,26 +157,11 @@ fn wide_chat_places_the_detail_beside_the_conversation(cx: &mut TestAppContext) 
         cx.notify();
     });
     draw(window);
+    let composer = window.debug_bounds("teams-chat-composer").unwrap();
     open_tasks(window);
-    let conversation = window.debug_bounds("teams-view-messages").unwrap();
     let detail = window.debug_bounds("teams-chat-detail").unwrap();
-    // Side by side: the two columns never overlap.
-    assert!(
-        detail.left() >= conversation.right(),
-        "conversation={conversation:?} detail={detail:?}"
-    );
-    // Narrow keeps the overlay inside the conversation bounds as well.
-    panel.update(window, |panel, cx| {
-        panel.wide_chat = false;
-        cx.notify();
-    });
-    draw(window);
-    let conversation = window.debug_bounds("teams-view-messages").unwrap();
-    let detail = window.debug_bounds("teams-chat-detail").unwrap();
-    assert!(
-        detail.left() >= conversation.left() && detail.right() <= conversation.right(),
-        "conversation={conversation:?} detail={detail:?}"
-    );
+    assert!(detail.left() < composer.right());
+    assert_eq!(window.debug_bounds("teams-chat-composer"), Some(composer));
 }
 
 #[gpui::test]
@@ -201,27 +189,30 @@ fn report_detail_is_a_level_between_the_task_and_back_to_chat(cx: &mut TestAppCo
     // Reading a report keeps the conversation and composer mounted alongside.
     assert!(window.debug_bounds("teams-chat-composer").is_some());
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack.len(), 3);
+        assert_eq!(panel.chat_detail.stack.len(), 4);
         assert!(matches!(panel.chat_detail.top(), Some(ChatDetailView::Report(_))));
         assert_eq!(panel.chat_detail.report_body.as_deref(), Some("# Report\nbody line"));
     });
     let calls = calls.lock().unwrap().clone();
     assert_eq!(calls, vec![("proj".to_owned(), "run1".to_owned(), "report.md".to_owned())]);
 
-    // Report → task detail → task list → chat, one level per back.
+    // Report → task detail → task list → home, one level per back.
     click_control(window, "teams-detail-back");
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack.len(), 2);
+        assert_eq!(panel.chat_detail.stack.len(), 3);
         assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Task("job1".into())));
     });
     assert!(window.debug_bounds("teams-detail-report").is_none());
     click_control(window, "teams-detail-back");
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Tasks]);
+        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Members, ChatDetailView::Tasks]);
     });
     assert!(window.debug_bounds("teams-detail-task").is_none());
+    click_control(window, "teams-detail-back");
+    draw(window);
+    panel.read_with(window, |panel, _| assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members)));
     click_control(window, "teams-detail-back");
     draw(window);
     panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
@@ -229,7 +220,7 @@ fn report_detail_is_a_level_between_the_task_and_back_to_chat(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
+fn report_overlays_conversation_and_keeps_scroll_across_wide_narrow_switch(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = open_conversation(cx);
@@ -251,7 +242,7 @@ fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
     });
     let conversation = window.debug_bounds("teams-view-messages").unwrap();
     let detail = window.debug_bounds("teams-chat-detail").unwrap();
-    assert!(detail.left() >= conversation.right(), "wide report sits beside chat");
+    assert!(detail.left() < conversation.right(), "wide report overlays the chat");
 
     panel.update(window, |panel, _| {
         panel.chat_detail.scroll.set_offset(gpui::point(px(0.), px(-120.)));
@@ -272,7 +263,7 @@ fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
         "narrow report overlays inside the conversation"
     );
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack.len(), 3, "layout switch keeps the open report");
+        assert_eq!(panel.chat_detail.stack.len(), 4, "layout switch keeps the open report");
         assert_eq!(panel.chat_detail.scroll.offset().y, scrolled, "scroll position survives narrow");
     });
 
@@ -283,7 +274,7 @@ fn report_stays_side_by_side_and_keeps_scroll_across_wide_narrow_switch(
     });
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack.len(), 3);
+        assert_eq!(panel.chat_detail.stack.len(), 4);
         assert_eq!(panel.chat_detail.scroll.offset().y, scrolled, "scroll position survives wide again");
         assert_eq!(panel.chat_detail.report_body.as_deref(), Some(long_body.as_str()));
     });
@@ -308,7 +299,7 @@ fn arrow_keys_enter_and_back_restore_list_row_focus_while_composer_keeps_input_p
         cx.notify();
     });
     draw(window);
-    click_control(window, "teams-chat-members");
+    click_control(window, "teams-chat-details");
     draw(window);
     window.simulate_keystrokes("down");
     draw(window);
@@ -362,13 +353,13 @@ fn navigate_back_mouse_event_and_local_back_action_pop_one_level(cx: &mut TestAp
     );
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Tasks]);
+        assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Members, ChatDetailView::Tasks]);
     });
     // The native Windows hook routes the same action through the shell.
     window.dispatch_action(BackChatDetail);
     draw(window);
-    panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
-    // At the chat root the action stays unhandled and never leaves the group.
+    panel.read_with(window, |panel, _| assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members)));
+    // Back from tasks returns through the drawer home.
     window.dispatch_action(BackChatDetail);
     draw(window);
     panel.read_with(window, |panel, _| {

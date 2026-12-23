@@ -210,7 +210,7 @@ impl NebulaWorkspace {
             Deletion::Folder(_) => language.text(Message::CommandsDeleteFolderConfirm).to_owned(),
         };
         let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let delete_owner = owner.clone();
             let close_owner = owner.clone();
             let deletion = deletion.clone();

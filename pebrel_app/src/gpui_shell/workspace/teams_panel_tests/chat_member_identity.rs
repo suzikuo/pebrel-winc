@@ -108,7 +108,7 @@ fn same_role_members_are_visually_distinct_in_chat_lists_and_mention_picker(
     assert!(window.debug_bounds("teams-avatar-msg-temp").is_some());
 
     // Main-chat member detail list repeats the same avatar for the same ids.
-    click_control(window, "teams-chat-members");
+    click_control(window, "teams-chat-details");
     draw(window);
     assert!(window.debug_bounds("teams-detail-member-avatar-dev").is_some());
     assert!(window.debug_bounds("teams-detail-member-avatar-temp-dev-workbuddy").is_some());

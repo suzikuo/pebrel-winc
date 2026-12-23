@@ -736,7 +736,6 @@ fn teams_panel_dialogs_render_pane_choices_inside_workspace(cx: &mut TestAppCont
     cx.update(|window, cx| window.close_dialog(cx));
     panel.update(&mut cx, |_, cx| cx.notify());
     click(&mut cx, "teams-chat-details");
-    click(&mut cx, "teams-detail-team-tab");
     for action in ["teams-add-member", "teams-adopt-pane"] {
         click(&mut cx, action);
         assert!(cx.debug_bounds("teams-member-dialog").is_some(), "{action}");

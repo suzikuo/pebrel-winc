@@ -224,7 +224,7 @@ impl SettingsPane {
         let pane = cx.entity().downgrade();
         let committed = Rc::new(Cell::new(false));
 
-        window.open_dialog(cx, move |dialog, window, dialog_cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, dialog_cx| {
             let pane_for_content = pane.clone();
             let pane_for_close = pane.clone();
             confirm_dialog(

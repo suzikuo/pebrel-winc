@@ -368,7 +368,7 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsAutoAllDialogConfirm);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             teams_dialog(dialog, window, 240.0, &scroll, div()
                         .debug_selector(|| "teams-auto-all-dialog".to_owned())
@@ -586,7 +586,7 @@ impl TeamsPanel {
         if !adopt && let Some(choices) = &mut panes {
             choices.insert(0, (String::new(), language.text(Message::WorkspaceTeamsRosterOnly).to_owned()));
         }
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let muted = cx.theme().muted_foreground;
             let danger = cx.theme().danger;
             let id = id_input.read(cx).value();

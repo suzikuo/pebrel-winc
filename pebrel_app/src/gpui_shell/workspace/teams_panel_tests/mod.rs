@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn endpoint() -> HubEndpoint {
-    HubEndpoint { url: "http://127.0.0.1:4318".to_owned() }
+    HubEndpoint { url: "http://127.0.0.1:0".to_owned() }
 }
 
 fn project(id: &str, root: &str) -> ProjectSummary {
@@ -471,8 +471,12 @@ fn member_click_emits_focus_request_and_approvals_decide_with_wire_decision(
 
     let member = window.debug_bounds("teams-member-m1").unwrap();
     window.simulate_click(member.center(), Modifiers::default());
-    window.run_until_parked();
+    draw(window);
+    click_control(window, "teams-detail-focus-pane");
+    draw(window);
     assert_eq!(*events.borrow(), vec![(7, Some(1))]);
+    click_control(window, "teams-sidebar-member-back");
+    draw(window);
 
     let before_approve = calls.load(Ordering::SeqCst);
     let approve = window.debug_bounds("teams-approve-ap1").unwrap();
@@ -691,50 +695,6 @@ fn member_rows_use_canonical_names_and_avatars(cx: &mut TestAppContext) {
         "an empty role falls back to the id as the row title"
     );
     assert!(window.debug_bounds("teams-member-avatar-be1").is_some());
-}
-
-#[gpui::test]
-fn right_click_opens_the_member_menu_for_online_members(cx: &mut TestAppContext) {
-    let (panel, window) = open(cx);
-    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(snapshot()));
-    let events = Rc::new(RefCell::new(Vec::new()));
-    let sink = events.clone();
-    let _subscription = window.update(|_, cx| {
-        cx.subscribe(&panel, move |_, event: &FocusPaneRequested, _| {
-            sink.borrow_mut().push((event.pane_id, event.window_id));
-        })
-    });
-    panel.update(window, |panel, cx| panel.set_active(true, None, cx));
-    draw(window);
-    open_member_menu(window, "teams-member-m1");
-    assert!(window.debug_bounds("teams-member-menu").is_some());
-    assert!(window.debug_bounds("teams-member-menu-focus-m1").is_none());
-    assert!(window.debug_bounds("teams-member-menu-leave-m1").is_some());
-    assert!(window.debug_bounds("teams-member-menu-dismiss-m1").is_some());
-    assert!(
-        window.debug_bounds("teams-restart-member-m1").is_none(),
-        "online members are not restarted from the menu"
-    );
-    assert!(
-        window.debug_bounds("teams-member-menu-bind-m1").is_some(),
-        "any member can be rebound to the current pane"
-    );
-    assert!(
-        window.debug_bounds("teams-member-menu-bind-specified-m1").is_some(),
-        "any member can be rebound to a typed pane"
-    );
-    assert!(events.borrow().is_empty(), "opening the menu must not focus the pane");
-
-    close_member_menu(&panel, window);
-    let row = window.debug_bounds("teams-member-m1").unwrap();
-    window.simulate_click(row.center(), Modifiers::default());
-    window.run_until_parked();
-    draw(window);
-    assert_eq!(*events.borrow(), vec![(7, Some(1))]);
-    assert!(
-        window.debug_bounds("teams-member-menu").is_none(),
-        "row focus keeps the menu closed"
-    );
 }
 
 #[gpui::test]

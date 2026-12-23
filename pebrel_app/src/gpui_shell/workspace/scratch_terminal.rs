@@ -318,7 +318,7 @@ impl NebulaWorkspace {
             )
         };
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let workspace = workspace.clone();
             let id = id.clone();
             let panes = panes.clone();

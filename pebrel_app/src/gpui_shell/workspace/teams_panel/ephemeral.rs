@@ -145,7 +145,7 @@ impl TeamsPanel {
         let scroll = gpui::ScrollHandle::new();
         // Dialog rendering runs inside NebulaWorkspace::render. Recheck on submit only.
         let panes = self.available_panes(cx);
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let mut list = v_flex().gap_1().child(if panes.is_empty() {
                 "请先在当前窗口打开终端窗格"
             } else {

@@ -179,6 +179,7 @@ pub(super) struct TeamsPanel {
     pub(super) online: bool,
     create_team: Option<create::CreateTeamPanel>,
     agent_stream: Option<agent_stream::AgentStream>,
+    agent_stream_drafts: std::collections::HashMap<agent_stream::StreamDraftKey, SharedString>,
     command_center: Option<command_center::CommandCenter>,
     pub(super) loading: bool,
     /// Whether the last rendered frame showed `loading`; completion must notify
@@ -347,6 +348,7 @@ pub(super) struct TeamsPanel {
     /// Member ids whose model switch/save is in flight.
     switching_models: std::collections::HashSet<(String, String)>,
     member_editor_feedback: Option<member_editor::MemberEditorFeedback>,
+    member_editor_page: u64,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
     pub(super) card_ui: cards::CardUiStore,
@@ -395,6 +397,7 @@ impl TeamsPanel {
             online: false,
             create_team: None,
             agent_stream: None,
+            agent_stream_drafts: Default::default(),
             command_center: None,
             loading: false,
             loading_painted: false,
@@ -515,6 +518,7 @@ impl TeamsPanel {
             cli_catalog_loading: false,
             switching_models: std::collections::HashSet::new(),
             member_editor_feedback: None,
+            member_editor_page: 0,
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
             card_ui: Default::default(),
@@ -582,6 +586,13 @@ impl TeamsPanel {
                 self.pending_chat_bottom = true;
                 self.start_polling(cx);
                 self.start_fetch(cx);
+                match self.chat_detail.top().cloned() {
+                    Some(chat_details::ChatDetailView::Report(target)) if self.chat_detail.report_loading =>
+                        self.start_chat_report_load(target, cx),
+                    Some(chat_details::ChatDetailView::RunReports) if self.reports.is_empty() =>
+                        self.load_reports(cx),
+                    _ => {},
+                }
             } else if context_changed {
                 self.start_fetch(cx);
             }
@@ -592,6 +603,7 @@ impl TeamsPanel {
             self.generation = self.generation.wrapping_add(1);
             self.poll_task = None;
             self.fetch_task = None;
+            self.chat_detail.report_task = None;
             self.reports_task = None;
             self.reports_loading = false;
             self.loading = false;
@@ -692,7 +704,7 @@ impl TeamsPanel {
                     self.report_preview = None;
                     self.report_task = None;
                     self.card_ui = Default::default();
-                    self.agent_stream = None;
+                    self.release_agent_stream(cx);
                     self.pending_chat_bottom = true;
                     self.chat_at_tail = false;
                     self.chat_read_inflight = None;
@@ -1120,7 +1132,7 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsStopConfirmAction).to_owned();
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();
@@ -1500,6 +1512,8 @@ impl TeamsPanel {
             }
             return;
         }
+        self.clear_chat_details(cx);
+        self.sidebar_member_detail = None;
         self.in_conversation = false;
         self.segment = segment;
         match segment {
@@ -1661,14 +1675,19 @@ impl TeamsPanel {
         self.reports_error = None;
         let reports = self.reports_fn.clone();
         let generation = self.generation;
-        let task = cx.background_executor().spawn(async move { (reports)(&project_id) });
+        let thread = self.chat_detail.is_open().then(|| self.active_thread_id());
+        let request_project = project_id.clone();
+        let task = cx.background_executor().spawn(async move { (reports)(&request_project) });
         self.reports_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
-                panel.reports_loading = false;
-                if panel.generation != generation {
+                if panel.generation != generation
+                    || panel.data.project.as_ref().is_none_or(|project| project.id != project_id)
+                    || thread.as_ref().is_some_and(|thread| &panel.active_thread_id() != thread)
+                {
                     return;
                 }
+                panel.reports_loading = false;
                 match result {
                     Ok(runs) => {
                         panel.reports = runs;

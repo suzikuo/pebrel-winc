@@ -317,14 +317,14 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if format::member_channel(member) != "terminal" {
-            self.open_agent_stream(member.id.clone(), member.pane_id, window, cx);
-        } else if let Some(pane) = member.pane_id {
-            self.request_focus(pane, member.window_id, cx);
+        if self.conversation_visible() {
+            if !self.chat_detail.is_open() {
+                self.show_chat_detail(chat_details::ChatDetailView::Members, cx);
+            }
+            self.open_chat_member(member.id.clone(), window, cx);
         } else {
-            self.feedback_warn("该成员没有在线终端".into(), cx);
+            self.open_sidebar_member_detail(member.id.clone(), window, cx);
         }
-        cx.notify();
     }
 
     pub(super) fn member_card(
@@ -388,7 +388,7 @@ impl TeamsPanel {
                 PopupMenuItem::element(|_, _| {
                     div()
                         .debug_selector(|| "teams-member-output".into())
-                        .child("进入内部消息 / 查看输出")
+                        .child("打开成员详情")
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(panel) = owner.upgrade() {
@@ -504,7 +504,7 @@ impl TeamsPanel {
     pub(super) fn select_channel(&mut self, thread_id: String, cx: &mut Context<'_, Self>) -> bool {
         let was_anchored = self.chat_anchor_rowid.is_some();
         if self.selected_thread_id != thread_id {
-            self.stash_channel_view();
+            self.stash_channel_view(cx);
         }
         self.in_conversation = true;
         self.pending_chat_bottom = true;
@@ -974,6 +974,7 @@ impl TeamsPanel {
                     .label(language.text(Message::WorkspaceTeamsChatBack))
                     .debug_selector(|| "teams-chat-back".into())
                     .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.clear_chat_details(cx);
                         panel.in_conversation = false;
                         cx.notify();
                     })),
@@ -985,14 +986,10 @@ impl TeamsPanel {
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(channel_tip.clone()).build(window, cx))
                 .child(format!("# {title}")))
             .children(status_bar)
-            .child(Button::new("chat-detail-members").small().ghost().flex_shrink_0()
-                .label(language.text(Message::WorkspaceTeamsWorkspaceMembers))
-                .debug_selector(|| "teams-chat-members".into())
-                .on_click(cx.listener(|panel, _, window, cx| {
-                    panel.open_chat_detail(chat_details::ChatDetailView::Members, window, cx);
-                })))
             .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
                 .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
+                .aria_label("团队与当前群详情")
+                .tooltip("团队与当前群详情")
                 .debug_selector(|| "teams-chat-details".into())
                 .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))));
         v_flex().w_full().min_w_0().debug_selector(|| "teams-chat-header".into())
@@ -1342,7 +1339,7 @@ impl TeamsPanel {
                         .rounded_md()
                         .cursor_pointer()
                         .when(selected, |row| row.bg(theme.primary.opacity(0.18)))
-                        .when(!selected, |row| row.hover(|row| row.bg(theme.background)))
+                        .when(!selected, |row| row.hover(|row| row.bg(theme.secondary)))
                         .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.insert_mention(&id, window, cx)
                         }))
@@ -1385,6 +1382,12 @@ impl TeamsPanel {
                     .max_h(px(220.))
                     .overflow_y_scroll()
                     .occlude()
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .shadow_sm()
                     .child(list),
             )
             .into_any_element()

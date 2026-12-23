@@ -1,12 +1,6 @@
 //! Main-chat member, task and report details.
 //!
-//! The main chat keeps its composer and transcript mounted while a detail is
-//! open, so draft text, scroll position and input focus survive opening and
-//! closing details. One local navigation stack drives both layouts: side by
-//! side in the wide chat tab and an overlay over the conversation in narrow
-//! layouts. Browser-style back (Alt+←, mouse back button, the native Windows
-//! browser-back hook) pops exactly one level and never leaves the current
-//! group. Lists support arrow navigation and restore the row focus on return.
+//! The drawer overlays the mounted conversation at every width.
 
 use super::*;
 use std::collections::HashMap;
@@ -24,8 +18,6 @@ pub(super) struct ChatReportRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ChatDetailView {
     Members,
-    Group,
-    Team,
     Tasks,
     Approvals,
     RunReports,
@@ -34,30 +26,10 @@ pub(super) enum ChatDetailView {
     Report(ChatReportRef),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DetailPage {
-    #[default]
-    Group,
-    Team,
-    Tasks,
-}
-
-impl DetailPage {
-    fn view(self) -> ChatDetailView {
-        match self {
-            Self::Group => ChatDetailView::Group,
-            Self::Team => ChatDetailView::Team,
-            Self::Tasks => ChatDetailView::Tasks,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ChatDetailState {
     /// Bottom of the stack is the list; the top is what the pane shows now.
     pub stack: Vec<ChatDetailView>,
-    pub(super) page: DetailPage,
-    /// Shared by every detail level so switching wide/narrow keeps position.
     pub scroll: gpui::ScrollHandle,
     pub row_focus: HashMap<String, gpui::FocusHandle>,
     pub selection: usize,
@@ -90,11 +62,20 @@ fn detail_row_key(view: &ChatDetailView) -> Option<String> {
 }
 
 impl TeamsPanel {
-    pub(super) fn show_chat_detail(&mut self, root: ChatDetailView) {
+    pub(super) fn clear_chat_details(&mut self, cx: &App) {
+        self.release_agent_stream(cx);
+        if self.chat_detail.stack.contains(&ChatDetailView::RunReports) {
+            self.reports_task = None;
+            self.reports_loading = false;
+        }
+        self.chat_detail = ChatDetailState::default();
+    }
+
+    pub(super) fn show_chat_detail(&mut self, root: ChatDetailView, cx: &App) {
         if self.chat_detail.top() != Some(&root) {
+            self.clear_chat_details(cx);
             self.chat_detail = ChatDetailState {
                 stack: vec![root],
-                page: self.chat_detail.page,
                 ..ChatDetailState::default()
             };
         }
@@ -106,13 +87,14 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_chat_detail(root);
+        self.show_chat_detail(root, cx);
         self.detail_focus.focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn open_workspace_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_chat_detail(self.chat_detail.page.view(), window, cx);
+        self.clear_chat_details(cx);
+        self.push_chat_detail(ChatDetailView::Members, window, cx);
     }
 
     pub(super) fn push_chat_detail(
@@ -126,6 +108,19 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    fn open_detail_row(&mut self, view: ChatDetailView, window: &mut Window, cx: &mut Context<Self>) {
+        if let ChatDetailView::Member(id) = view {
+            self.open_chat_member(id, window, cx);
+        } else {
+            self.push_chat_detail(view, window, cx);
+        }
+    }
+
+    pub(super) fn open_chat_member(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_chat_detail(ChatDetailView::Member(id.clone()), window, cx);
+        self.start_member_stream(&id, window, cx);
+    }
+
     /// Pop one local navigation level (report → detail → list → chat).
     /// Returns false when already at the chat root so callers can leave the
     /// event to the terminal or whatever else is focused.
@@ -135,6 +130,13 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(popped) = self.chat_detail.stack.pop() else { return false };
+        if matches!(popped, ChatDetailView::Member(_)) {
+            self.release_agent_stream(cx);
+        }
+        if matches!(popped, ChatDetailView::RunReports) {
+            self.reports_task = None;
+            self.reports_loading = false;
+        }
         if self.chat_detail.report_body.is_some()
             || self.chat_detail.report_error.is_some()
             || self.chat_detail.report_loading
@@ -153,7 +155,7 @@ impl TeamsPanel {
         } else {
             let top = self.chat_detail.top().cloned().expect("non-empty stack");
             let mut focused_row = false;
-            if matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks)
+            if matches!(top, ChatDetailView::Members | ChatDetailView::Tasks)
                 && let Some(key) = detail_row_key(&popped)
             {
                 let rows = self.detail_rows(&top);
@@ -166,6 +168,9 @@ impl TeamsPanel {
             }
             if !focused_row {
                 self.detail_focus.focus(window, cx);
+                if let ChatDetailView::Member(id) = top {
+                    self.start_member_stream(&id, window, cx);
+                }
             }
         }
         cx.notify();
@@ -174,11 +179,7 @@ impl TeamsPanel {
 
     fn detail_rows(&self, list: &ChatDetailView) -> Vec<(String, ChatDetailView)> {
         match list {
-            ChatDetailView::Members | ChatDetailView::Group => self
-                .data
-                .members
-                .iter()
-                .filter(|member| list != &ChatDetailView::Group || self.is_group_participant(&member.id))
+            ChatDetailView::Members => self.data.members.iter()
                 .map(|member| {
                     (format!("members/{}", member.id), ChatDetailView::Member(member.id.clone()))
                 })
@@ -199,12 +200,14 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(top) = self.chat_detail.top().cloned() else { return };
-        if !matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks) {
+        if !matches!(top, ChatDetailView::Members | ChatDetailView::Tasks) {
             return;
         }
         let rows = self.detail_rows(&top);
-        let Some((_, view)) = rows.get(self.chat_detail.selection).cloned() else { return };
-        self.push_chat_detail(view, window, cx);
+        let index = self.focused_detail_row(&rows, window).unwrap_or(self.chat_detail.selection);
+        let Some((_, view)) = rows.get(index).cloned() else { return };
+        self.chat_detail.selection = index;
+        self.open_detail_row(view, window, cx);
     }
 
     fn move_chat_detail_selection(
@@ -214,7 +217,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(top) = self.chat_detail.top().cloned() else { return };
-        if !matches!(top, ChatDetailView::Members | ChatDetailView::Group | ChatDetailView::Tasks) {
+        if !matches!(top, ChatDetailView::Members | ChatDetailView::Tasks) {
             return;
         }
         let rows = self.detail_rows(&top);
@@ -222,31 +225,44 @@ impl TeamsPanel {
             return;
         }
         let last = rows.len() - 1;
-        let next = if delta < 0 {
-            self.chat_detail.selection.saturating_sub(1)
-        } else {
-            (self.chat_detail.selection + 1).min(last)
-        };
+        let current = self.focused_detail_row(&rows, window).unwrap_or(self.chat_detail.selection);
+        let next = if delta < 0 { current.saturating_sub(1) } else { (current + 1).min(last) };
         self.chat_detail.selection = next.min(last);
         let handle = self.chat_detail.row_focus_handle(&rows[self.chat_detail.selection].0, cx);
         handle.focus(window, cx);
         cx.notify();
     }
 
+    fn focused_detail_row(&self, rows: &[(String, ChatDetailView)], window: &Window) -> Option<usize> {
+        rows.iter().position(|(key, _)| {
+            self.chat_detail.row_focus.get(key).is_some_and(|focus| focus.is_focused(window))
+        })
+    }
+
+    fn detail_list_has_focus(&self, window: &Window) -> bool {
+        matches!(self.chat_detail.top(), Some(ChatDetailView::Members | ChatDetailView::Tasks))
+            && (self.detail_focus.is_focused(window)
+                || self.chat_detail.row_focus.values().any(|focus| focus.is_focused(window)))
+    }
+
     pub(super) fn render_chat_detail(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let theme_border = theme.border;
-        let theme_bg = theme.background;
+        let theme_bg = theme.popover;
+        let theme_text = theme.popover_foreground;
         let Some(top) = self.chat_detail.top().cloned() else {
             return div().into_any_element();
         };
         let language = crate::gpui_shell::config::ui_language(cx);
         let title = match &top {
-            ChatDetailView::Group => language.text(Message::WorkspaceTeamsWorkspaceGroup).to_owned(),
-            ChatDetailView::Team => language.text(Message::WorkspaceTeamsWorkspaceTeam).to_owned(),
             ChatDetailView::Approvals => language.text(Message::WorkspaceTeamsPendingApprovals).to_owned(),
             ChatDetailView::RunReports => language.text(Message::WorkspaceTeamsWorkspaceReportsByRun).to_owned(),
-            ChatDetailView::Members => format!("成员 ({})", self.data.members.len()),
+            ChatDetailView::Members => {
+                let thread = self.active_thread_id();
+                self.data.threads.iter().find(|entry| entry.id == thread)
+                    .map(|entry| chat::thread_display_title(language, entry, self.protocol_for_thread(&thread)))
+                    .unwrap_or(thread)
+            },
             ChatDetailView::Tasks => format!("任务 ({})", self.data.jobs.len()),
             ChatDetailView::Member(id) => self
                 .data
@@ -286,10 +302,7 @@ impl TeamsPanel {
             .tooltip("关闭详情")
             .debug_selector(|| "teams-detail-close".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
-                panel.chat_detail = ChatDetailState {
-                    page: panel.chat_detail.page,
-                    ..Default::default()
-                };
+                panel.clear_chat_details(cx);
                 if let Some(input) = panel.chat_input.clone() {
                     input.update(cx, |state, cx| state.focus(window, cx));
                 }
@@ -301,12 +314,18 @@ impl TeamsPanel {
             .gap_1()
             .child(back)
             .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(title))
+            .when(matches!(top, ChatDetailView::Members), |header| {
+                header.child(self.render_current_group_settings(cx))
+            })
             .child(close);
 
+        let stream_visible = matches!(top, ChatDetailView::Member(_)) && self.agent_stream.is_some();
         let body = match &top {
-            ChatDetailView::Members => vec![self.render_member_list(&top, cx)],
-            ChatDetailView::Group => vec![self.render_detail_group(cx)],
-            ChatDetailView::Team => vec![self.render_detail_team(cx)],
+            ChatDetailView::Members => vec![
+                self.render_member_list(cx),
+                self.render_detail_team(cx),
+                self.render_task_links(cx),
+            ],
             ChatDetailView::Approvals => self.render_detail_approvals(window, cx),
             ChatDetailView::RunReports => vec![self.render_reports_view(cx)],
             ChatDetailView::Tasks => vec![self.render_task_list(cx)],
@@ -314,6 +333,7 @@ impl TeamsPanel {
             ChatDetailView::Task(id) => vec![self.render_task_detail(id, cx)],
             ChatDetailView::Report(_) => vec![self.render_report_detail(cx)],
         };
+        let (stream_header, body) = if stream_visible { (body, Vec::new()) } else { (Vec::new(), body) };
         let scroll = self.chat_detail.scroll.clone();
 
         v_flex()
@@ -326,16 +346,28 @@ impl TeamsPanel {
                 panel.navigate_chat_detail_back(window, cx);
             }))
             .on_action(cx.listener(|panel, _: &ChatDetailPrevious, window, cx| {
-                cx.stop_propagation();
-                panel.move_chat_detail_selection(-1, window, cx);
+                if panel.detail_list_has_focus(window) {
+                    cx.stop_propagation();
+                    panel.move_chat_detail_selection(-1, window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|panel, _: &ChatDetailNext, window, cx| {
-                cx.stop_propagation();
-                panel.move_chat_detail_selection(1, window, cx);
+                if panel.detail_list_has_focus(window) {
+                    cx.stop_propagation();
+                    panel.move_chat_detail_selection(1, window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|panel, _: &ChatDetailOpen, window, cx| {
-                cx.stop_propagation();
-                panel.activate_chat_detail_selection(window, cx);
+                if panel.detail_list_has_focus(window) {
+                    cx.stop_propagation();
+                    panel.activate_chat_detail_selection(window, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_mouse_down(
                 MouseButton::Navigate(gpui::NavigationDirection::Back),
@@ -352,12 +384,12 @@ impl TeamsPanel {
             .border_1()
             .border_color(theme_border)
             .bg(theme_bg)
+            .text_color(theme_text)
+            .shadow_sm()
             .text_sm()
             .child(header)
-            .when(self.chat_detail.stack.first().is_some_and(|root| matches!(root,
-                ChatDetailView::Group | ChatDetailView::Team | ChatDetailView::Tasks)),
-                |drawer| drawer.child(self.render_detail_tabs(cx)))
-            .child(
+            .when(stream_visible, |drawer| drawer.children(stream_header).child(self.render_agent_stream(cx)))
+            .when(!stream_visible, |drawer| drawer.child(
                 div()
                     .relative()
                     .flex_1()
@@ -383,14 +415,13 @@ impl TeamsPanel {
                             .w(px(12.0))
                             .child(gpui_component::scroll::Scrollbar::vertical(&scroll)),
                     ),
-            )
+            ))
             .into_any_element()
     }
 
     fn detail_row(
-        &mut self,
         cx: &mut Context<Self>,
-        key: String,
+        focus: gpui::FocusHandle,
         selector: String,
         content: gpui::AnyElement,
         selected: bool,
@@ -398,7 +429,6 @@ impl TeamsPanel {
         index: usize,
     ) -> gpui::AnyElement {
         let theme = cx.theme();
-        let focus = self.chat_detail.row_focus_handle(&key, cx);
         let debug_selector = selector.clone();
         div()
             .id(SharedString::from(format!("{selector}-row")))
@@ -412,31 +442,34 @@ impl TeamsPanel {
             .track_focus(&focus)
             .tab_index(0)
             .when(selected, |row| row.bg(theme.primary.opacity(0.15)))
+            .role(gpui::Role::Button)
             .hover(|row| row.bg(theme.secondary))
+            .active(|row| row.bg(theme.border))
+            .focus(|row| row.bg(theme.primary.opacity(0.15)))
             .child(content)
             .on_click(cx.listener(move |panel, _, window, cx| {
                 panel.chat_detail.selection = index;
-                panel.push_chat_detail(view.clone(), window, cx);
+                panel.open_detail_row(view.clone(), window, cx);
             }))
             .into_any_element()
     }
 
-    fn render_member_list(&mut self, root: &ChatDetailView, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_member_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
-        let rows = self.detail_rows(root);
-        if self.chat_detail.selection >= rows.len() {
-            self.chat_detail.selection = rows.len().saturating_sub(1);
-        }
-        let mut list = v_flex().w_full().gap_1();
-        if rows.is_empty() {
+        let members = &self.data.members;
+        self.chat_detail.selection = self.chat_detail.selection.min(members.len().saturating_sub(1));
+        let owner = cx.entity().downgrade();
+        let mut list = v_flex().w_full().gap_1().child(
+            div().font_weight(gpui::FontWeight::MEDIUM).child(language.text(Message::WorkspaceTeamsWorkspaceMembers))
+        );
+        if members.is_empty() {
             list = list.child(div().text_xs().text_color(muted).child("暂无成员"));
         }
-        let members = self.data.members.clone();
-        for (index, (key, view)) in rows.into_iter().enumerate() {
-            let ChatDetailView::Member(id) = &view else { continue };
-            let Some(member) = members.iter().find(|member| &member.id == id) else { continue };
+        for (index, member) in members.iter().enumerate() {
+            let id = &member.id;
             let member_id = id.clone();
+            let key = format!("members/{id}");
             let selector = format!("teams-detail-member-{id}");
             let secondary_id = SharedString::from(format!("member-secondary-{id}"));
             let station = station_state(member, &self.data.approval_config);
@@ -466,63 +499,62 @@ impl TeamsPanel {
                     .bg(status_color)
                     .aria_label(state)
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window, cx)));
-            let row = self.detail_row(cx, key, selector, first_line.into_any_element(),
-                index == self.chat_detail.selection, view, index);
-            let editor = self.member_agent_button(member, cx);
-            list = list.child(v_flex().w_full().min_w_0()
-                .child(h_flex().gap_1().w_full().min_w_0()
-                    .child(div().flex_1().min_w_0().child(row)).child(editor))
+            let content = v_flex().w_full().min_w_0().child(first_line)
                 .when_some(secondary, |row, text| {
                     let tooltip = text.clone();
-                    row.child(div().id(secondary_id).pl_8().min_w_0().truncate().text_xs()
+                    row.child(div().id(secondary_id).pl_6().min_w_0().truncate().text_xs()
                         .text_color(muted)
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
                         .child(text))
-                }));
+                });
+            let focus = self.chat_detail.row_focus_handle(&key, cx);
+            let row = Self::detail_row(cx, focus, selector,
+                h_flex().w_full().min_w_0().gap_1()
+                    .child(div().flex_1().min_w_0().child(content))
+                    .child(div().text_color(muted).child("›")).into_any_element(),
+                index == self.chat_detail.selection, ChatDetailView::Member(id.clone()), index);
+            list = list.child(h_flex().gap_1().w_full().min_w_0().items_start()
+                .child(div().flex_1().min_w_0().child(row))
+                .child(Self::member_agent_button(member, owner.clone(), cx)));
         }
         list.into_any_element()
     }
 
-    fn render_detail_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let mut tabs = h_flex().gap_1();
-        for (page, id, label) in [
-            (DetailPage::Group, "teams-detail-group-tab", Message::WorkspaceTeamsWorkspaceGroup),
-            (DetailPage::Team, "teams-detail-team-tab", Message::WorkspaceTeamsWorkspaceTeam),
-            (DetailPage::Tasks, "teams-detail-tasks-tab", Message::WorkspaceTeamsWorkspaceTasks),
-        ] {
-            tabs = tabs.child(selectors::selectable_chip(id, self.chat_detail.page == page)
-                .label(language.text(label)).debug_selector(move || id.to_owned())
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.chat_detail.page = page;
-                    panel.open_workspace_details(window, cx);
-                })));
-        }
-        tabs.into_any_element()
-    }
-
-    fn is_group_participant(&self, member: &str) -> bool {
-        let thread = self.active_thread_id();
-        if let Some(protocol) = self.protocol_for_thread(&thread) {
-            return protocol.participants.contains_key(member);
-        }
-        self.data.threads.iter().find(|entry| entry.id == thread)
-            .is_none_or(|entry| entry.members.is_empty() || entry.members.iter().any(|id| id == member))
-    }
-
-    fn render_detail_group(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_current_group_settings(&self, cx: &mut Context<Self>) -> Button {
         let thread = self.active_thread_id();
         let language = crate::gpui_shell::config::ui_language(cx);
-        v_flex().gap_2()
-            .child(Button::new("teams-group-settings").small().outline()
-                .label(language.text(Message::WorkspaceTeamsChatConfig))
-                .debug_selector(|| "teams-group-settings".into())
-                .disabled(!self.data.threads.iter().any(|entry| entry.id == thread))
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.open_group_dialog(thread.clone(), false, window, cx);
+        Button::new("teams-group-settings").small().outline()
+            .label(language.text(Message::WorkspaceTeamsChatConfig))
+            .debug_selector(|| "teams-group-settings".into())
+            .disabled(!self.data.threads.iter().any(|entry| entry.id == thread))
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.open_group_dialog(thread.clone(), false, window, cx);
+            }))
+    }
+
+    fn render_task_links(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        h_flex().gap_1().flex_wrap()
+            .child(Button::new("teams-detail-tasks").small().outline()
+                .label(language.text(Message::WorkspaceTeamsWorkspaceTasks))
+                .debug_selector(|| "teams-detail-tasks".into())
+                .on_click(cx.listener(|panel, _, window, cx| {
+                    panel.chat_detail.selection = 0;
+                    panel.push_chat_detail(ChatDetailView::Tasks, window, cx);
                 })))
-            .child(self.render_member_list(&ChatDetailView::Group, cx))
+            .child(self.detail_reports_button(cx))
             .into_any_element()
+    }
+
+    fn detail_reports_button(&self, cx: &mut Context<Self>) -> Button {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        Button::new("teams-detail-reports").small().ghost()
+            .label(language.text(Message::WorkspaceTeamsWorkspaceReportsByRun))
+            .debug_selector(|| "teams-detail-reports".into())
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.push_chat_detail(ChatDetailView::RunReports, window, cx);
+                panel.load_reports(cx);
+            }))
     }
 
     fn render_detail_team(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -575,13 +607,7 @@ impl TeamsPanel {
                 .on_click(cx.listener(|panel, _, _, cx| {
                     if let Some(project) = panel.data.project.clone() { panel.open_task_board(&project, cx); }
                 })))
-            .child(Button::new("teams-detail-reports").small().ghost()
-                .label(language.text(Message::WorkspaceTeamsWorkspaceReportsByRun))
-                .debug_selector(|| "teams-detail-reports".into())
-                .on_click(cx.listener(|panel, _, window, cx| {
-                    panel.push_chat_detail(ChatDetailView::RunReports, window, cx);
-                    panel.load_reports(cx);
-                }))));
+            .child(self.detail_reports_button(cx)));
         if rows.is_empty() {
             list = list.child(div().text_xs().text_color(muted).child("暂无任务"));
         }
@@ -592,9 +618,10 @@ impl TeamsPanel {
             let selector = format!("teams-detail-task-{id}");
             let title = if job.title.is_empty() { job.id.clone() } else { job.title.clone() };
             let label = format!("{title} · {}", job.state);
-            list = list.child(self.detail_row(
+            let focus = self.chat_detail.row_focus_handle(&key, cx);
+            list = list.child(Self::detail_row(
                 cx,
-                key,
+                focus,
                 selector,
                 div().w_full().min_w_0().truncate().child(label).into_any_element(),
                 index == self.chat_detail.selection,
@@ -605,7 +632,7 @@ impl TeamsPanel {
         list.into_any_element()
     }
 
-    fn render_member_detail(&self, id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_member_detail(&self, id: &str, cx: &Context<Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let Some(member) = self.data.members.iter().find(|member| member.id == id).cloned()
@@ -622,6 +649,7 @@ impl TeamsPanel {
         let mut column = v_flex()
             .gap_1()
             .debug_selector(|| "teams-detail-member".to_owned())
+            .child(Self::member_agent_button(&member, cx.entity().downgrade(), cx))
             .child(views::detail_row("所属团队", team, muted))
             .child(views::detail_row("成员 ID", member.id.clone(), muted))
             .child(views::detail_row("角色", member.role.clone(), muted))
@@ -631,7 +659,7 @@ impl TeamsPanel {
                 format::member_channel_label(language, &member).to_owned(),
                 muted,
             ));
-        if let Some(job_id) = member.current_job_id.clone() {
+        if let Some(job_id) = member.current_job_id.clone() && self.chat_detail.is_open() {
             let title = self.job_title(&member).unwrap_or("").to_owned();
             column = column.child(
                 Button::new("teams-detail-open-job")
@@ -644,11 +672,8 @@ impl TeamsPanel {
                     })
                     .debug_selector(|| "teams-detail-open-job".to_owned())
                     .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.push_chat_detail(
-                            ChatDetailView::Task(job_id.clone()),
-                            window,
-                            cx,
-                        );
+                        panel.release_agent_stream(cx);
+                        panel.push_chat_detail(ChatDetailView::Task(job_id.clone()), window, cx);
                     })),
             );
         }
@@ -664,6 +689,15 @@ impl TeamsPanel {
                         panel.request_focus(pane_id, window_id, cx);
                     })),
             );
+        }
+        if self.agent_stream.is_none() {
+            column = column.child(div().text_xs().text_color(muted).child(
+                if format::member_channel(&member) == "terminal" && member.pane_id.is_some() {
+                    "终端会话可在窗格中查看"
+                } else {
+                    "成员会话不可用"
+                }
+            ));
         }
         column.into_any_element()
     }
@@ -759,8 +793,10 @@ impl TeamsPanel {
             .as_ref()
             .map(|project| project.id.clone())
             .unwrap_or_default();
+        let thread_id = self.active_thread_id();
         let content = self.report_content_fn.clone();
         let load_target = target.clone();
+        let request_project = project_id.clone();
         let task = cx.background_executor().spawn(async move {
             let path = PathBuf::from(&load_target.path);
             if path.is_file()
@@ -768,12 +804,16 @@ impl TeamsPanel {
             {
                 return Ok(body);
             }
-            (content)(&project_id, &load_target.run_id, &load_target.name)
+            (content)(&request_project, &load_target.run_id, &load_target.name)
         });
         self.chat_detail.report_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
-                if panel.chat_detail.top() != Some(&ChatDetailView::Report(target)) {
+                if !panel.active
+                    || panel.active_thread_id() != thread_id
+                    || panel.data.project.as_ref().is_none_or(|project| project.id != project_id)
+                    || panel.chat_detail.top() != Some(&ChatDetailView::Report(target))
+                {
                     return;
                 }
                 panel.chat_detail.report_loading = false;
@@ -855,9 +895,10 @@ impl TeamsPanel {
     ) {
         let previous_segment = self.segment;
         self.sidebar_member_detail =
-            Some(SidebarMemberDetail { member_id, previous_segment });
+            Some(SidebarMemberDetail { member_id: member_id.clone(), previous_segment });
         self.member_menu = None;
         self.sidebar_detail_focus.focus(window, cx);
+        self.start_member_stream(&member_id, window, cx);
         cx.notify();
     }
 
@@ -867,6 +908,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(detail) = self.sidebar_member_detail.take() else { return false };
+        self.release_agent_stream(cx);
         self.segment = detail.previous_segment;
         let handle = {
             let mut map = self.member_row_focus.borrow_mut();
@@ -892,9 +934,7 @@ impl TeamsPanel {
         &mut self,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let Some(detail) = self.sidebar_member_detail.as_ref() else {
             return div().into_any_element();
         };
@@ -915,72 +955,8 @@ impl TeamsPanel {
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.navigate_sidebar_member_back(window, cx);
             }));
-        let body = match self.data.members.iter().find(|member| member.id == id).cloned() {
-            Some(member) => {
-                let team = self
-                    .data
-                    .project
-                    .as_ref()
-                    .map(|project| {
-                        if project.name.is_empty() { project.id.clone() } else { project.name.clone() }
-                    })
-                    .unwrap_or_default();
-                let station = station_state(&member, &self.data.approval_config);
-                let job = self
-                    .job_title(&member)
-                    .map(str::to_owned)
-                    .or_else(|| member.current_job_id.clone())
-                    .unwrap_or_else(|| "暂无任务".to_owned());
-                let pane_id = member.pane_id;
-                let window_id = member.window_id;
-                let member_id = member.id.clone();
-                v_flex()
-                    .gap_1()
-                    .debug_selector(|| "teams-sidebar-member-detail-body".to_owned())
-                    .child(views::detail_row("所属团队", team, muted))
-                    .child(views::detail_row("成员 ID", member.id.clone(), muted))
-                    .child(views::detail_row("角色", member.role.clone(), muted))
-                    .child(views::detail_row(
-                        "状态",
-                        station_state_label(language, station).to_owned(),
-                        muted,
-                    ))
-                    .child(views::detail_row(
-                        "通道",
-                        format::member_channel_label(language, &member).to_owned(),
-                        muted,
-                    ))
-                    .child(views::detail_row("当前任务", job, muted))
-                    .when(format::member_channel(&member) != "terminal", |column| {
-                        column.child(
-                            Button::new("teams-sidebar-member-output")
-                                .small()
-                                .ghost()
-                                .label("进入内部消息 / 查看输出")
-                                .debug_selector(|| "teams-sidebar-member-output".to_owned())
-                                .on_click(cx.listener(move |panel, _, window, cx| {
-                                    panel.member_menu = None;
-                                    panel.open_agent_stream(member_id.clone(), pane_id, window, cx);
-                                })),
-                        )
-                    })
-                    .when_some(pane_id, |column, pane_id| {
-                        column.child(
-                            Button::new("teams-sidebar-member-focus-pane")
-                                .small()
-                                .ghost()
-                                .label("定位终端窗格")
-                                .debug_selector(|| "teams-sidebar-member-focus-pane".to_owned())
-                                .on_click(cx.listener(move |panel, _, _, cx| {
-                                    panel.member_menu = None;
-                                    panel.request_focus(pane_id, window_id, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element()
-            },
-            None => div().text_xs().text_color(muted).child("成员已不在当前团队").into_any_element(),
-        };
+        let body = div().debug_selector(|| "teams-sidebar-member-detail-body".into())
+            .child(self.render_member_detail(&id, cx));
         v_flex()
             .id("teams-sidebar-member-detail")
             .debug_selector(|| "teams-sidebar-member-detail".to_owned())
@@ -1004,7 +980,9 @@ impl TeamsPanel {
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_sm()
             .text_sm()
             .child(
                 h_flex()
@@ -1023,13 +1001,8 @@ impl TeamsPanel {
                     )
                     .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(body),
-            )
+            .child(body)
+            .when(self.agent_stream.is_some(), |page| page.child(self.render_agent_stream(cx)))
             .into_any_element()
     }
 }

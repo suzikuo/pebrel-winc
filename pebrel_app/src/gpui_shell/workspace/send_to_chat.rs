@@ -339,7 +339,7 @@ impl NebulaWorkspace {
         let quote_text: SharedString = selection.to_string().into();
         let dialog_target_select = target_select.clone();
 
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let target_selected = dialog_target_select.read(cx).selected_value().is_some();
             let quote = div()
                 .id("send-to-chat-quote")

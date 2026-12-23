@@ -447,7 +447,7 @@ impl NebulaWorkspace {
         input.update(cx, |input, cx| input.set_value(initial_name, window, cx));
         let dialog_input = input.clone();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let save_input = dialog_input.clone();
             let save_workspace = workspace.clone();
             let close_workspace = workspace.clone();

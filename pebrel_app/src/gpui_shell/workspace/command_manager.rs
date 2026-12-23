@@ -352,7 +352,7 @@ impl NebulaWorkspace {
         let save_label = language.pick("保存", "Save");
         let cancel_label = language.pick("取消", "Cancel");
 
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let checkbox_state = dialog_append.clone();
             let name = dialog_name.clone();
             let command = dialog_command.clone();

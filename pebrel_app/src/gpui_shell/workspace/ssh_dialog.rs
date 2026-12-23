@@ -36,7 +36,7 @@ pub(super) fn show(request: Arc<Prompt>, window: &mut Window, cx: &mut App) {
     let input = cx.new(|cx| InputState::new(window, cx).masked(true));
     let remember = Rc::new(Cell::new(false));
     let focus_input = input.clone();
-    window.open_dialog(cx, move |dialog, window, _cx| {
+    crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
         let submitted = request.clone();
         let closed = request.clone();
         let submit_input = input.clone();
@@ -435,7 +435,7 @@ fn show_port_forward_dialog(
     let target = view.downgrade();
     let language = workspace_ui_language();
 
-    window.open_dialog(cx, move |dialog, window, _cx| {
+    crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
         let submit_target = target.clone();
         let submit_remote = remote_input.clone();
         let submit_local = local_input.clone();

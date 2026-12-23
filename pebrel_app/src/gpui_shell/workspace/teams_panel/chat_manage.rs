@@ -80,7 +80,8 @@ fn member_row(
                                 .child(div().flex_shrink_0().text_color(color).child(usage)),
                         ),
                 )
-                .when(!disabled && panel.endpoint.is_some(), |card| {
+                .child(div().text_color(theme.muted_foreground).child("›"))
+                .when(!disabled, |card| {
                     card.cursor_pointer()
                         .hover(|s| s.bg(theme.secondary))
                         .active(|s| s.bg(theme.border))
@@ -94,6 +95,7 @@ fn member_row(
                         })
                 }),
         )
+        .child(TeamsPanel::member_agent_button(member, owner.clone(), cx))
         .child(
             Button::new(SharedString::from(key.clone()))
                 .xsmall()
@@ -214,7 +216,7 @@ impl TeamsPanel {
         let project = self.data.project.as_ref().map(|p| p.id.clone());
         self.decide_dialog_error = None;
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm = confirming.get();
             let mut body = v_flex().gap_2().debug_selector(|| "teams-group-dialog".into());
             let mut footer = DialogFooter::new();

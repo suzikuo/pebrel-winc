@@ -197,7 +197,7 @@ pub(crate) fn open_update_dialog(
     }
 
     let dialog_result = result.clone();
-    window.open_dialog(cx, move |dialog, window, cx| {
+    crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
         let language = crate::gpui_shell::config::ui_language(cx);
         let title: SharedString = language.pick("Pebrel 更新", "Pebrel Update").into();
         let current_label: SharedString = language.pick("当前版本", "Current").into();
@@ -517,7 +517,7 @@ mod tests {
                         let theme = Theme::global_mut(cx);
                         theme.background = shell;
                         theme.tokens.background = shell.into();
-                        window.open_dialog(cx, move |dialog, window, cx| {
+                        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
                             let mut dialog = update_dialog_frame(dialog, window, height, cx);
                             assert_eq!(panel.a, 1.0);
                             assert_eq!(dialog.style().background, Some(panel.into()));

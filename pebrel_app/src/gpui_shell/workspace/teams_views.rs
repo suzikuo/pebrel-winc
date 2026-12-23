@@ -642,7 +642,6 @@ impl TeamsPanel {
         let channel_label = member_channel_label(language, member);
         let job = self.job_title(member).map(str::to_owned);
         let pane_id = member.pane_id;
-        let window_id = member.window_id;
         let offline = (member.state == "offline" || member.on_leave) && !approver;
         let quota_status = if member.quota_paused() {
             let resume = member.resume_at.as_deref()
@@ -894,7 +893,7 @@ impl TeamsPanel {
                     .debug_selector(move || selector.clone()).small().label(language.text(Message::WorkspaceTeamsAgentStream))
                     .on_click(cx.listener(move |panel, _, window, cx| {
                         cx.stop_propagation();
-                        panel.open_agent_stream(stream_member.clone(), pane_id, window, cx);
+                        panel.open_sidebar_member_detail(stream_member.clone(), window, cx);
                     })))
             })
             .child({
@@ -963,18 +962,10 @@ impl TeamsPanel {
                     panel.open_member_menu(member_for_menu.clone(), event.position, window, cx);
                 }),
             );
-        if format::member_channel(member) != "terminal" && !offline && !approver {
-            let id = member.id.clone();
-            return row.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
-                panel.open_agent_stream(id.clone(), pane_id, window, cx);
-            })).into_any_element();
-        }
-        row.when_some(pane_id, |row, pane_id| {
-            row.on_click(cx.listener(move |panel, _, _, cx| {
-                panel.request_focus(pane_id, window_id, cx)
-            }))
-        })
-        .into_any_element()
+        let id = member.id.clone();
+        row.cursor_pointer().on_click(cx.listener(move |panel, _, window, cx| {
+            panel.open_sidebar_member_detail(id.clone(), window, cx);
+        })).into_any_element()
     }
 
     fn render_job_zones(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

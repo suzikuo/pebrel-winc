@@ -352,7 +352,7 @@ impl TerminalView {
         let text = Arc::new(text);
         let view = cx.entity().downgrade();
         let never_ask_again = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let text = text.clone();
             let view = view.clone();
             let checked = never_ask_again.load(std::sync::atomic::Ordering::Relaxed);

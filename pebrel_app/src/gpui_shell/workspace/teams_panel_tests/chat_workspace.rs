@@ -48,59 +48,69 @@ fn click(window: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
-fn workspace_drawer_and_team_list_use_three_widths_and_preserve_the_page_per_channel(
-    cx: &mut TestAppContext,
-) {
-    use super::super::chat_details::{ChatDetailView, DetailPage};
-    let (panel, window) = open_workspace(cx);
-    let width_of = |window: &mut VisualTestContext, selector| {
-        window.debug_bounds(selector).unwrap().size.width
-    };
-    assert!(window.debug_bounds("teams-chat-detail").is_none());
-    assert_eq!(width_of(window, "teams-workspace-list"), px(248.));
-    click(window, "teams-chat-details");
-    assert_eq!(width_of(window, "teams-chat-detail"), px(352.));
-    panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Group))
-    });
-    click(window, "teams-detail-team-tab");
-    click(window, "teams-detail-close");
-    click(window, "teams-chat-thread-review");
-    assert!(window.debug_bounds("teams-chat-detail").is_none());
-    click(window, "teams-chat-details");
-    panel.read_with(window, |panel, _| assert_eq!(panel.chat_detail.page, DetailPage::Group));
-    click(window, "teams-detail-close");
-    click(window, "teams-chat-thread-general");
-    click(window, "teams-chat-details");
-    panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Team))
-    });
-    click(window, "teams-chat-members");
-    assert!(window.debug_bounds("teams-agent-capsule-m1").is_some());
-    panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
-        assert_eq!(panel.chat_detail.page, DetailPage::Team);
-    });
+fn workspace_drawer_overlays_the_conversation_and_reopens_at_the_roster(cx: &mut TestAppContext) {
+    use super::super::chat_details::ChatDetailView;
 
-    window.simulate_resize(size(px(900.), px(900.)));
+    let (panel, window) = open_workspace(cx);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let fetch_count = fetches.clone();
+    panel.update(window, |panel, cx| {
+        let fetch = panel.fetch.clone();
+        panel.fetch = Arc::new(move |query| {
+            fetch_count.fetch_add(1, Ordering::SeqCst);
+            fetch(query)
+        });
+        panel.data.members.push(Member {
+            id: "other-channel".into(),
+            role: "qa".into(),
+            state: "offline".into(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
     draw(window);
-    assert_eq!(width_of(window, "teams-workspace-list"), px(216.));
-    assert_eq!(width_of(window, "teams-chat-detail"), px(320.));
-    assert!(
-        window.debug_bounds("teams-chat-detail").unwrap().left()
-            < window.debug_bounds("teams-chat-stream").unwrap().right()
-    );
+
+    for (width, sidebar) in [(1200., Some(248.)), (900., Some(216.)), (520., None)] {
+        window.simulate_resize(size(px(width), px(900.)));
+        draw(window);
+        let composer = window.debug_bounds("teams-chat-composer").unwrap();
+        assert_eq!(window.debug_bounds("teams-workspace-list").map(|bounds| bounds.size.width), sidebar.map(px));
+        assert!(window.debug_bounds("teams-chat-members").is_none());
+        click(window, "teams-chat-details");
+        let detail = window.debug_bounds("teams-chat-detail").unwrap();
+        assert!(detail.left() < composer.right());
+        assert_eq!(window.debug_bounds("teams-chat-composer"), Some(composer));
+        assert!(window.debug_bounds("teams-group-settings").is_some());
+        click(window, "teams-detail-member-other-channel");
+        panel.read_with(window, |panel, _| {
+            assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("other-channel".into())));
+            assert!(panel.agent_stream.is_none());
+        });
+        click(window, "teams-detail-close");
+        assert!(window.debug_bounds("teams-chat-detail").is_none());
+        click(window, "teams-chat-details");
+        panel.read_with(window, |panel, _| {
+            assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Members));
+        });
+        click(window, "teams-detail-close");
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    click(window, "teams-chat-details");
+    click(window, "teams-agent-capsule-other-channel");
+    assert!(window.debug_bounds("teams-member-agent-dialog").is_some());
+    window.update(|window, cx| window.close_dialog(cx));
+    draw(window);
+    click(window, "teams-group-settings");
+    assert!(window.debug_bounds("teams-group-dialog").is_some());
+    window.update(|window, cx| window.close_dialog(cx));
+    draw(window);
     click(window, "teams-detail-close");
-    window.simulate_resize(size(px(520.), px(900.)));
-    draw(window);
-    assert!(window.debug_bounds("teams-chat-detail").is_none());
-    assert!(window.debug_bounds("teams-workspace-list").is_none());
     click(window, "teams-workspace-list-toggle");
-    assert_eq!(width_of(window, "teams-workspace-list"), px(280.));
+    assert_eq!(window.debug_bounds("teams-workspace-list").unwrap().size.width, px(280.));
+    assert!(window.debug_bounds("teams-workspace-active-group").is_some());
+    assert!(window.debug_bounds("teams-chat-composer").is_some());
     click(window, "teams-chat-thread-general");
     assert!(window.debug_bounds("teams-workspace-list").is_none());
-    click(window, "teams-chat-details");
-    assert_eq!(width_of(window, "teams-chat-detail"), px(360.));
 }
 
 #[gpui::test]
@@ -173,7 +183,7 @@ fn workspace_member_entries_share_the_editor_and_failed_submission_preserves_inp
             Err("fixture rejected".into())
         });
     });
-    click(window, "teams-chat-members");
+    click(window, "teams-chat-details");
     click(window, "teams-agent-capsule-m1");
     assert!(window.debug_bounds("teams-member-agent-dialog").is_some());
     click(window, "teams-member-agent-model-input");
@@ -254,7 +264,7 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
         cx.notify();
     });
     draw(window);
-    click(window, "teams-chat-members");
+    click(window, "teams-chat-details");
     click(window, "teams-agent-capsule-m1");
     click(window, "teams-member-agent-channel-acp");
     assert!(window.debug_bounds("teams-member-agent-feedback").is_some());
@@ -334,9 +344,9 @@ fn workspace_header_keeps_its_controls_at_the_logical_breakpoints(cx: &mut TestA
         if width == 1100. {
             let protocol = window.debug_bounds("teams-chat-protocol-status").unwrap();
             assert!(protocol.size.width <= px(160.));
-            click(window, "teams-chat-details");
             let composer = window.debug_bounds("teams-chat-composer").unwrap();
-            assert!(composer.size.width < approvals.size.width);
+            click(window, "teams-chat-details");
+            assert_eq!(window.debug_bounds("teams-chat-composer"), Some(composer));
             assert!(composer.size.width >= px(460.));
         }
     }
@@ -344,19 +354,26 @@ fn workspace_header_keeps_its_controls_at_the_logical_breakpoints(cx: &mut TestA
 
 #[gpui::test]
 fn workspace_team_overlay_focus_returns_or_enters_selected_channel(cx: &mut TestAppContext) {
-    use gpui::Focusable as _;
+    use gpui::{EntityInputHandler as _, Focusable as _};
 
     let (panel, window) = open_workspace(cx);
     window.simulate_resize(size(px(520.), px(720.)));
     draw(window);
     draw(window);
     click(window, "teams-chat-details");
+    let input = window.debug_bounds("teams-chat-input").unwrap();
     click(window, "teams-workspace-list-toggle");
-    assert!(window.debug_bounds("teams-chat-input").is_none());
+    assert_eq!(window.debug_bounds("teams-chat-input"), Some(input));
     window.update(|window, cx| {
-        let search = panel.read(cx).workspace_team_search.as_ref().unwrap();
+        let search = panel.read(cx).workspace_team_search.as_ref().unwrap().clone();
         assert!(search.read(cx).focus_handle(cx).is_focused(window));
+        search.update(cx, |search, cx| {
+            search.replace_and_mark_text_in_range(None, "测", None, window, cx);
+        });
     });
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-workspace-list").is_some());
     window.simulate_keystrokes("escape");
     draw(window);
     assert!(window.debug_bounds("teams-workspace-list").is_none());
@@ -509,7 +526,7 @@ fn workspace_tasks_open_reports_by_run_without_leaving_the_conversation(cx: &mut
         })
     });
     click(window, "teams-chat-details");
-    click(window, "teams-detail-tasks-tab");
+    click(window, "teams-detail-tasks");
     assert!(window.debug_bounds("teams-detail-board").is_some());
     click(window, "teams-detail-reports");
     assert!(window.debug_bounds("teams-report-run-delivery").is_some());

@@ -932,7 +932,7 @@ impl NebulaWorkspace {
             language.text(Message::FilesDeleteFileBody).into()
         };
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let workspace = workspace.clone();
             let path = path.clone();
             confirm_dialog(

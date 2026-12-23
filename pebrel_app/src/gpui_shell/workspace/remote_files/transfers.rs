@@ -290,7 +290,7 @@ impl NebulaWorkspace {
             },
             _ => format!("{}: {}", target.destination, target.path),
         };
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let skip_workspace = workspace.clone();
             let skip_pending = pending.clone();
             let skip_target = target.clone();

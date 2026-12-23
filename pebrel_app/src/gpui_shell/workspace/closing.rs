@@ -17,7 +17,7 @@ impl NebulaWorkspace {
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let workspace = workspace.clone();
             confirm_dialog(
                 dialog,
@@ -54,7 +54,7 @@ impl NebulaWorkspace {
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let workspace = workspace.clone();
             let tab_id = tab_id.clone();
             confirm_dialog(
@@ -122,7 +122,7 @@ impl NebulaWorkspace {
             .into();
         let confirm_workspace = cx.entity().downgrade();
         let close_workspace = confirm_workspace.clone();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _cx| {
             let confirm_workspace = confirm_workspace.clone();
             let close_workspace = close_workspace.clone();
             confirm_dialog(

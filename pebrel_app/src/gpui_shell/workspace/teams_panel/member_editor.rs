@@ -76,7 +76,11 @@ fn channel_is_current(member: &Member, channel: &str) -> bool {
 }
 
 impl TeamsPanel {
-    pub(super) fn member_agent_button(&self, member: &Member, cx: &mut Context<Self>) -> Button {
+    pub(super) fn member_agent_button(
+        member: &Member,
+        owner: gpui::WeakEntity<Self>,
+        cx: &App,
+    ) -> Button {
         let language = crate::gpui_shell::config::ui_language(cx);
         let id = member.id.clone();
         let selector = format!("teams-agent-capsule-{id}");
@@ -98,9 +102,11 @@ impl TeamsPanel {
             .aria_label(format!("{edit} · {label}"))
             .tooltip(format!("{edit} · {label}"))
             .debug_selector(move || selector.clone())
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                panel.open_member_agent_editor(&id, window, cx);
-            }))
+            .on_click(move |_, window, cx| {
+                if let Some(panel) = owner.upgrade() {
+                    panel.update(cx, |panel, cx| panel.open_member_agent_editor(&id, window, cx));
+                }
+            })
     }
 
     pub(super) fn open_member_agent_editor(
@@ -119,10 +125,13 @@ impl TeamsPanel {
         let model = cx.new(|cx| InputState::new(window, cx).default_value(model_value(member)));
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         self.member_editor_feedback = None;
+        self.member_editor_page = self.member_editor_page.wrapping_add(1);
+        let page = self.member_editor_page;
+        let group = self.active_thread_id();
         self.ensure_cli_catalog(cx);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let title =
                 language.format(Message::WorkspaceTeamsWorkspaceEditAgentFor, &[("member", &name)]);
@@ -130,9 +139,15 @@ impl TeamsPanel {
                 return center_modal_dialog(dialog, window, 340.).title(title);
             };
             let panel = entity.read(cx);
-            let member = panel.member_editor_target(&project, &id);
+            let member = (panel.member_editor_page == page && panel.active_thread_id() == group)
+                .then(|| panel.member_editor_target(&project, &id))
+                .flatten();
             let busy = panel.switching_models.contains(&(project.clone(), id.clone()));
-            let timing = panel.member_editor_timing(&project, &id);
+            let timing = if member.is_some() {
+                panel.member_editor_timing(&project, &id)
+            } else {
+                Err(Message::WorkspaceTeamsWorkspaceAgentChanged)
+            };
             let current_channel =
                 member.map(|member| format::member_channel_label(language, member)).unwrap_or("—");
             let timing_label = language.text(match timing {
@@ -242,7 +257,7 @@ impl TeamsPanel {
             } else if let Some(feedback) = panel
                 .member_editor_feedback
                 .as_ref()
-                .filter(|feedback| feedback.target.0 == project && feedback.target.1 == id)
+                .filter(|feedback| member.is_some() && feedback.target.0 == project && feedback.target.1 == id)
             {
                 let color = if feedback.success { cx.theme().success } else { cx.theme().danger };
                 body = body.child(
@@ -333,6 +348,8 @@ impl TeamsPanel {
         self.member_editor_feedback = None;
         let request = self.switch_member_model_fn.clone();
         let generation = self.generation;
+        let page = self.member_editor_page;
+        let group = self.active_thread_id();
         let lookup = key.clone();
         let submitted_cli = cli.clone();
         let submitted_model = model.clone();
@@ -354,6 +371,7 @@ impl TeamsPanel {
                 {
                     return;
                 }
+                let current_editor = panel.member_editor_page == page && panel.active_thread_id() == group;
                 match result {
                     Ok(outcome) => {
                         let effective_cli = panel
@@ -393,21 +411,25 @@ impl TeamsPanel {
                             },
                         };
                         let detail = language.format(detail, &[("name", &name), ("agent", &agent)]);
-                        panel.member_editor_feedback = Some(MemberEditorFeedback {
-                            target: key,
-                            success: true,
-                            message: detail.clone(),
-                        });
+                        if current_editor {
+                            panel.member_editor_feedback = Some(MemberEditorFeedback {
+                                target: key,
+                                success: true,
+                                message: detail.clone(),
+                            });
+                        }
                         panel.feedback_success_detail(detail, cx);
                         panel.start_fetch(cx);
                     },
                     Err(raw) => {
                         let error = format::format_hub_action_error(language, &raw);
-                        panel.member_editor_feedback = Some(MemberEditorFeedback {
-                            target: key,
-                            success: false,
-                            message: error.clone(),
-                        });
+                        if current_editor {
+                            panel.member_editor_feedback = Some(MemberEditorFeedback {
+                                target: key,
+                                success: false,
+                                message: error.clone(),
+                            });
+                        }
                         panel.feedback_error(FeedbackSource::Member, error);
                     },
                 }
@@ -441,6 +463,8 @@ impl TeamsPanel {
         self.member_editor_feedback = None;
         let lookup = key.clone();
         let generation = self.generation;
+        let page = self.member_editor_page;
+        let group = self.active_thread_id();
         let task = cx.background_executor().spawn(async move {
             HubClient::new(endpoint).set_member_channel(
                 &lookup.0,
@@ -479,8 +503,10 @@ impl TeamsPanel {
                         (false, format::format_hub_action_error(language, &error.to_string()))
                     },
                 };
-                panel.member_editor_feedback =
-                    Some(MemberEditorFeedback { target: key, success, message });
+                if panel.member_editor_page == page && panel.active_thread_id() == group {
+                    panel.member_editor_feedback =
+                        Some(MemberEditorFeedback { target: key, success, message });
+                }
                 cx.notify();
             });
         })

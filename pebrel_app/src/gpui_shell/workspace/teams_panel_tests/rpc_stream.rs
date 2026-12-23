@@ -83,6 +83,17 @@ fn headless_member_uses_stream_and_direct_message_without_a_pane(cx: &mut TestAp
     click_control(window, "teams-agent-injection");
     window.simulate_input("hello");
     draw(window);
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-agent-injection").is_none());
+    assert!(window.debug_bounds("teams-sidebar-member-detail").is_none());
+    panel.read_with(window, |panel, _| {
+        assert!(panel.agent_stream.is_none());
+        assert!(panel.agent_stream_drafts.values().any(|draft| draft == "hello"));
+    });
+    click_control(window, "teams-agent-stream-m1");
+    wait(window, |window| window.debug_bounds("teams-agent-transcript").is_some());
+    click_control(window, "teams-agent-injection");
     window.simulate_keystrokes("enter");
     wait(window, |_| server.is_finished());
     server.join().unwrap();

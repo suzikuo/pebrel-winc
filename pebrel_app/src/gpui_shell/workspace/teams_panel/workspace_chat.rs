@@ -78,7 +78,7 @@ impl TeamsPanel {
         } else {
             (Message::WorkspaceTeamsTerminalUnavailable, Vec::new())
         };
-        self.close_workspace_overlays();
+        self.close_workspace_overlays(cx);
         self.terminal_route = Some(TerminalRoute { notice, projects });
         cx.notify();
     }
@@ -88,7 +88,7 @@ impl TeamsPanel {
         if !self.data.all_projects.iter().any(|project| project.id == id) {
             self.data.all_projects.push(project);
         }
-        self.close_workspace_overlays();
+        self.close_workspace_overlays(cx);
         self.switch_project(id, cx);
     }
 
@@ -97,7 +97,7 @@ impl TeamsPanel {
         project_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.close_workspace_overlays();
+        self.close_workspace_overlays(cx);
         self.workspace_team_list_open = false;
         self.terminal_route = None;
         let switching = self.data.project.as_ref().is_none_or(|project| project.id != project_id);
@@ -109,7 +109,7 @@ impl TeamsPanel {
             self.pending_approval_focus = Some(project_id);
             self.enter_team_chat();
             if !switching {
-                self.show_chat_detail(chat_details::ChatDetailView::Approvals);
+                self.show_chat_detail(chat_details::ChatDetailView::Approvals, cx);
             }
         } else {
             self.segment = Segment::Overview;
@@ -125,7 +125,6 @@ impl TeamsPanel {
             && self.create_team.is_none()
             && (!self.wide_chat || self.online)
             && (self.wide_chat || self.segment == Segment::Messages)
-            && self.agent_stream.is_none()
             && self.report_preview.is_none()
             && (self.wide_chat || self.in_conversation)
     }
@@ -152,10 +151,14 @@ impl TeamsPanel {
     }
 
     /// Clear views that can cover explicit workspace navigation and route feedback.
-    pub(super) fn close_workspace_overlays(&mut self) {
+    pub(super) fn close_workspace_overlays(&mut self, cx: &App) {
         self.close_command_center();
         self.pending_approval_focus = None;
-        self.agent_stream = None;
+        self.release_agent_stream(cx);
+        self.sidebar_member_detail = None;
+        if let Some(index) = self.chat_detail.stack.iter().position(|view| matches!(view, chat_details::ChatDetailView::Member(_))) {
+            self.chat_detail.stack.truncate(index);
+        }
         self.create_team = None;
         self.close_report_preview();
     }
@@ -196,13 +199,24 @@ impl TeamsPanel {
         )
     }
 
-    pub(super) fn stash_channel_view(&mut self) {
+    pub(super) fn stash_channel_view(&mut self, cx: &App) {
+        self.release_agent_stream(cx);
         if !self.wide_chat {
+            self.clear_chat_details(cx);
             return;
         }
         let Some(project) = &self.data.project else { return };
         let key = (project.id.clone(), self.active_thread_id());
         self.chat_detail.report_task = None;
+        if self.chat_detail.stack.contains(&chat_details::ChatDetailView::RunReports) {
+            self.reports_task = None;
+            self.reports_loading = false;
+        }
+        if let Some(index) = self.chat_detail.stack.iter().position(|view| matches!(
+            view, chat_details::ChatDetailView::Member(_) | chat_details::ChatDetailView::RunReports
+        )) {
+            self.chat_detail.stack.truncate(index);
+        }
         let at_tail = self.pending_chat_bottom
             || self.chat_scroll.max_offset().y + self.chat_scroll.offset().y <= px(0.);
         self.channel_views.insert(
@@ -294,6 +308,12 @@ mod tests {
                             snapshot: Ok(TeamsSnapshot {
                                 project: Some(project.clone()),
                                 all_projects: vec![project.clone()],
+                                members: vec![Member {
+                                    id: "member".into(),
+                                    channel: Some("acp".into()),
+                                    state: "idle".into(),
+                                    ..Default::default()
+                                }],
                                 threads: vec![ThreadInfo {
                                     id: "review".into(),
                                     ..Default::default()
@@ -357,13 +377,13 @@ mod tests {
             panel.update(cx, |panel, cx| {
                 assert!(panel.chat_scroll.max_offset().y > px(132.));
                 panel.chat_scroll.set_offset(gpui::point(px(0.), px(-132.)));
-                panel.chat_detail.stack.push(chat_details::ChatDetailView::Tasks);
-                panel.open_agent_stream("member".into(), None, window, cx);
+                panel.show_chat_detail(chat_details::ChatDetailView::Members, cx);
+                panel.open_chat_member("member".into(), window, cx);
             })
         });
         draw_workspace(&mut cx);
         assert!(cx.debug_bounds("teams-agent-reset").is_some());
-        assert!(cx.debug_bounds("teams-chat-input").is_none());
+        assert!(cx.debug_bounds("teams-chat-input").is_some());
 
         reopen_from_terminal(&workspace, &mut cx);
         assert!(cx.debug_bounds("teams-agent-reset").is_none());
@@ -374,7 +394,7 @@ mod tests {
             assert_eq!(panel.selected_thread_id, "review");
             assert_eq!(panel.current_draft_text(cx), "review draft");
             assert_eq!(panel.chat_scroll.offset().y, px(-132.));
-            assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Tasks));
+            assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Members));
         });
     }
 
@@ -387,7 +407,8 @@ mod tests {
         let (workspace, panel, mut cx) = open_terminal_route_fixture(cx, root.path(), false);
         cx.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.open_agent_stream("member".into(), None, window, cx);
+                panel.show_chat_detail(chat_details::ChatDetailView::Members, cx);
+                panel.open_chat_member("member".into(), window, cx);
             })
         });
         draw_workspace(&mut cx);

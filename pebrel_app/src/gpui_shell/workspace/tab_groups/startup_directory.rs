@@ -184,7 +184,7 @@ impl NebulaWorkspace {
         });
         let workspace = cx.entity().downgrade();
         let edit_path = path.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let selected_environment = environment.clone();
             let selected_path = path.clone();
             let workspace = workspace.clone();

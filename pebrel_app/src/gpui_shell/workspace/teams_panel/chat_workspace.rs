@@ -52,7 +52,7 @@ fn is_stopped(project: &ProjectSummary) -> bool {
 impl TeamsPanel {
     pub(super) fn render_workspace_layout(
         &mut self,
-        body: Option<gpui::AnyElement>,
+        body: gpui::AnyElement,
         width: gpui::Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -68,28 +68,13 @@ impl TeamsPanel {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .when(overlay && body.is_some() && !self.conversation_visible(), |content| {
+            .when(overlay && !self.conversation_visible(), |content| {
                 content.child(div().px_2().child(self.workspace_team_switcher(false, cx)))
             })
-            .child(div().flex_1().min_h_0().w_full().children(body));
+            .child(div().flex_1().min_h_0().w_full().child(body));
         let owner = cx.entity().downgrade();
         let previous = self.workspace_bounds;
         let layout = h_flex().relative().size_full().debug_selector(|| "teams-chat-wide".into())
-            .on_action(cx.listener(|panel, _: &gpui_component::input::Escape, window, cx| {
-                if panel.conversation_visible() && !panel.workspace_team_list_open
-                    && panel.navigate_chat_detail_back(window, cx)
-                {
-                    cx.stop_propagation();
-                }
-            }))
-            .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && panel.conversation_visible() && !panel.workspace_team_list_open
-                    && panel.navigate_chat_detail_back(window, cx)
-                {
-                    cx.stop_propagation();
-                }
-            }))
             .child(gpui::canvas(move |bounds, window, _| {
                 if Some(bounds.size) != previous {
                     let owner = owner.clone();
@@ -119,6 +104,7 @@ impl TeamsPanel {
                         panel.dismiss_workspace_team_list(window, cx);
                     })))
                 .child(div().absolute().left_0().top_0().bottom_0().w(sidebar_width).occlude()
+                    .shadow_sm()
                     .capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, window, cx| {
                         consume_composition_escape(panel.workspace_team_search.as_ref(), window, cx);
                     }))
@@ -213,7 +199,10 @@ impl TeamsPanel {
             .as_ref()
             .map(|search| search.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
-        let mut rows = v_flex().gap_1();
+        let theme = cx.theme();
+        let group_bg = theme.secondary.opacity(0.5);
+        let group_border = theme.border;
+        let mut rows = v_flex().gap_2();
         let bound_missing =
             self.data.project.as_ref().filter(|bound| {
                 !self.data.all_projects.iter().any(|project| project.id == bound.id)
@@ -228,16 +217,35 @@ impl TeamsPanel {
             {
                 continue;
             }
-            rows = rows.child(self.workspace_team_row(project, selected, cx));
-            if selected && self.data.project.as_ref().is_some_and(|bound| bound.id == project.id) {
-                rows = rows.child(self.render_discussions(cx));
-            }
+            let root_label = self.data.all_projects.iter().any(|other| {
+                other.id != project.id && project_name(other) == project_name(project)
+            }).then(|| {
+                let mut parts = project.root.rsplit(['/', '\\']).filter(|part| !part.is_empty());
+                match (parts.next(), parts.next()) {
+                    (Some(dir), Some(parent)) => format!("{parent}/{dir}"),
+                    (Some(dir), None) => dir.to_owned(),
+                    _ => project.id.clone(),
+                }
+            });
+            let row = self.workspace_team_row(project, selected, root_label, cx);
+            rows = if selected {
+                rows.child(v_flex().w_full().min_w_0().gap_1().p_1().rounded_md()
+                    .bg(group_bg).border_1().border_color(group_border)
+                    .debug_selector(|| "teams-workspace-active-group".into())
+                    .child(row)
+                    .when(self.data.project.as_ref().is_some_and(|bound| bound.id == project.id), |group| {
+                        group.child(div().pl_3().min_w_0().child(self.render_discussions(cx)))
+                    }))
+            } else {
+                rows.child(row)
+            };
         }
         v_flex()
             .size_full()
             .p_2()
             .gap_2()
-            .bg(cx.theme().background)
+            .bg(if overlay { cx.theme().popover } else { cx.theme().background })
+            .when(overlay, |surface| surface.text_color(cx.theme().popover_foreground))
             .border_r_1()
             .border_color(cx.theme().border)
             .debug_selector(|| "teams-workspace-list".into())
@@ -267,6 +275,7 @@ impl TeamsPanel {
         &self,
         project: &ProjectSummary,
         selected: bool,
+        root_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -294,9 +303,18 @@ impl TeamsPanel {
                     .flex_1()
                     .min_w_0()
                     .debug_selector(move || selector.clone())
-                    .tooltip(format!("{name} · {status}"))
+                    .tooltip(if root_label.is_some() {
+                        format!("{name} · {status}\n{}", project.root)
+                    } else {
+                        format!("{name} · {status}")
+                    })
                     .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(state_color))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(v_flex().flex_1().min_w_0()
+                        .child(div().truncate().child(name))
+                        .when_some(root_label, |label, path| {
+                            label.child(div().truncate().text_xs()
+                                .text_color(cx.theme().muted_foreground).child(path))
+                        }))
                     .when(count > 0, |button| {
                         button.child(
                             div()
@@ -308,7 +326,7 @@ impl TeamsPanel {
                         )
                     })
                     .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.close_workspace_overlays();
+                        panel.close_workspace_overlays(cx);
                         panel.workspace_team_list_open = false;
                         panel.workspace_conversation_focus_pending = true;
                         panel.switch_project(id.clone(), cx);

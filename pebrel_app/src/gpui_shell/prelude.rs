@@ -48,6 +48,22 @@ use gpui::{
 };
 use gpui_component::dialog::{CancelDialog, ConfirmDialog};
 
+pub(crate) fn open_dialog(
+    window: &mut Window,
+    cx: &mut gpui::App,
+    build: impl Fn(Dialog, &mut Window, &mut gpui::App) -> Dialog + 'static,
+) {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let theme = cx.theme();
+        let dialog = dialog
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_color(theme.border)
+            .shadow_sm();
+        build(dialog, window, cx)
+    });
+}
+
 const CONFIRM_DIALOG_WIDTH: f32 = 480.0;
 const CONFIRM_DIALOG_HORIZONTAL_PADDING: f32 = 26.0;
 const CONFIRM_DIALOG_TOP_PADDING: f32 = 26.0;
@@ -207,7 +223,7 @@ mod tests {
             let confirmed = confirmed.clone();
             let cancelled = cancelled.clone();
             cx.update(|window, cx| {
-                window.open_dialog(cx, move |dialog, window, _| {
+                open_dialog(window, cx, move |dialog, window, _| {
                     confirm_dialog(
                         dialog,
                         window,
@@ -260,6 +276,36 @@ mod tests {
             Modifiers::default(),
         );
         assert!(confirmed.get(), "鼠标点击确认必须派发 Dialog 的确认动作");
+    }
+
+    #[gpui::test]
+    fn teams_panel_shared_dialog_surface_is_opaque_with_translucent_background(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| ConfirmDialogProbe);
+            Root::new(view, window, cx)
+        });
+        for color in [gpui::white(), gpui::black()] {
+            for confirm in [false, true] {
+                cx.update(|window, cx| {
+                    let theme = gpui_component::Theme::global_mut(cx);
+                    theme.background = color.opacity(0.10);
+                    theme.popover = color;
+                    open_dialog(window, cx, move |dialog, window, _| {
+                        let mut dialog = if confirm {
+                            confirm_dialog(dialog, window, "确认", "正文", "确定", "取消", ButtonVariant::Primary)
+                        } else {
+                            dialog.title("详情")
+                        };
+                        assert_eq!(dialog.style().background, Some(color.into()));
+                        dialog.child(div().debug_selector(|| "opaque-dialog-body".into()))
+                    });
+                    window.draw(cx).clear(cx);
+                });
+                assert!(cx.debug_bounds("opaque-dialog-body").is_some());
+                cx.update(|window, cx| window.close_dialog(cx));
+            }
+        }
     }
 
     #[gpui::test]

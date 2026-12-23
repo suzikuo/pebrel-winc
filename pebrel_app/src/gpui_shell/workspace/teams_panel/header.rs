@@ -1027,7 +1027,7 @@ impl TeamsPanel {
         let close_owner = owner;
         let focus_target = cancel_focus.clone();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let can_confirm = dialog_input.read(cx).value() == project_id;
             let remove_bus = dialog_delete_bus.get();
             let checkbox_state = dialog_delete_bus.clone();
@@ -1141,9 +1141,7 @@ impl Render for TeamsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.wide_chat {
             let width = self.workspace_bounds.map_or(window.viewport_size().width, |bounds| bounds.width);
-            let list_covers_chat = self.workspace_team_list_open
-                && width < px(chat_workspace::OVERLAY_WORKSPACE);
-            let body = (!list_covers_chat).then(|| self.render_teams_content(width, window, cx));
+            let body = self.render_teams_content(width, window, cx);
             self.render_workspace_layout(body, width, window, cx)
         } else {
             self.render_teams_content(window.viewport_size().width, window, cx)
@@ -1164,67 +1162,26 @@ impl TeamsPanel {
         if self.local_preview.is_some() && self.report_preview.is_some() && self.wide_chat {
             return v_flex().size_full().child(self.render_report_preview(cx)).into_any_element();
         }
-        if self.agent_stream.is_some() {
-            return v_flex()
-                .id("teams-panel")
-                .size_full()
-                .gap_2()
-                .text_sm()
-                .children(self.render_feedback_banner(cx))
-                .child(self.render_agent_stream(cx))
-                .into_any_element();
-        }
         if self.wide_chat || (self.segment == Segment::Messages && self.data.project.is_some()) {
             self.ensure_chat_input(window, cx);
             self.ensure_card_inputs(window, cx);
         }
         if self.conversation_visible() {
             self.apply_workspace_focus(window, cx);
-            let detail = self.chat_detail.is_open().then(|| self.render_chat_detail(window, cx));
-            let side_by_side = self.wide_chat && width >= px(chat_workspace::WIDE_WORKSPACE);
             let sidebar = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) {
                 chat_workspace::team_list_width(width)
-            } else { px(0.) };
-            let drawer = if side_by_side && detail.is_some() { px(360.) } else { px(0.) };
-            let composer_width = if self.wide_chat {
-                width - sidebar - drawer - px(34.)
-            } else { px(0.) };
-            let chat = self.render_group_chat_view(composer_width, cx);
-            let overlay_width = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) { px(320.) } else { width.min(px(360.)) };
-            let body: gpui::AnyElement = match (side_by_side, detail) {
-                // Wide: side by side so the report stays readable while typing.
-                (true, Some(detail)) => h_flex()
-                    .size_full()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().h_full().child(chat))
-                    .child(
-                        div()
-                            .w(px(352.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .child(detail),
-                    )
-                    .into_any_element(),
-                // Narrow: the detail overlays the conversation while the
-                // transcript and composer stay mounted underneath.
-                (false, Some(detail)) => div()
-                    .relative()
-                    .size_full()
-                    .child(chat)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .bottom_0()
-                            .w(if self.wide_chat { overlay_width } else { width })
-                            .max_w_full()
-                            .occlude()
-                            .child(detail),
-                    )
-                    .into_any_element(),
-                (_, None) => chat,
+            } else {
+                px(0.)
             };
+            let composer_width = if self.wide_chat { width - sidebar - px(34.) } else { px(0.) };
+            let chat = self.render_group_chat_view(composer_width, cx);
+            let body = div().relative().size_full().child(chat)
+                .when(self.chat_detail.is_open(), |body| {
+                    body.child(div().absolute().top_0().right_0().bottom_0()
+                        .w((width - sidebar - px(16.)).clamp(px(0.), px(360.)))
+                        .max_w_full().occlude()
+                        .child(self.render_chat_detail(window, cx)))
+                });
             return v_flex()
                 .size_full()
                 .p_2()

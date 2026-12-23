@@ -127,7 +127,7 @@ impl TeamsPanel {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let dialog_input = input.clone();
             let value = dialog_input.read(cx).value();
             let trimmed = value.trim().to_owned();
@@ -268,7 +268,7 @@ impl TeamsPanel {
         let confirm_label = language.text(Message::WorkspaceTeamsRemoveMember).to_owned();
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, _| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, _| {
             let confirm_owner = owner.clone();
             let confirm_project = project_id.clone();
             let confirm_member = member_id.clone();

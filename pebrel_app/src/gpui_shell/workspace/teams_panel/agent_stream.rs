@@ -302,11 +302,19 @@ fn stream_follows_first_content_then_respects_scroll_for_both_sources() {
     }
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(super) struct StreamDraftKey {
+    project: String,
+    member: String,
+    pane: Option<i64>,
+}
+
 pub(super) struct AgentStream {
     project: String,
     member: String,
     pane: Option<i64>,
     input: Entity<InputState>,
+    focus: gpui::FocusHandle,
     session: Option<RpcSession>,
     transcript: Transcript,
     expanded: HashSet<u64>,
@@ -327,7 +335,39 @@ impl AgentStream {
 }
 
 impl TeamsPanel {
-    pub(super) fn open_agent_stream(
+    pub(super) fn release_agent_stream(&mut self, cx: &App) {
+        if let Some(stream) = self.agent_stream.take() {
+            let draft = StreamDraftKey { project: stream.project, member: stream.member, pane: stream.pane };
+            let text = stream.input.read(cx).value();
+            if !text.is_empty() {
+                self.agent_stream_drafts.insert(draft, text);
+            }
+        }
+    }
+
+    pub(super) fn start_member_stream(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_agent_stream(cx);
+        let Some(member) = self.data.members.iter().find(|member| member.id == id) else { return };
+        if !self.online || member.on_leave || matches!(member.state.as_str(), "offline" | "stopped" | "exited") {
+            return;
+        }
+        let pane = match format::member_channel(member) {
+            "acp" => None,
+            "rpc" => member.pane_id,
+            _ => return,
+        };
+        self.open_agent_stream(id.to_owned(), pane, window, cx);
+    }
+
+    fn close_agent_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.chat_detail.top(), Some(chat_details::ChatDetailView::Member(_))) {
+            self.navigate_chat_detail_back(window, cx);
+        } else {
+            self.navigate_sidebar_member_back(window, cx);
+        }
+    }
+
+    fn open_agent_stream(
         &mut self,
         member: String,
         pane: Option<i64>,
@@ -339,7 +379,13 @@ impl TeamsPanel {
             return;
         }
         let project = project.id.clone();
-        let input = cx.new(|cx| InputState::new(window, cx));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let draft = self.agent_stream_drafts.remove(&StreamDraftKey {
+            project: project.clone(), member: member.clone(), pane,
+        }).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(draft));
+        let poll_input = input.clone();
         cx.subscribe_in(&input, window, |panel, input, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. })
                 && let Some(stream) = &panel.agent_stream
@@ -351,16 +397,17 @@ impl TeamsPanel {
         })
         .detach();
         let key = (project.clone(), member.clone());
+        let thread = self.active_thread_id();
         let executor = cx.background_executor().clone();
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(Some((endpoint, since, resets, active))) = this.update(cx, |panel, _| {
-                    let stream = panel.agent_stream.as_ref()?;
+                    let stream = panel.agent_stream.as_ref().filter(|stream| stream.input == poll_input)?;
                     Some((
                         panel.endpoint.clone()?,
                         stream.transcript.seq,
                         stream.resets,
-                        panel.active,
+                        panel.member_stream_visible(),
                     ))
                 }) else {
                     break;
@@ -383,10 +430,17 @@ impl TeamsPanel {
                     .await;
                 let keep = this
                     .update(cx, |panel, cx| {
-                        let Some(stream) = panel.agent_stream.as_mut() else { return false };
-                        if (&stream.project, &stream.member, stream.pane) != (&key.0, &key.1, pane)
+                        if panel.data.project.as_ref().is_none_or(|project| project.id != key.0)
+                            || panel.active_thread_id() != thread
                         {
                             return false;
+                        }
+                        let visible = panel.member_stream_visible();
+                        let Some(stream) = panel.agent_stream.as_mut().filter(|stream| stream.input == poll_input) else {
+                            return false;
+                        };
+                        if !visible {
+                            return true;
                         }
                         if !stream.busy && stream.resets == resets {
                             stream.error = match outcome {
@@ -395,6 +449,9 @@ impl TeamsPanel {
                                         || stream.session.as_ref().is_some_and(|prior| prior.id != session.id) =>
                                 {
                                     Some("会话已更换，请重新打开".into())
+                                },
+                                Ok(Update::Events(ref page)) if !page.member_id.is_empty() && page.member_id != key.1 => {
+                                    Some("成员会话已变更，请重新打开".into())
                                 },
                                 Ok(update) => {
                                     if let Update::Events(page) = &update {
@@ -443,6 +500,7 @@ impl TeamsPanel {
             member,
             pane,
             input,
+            focus,
             session: None,
             scroll: gpui::ScrollHandle::new(),
             transcript: Transcript::default(),
@@ -455,6 +513,17 @@ impl TeamsPanel {
             write: None,
         });
         cx.notify();
+    }
+
+    fn member_stream_visible(&self) -> bool {
+        self.active && self.online
+            && !self.workspace_team_list_open
+            && self.command_center.is_none()
+            && self.report_preview.is_none()
+            && self.create_team.is_none()
+            && (self.sidebar_member_detail.is_some()
+                || (matches!(self.chat_detail.top(), Some(chat_details::ChatDetailView::Member(_)))
+                    && self.conversation_visible()))
     }
 
     fn control_agent_stream(
@@ -661,22 +730,26 @@ impl TeamsPanel {
             .unwrap_or(status);
         let send = if view.pane.is_none() { "send" } else { "inject" };
         v_flex()
+            .id("teams-agent-stream")
+            .track_focus(&view.focus)
+            .key_context(chat_details::DETAIL_KEY_CONTEXT)
+            .capture_action(cx.listener(|panel, _: &gpui_component::input::Escape, window, cx| {
+                chat_workspace::consume_composition_escape(
+                    panel.agent_stream.as_ref().map(|stream| &stream.input), window, cx,
+                );
+            }))
+            .on_action(cx.listener(|panel, _: &gpui_component::input::Escape, window, cx| {
+                cx.stop_propagation();
+                panel.close_agent_stream(window, cx);
+            }))
+            .on_action(cx.listener(|panel, _: &BackChatDetail, window, cx| {
+                cx.stop_propagation();
+                panel.close_agent_stream(window, cx);
+            }))
             .gap_2()
             .px_2()
             .flex_1()
             .min_h_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Button::new("teams-agent-back").small().label("返回").on_click(
-                        cx.listener(|panel, _, _, cx| {
-                            panel.agent_stream = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(div().flex_1().truncate().text_sm().child(view.member.clone()))
-
-            )
             .when_some(view.error.as_ref().or(view.send_error.as_ref()), |column, error| {
                 column.child(
                     div()

@@ -43,7 +43,7 @@ impl TeamsPanel {
         let focus = title_input.clone();
 
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let theme = cx.theme();
             let muted = theme.muted_foreground;
@@ -260,7 +260,7 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
 
         let scroll = gpui::ScrollHandle::new();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let language = crate::gpui_shell::config::ui_language(cx);
             let theme = cx.theme();
             let muted = theme.muted_foreground;

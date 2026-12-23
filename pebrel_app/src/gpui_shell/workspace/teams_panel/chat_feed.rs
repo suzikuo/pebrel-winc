@@ -431,13 +431,21 @@ fn chat_message_card(
         .when(!own, |row| {
             row.child(
                 div()
+                    .id(SharedString::from(format!("teams-avatar-{}", message.id)))
                     .flex_shrink_0()
                     .when_some(member, |avatar, member| {
                         let id = member.id.clone();
                         let message_id = message.id.clone();
+                        let name = format::member_name(member);
+                        let channel = format::member_channel_label(language, member);
+                        let model = if member.model.is_empty() { &member.cli } else { &member.model };
+                        let summary = format!("{name} · {channel} · {model}");
                         avatar
                             .debug_selector(move || format!("teams-avatar-{message_id}"))
                             .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(summary.clone()).build(window, cx)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 chat_listener(
