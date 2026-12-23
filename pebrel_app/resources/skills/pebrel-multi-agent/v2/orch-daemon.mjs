@@ -4024,6 +4024,7 @@ export async function startDaemon({
       "log_max_bytes",
       "log_min_age_days",
       "archive_max_log_bytes",
+      "attachments_min_age_hours",
       "prune_worktrees",
     ]) {
       if (src && src[key] !== undefined && src[key] !== null) out[key] = src[key];

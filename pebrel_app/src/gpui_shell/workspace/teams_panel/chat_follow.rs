@@ -163,10 +163,16 @@ impl TeamsPanel {
         } else {
             self.drafts.remove(&key);
         }
+        self.sync_draft_refs(cx);
     }
 
     pub(super) fn load_current_draft(&mut self) {
-        let draft = self.draft_key().and_then(|key| self.drafts.get(&key).cloned()).unwrap_or_default();
+        // The draft becomes live in the composer, so it leaves the stashed map:
+        // only drafts of other channels remain there as references.
+        let draft = self
+            .draft_key()
+            .and_then(|key| self.drafts.remove(&key))
+            .unwrap_or_default();
         self.apply_draft(draft);
     }
 
@@ -194,6 +200,7 @@ impl TeamsPanel {
         } else if self.drafts.get(key) == Some(sent) {
             self.drafts.remove(key);
         }
+        self.sync_draft_refs(cx);
     }
 
     pub(super) fn update_revoked_reply(&mut self) {
@@ -264,6 +271,7 @@ impl TeamsPanel {
             self.selected_thread_id = "general".to_owned();
             self.load_current_draft();
         }
+        self.sync_draft_refs(cx);
     }
 
     /// Stop pinning the manual team and follow the terminal's project again.

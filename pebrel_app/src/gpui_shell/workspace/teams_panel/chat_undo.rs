@@ -220,6 +220,7 @@ impl TeamsPanel {
                 self.chat_files.push(file);
             }
         }
+        self.sync_draft_refs(cx);
         if self.reply.is_none() {
             self.reply = restore.reply;
         }

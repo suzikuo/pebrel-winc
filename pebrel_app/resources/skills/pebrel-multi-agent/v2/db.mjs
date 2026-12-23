@@ -4512,6 +4512,25 @@ export class OrchStore {
     return { ...pruned, wal_checkpointed };
   }
 
+  // Attachment GC entry: every attachment string referenced by a stored
+  // message (including revoked messages, whose files stay readable). This is
+  // the single read-only reference source for `gc.mjs`; no attachment file is
+  // ever collected without consulting it.
+  listAttachmentPaths() {
+    const rows = this.db
+      .prepare("SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL AND attachments_json != '[]'")
+      .all();
+    const paths = [];
+    for (const row of rows) {
+      const list = safeJsonParse(row.attachments_json, []);
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string" && item.trim()) paths.push(item.trim());
+      }
+    }
+    return paths;
+  }
+
   memoryStats() {
     const counts = { active: 0, candidate: 0, superseded: 0, rejected: 0 };
     let total_hits = 0;

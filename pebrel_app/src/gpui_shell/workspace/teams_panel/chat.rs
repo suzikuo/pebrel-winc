@@ -530,6 +530,7 @@ impl TeamsPanel {
         self.stash_current_draft(cx);
         self.selected_thread_id = thread_id;
         self.load_current_draft();
+        self.sync_draft_refs(cx);
         self.restore_channel_view(cx);
         self.remember_channel();
         true

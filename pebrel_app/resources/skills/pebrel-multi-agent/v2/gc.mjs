@@ -6,6 +6,7 @@
 // Zero external dependencies — node:fs / node:path / node:zlib only.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { execFile } from "node:child_process";
@@ -13,9 +14,19 @@ import { computeWorktreeLayout, reclaimWorktree } from "./worktree.mjs";
 
 const ACTIVE_JOB_STATES = new Set(["queued", "assigned", "running", "review"]);
 const ACTIVE_MERGE_STATUSES = new Set(["queued", "pending", "rebasing", "verifying", "merging", "waiting_clean_main"]);
-const RESERVED_TOP_DIRS = new Set(["v2", "memory", ".build-locks", "archive", "scripts"]);
+const RESERVED_TOP_DIRS = new Set(["v2", "memory", ".build-locks", "archive", "scripts", "attachments"]);
 // Only rotated script-log backups (.log.1 / .log.2) may ever be pruned; active *.log never is.
 const SCRIPT_LOG_BACKUP_RE = /\.log\.[12]$/i;
+// Hosted clipboard image layout created by `chat_files.rs::hosted_file_name`.
+// Ordinary user files placed under `.agent-bus/attachments/` (e.g. notes.txt)
+// never match and are never planned or deleted by GC.
+const HOSTED_ATTACHMENT_RE = /^paste-[0-9a-f]{16}\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const DRAFT_REFS_FILE = ".draft-refs.json";
+const ATTACHMENTS_LOCK_PREFIX = ".attachments.lock";
+const ATTACHMENTS_LOCK_GEN_RE = /^\.attachments\.lock\.g\.([1-9][0-9]*)(\.rel)?$/;
+const DRAFT_REFS_MAX_BYTES = 4 * 1024 * 1024;
+const ATTACHMENTS_LOCK_TIMEOUT_MS = 5_000;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 export const DEFAULT_POLICY = Object.freeze({
   keep_runs: 8,
@@ -30,6 +41,7 @@ export const DEFAULT_POLICY = Object.freeze({
   log_max_bytes: 262_144,
   log_min_age_days: 7,
   archive_max_log_bytes: 65_536,
+  attachments_min_age_hours: 24,
 });
 
 function gcError(code, extra = {}) {
@@ -122,6 +134,9 @@ export function isWhitelistedRel(relPath) {
   if (rel === "v2/daemon.json" || rel === "v2/approver.json") return true;
   if (rel === "v2/archive" || rel.startsWith("v2/archive/")) return true;
   if (rel === "v2" || rel === "v2/runs" || rel === "v2/mcp-configs" || rel === ".build-locks") return true;
+  // The hosted-attachment directory itself is never a deletion target; only
+  // the orphan files inside it are planned by the attachment GC section.
+  if (rel === "attachments") return true;
   if (/(^|\/)incident-[^/]*\.md$/.test(rel)) return true;
   // Companion scripts + scripts.json are source-of-truth: never prunable.
   if (rel === "scripts" || rel.startsWith("scripts/")) return true;
@@ -274,6 +289,10 @@ function normalizePolicy(raw = {}) {
       pick("archive_max_log_bytes", "archiveMaxLogBytes", DEFAULT_POLICY.archive_max_log_bytes),
       DEFAULT_POLICY.archive_max_log_bytes,
     ),
+    attachments_min_age_hours: num(
+      pick("attachments_min_age_hours", "attachmentsMinAgeHours", DEFAULT_POLICY.attachments_min_age_hours),
+      DEFAULT_POLICY.attachments_min_age_hours,
+    ),
   };
 }
 
@@ -309,6 +328,288 @@ function readMemberIds(store) {
   } catch {
     return null;
   }
+}
+
+// Attachment references come from the store's attachment-only entry point. A
+// missing reader returns null so the attachment GC section fails closed and
+// never deletes a file whose reference status cannot be verified.
+function readAttachmentPaths(store) {
+  if (!store || typeof store.listAttachmentPaths !== "function") return null;
+  try {
+    const rows = store.listAttachmentPaths();
+    return Array.isArray(rows) ? rows.map((item) => String(item ?? "")) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isManagedAttachmentName(name) {
+  return HOSTED_ATTACHMENT_RE.test(String(name ?? ""));
+}
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+function currentHostName() {
+  try {
+    return String(os.hostname() || "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isPidDefinitivelyDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === "ESRCH";
+  }
+}
+
+function lockGenPath(dir, gen) {
+  return path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.g.${gen}`);
+}
+
+function lockRelPath(dir, gen) {
+  return path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.g.${gen}.rel`);
+}
+
+function listAttachmentLockGenerations(dir) {
+  let maxGen = 0n;
+  let maxSeen = 0n;
+  const released = new Set();
+  const entries = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const match = ATTACHMENTS_LOCK_GEN_RE.exec(name);
+    if (!match) continue;
+    const gen = BigInt(match[1]);
+    if (gen > maxSeen) maxSeen = gen;
+    if (match[2]) {
+      released.add(gen);
+    } else if (gen > maxGen) {
+      maxGen = gen;
+    }
+    entries.push({ name, gen, isRel: Boolean(match[2]) });
+  }
+  return { maxGen, maxSeen, released, entries };
+}
+
+function isLockGenerationReclaimable(dir, gen) {
+  let parsed;
+  try {
+    const text = fs.readFileSync(lockGenPath(dir, gen), "utf8").replace(/^\uFEFF/, "");
+    parsed = JSON.parse(text);
+  } catch {
+    // Missing, empty (writer mid-publish), or corrupt payload: never reclaim.
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const host = currentHostName();
+  if (!host || typeof parsed.host !== "string" || parsed.host.toLowerCase() !== host) {
+    return false;
+  }
+  if (typeof parsed.platform !== "string" || parsed.platform !== process.platform) {
+    return false;
+  }
+  const pid = parsed.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  // Never reclaim solely by age: a slow live holder remains protected until it
+  // releases or its process definitively exits on this same host + platform.
+  return isPidDefinitivelyDead(pid);
+}
+
+function gcOldAttachmentLockGenerations(dir, state, myGen) {
+  const keepFrom = myGen > 1n ? myGen - 1n : 0n;
+  for (const entry of state.entries) {
+    if (entry.gen >= keepFrom) continue;
+    try {
+      fs.unlinkSync(path.join(dir, entry.name));
+    } catch {}
+  }
+}
+
+// Generation-fenced cross-process lock shared with `chat_files_lease.rs`.
+// Publishes complete, fsynced JSON owner metadata into immutable
+// `.attachments.lock.g.<N>` files via stage file + atomic hardlink (EEXIST),
+// and releases via `.attachments.lock.g.<N>.rel` markers. Zero create-then-write
+// window, zero check-then-unlink on active lock paths, and zero age-based
+// eviction of slow live holders.
+// Returns `{ acquired: true, value }` or `{ acquired: false }` so callers fail closed.
+export function withAttachmentsLock(
+  busDir,
+  fn,
+  { timeoutMs = ATTACHMENTS_LOCK_TIMEOUT_MS, beforePublish = null, afterCreate = null } = {},
+) {
+  const dir = path.join(busDir, "attachments");
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    return { acquired: false };
+  }
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const host = currentHostName();
+  const deadline = Date.now() + timeoutMs;
+  let backoffMs = 2;
+  let myGen = 0n;
+  while (myGen === 0n) {
+    const state = listAttachmentLockGenerations(dir);
+    if (!state) return { acquired: false };
+    let canAttempt = true;
+    if (state.maxGen > 0n && !state.released.has(state.maxGen)) {
+      if (state.maxGen < state.maxSeen) {
+        canAttempt = false;
+      } else {
+        canAttempt = isLockGenerationReclaimable(dir, state.maxGen);
+      }
+    }
+    if (canAttempt) {
+      const nextGen = state.maxSeen + 1n;
+      const genPath = lockGenPath(dir, nextGen);
+      const stagePath = path.join(dir, `${ATTACHMENTS_LOCK_PREFIX}.stage.${token}`);
+      const payload = JSON.stringify({
+        pid: process.pid,
+        host,
+        platform: process.platform,
+        token,
+        created_at: Date.now(),
+        gen: String(nextGen),
+      });
+      let stageCreated = false;
+      let published = false;
+      try {
+        const fd = fs.openSync(stagePath, "wx");
+        stageCreated = true;
+        try {
+          fs.writeFileSync(fd, payload);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (typeof beforePublish === "function") beforePublish(nextGen, stagePath);
+        fs.linkSync(stagePath, genPath);
+        published = true;
+      } catch (err) {
+        if (err?.code !== "EEXIST") return { acquired: false };
+      } finally {
+        if (stageCreated) {
+          try {
+            fs.unlinkSync(stagePath);
+          } catch {}
+        }
+      }
+      if (published) {
+        if (typeof afterCreate === "function") afterCreate(nextGen);
+        const after = listAttachmentLockGenerations(dir);
+        if (after && after.maxGen === nextGen && after.maxSeen === nextGen) {
+          gcOldAttachmentLockGenerations(dir, after, nextGen);
+          myGen = nextGen;
+          break;
+        }
+        // A newer generation appeared concurrently; yield without releasing or
+        // touching any other generation file.
+      }
+    }
+    if (Date.now() >= deadline) return { acquired: false };
+    sleepSync(backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 25);
+  }
+  try {
+    return { acquired: true, value: fn() };
+  } finally {
+    try {
+      const before = listAttachmentLockGenerations(dir);
+      if (before && before.maxGen === myGen && before.maxSeen === myGen) {
+        const fd = fs.openSync(lockRelPath(dir, myGen), "wx");
+        fs.closeSync(fd);
+      }
+    } catch {}
+  }
+}
+
+// Active & stashed draft lease sidecar written by the desktop app under
+// `<bus>/attachments/.draft-refs.json`. Format:
+// `{ holders: { "<id>": { updated_at: <epoch_ms>, files: ["paste-....png"] } } }`
+// Missing file means no active draft leases; corrupt/unreadable file returns
+// null so GC fails closed and deletes nothing.
+function readDraftAttachmentNames(bus, now, minAgeHours) {
+  const file = path.join(bus.resolved, "attachments", DRAFT_REFS_FILE);
+  let lst;
+  try {
+    lst = fs.lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return new Set();
+    return null;
+  }
+  if (!lst.isFile() || lst.isSymbolicLink() || lst.size > DRAFT_REFS_MAX_BYTES) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const holders = parsed.holders;
+  if (holders === undefined || holders === null) return new Set();
+  if (typeof holders !== "object" || Array.isArray(holders)) return null;
+  const ttlMs = minAgeHours > 0 ? minAgeHours * 3_600_000 : 60_000;
+  const cutoff = now - ttlMs;
+  const names = new Set();
+  for (const holder of Object.values(holders)) {
+    if (!holder || typeof holder !== "object" || Array.isArray(holder)) return null;
+    const updatedAt = Number(holder.updated_at);
+    if (!Number.isFinite(updatedAt) || updatedAt < cutoff) continue;
+    if (!Array.isArray(holder.files)) continue;
+    for (const raw of holder.files) {
+      const norm = String(raw ?? "").trim().replace(/\\/g, "/");
+      if (!norm) continue;
+      if (!norm.includes("/")) {
+        if (isManagedAttachmentName(norm)) names.add(norm.toLowerCase());
+        continue;
+      }
+      const base = norm.split("/").pop();
+      const dir = norm.slice(0, norm.lastIndexOf("/"));
+      const dirBase = dir.split("/").pop().toLowerCase();
+      if (
+        base &&
+        isManagedAttachmentName(base) &&
+        (dirBase === "attachments" || norm.toLowerCase().includes(".agent-bus/attachments/"))
+      ) {
+        names.add(base.toLowerCase());
+      }
+    }
+  }
+  return names;
+}
+
+// Any stored attachment string that points into an `attachments/` directory
+// protects that basename, whether it was saved project-relative
+// (`.agent-bus/attachments/x.png`), bare (`attachments/x.png`) or absolute.
+// Legacy `%TEMP%/pebrel-chat-*` paths never match and are never touched.
+function attachmentRefNames(rawPaths) {
+  const names = new Set();
+  for (const raw of Array.isArray(rawPaths) ? rawPaths : []) {
+    const norm = String(raw ?? "").trim().replace(/\\/g, "/");
+    if (!norm) continue;
+    const base = norm.split("/").pop();
+    if (!base) continue;
+    const dir = norm.includes("/") ? norm.slice(0, norm.lastIndexOf("/")) : "";
+    const dirBase = dir.split("/").pop().toLowerCase();
+    if (dirBase === "attachments" || norm.toLowerCase().includes(".agent-bus/attachments/")) {
+      names.add(base.toLowerCase());
+    }
+  }
+  return names;
 }
 
 // ---------------- Archive ----------------
@@ -392,6 +693,7 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
       force_undistilled: opts.force_undistilled,
       offline: opts.offline,
       prune_archive_days: opts.prune_archive_days,
+      attachments_min_age_hours: opts.attachments_min_age_hours,
     },
     runs: {
       protected_active: [],
@@ -407,12 +709,21 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     db_pruned: { events: 0, audit_log: 0, messages: 0, memories: 0, wal_checkpointed: false },
     archived: [],
     archive_pruned: [],
+    attachments: {
+      kept_referenced: [],
+      kept_recent: [],
+      removed: [],
+      skipped_busy: [],
+      skipped_reason: null,
+      reclaimed_bytes: 0,
+    },
     reclaimed_bytes: 0,
   };
 
   // Phase 1 — plan (no writes).
   const plan = {
     files: [], // { path, rel, size, allowArchive? }
+    attachmentFiles: [], // { path, rel, name, size }
     dirs: [], // V1 trees
     runDirs: [], // run dirs to clean up after their files are gone
     archiveWrites: [], // { run, runDir, files }
@@ -593,6 +904,55 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     result.script_logs_pruned.push(relPosix(bus.resolved, full));
   }
 
+  // Hosted chat attachments (.agent-bus/attachments/paste-<16hex>.<ext>).
+  // References come from stored messages and the app's `.draft-refs.json`
+  // lease sidecar (protecting live & recoverable stashed drafts even past the
+  // mtime window and on same-content reuse). Ordinary user files and dotfiles
+  // are never planned or deleted.
+  const attachmentCutoff = now - opts.attachments_min_age_hours * 3_600_000;
+  const attachmentRefsRaw = readAttachmentPaths(store);
+  const draftRefs = readDraftAttachmentNames(bus, now, opts.attachments_min_age_hours);
+  if (attachmentRefsRaw == null) {
+    result.attachments.skipped_reason = "references_unavailable";
+  } else if (draftRefs == null) {
+    result.attachments.skipped_reason = "draft_refs_unavailable";
+  } else {
+    const attachmentsDir = path.join(bus.resolved, "attachments");
+    let entries = [];
+    try {
+      entries = fs.readdirSync(attachmentsDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    const refs = attachmentRefNames(attachmentRefsRaw);
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".")) continue;
+      if (!isManagedAttachmentName(entry.name)) continue;
+      const full = path.join(attachmentsDir, entry.name);
+      const rel = relPosix(bus.resolved, full);
+      const stat = (() => {
+        try {
+          return fs.statSync(full);
+        } catch {
+          return null;
+        }
+      })();
+      if (!stat) continue;
+      const lower = entry.name.toLowerCase();
+      if (refs.has(lower)) {
+        result.attachments.kept_referenced.push(rel);
+        continue;
+      }
+      if (draftRefs.has(lower) || stat.mtimeMs > attachmentCutoff) {
+        result.attachments.kept_recent.push(rel);
+        continue;
+      }
+      plan.attachmentFiles.push({ path: full, rel, name: entry.name, size: stat.size });
+      result.attachments.removed.push(rel);
+    }
+  }
+
   // Optional archive retention.
   if (opts.prune_archive_days != null) {
     const archiveDir = path.join(bus.resolved, "v2", "archive");
@@ -626,9 +986,20 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
     const verified = resolveDeletable(bus, item.path);
     item.real = verified.real;
   }
+  for (const item of plan.attachmentFiles) {
+    try {
+      const verified = resolveDeletable(bus, item.path);
+      item.real = verified.real;
+    } catch {
+      // Concurrently removed or no longer contained: never delete.
+      item.skip = true;
+      result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+    }
+  }
 
   result.reclaimed_bytes = plan.files.reduce((sum, item) => sum + item.size, 0) +
-    plan.dirs.reduce((sum, item) => sum + item.size, 0);
+    plan.dirs.reduce((sum, item) => sum + item.size, 0) +
+    plan.attachmentFiles.filter((item) => !item.skip).reduce((sum, item) => sum + item.size, 0);
 
   // Phase 3 — execute (skipped entirely for dry-run).
   if (!dry) {
@@ -661,6 +1032,61 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
 
     for (const item of plan.dirs) {
       fs.rmSync(item.real, { recursive: true, force: true });
+    }
+
+    // Attachment deletions serialize per candidate with `chat_files_lease.rs`
+    // via generation-fenced `.attachments.lock.g.<N>`: inside the lock we
+    // re-enforce the managed name boundary, re-stat mtime, re-read stored
+    // message references and re-read `.draft-refs.json` right before unlinking.
+    for (const item of plan.attachmentFiles) {
+      if (item.skip) continue;
+      const keep = (list) => {
+        result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+        list.push(item.rel);
+        result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
+      };
+      const locked = withAttachmentsLock(bus.resolved, () => {
+        if (!isManagedAttachmentName(item.name) || !isManagedAttachmentName(path.basename(item.real))) {
+          return "unmanaged";
+        }
+        const finalRefsRaw = readAttachmentPaths(store);
+        const finalRefs = finalRefsRaw == null ? null : attachmentRefNames(finalRefsRaw);
+        const lower = item.name.toLowerCase();
+        if (!finalRefs || finalRefs.has(lower)) {
+          return "referenced";
+        }
+        const finalDraftRefs = readDraftAttachmentNames(bus, Date.now(), opts.attachments_min_age_hours);
+        if (!finalDraftRefs) {
+          return "busy";
+        }
+        let fresh = false;
+        try {
+          fresh = fs.statSync(item.real).mtimeMs > attachmentCutoff;
+        } catch {
+          return "busy";
+        }
+        if (finalDraftRefs.has(lower) || fresh) {
+          return "recent";
+        }
+        try {
+          fs.unlinkSync(item.real);
+          result.attachments.reclaimed_bytes += item.size;
+          return "removed";
+        } catch {
+          return "busy";
+        }
+      });
+      const outcome = locked.acquired ? locked.value : "busy";
+      if (outcome === "unmanaged") {
+        result.attachments.removed = result.attachments.removed.filter((rel) => rel !== item.rel);
+        result.reclaimed_bytes = Math.max(0, result.reclaimed_bytes - item.size);
+      } else if (outcome === "referenced") {
+        keep(result.attachments.kept_referenced);
+      } else if (outcome === "recent") {
+        keep(result.attachments.kept_recent);
+      } else if (outcome === "busy") {
+        keep(result.attachments.skipped_busy);
+      }
     }
   }
 
@@ -712,6 +1138,10 @@ export function runGc({ busDir, store = null, policy = {}, dryRun = true } = {})
   result.stale_locks_removed.sort();
   result.script_logs_pruned.sort();
   result.archive_pruned.sort();
+  result.attachments.kept_referenced.sort();
+  result.attachments.kept_recent.sort();
+  result.attachments.removed.sort();
+  result.attachments.skipped_busy.sort();
   return result;
 }
 
