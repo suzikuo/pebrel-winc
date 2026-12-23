@@ -1228,18 +1228,29 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         use gpui_component::menu::PopupMenuItem;
 
-        let files = self.data.project.as_ref().filter(|_| !self.chat_files.is_empty()).map(|project| {
+        let thumbnails = feed.read(cx).draft_thumbnails.clone();
+        let files = self.data.project.as_ref().and_then(|project| {
+            let root = Path::new(&project.root);
+            let images: Vec<_> = self
+                .chat_files
+                .iter()
+                .filter(|file| chat_files::is_image_attachment(file))
+                .cloned()
+                .collect();
+            thumbnails.retain(&images, root);
+            if self.chat_files.is_empty() {
+                return None;
+            }
             let panel = cx.entity().downgrade();
             let thread = self.active_thread_id();
-            let thumbnails = feed.read(cx).draft_thumbnails.clone();
-            chat_feed::attachment_tiles(
+            Some(chat_feed::attachment_tiles(
                 &self.chat_files,
-                (&project.id, Path::new(&project.root)),
+                (&project.id, root),
                 chat_feed::AttachmentLocation::Draft { thread: &thread, sending: self.chat_sending },
                 &thumbnails,
                 &panel,
                 cx,
-            )
+            ))
         });
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();

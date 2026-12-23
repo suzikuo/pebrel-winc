@@ -38,6 +38,11 @@ pub(super) struct ChatFeedModel {
 }
 
 impl ChatFeedModel {
+    fn hides_attachments(&self, message: &TeamMessage) -> bool {
+        chat_fold::is_card_result(message)
+            && !self.fold_overrides.get(&message.id).copied().unwrap_or(false)
+    }
+
     pub(super) fn latest(&self) -> Option<String> {
         self.messages.last().map(|message| message.id.clone())
     }
@@ -94,6 +99,19 @@ impl Render for ChatFeed {
         #[cfg(all(test, feature = "gpui-test-support"))]
         {
             self.render_count += 1;
+        }
+        if let Some(root) = &self.model.project_root {
+            let images: Vec<_> = self
+                .model
+                .messages
+                .iter()
+                .filter(|message| !self.model.hides_attachments(message))
+                .flat_map(|message| &message.attachments)
+                .filter(|file| chat_files::is_image_attachment(file))
+                .cloned()
+                .collect();
+            // Reconcile before resolving new tiles, including on decode completion.
+            self.thumbnails.retain(&images, root);
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         // Make every message row a direct child of the tracked scroll container
@@ -391,7 +409,7 @@ fn chat_message_card(
     } else {
         model.thread_id.clone()
     };
-    let collapsed_card_result = matches!(fold_plan, chat_fold::FoldPlan::CardResult { expanded: false });
+    let collapsed_card_result = model.hides_attachments(message);
     let links = if collapsed_card_result {
         Vec::new()
     } else {

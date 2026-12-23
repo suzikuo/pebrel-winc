@@ -543,3 +543,90 @@ fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut T
     window.run_until_parked();
     panel.read_with(window, |panel, _| assert_eq!(panel.local_preview.as_ref(), Some(&png)));
 }
+
+#[gpui::test]
+fn feed_thumbnails_reuse_slots_as_history_leaves_the_render_window(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let root = tempfile::tempdir().unwrap();
+    let image = image::RgbImage::from_pixel(16, 8, image::Rgb([40, 120, 210]));
+    let mut data = sample_snapshot();
+    data.project.as_mut().unwrap().root = root.path().to_string_lossy().into_owned();
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+
+    // Failed image resolutions also occupy settled slots. Mix them with a
+    // valid new image on each page to exercise both reclamation and rendering.
+    for page in 0..15 {
+        let file = format!("feed-{page}.png");
+        image.save(root.path().join(&file)).unwrap();
+        panel.update(window, |panel, cx| {
+            for index in 0..10 {
+                let seq = (page * 10 + index + 1) as u64;
+                let mut message = plain_msg(&format!("image-{seq}"), "general", "dev", "", seq);
+                message.attachments = vec![if index == 9 {
+                    file.clone()
+                } else {
+                    format!("missing-{seq}.png")
+                }];
+                panel.data.recent_messages.push(message);
+            }
+            panel.sync_chat_feed(cx);
+            cx.notify();
+        });
+        draw(window);
+        draw(window);
+        let id = (page + 1) * 10;
+        assert!(
+            window.debug_bounds(&format!("teams-attachment-thumbnail-image-{id}-0")).is_some(),
+            "new image {id} must load in the same channel"
+        );
+    }
+    assert!(window.debug_bounds("teams-attachment-thumbnail-image-10-0").is_none());
+}
+
+#[gpui::test]
+fn draft_thumbnails_reuse_slots_after_attachments_are_removed_and_cleared(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    let root = tempfile::tempdir().unwrap();
+    let image = image::RgbImage::from_pixel(16, 8, image::Rgb([40, 120, 210]));
+    let mut data = sample_snapshot();
+    data.project.as_mut().unwrap().root = root.path().to_string_lossy().into_owned();
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = snapshot_fetch(data);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+
+    for batch in 0..15 {
+        panel.update(window, |panel, cx| {
+            panel.chat_files.extend((0..10).map(|index| format!("missing-{batch}-{index}.png")));
+            cx.notify();
+        });
+        draw(window);
+        draw(window);
+        panel.update(window, |panel, cx| {
+            panel.chat_files.clear();
+            cx.notify();
+        });
+        draw(window);
+    }
+
+    for file in ["draft-first.png", "draft-second.png"] {
+        image.save(root.path().join(file)).unwrap();
+        panel.update(window, |panel, cx| {
+            panel.chat_files.push(file.into());
+            cx.notify();
+        });
+        draw(window);
+        draw(window);
+        assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_some(), "{file}");
+        click_control(window, "remove-file-0");
+        draw(window);
+        panel.read_with(window, |panel, _| assert!(panel.chat_files.is_empty()));
+    }
+}
