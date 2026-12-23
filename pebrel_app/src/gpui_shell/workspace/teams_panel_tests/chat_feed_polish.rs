@@ -566,7 +566,8 @@ fn feed_thumbnails_reuse_slots_as_history_leaves_the_render_window(cx: &mut Test
         panel.update(window, |panel, cx| {
             for index in 0..10 {
                 let seq = (page * 10 + index + 1) as u64;
-                let mut message = plain_msg(&format!("image-{seq}"), "general", "dev", "", seq);
+                let mut message =
+                    plain_msg(&format!("image-{seq}"), "general", "dev", "Image attached", seq);
                 message.attachments = vec![if index == 9 {
                     file.clone()
                 } else {
