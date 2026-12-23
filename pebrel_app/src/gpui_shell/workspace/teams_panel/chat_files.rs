@@ -1125,53 +1125,6 @@ impl TeamsPanel {
             });
         }));
     }
-
-    pub(super) fn file_chips(
-        &self,
-        files: &[String],
-        key: &str,
-        draft: bool,
-        cx: &Context<Self>,
-    ) -> gpui::AnyElement {
-        file_chips_element(files, key, draft, &cx.entity().downgrade())
-    }
-}
-
-pub(super) fn file_chips_element(
-    files: &[String],
-    key: &str,
-    draft: bool,
-    panel: &gpui::WeakEntity<TeamsPanel>,
-) -> gpui::AnyElement {
-    let mut row = h_flex().w_full().flex_wrap().gap_1();
-    for (index, file) in files.iter().enumerate() {
-        let path = Path::new(file);
-        let icon = if crate::platform::file_preview::supports(path) { "▧" } else { "↗" };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let open = file.clone();
-        row = row.child(
-            Button::new(SharedString::from(format!("file-{key}-{index}")))
-                .small()
-                .max_w(gpui::relative(0.8))
-                .child(div().truncate().child(format!("{icon} {name}")))
-                .on_click(chat_listener(panel, move |panel, _, _, cx| {
-                    panel.open_chat_path(&open, cx)
-                })),
-        );
-        if draft {
-            let remove = file.clone();
-            row = row.child(
-                Button::new(SharedString::from(format!("remove-file-{index}")))
-                    .small()
-                    .ghost()
-                    .label("×")
-                    .on_click(chat_listener(panel, move |panel, _, _, cx| {
-                        panel.remove_draft_file(&remove, cx);
-                    })),
-            );
-        }
-    }
-    row.into_any_element()
 }
 
 #[cfg(test)]
