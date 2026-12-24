@@ -25,7 +25,7 @@ export function configuredContextLimit(member = {}) {
   return isPositive(value) ? value : null;
 }
 
-export function headlessGuard({ store, ledger, sessions, start, now, policyLimit }) {
+export function headlessGuard({ store, ledger, sessions, start, now, policyLimit, onActivity = () => {} }) {
   const silent = positive('ORCH_HEADLESS_SILENT_MS', 180000);
   const tool = positive('ORCH_HEADLESS_TOOL_TIMEOUT_MS', 900000);
   const grace = positive('ORCH_HEADLESS_CANCEL_GRACE_MS', 5000);
@@ -57,7 +57,7 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
     maintenance.add(id);
     try {
       let action = limit && pane.can_compact ? 'compact' : 'new_session';
-      const expected = { id: pane.rpc_session, expected_seq: pane.state_change_seq };
+      const expected = { id: pane.rpc_session, expected_seq: pane.state_change_seq, maintenance_mode: limit ? "auto" : "manual" };
       let reply = await sessions.command(id, action, expected);
       if (action === 'compact' && ['compact_unavailable', 'PI_RPC_COMMAND'].includes(reply.error) &&
           !ledger.active(id) && store.getMember(id)?.state === 'idle') {
@@ -69,6 +69,7 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
       pending.delete(id);
       const current = reply.session.pane;
       Object.assign(pane, current);
+      if (action === "new_session") onActivity("reset", id, { mode: limit ? "auto" : "manual", reason: limit ? "context_limit" : "manual" });
       observed.set(id, `${pane.rpc_session}:${current.state_change_seq}:${limit}`);
       return { ok: true, member_id: id, context_id: current.agent.session_id };
     } finally { maintenance.delete(id); }
@@ -100,6 +101,7 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
         await start(member);
         restarting.delete(id);
         audit(id, 'headless_timeout', 'restarted', 'new session');
+        onActivity("restarted", id);
       } catch (error) {
         restarting.set(id, now() + 5000);
         audit(id, 'headless_timeout', 'restart_failed', error.message);
@@ -109,7 +111,10 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
     if (!pane?.rpc_session || pane.pane_id != null || maintenance.has(id)) return;
     const key = `${pane.rpc_session}:${pane.state_change_seq}`;
     const attempt = cancelling.get(id);
-    if (attempt && attempt.key !== key) cancelling.delete(id);
+    if (attempt && attempt.key !== key) {
+      cancelling.delete(id);
+      onActivity("unstalled", id);
+    }
     if (pane.waiting_permission || pane.rpc_waiting_input || pane.rpc_pending_permissions?.length || pane.rpc_paused) return;
     if (pane.task_state !== 'running') {
       const ctx = view(pane, seed);
@@ -135,12 +140,14 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
       const marker = { key, at: now() };
       cancelling.set(id, marker);
       audit(id, 'headless_timeout', 'cancel', `timeout_ms=${timeout} active_tools=${pane.active_tool_count ?? 0}`);
+      onActivity("stalled", id, { timeout_ms: timeout, active_tools: pane.active_tool_count ?? 0 });
       const wake = ledger.wakes.get(turn?.turn_epoch);
       if (wake) wake.interrupted = true;
       // An unresponsive provider must not block the daemon or the grace timer.
       void sessions.command(id, 'cancel', { ...expected, expected_activity: pane.last_activity_at }).then(result => {
         if (result.error === 'stale_agent_session' && cancelling.get(id) === marker) {
           cancelling.delete(id);
+          onActivity("unstalled", id);
           if (wake) wake.interrupted = false;
         }
       }).catch(() => {});

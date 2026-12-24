@@ -39,6 +39,8 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
+import { activityLimit } from "./team-activity.mjs";
+import { applyMemberSettings, memberSettings } from "./member-settings.mjs";
 import { channelInfo, getCli, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
@@ -497,8 +499,11 @@ export function validateTeam(team) {
     if (m.repo_root !== undefined && (typeof m.repo_root !== "string" || !m.repo_root.trim())) {
       errors.push({ path: `${at}.repo_root`, message: "must be a non-empty string when present" });
     }
-    if (m.cache_ttl_ms !== undefined && (!Number.isSafeInteger(m.cache_ttl_ms) || m.cache_ttl_ms < 1 || m.cache_ttl_ms > 2147483647)) {
-      errors.push({ path: `${at}.cache_ttl_ms`, message: "must be a positive integer when present" });
+    if (m.cache_ttl_ms != null && (!Number.isSafeInteger(m.cache_ttl_ms) || m.cache_ttl_ms < 0 || m.cache_ttl_ms > 2147483647)) {
+      errors.push({ path: `${at}.cache_ttl_ms`, message: "must be an integer in 0..2147483647 or null" });
+    }
+    if (m.keepalive_enabled != null && typeof m.keepalive_enabled !== "boolean") {
+      errors.push({ path: `${at}.keepalive_enabled`, message: "must be a boolean or null" });
     }
   });
   return errors;
@@ -1996,11 +2001,13 @@ export async function startHub({
     if (meta?.url && meta.token) {
       try {
         const data = await daemonFetch(project, `/${view}${search}`, { timeout: 2500 });
+        if (Array.isArray(data.activity_events)) data.activity_events = data.activity_events.map(event => ({ ...event, project_id: project.id }));
         return { ...data, source: "daemon", daemon_offline: false, daemon_status: "online", degraded: false, degradation: [] };
       } catch (error) { daemonResponded = Boolean(error.status); }
     }
     return localOverview(project, {
       view, runId: new URLSearchParams(search).get("run_id"),
+      activityLimit: new URLSearchParams(search).get("limit"),
       daemonStatus: !daemonResponded && offlineDaemonConfirmed(project) ? "offline" : "unreachable",
     });
   }
@@ -2084,6 +2091,10 @@ export async function startHub({
       ).length,
       jobs: counts,
       pending_approvals: pending.length,
+      unread_count: (snap.threads ?? []).reduce((sum, thread) => {
+        const count = Number(thread?.unread_count || 0);
+        return sum + (Number.isSafeInteger(count) && count > 0 ? count : 0);
+      }, 0),
       approval_mode: approval.mode,
       approval_escalation: approval.escalation,
       approval_engine: approval.approval_engine,
@@ -2125,6 +2136,7 @@ export async function startHub({
       alert_count: 1,
       running_jobs: [],
       pending_approvals: 0,
+      unread_count: 0,
       permission_issues: [],
       waiting_permissions: 0,
       approval_mode: "auto-safe",
@@ -4584,6 +4596,16 @@ export async function startHub({
           ok: true, project: await buildSummary(project, { force: true }), created, team_initialized, start,
         });
       }
+      if (method === "GET" && pathname === "/api/activity") {
+        const limit = activityLimit(url.searchParams.get("limit"));
+        const projects = await Promise.all(registry.projects.map(project =>
+          readProjectOverview(project, "activity", `?limit=${limit}`)));
+        const activity_events = projects.flatMap(project => project.activity_events ?? [])
+          .sort((a, b) => b.ts.localeCompare(a.ts) || b.seq - a.seq || a.project_id.localeCompare(b.project_id))
+          .slice(0, limit);
+        return sendJson(res, 200, { ok: true, activity_events,
+          active_alerts: projects.reduce((sum, project) => sum + (project.active_alerts ?? 0), 0) });
+      }
       if (method === "GET" && pathname === "/api/projects") {
         return sendJson(res, 200, { ok: true, projects: await listSummaries() });
       }
@@ -4982,91 +5004,79 @@ export async function startHub({
           return sendJson(res, 200, { ok: true, run_id: runId, name, markdown });
         }
 
-        // ---- bind one member to an existing pane (must run before the proxy whitelist) ----
-        const channelRoute = method === 'PATCH' ? rest.match(/^members\/([^/]+)$/) :
-          method === 'POST' && rest.match(/^members\/([^/]+)\/channel$/);
+        const memberPatch = method === "PATCH" && rest.match(/^members\/([^/]+)$/);
+        if (memberPatch) {
+          const id = decodeURIComponent(memberPatch[1]);
+          const body = await readJsonBody(req).catch(() => null);
+          if (!isPlainObject(body) || Object.keys(body).length === 0) return sendJson(res, 400, { ok: false, error: "invalid_request" });
+          try {
+            const result = await mutateMember(project, id, async () => {
+              const meta = daemonMetaFor(project);
+              if (meta?.url && meta?.token) {
+                try {
+                  const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}`, {
+                    method, body, timeout: 80_000,
+                  });
+                  return { status: 200, body: saved };
+                } catch (error) {
+                  if (error.upstream || !offlineDaemonConfirmed(project)) throw error;
+                }
+              }
+              if (!project.bus) {
+                return { status: 503, body: { ok: false,
+                  error: isWslProject(project) ? "wsl_daemon_offline_9p_unavailable" : "daemon_offline_team_unavailable" } };
+              }
+              const { team } = readTeamFile(project.bus);
+              const seed = team?.members?.find(entry => entry?.id === id);
+              if (!seed) return { status: 404, body: { ok: false, error: "member_not_found" } };
+              if (id === "approver" || seed.is_approver === true) {
+                return { status: 409, body: { ok: false, error: "approver_protected" } };
+              }
+              const { settings, agent } = memberSettings(seed, seed, body);
+              applyMemberSettings(seed, settings, agent);
+              writeJsonAtomic(path.join(project.bus, "team.json"), { ...team, updated_at: nowIso() }, 0o644);
+              const overview = localOverview(project, { view: "members" });
+              return { status: 200, body: { ok: true,
+                member: overview.members?.find(member => member.id === id) ?? null, restarted: false } };
+            });
+            return sendJson(res, result.status, result.body);
+          } catch (err) {
+            return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.code || err.message });
+          } finally {
+            summaryCache.delete(project.id);
+            scheduleProjectsPush();
+          }
+        }
+        const channelRoute = method === "POST" && rest.match(/^members\/([^/]+)\/channel$/);
         if (channelRoute) {
           const id = decodeURIComponent(channelRoute[1]);
           const body = await readJsonBody(req).catch(() => null);
-          let hasChannel = true;
-          let hasLimit = false;
-          if (method === 'PATCH') {
-            if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
-            hasChannel = Object.hasOwn(body, 'channel');
-            hasLimit = Object.hasOwn(body, 'context_limit_tokens');
-            if (!hasChannel && !hasLimit) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
-            const limit = body.context_limit_tokens;
-            if (hasLimit && !(limit === null || (Number.isSafeInteger(limit) && limit > 0))) {
-              return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
-            }
-            if (!hasChannel) {
-              try {
-                const result = await mutateMember(project, id, async () => {
-                  const meta = daemonMetaFor(project);
-                  if (meta?.url && meta?.token) {
-                    try {
-                      const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}`, {
-                        method: 'PATCH', body: { context_limit_tokens: limit },
-                      });
-                      summaryCache.delete(project.id);
-                      scheduleProjectsPush();
-                      return { status: 200, body: saved };
-                    } catch (err) {
-                      if (err?.upstream) return { status: err.status || 502, body: err.upstream };
-                      return { status: 502, body: { ok: false, error: err?.message || 'daemon_unreachable' } };
-                    }
-                  }
-                  if (isWslProject(project) && !project.bus) {
-                    return { status: 503, body: { ok: false, error: 'wsl_daemon_offline_9p_unavailable' } };
-                  }
-                  if (!project.bus) return { status: 503, body: { ok: false, error: 'daemon_offline_team_unavailable' } };
-                  const { team } = readTeamFile(project.bus);
-                  const seed = team?.members?.find(m => m?.id === id);
-                  if (!seed) return { status: 404, body: { ok: false, error: 'member_not_found' } };
-                  if (id === 'approver' || seed.is_approver === true) {
-                    return { status: 409, body: { ok: false, error: 'approver_protected' } };
-                  }
-                  if (limit === null) delete seed.context_limit_tokens;
-                  else seed.context_limit_tokens = limit;
-                  writeJsonAtomic(path.join(project.bus, 'team.json'), { ...team, updated_at: nowIso() }, 0o644);
-                  summaryCache.delete(project.id);
-                  scheduleProjectsPush();
-                  const overview = localOverview(project, { view: 'members' });
-                  return { status: 200, body: { ok: true,
-                    member: overview.members?.find(m => m.id === id) ?? null, restarted: false } };
-                });
-                return sendJson(res, result.status, result.body);
-              } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
-            }
-          }
           try {
             const result = await mutateMember(project, id, async () => {
-              const seed = readTeamFile(project.bus).team?.members?.find(m => m.id === id);
-              if (!seed) return { status: 404, body: { ok: false, error: 'member_not_found' } };
+              const seed = readTeamFile(project.bus).team?.members?.find(member => member.id === id);
+              if (!seed) return { status: 404, body: { ok: false, error: "member_not_found" } };
               if (!channelInfo(seed.cli).supported_channels.includes(body?.channel)) {
-                return { status: 400, body: { ok: false, error: 'unsupported_channel' } };
+                return { status: 400, body: { ok: false, error: "unsupported_channel" } };
               }
-              const live = (await daemonFetch(project, '/members')).members.find(m => m.id === id);
+              const live = (await daemonFetch(project, "/members")).members.find(member => member.id === id);
               const restart = body.restart === true && memberRecordIsOnline(live);
               if (restart) {
                 const stopped = await stopMember(project, id, true);
                 if (!stopped.body.ok) return stopped;
               }
-              const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}/channel`, { method: 'POST', body });
-              if (hasLimit) {
-                const limited = await daemonFetch(project, `/members/${encodeURIComponent(id)}`, {
-                  method: 'PATCH', body: { context_limit_tokens: body.context_limit_tokens },
-                });
-                if (limited.member) saved.member = limited.member;
-                summaryCache.delete(project.id);
-              }
+              const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}/channel`, { method, body });
               if (!restart) return { status: 200, body: saved };
               const started = await restartMember(project, id);
               if (started.body.ok) started.body.member = { ...started.body.member, ...channelInfo(seed.cli, body) };
               return started;
             });
             return sendJson(res, result.status, result.body);
-          } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+          } catch (err) {
+            return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message });
+          } finally {
+            summaryCache.delete(project.id);
+            scheduleProjectsPush();
+          }
         }
         const nextStartAgentMatch = method === "POST" && rest.match(/^members\/([^/]+)\/next-start-agent$/);
         if (nextStartAgentMatch) {
@@ -5347,8 +5357,21 @@ export async function startHub({
           // Online: fall through to the generic whitelisted proxy below.
         }
 
-        if (method === "GET" && ["snapshot", "members", "jobs", "runs"].includes(rest)) {
+        if (method === "GET" && ["snapshot", "members", "jobs", "runs", "activity"].includes(rest)) {
           return sendJson(res, 200, await readProjectOverview(project, rest, url.search));
+        }
+
+        if (method === "POST" && /^approvals\/[^/]+\/dismiss$/.test(rest)) {
+          try {
+            const body = await readJsonBody(req);
+            const result = await daemonFetch(project, `/${rest}`, { method, body });
+            return sendJson(res, 200, result);
+          } catch (err) {
+            return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.code || err.message });
+          } finally {
+            summaryCache.delete(project.id);
+            scheduleProjectsPush();
+          }
         }
 
         // ---- single-project proxy (whitelisted daemon API surface) ----

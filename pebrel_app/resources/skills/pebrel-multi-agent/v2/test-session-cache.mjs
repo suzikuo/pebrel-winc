@@ -180,10 +180,12 @@ test("cache TTL precedence is member > model-catalog > model-policy > cli-catalo
     { cache_ttl_ms: 444_000, cache_ttl_source: "cli:policy.json" });
   assert.deepEqual(resolveCacheTtl({ member: { cli: "qodercli", model: "x" }, sessionReset, catalog: null }),
     { cache_ttl_ms: 300_000, cache_ttl_source: "baseline" });
+  assert.deepEqual(resolveCacheTtl({ member: { cli: "pi" }, teamMember: { cache_ttl_ms: 0 }, sessionReset, catalog: null }),
+    { cache_ttl_ms: null, cache_ttl_source: "disabled" });
   // Invalid overrides never win over a valid lower-precedence source.
   assert.deepEqual(resolveCacheTtl({
     member: { cli: "pi", model: "other" },
-    teamMember: { cache_ttl_ms: 0 },
+    teamMember: { cache_ttl_ms: -1 },
     sessionReset: { ...sessionReset, cache_ttl_by_cli: { pi: -1 } },
     catalog: null,
   }), { cache_ttl_ms: 300_000, cache_ttl_source: "baseline" });
@@ -714,7 +716,9 @@ test("keepalive requires activity in the current PM session and skips expired ca
   store.markInboxMemoryInjected("pm", "new-session", { source: "memory/MEMORY.md", lineCount: 1 });
   assert.equal((await f.daemon.keepaliveTick()).sent, 0, "memory injection in a new session is not business activity");
   f.turn("pm", "new-session", "run:new-session", f.now() - 10_000);
-  assert.equal((await f.daemon.keepaliveTick()).sent, 1, "recorded activity warms the current session");
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "warm sessions outside the trigger window skip keepalive");
+  f.advance(200_000);
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1, "the trigger includes exactly 90 seconds remaining");
   assert.match(f.sends.at(-1).text, /1\/8\]/, "skipped ticks do not consume the success limit");
   assert.equal(auditCount(), 1);
   assert.notEqual(store.getMember("pm").last_active_at, beforeActive);
@@ -774,6 +778,35 @@ test("keepalive never targets lead through an explicit review route", async (t) 
   assert.equal(store.getMember("lead").last_active_at, beforeActive);
 });
 
+test("member projection reports only the current session and explicit lead keepalive opt-in", async (t) => {
+  const f = await fixture(t, {
+    policy: { keepalive: { enabled: true, include_lead: true, trigger_window_ms: 90_000 } },
+    keepaliveEnabled: true,
+    cacheTtlMs: 300_000,
+  });
+  f.bind("lead", 4, "CEO");
+  f.bind("dev", 9, "dev");
+  const { store, meta } = f.daemon;
+  store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
+  store.claimJob("active", "dev");
+  const at = f.now() - 210_000;
+  f.turn("lead", "session-4", "run:current", at);
+  const members = async () => (await fetch(`${meta.url}/members`, {
+    headers: { Authorization: `Bearer ${meta.token}` },
+  }).then(response => response.json())).members;
+  await f.daemon.reconcile();
+  let lead = (await members()).find(member => member.id === "lead");
+  assert.equal(lead.keepalive_enabled, true);
+  assert.equal(lead.auto_ttl_reset, false);
+  assert.equal(lead.last_session_active_at, new Date(at).toISOString());
+  assert.equal((await f.daemon.keepaliveTick()).sent, 1);
+  assert.equal((await f.daemon.keepaliveTick()).sent, 0, "the same cache window only sends once after refresh");
+  f.newSession(4, "lead-replacement");
+  await f.daemon.reconcile();
+  lead = (await members()).find(member => member.id === "lead");
+  assert.equal(lead.last_session_active_at, null);
+});
+
 test("RPC keepalive sends use the verified RPC id and session context", async (t) => {
   const f = await fixture(t, { keepaliveEnabled: true, keepaliveMaxCount: 8, cacheTtlMs: 300_000 });
   f.bind("pm", 4, "pm", { rpcSession: "rpc-4" });
@@ -781,7 +814,7 @@ test("RPC keepalive sends use the verified RPC id and session context", async (t
   const { store } = f.daemon;
   store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
   store.claimJob("active", "dev");
-  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+  f.turn("pm", "session-4", "run:current", f.now() - 210_000);
 
   assert.equal((await f.daemon.keepaliveTick()).sent, 1);
   assert.equal(f.sends.length, 0, "RPC keepalive must not type into the PTY");
@@ -801,7 +834,7 @@ test("stale RPC keepalive identity is rejected without PTY fallback or success a
   const { store } = f.daemon;
   store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
   store.claimJob("active", "dev");
-  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+  f.turn("pm", "session-4", "run:current", f.now() - 210_000);
   const beforeActive = store.getMember("pm").last_active_at;
   f.beforeRpcSendTurn = () => {
     f.panes.get(4).rpc_session = "rpc-replacement";
@@ -833,7 +866,7 @@ test("failed RPC keepalive sends do not fall back or consume success accounting"
   const { store } = f.daemon;
   store.enqueueJob({ id: "active", run_id: "keepalive", title: "active", role: "dev" });
   store.claimJob("active", "dev");
-  f.turn("pm", "session-4", "run:current", f.now() - 10_000);
+  f.turn("pm", "session-4", "run:current", f.now() - 210_000);
   const beforeActive = store.getMember("pm").last_active_at;
   f.rpcSendResult = { ok: false, error: { code: "rpc_send_failed", uncertain: false } };
 

@@ -53,6 +53,8 @@ import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.
 import { bindingMatches, launchMemberAgent, settled, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { createPebrelPaneOperations, PebrelAgentSession, uniquePaneIds } from "./pebrel-agent-session.mjs";
 import { persistApprovalConfig } from "./approval-config-http.mjs";
+import { createTeamActivity } from "./team-activity.mjs";
+import { applyMemberSettings, memberSettings } from "./member-settings.mjs";
 import { channelInfo, getCli, getTuiCommand, isTuiReady, loadCatalog, normalizeCliName, prepareWorkerAgent, usesAdapterHost } from "../scripts/cli-catalog.mjs";
 import { CONFIG_TOOLS, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy, queryOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
@@ -76,7 +78,7 @@ import { MergeWorker, recoverStaleMergeItems } from "./merge-worker.mjs";
 import { RecoveryEngine, planResidentRestart, validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
 import { ephemeralChat, ephemeralWake, updateEphemeralPanes } from './ephemeral-chat.mjs';
-import { createKeepaliveTick } from "./keepalive.mjs";
+import { createKeepaliveTick, memberKeepaliveEnabled, ttlProtected } from "./keepalive.mjs";
 import { ScriptSupervisor } from "./script-runner.mjs";
 import { TEMPLATES as SCRIPT_TEMPLATES } from "./script-templates.mjs";
 
@@ -491,6 +493,7 @@ export async function startDaemon({
   const dbPath = path.join(v2Dir, "state.sqlite");
   const ephemeral = config.team?.ephemeral === true;
   const store = new OrchStore(dbPath, { leaseTtlMs, nowFn });
+  const activity = createTeamActivity(store, hubProjectId || mount?.id || path.basename(absRoot));
   // Startup gate: persist the fallback cutpoint (if any) and hold never-attempted
   // ordinary chats inside the cutpoint before the first reconcile can dispatch.
   let startupHoldGate = null;
@@ -593,10 +596,26 @@ export async function startDaemon({
     if (!result?.ok) return { ok: false, outcome: 'stop_failed', detail: result?.error || 'send_key_failed' };
     return { ok: true, via: 'pane_key' };
   };
-  const route = (name) => resolveCollaborationRoute(store, readTeamJson(), name);
+  const route = (name) => resolveCollaborationRoute(store.listMembers(), readTeamJson(), name);
   const collaboration = new Collaboration(store, { route, now: nowFn, deliverability: createLiveDeliverability({ store, activeTurn: (id) => ledger.active(id), paneMap: () => latestPaneById, settled: !enablePebrel }), prepareCompletion, applyCompletion, afterCompletion });
   const { ledger, protocol } = collaboration;
-  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn, policyLimit: config.contextLimitTokens });
+  const guard = headlessGuard({ store, ledger, sessions: rpcSessions, start: startHeadless, now: nowFn,
+    policyLimit: config.contextLimitTokens, onActivity: (kind, id, detail) => {
+      if (kind === "reset") {
+        dismissMemberAcpApprovals(id, "session_reset");
+        activity.record("reset_compact", "reset", id, `${id} 已重置会话`, { detail });
+      }
+      if (kind === "stalled") activity.record("alert", "member_stalled", id, `${id} 长时间无进展`, {
+        severity: "warning", alertKey: `stall:${id}`, detail,
+      });
+      if (kind === "unstalled" || kind === "restarted") activity.clear(`stall:${id}`);
+      if (kind === "restarted") {
+        activity.clear(`exit:${id}`);
+        dismissMemberAcpApprovals(id, "session_restarted");
+        activity.record("alert", "process_restarted", id, `${id} 的进程已自动重启`);
+      }
+    },
+  });
   let contextRoster = Array.isArray(config.team?.members) ? config.team.members : [];
   const reviewRoute = () => route("review");
   // PM seat identity is independent of collaboration_routes.review: that route is a
@@ -659,14 +678,13 @@ export async function startDaemon({
         store.upsertMember({
           id: m.id,
           role: m.role,
-          ...(!pinned ? { cli: m.cli, model: m.model || "default", mode: m.mode ?? null,
+          ...(!pinned ? { cli: m.cli, model: m.model || "default", channel: channelInfo(m.cli, m).channel, mode: m.mode ?? null,
             effort: m.effort ?? null, worktree: m.worktree ?? null, branch: m.branch ?? null } : {}),
           persona: m.persona || "",
           is_coordinator: Boolean(m.is_coordinator) || m.id === "lead",
           ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.pane_id != null ? { pane_id: Number(m.pane_id) } : {}),
           ...(!pinned && !store.getMember(m.id)?.pebrel_generation && !mount && !isApproverSeat(m.id) && m.window_id != null ? { window_id: Number(m.window_id) } : {}),
         });
-        store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channelInfo(m.cli, m).channel, m.id);
       } catch {}
     }
     const protect = new Set(["approver", approverId()]);
@@ -797,16 +815,25 @@ export async function startDaemon({
   }
 
   // Limited-window cache keepalive: per-member counters, reset on inactivity/message wake.
-  const keepalive = {
-    enabled: !ephemeral && startupConfig.keepalive.enabled,
-    intervalMs: startupConfig.keepalive.interval_ms,
-    maxCount: startupConfig.keepalive.max_count,
-    counts: new Map(),
-  };
-  const isKeepaliveTarget = (m) => {
-    if (!m || String(m.id) === "lead" || m.state !== "idle" || m.current_job_id || (m.pane_id == null && !store.headless.has(m.id))) return false;
-    return m.id === reviewRoute() && !m.is_coordinator && !ledger.active(m.id);
-  };
+  const keepalive = { counts: new Map(), refresh: new Map() };
+  function configureKeepalive(config) {
+    Object.assign(keepalive, {
+      enabled: !ephemeral && config.enabled,
+      intervalMs: config.interval_ms,
+      maxCount: config.max_count,
+      triggerWindowMs: config.trigger_window_ms,
+      include_lead: config.include_lead,
+    });
+  }
+  configureKeepalive(startupConfig.keepalive);
+  const canAutoTtlReset = (member, cache) => enablePebrel && !ephemeral && !ttlProtected(member)
+    && cache.on_expiry && cache.ttl_ms != null;
+  function keepaliveEnabledFor(member, seed) {
+    return memberKeepaliveEnabled(member, seed, keepalive, reviewRoute());
+  }
+  const isKeepaliveTarget = (member) => member?.state === "idle" && !member.current_job_id
+    && (member.pane_id != null || store.headless.has(member.id)) && !ledger.active(member.id)
+    && keepaliveEnabledFor(member, memberSeed(member.id));
 
   function auditLeadStaleReset(target, decision, { idleHours, thresholdHours, reason = "" } = {}) {
     try {
@@ -1520,6 +1547,10 @@ export async function startDaemon({
   function acpDeliveryView(row, explicitState = null) {
     const state = explicitState || acpStateForRow(row);
     if (!row && !state) return null;
+    if (["converged", "dismissed", "delivered"].includes(row?.delivery_state)) {
+      return { state: row.delivery_state, status: row.status, bound: Boolean(state),
+        delivered: row.delivery_state === "delivered", error: null, recovery_actions: [] };
+    }
     if (!state) {
       if (row?.source !== "acp") {
         return { state: "not_applicable", bound: false, delivered: false, error: null, reason_zh: null, recovery_actions: [] };
@@ -1594,15 +1625,20 @@ export async function startDaemon({
     };
   }
 
-  function dismissAcpApprovalRow(approvalId, { reason = "acp_session_ended", actor = "daemon:auto-clear", trigger = "reconcile", status = "dismissed" } = {}) {
+  function dismissAcpApprovalRow(approvalId, { reason = "acp_session_ended", actor = "daemon:auto-clear", trigger = "reconcile", status = "dismissed", manual = false } = {}) {
     if (!approvalId) return null;
     try {
       const changed = store.decideApprovalIfPending(approvalId, { status, decided_by: actor, reason });
-      const row = changed?.row || store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
-      if (changed?.ok && row) {
+      let row = changed?.row || store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId)) || null;
+      const archived = row?.source === "acp" && store.db.prepare(`UPDATE approvals
+        SET delivery_state = ? WHERE id = ? AND COALESCE(delivery_state, '') NOT IN ('converged', 'dismissed', 'delivered')`)
+        .run(manual ? "dismissed" : "converged", row.id).changes > 0;
+      if (archived) row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(row.id);
+      if (row) activity.clear(`approval:${row.id}`);
+      if ((changed?.ok || archived) && row) {
         auditApprovalDecision({
           actor,
-          action: "approval_auto_dismiss",
+          action: manual ? "approval_dismissed" : "approval_auto_dismiss",
           target: row.member_id || "",
           member_id: row.member_id,
           pane_id: row.pane_id,
@@ -1626,6 +1662,7 @@ export async function startDaemon({
   function projectSessionPane(memberId, session) {
     if (!session?.pane) return;
     const member = store.getMember(memberId);
+    if (member) activity.observeProvider(memberId, session.pane);
     const pane = {
       ...session.pane,
       rpc_session: session.id,
@@ -1696,6 +1733,9 @@ export async function startDaemon({
     if (result?.ok) {
       const recovered = state.delivery?.state === "failed" || state.delivery?.state === "gone";
       state.delivery = { state: "delivered", attempts, error: null, delivered_at: state.updatedAt };
+      if (state.approvalId) activity.clear(`approval:${state.approvalId}`);
+      if (state.approvalId) store.db.prepare(`UPDATE approvals SET delivery_state = 'delivered'
+        WHERE id = ? AND COALESCE(delivery_state, '') NOT IN ('converged', 'dismissed')`).run(state.approvalId);
       state.phase = "delivered";
       state.converged = false;
       state.deliveryError = null;
@@ -1710,6 +1750,8 @@ export async function startDaemon({
     const error = acpErrorText(result?.error || "agent_runtime_host_unavailable");
     const terminal = ["unknown_permission_request", "stale_agent_session", "rpc_session_not_found"].includes(result?.error);
     state.delivery = { state: terminal ? "gone" : "failed", attempts, error, retryable: !terminal, failed_at: state.updatedAt };
+    if (state.approvalId && !terminal) store.db.prepare(`UPDATE approvals SET delivery_state = 'failed'
+      WHERE id = ? AND COALESCE(delivery_state, '') NOT IN ('delivered', 'converged', 'dismissed')`).run(state.approvalId);
     state.deliveryError = error;
     state.phase = terminal ? "converged" : "delivery_failed";
     state.converged = terminal;
@@ -1719,6 +1761,9 @@ export async function startDaemon({
       if (state.approvalId) dismissAcpApprovalRow(state.approvalId, { reason: "acp_permission_unavailable", trigger: "delivery_converged" });
     } else if (state.lastAuditedDeliveryError !== error) {
       state.lastAuditedDeliveryError = error;
+      if (state.approvalId) activity.record("alert", "approval_delivery_failed", state.memberId,
+        `${state.memberId} 的审批决定尚未送达`, { severity: "warning", alertKey: `approval:${state.approvalId}`,
+          detail: { approval_id: state.approvalId, attempts } });
       auditAcpEvent("acp_permission_delivery_failed", state, "error", `approval=${state.approvalId || "-"} status=${state.status || "-"} error=${error}`);
     }
     return { ok: false, delivered: false, error, retryable: !terminal, terminal, attempts };
@@ -1904,6 +1949,7 @@ export async function startDaemon({
 
   async function handleAcpPermission(pane, perm) {
     const key = acpPermissionKey(pane.rpc_session, perm.id);
+    if (archivedAcpPermission(key)) return null;
     let state = acpPermissions.get(key);
     if (!state) {
       const member = pane.member_id ? store.getMember(pane.member_id) : store.getMemberByPane(pane.pane_id);
@@ -1982,9 +2028,16 @@ export async function startDaemon({
     };
   }
 
+  function archivedAcpPermission(key) {
+    return Boolean(store.db.prepare(`SELECT 1 FROM approvals WHERE source = 'acp' AND substr(fingerprint, 18) = ?
+      AND delivery_state IN ('dismissed', 'converged') LIMIT 1`).get(key));
+  }
+
   function acpPermissionDiagnosticsForPane(pane, fallbackMemberId = null) {
     if (!pane?.rpc_session) return [];
-    return (pane.rpc_pending_permissions ?? []).map((perm) => acpPermissionDiagnostic(pane, perm, fallbackMemberId));
+    return (pane.rpc_pending_permissions ?? [])
+      .filter(perm => !archivedAcpPermission(acpPermissionKey(pane.rpc_session, perm.id)))
+      .map(perm => acpPermissionDiagnostic(pane, perm, fallbackMemberId));
   }
 
   function acpStateDiagnostic(state, fallbackMemberId = null) {
@@ -2029,7 +2082,8 @@ export async function startDaemon({
       }
     }
     const issues = items.filter((item) => item.blocked);
-    const waiting = Boolean(pane?.waiting_permission || pane?.rpc_waiting_input || pane?.rpc_pending_permissions?.length || items.some((item) => item.waiting_permission));
+    const waiting = Boolean(items.some(item => item.waiting_permission) ||
+      (!pane?.rpc_pending_permissions?.length && (pane?.waiting_permission || pane?.rpc_waiting_input)));
     const recovery = waiting && issues.length
       ? issues.flatMap((item) => item.recovery_actions ?? [])
       : waiting && !items.length
@@ -2123,6 +2177,7 @@ export async function startDaemon({
       }
     }
     if (!reliable) return;
+    const liveSessions = new Set([...panesMap.values()].filter(pane => !pane.exited).map(pane => pane.rpc_session));
     const gone = [];
     for (const [key, state] of [...acpPermissions.entries()]) {
       if (pending.has(key)) continue;
@@ -2149,10 +2204,13 @@ export async function startDaemon({
         auditAcpEvent("acp_permission_converged", state, "converged", `key=${key} reason=acp_session_ended error=${state.lastError || state.evaluationError}`);
       }
     }
-    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp")) {
+    const undelivered = store.db.prepare(`SELECT * FROM approvals WHERE source = 'acp'
+      AND (delivery_state IS NULL OR delivery_state = 'failed')`).all();
+    for (const row of undelivered) {
       const key = acpKeyFromFingerprint(row.fingerprint);
       if (!key) continue;
       if (pending.has(key) || acpPermissions.has(key)) continue;
+      if (row.status !== "pending" && liveSessions.has(key.slice(0, key.indexOf(":")))) continue;
       const bound = acpApprovalBindings.get(row.id);
       if (bound) acpApprovalBindings.delete(row.id);
       dismissAcpApprovalRow(row.id, {
@@ -2177,7 +2235,9 @@ export async function startDaemon({
         auditAcpEvent("acp_permission_converged", state, "converged", `reason=${reason}`);
       }
     }
-    for (const row of store.listApprovals("pending").filter((item) => item.source === "acp" && item.member_id === memberId)) {
+    const approvals = store.db.prepare(`SELECT * FROM approvals WHERE source = 'acp' AND member_id = ?
+      AND COALESCE(delivery_state, '') NOT IN ('delivered', 'dismissed', 'converged')`).all(memberId);
+    for (const row of approvals) {
       const key = acpKeyFromFingerprint(row.fingerprint);
       if (sessionId && key && !key.startsWith(`${sessionId}:`)) continue;
       if (acpApprovalBindings.has(row.id)) continue;
@@ -2197,6 +2257,10 @@ export async function startDaemon({
   async function recoverAcpApproval(approvalId, body = {}) {
     let row = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(String(approvalId));
     if (!row) return { status: 404, body: { ok: false, error: "approval_not_found" } };
+    if (["converged", "dismissed", "delivered"].includes(row.delivery_state)) {
+      return { status: 200, body: { ok: true, approval: row, outcome: row.delivery_state,
+        recovered: false, delivery: acpDeliveryView(row), recovery_actions: [], workspace_preserved: true } };
+    }
     if (row.source !== "acp") {
       return {
         status: 200,
@@ -2832,10 +2896,17 @@ export async function startDaemon({
       is_coordinator: seed.is_coordinator || id === 'lead', state: 'offline' });
   }
   function memberView(member, seed = memberSeed(member.id)) {
-    const pane = latestPaneById.get(member.pane_id ?? member.id);
+    const pane = member.state !== "offline" ? latestPaneById.get(member.pane_id ?? member.id) : null;
     const permissions = acpMemberPermissionView(member.id, pane);
+    const cache = sessionCacheState(member, pane, nowFn(), seed);
     return { ...memberQuota.view(member), ...guard.view(pane, seed ?? member), ...channelInfo(member.cli || seed?.cli, seed ?? member),
       on_leave: seed?.on_leave === true, rpc: store.headless.has(member.id),
+      last_session_active_at: Number.isFinite(cache.activity_ms) ? new Date(cache.activity_ms).toISOString() : null,
+      cache_ttl_ms: cache.ttl_ms,
+      configured_cache_ttl_ms: seed?.cache_ttl_ms ?? null,
+      cache_ttl_source: cache.cache_ttl_source,
+      auto_ttl_reset: canAutoTtlReset(member, cache),
+      keepalive_enabled: keepaliveEnabledFor(member, seed),
       pending_next_start: pendingAgentOf(seed),
       held_total: store.heldCount(member.id), held_batch_version: store.heldBatchVersion(member.id),
       waiting_permission: permissions.waiting_permission,
@@ -2843,6 +2914,43 @@ export async function startDaemon({
       recovery_actions: permissions.recovery_actions,
       acp_permissions: permissions.acp_permissions };
   }
+  function saveMemberSettings(id, settings, agent, binding = {}, commit = null) {
+    const team = readTeamJson();
+    const index = team?.members?.findIndex(entry => entry.id === id) ?? -1;
+    if (index < 0) throw memberOperationError("member_not_configured", 404);
+    const members = [...team.members];
+    members[index] = { ...members[index] };
+    const { settings: ignored, ...configuration } = agent ?? {};
+    applyMemberSettings(members[index], settings, agent ? configuration : null);
+    const next = { ...team, members };
+    if (!agent && !commit) {
+      writeTeamDoc(next);
+      return ensureRosterMember(id, members[index]);
+    }
+    let wroteTeam = false;
+    try {
+      return store.upsertMember({ id, ...(!store.getMember(id) ? { state: "offline", role: members[index].role } : {}),
+        ...binding, ...configuration }, {
+        verifiedPane: Boolean(commit),
+        afterSave: (emit, saved) => {
+          commit?.(emit, saved);
+          if (agent || Object.keys(settings).length) {
+            writeTeamDoc(next);
+            wroteTeam = true;
+          }
+        },
+      });
+    } catch (error) {
+      if (wroteTeam) writeTeamDoc(team);
+      throw error;
+    }
+  }
+  function recordAgentChange(member) {
+    activity.record("agent", "agent_changed", member.id, `${member.id} 已应用 Agent 配置`, {
+      detail: { cli: member.cli, model: member.model, channel: member.channel },
+    });
+  }
+
   function protectedMember(member) {
     const seed = memberSeed(member.id);
     return member.is_coordinator || seed?.is_coordinator || seed?.is_approver || seed?.on_leave ||
@@ -2862,7 +2970,11 @@ export async function startDaemon({
   async function observeQuotaPanes(panes, instance) {
     if (ephemeral) return;
     const members = store.listMembers().filter(member => member.pane_id != null || store.headless.has(member.id));
-    await Promise.all(members.map((member) => memberQuota.observe(member, panes.get(member.pane_id ?? member.id), instance)));
+    await Promise.all(members.map(async member => {
+      const pane = panes.get(member.pane_id ?? member.id);
+      if (pane && bindingMatches(member, instance, pane)) activity.observeProvider(member.id, pane);
+      await memberQuota.observe(member, pane, instance);
+    }));
   }
   const memberQuota = new MemberQuota({ store, now: nowFn, random: jitterFn ?? Math.random, runtime: {
     seed: memberSeed,
@@ -2914,14 +3026,23 @@ export async function startDaemon({
     },
     launch: (member, target, key, current, mcpReady, recordCandidate) => (memberAgentLaunch ?? launchMemberAgent)({ member, target, key, current,
       mcpReady, recordCandidate, root: absRoot, bus: absBus, group: readTeamJson()?.group || group, scan: listPanes, readViewport: liveScreen,
-      rpcSessions, useRpc: usesAdapterHost(target?.cli ?? member.cli, memberSeed(member.id)), close: discardMemberAgent,
+      rpcSessions, useRpc: target ? target.channel !== "pty" : usesAdapterHost(member.cli, memberSeed(member.id)), close: discardMemberAgent,
       openTab: ({ argv, cwd, group }) => runPebrelJsonAsync(["tab", "new", "--cwd", cwd,
         ...(group ? ["--group", group] : []), ...(argv.length ? ["--command", ...argv] : [])], 12_000),
     }),
-    bind: (member, candidate, commit) => store.upsertMember({ id: member.id, ...candidate.configuration,
-      pane_id: candidate.pane_id, window_id: candidate.window_id, pebrel_generation: candidate.pebrel_generation,
-      pebrel_process_id: candidate.pebrel_process_id, state: store.getMember(member.id)?.current_job_id ? "running" : "idle",
-    }, { verifiedPane: true, afterSave: commit }),
+    bind: (member, candidate, commit, target) => {
+      const saved = saveMemberSettings(member.id, target?.settings ?? {}, target, {
+        ...candidate.configuration, pane_id: candidate.pane_id, window_id: candidate.window_id,
+        pebrel_generation: candidate.pebrel_generation, pebrel_process_id: candidate.pebrel_process_id,
+        state: store.getMember(member.id)?.current_job_id ? "running" : "idle",
+      }, commit);
+      if (candidate.rpc_session && candidate.pane_id == null) store.headless.add(member.id);
+      else store.headless.delete(member.id);
+      latestPaneById.set(saved.pane_id ?? saved.id, candidate);
+      dismissMemberAcpApprovals(member.id, "session_restarted");
+      if (target) recordAgentChange(saved);
+      return saved;
+    },
     handoff: async (member, candidate, current) => {
       const job = member.current_job_id ? store.getJob(member.current_job_id) : null;
       const latest = store.db.prepare("SELECT thread_id FROM turns WHERE member_id = ? ORDER BY turn_epoch DESC LIMIT 1").get(member.id);
@@ -3646,6 +3767,7 @@ export async function startDaemon({
         sseClients.delete(res);
       }
     }
+    activity.onEvent(ev);
   });
 
   // ---------------- Memory wiring (spec §2.4 / §3 / §5) ----------------
@@ -3869,27 +3991,24 @@ export async function startDaemon({
 
   // Effective session-cache state for one member: the trusted pane session id
   // plus the latest turn activity recorded for that session generation.
-  function sessionCacheState(member, pane, now = nowFn()) {
-    const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
-    if (!member || !sessionId) {
-      return { session_id: sessionId, enabled: false, hot: false, expiring: false, expired: false,
-        reset_due: false, lead_stale_reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
-    }
-    const team = readTeamJson();
-    const teamMember = Array.isArray(team?.members) ? team.members.find((m) => m?.id === member.id) || null : null;
-    const activityMs = store.sessionActivity(member.id, sessionId);
+  function sessionCacheState(member, pane, now = nowFn(), teamMember = memberSeed(member.id)) {
+    const sessionId = !pane?.exited && pane?.agent?.session_id ? String(pane.agent.session_id) : null;
+    const activityMs = sessionId ? store.sessionActivity(member.id, sessionId) : null;
+    const refresh = keepalive.refresh.get(member.id);
+    const cacheActivity = refresh?.sessionId === sessionId && Number.isFinite(activityMs)
+      ? Math.max(refresh.at, activityMs) : activityMs;
     const state = resolveSessionCache({
       member,
       teamMember,
       sessionReset: startupConfig.session_reset,
       catalog: loadCatalog(),
-      activity_ms: activityMs,
+      activity_ms: cacheActivity,
       now,
     });
     const lead_stale_reset_due = isLeadStaleResetDue({
       sessionReset: startupConfig.session_reset, activity_ms: activityMs, now,
     });
-    return { ...state, session_id: sessionId, lead_stale_reset_due };
+    return { ...state, session_id: sessionId, activity_ms: activityMs, lead_stale_reset_due };
   }
 
   // Rework reasons are captured as candidate memories (never auto-active).
@@ -4365,7 +4484,15 @@ export async function startDaemon({
             if (!guard.restarting.has(m.id) && !store.headless.has(m.id) && !rpcSessions?.wantsRpc?.(m.id)) continue;
             const session = paneById.get(m.id);
             const state = !session || session.exited ? 'offline' : session.task_state === 'running' || m.current_job_id ? 'running' : 'idle';
-            if (state !== m.state) m.state = store.upsertMember({ id: m.id, state }).state;
+            if (state !== m.state) {
+              if (state === "offline") {
+                dismissMemberAcpApprovals(m.id, "session_exited");
+                activity.record("alert", "process_exited", m.id, `${m.id} 的进程已退出`, {
+                  severity: "warning", alertKey: `exit:${m.id}`, detail: { exit_code: session?.exit_code ?? null },
+                });
+              } else if (m.state === "offline") activity.clear(`exit:${m.id}`);
+              m.state = store.upsertMember({ id: m.id, state }).state;
+            }
             await guard.tick(m.id, session, team?.members?.find(entry => entry.id === m.id) ?? m);
             continue;
           }
@@ -4376,6 +4503,7 @@ export async function startDaemon({
           if (!paneLost && (isCoordinator || pane.agent != null) && m.state === "offline") {
             const state = m.current_job_id ? "running" : "idle";
             m.state = store.upsertMember({ id: m.id, state }).state;
+            activity.clear(`exit:${m.id}`);
             try {
               store.recordAudit({
                 actor: "daemon:reconcile",
@@ -4395,6 +4523,10 @@ export async function startDaemon({
             ? { reason, pane_id: agentLost ? oldPaneId : null, window_id: pane?.window_id ?? m.window_id ?? null }
             : null;
           const saved = store.upsertMember({ id: m.id, state: "offline", pane_id: null, window_id: null }, { residentLoss });
+          dismissMemberAcpApprovals(m.id, "session_exited");
+          activity.record("alert", "process_exited", m.id, `${m.id} 的进程已退出`, {
+            severity: "warning", alertKey: `exit:${m.id}`, detail: { reason, exit_code: pane?.exit_code ?? null },
+          });
           try {
             store.recordAudit({
               actor: "daemon:reconcile",
@@ -4515,14 +4647,14 @@ export async function startDaemon({
         const session = expectedPane?.agent?.session_id;
         const previous = session ? ledger.lastThread(toId, session) : null;
         const explicit = Boolean(protocol.get(prospectiveThread));
-        const permanentProtected = String(target.id) === "lead" || Boolean(target.is_coordinator);
+        const permanentProtected = ttlProtected(target);
         const pmSeat = isPmSeat(target);
         const cache = sessionCacheState(target, expectedPane);
         // PM seats keep cross-Thread/cross-Run protection while the cache is hot;
         // an expiring/expired cache (ttlReset) overrides it. lead/coordinator stay
         // exempt from cache_ttl and Thread resets, and opt into only the separate
         // lead_stale_reset_hours policy after a long idle period.
-        const ttlReset = enablePebrel && cache.reset_due;
+        const ttlReset = canAutoTtlReset(target, cache) && cache.reset_due;
         const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
         const leadStaleIdle = !target.current_job_id && target.state !== "running"
           && !ledger.active(toId) && !guard.maintenance.has(toId)
@@ -4586,6 +4718,10 @@ export async function startDaemon({
               continue;
             }
             marker.accepted = true;
+            if (expectedPane.rpc_session) dismissMemberAcpApprovals(toId, "session_reset", { sessionId: expectedPane.rpc_session });
+            activity.record("reset_compact", "reset", toId, `${toId} 已请求重置会话`, {
+              detail: { mode: "auto", reason: leadStaleReset ? "lead_stale" : ttlReset ? "cache_ttl" : "thread_context" },
+            });
             if (!expectedPane.rpc_session) await waitPaneSeq(paneId, winId, paneStateChangeSeq(expectedPane), 5000);
             expectedPane = await refreshPane();
             if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
@@ -4649,7 +4785,13 @@ export async function startDaemon({
           store.recordAudit({ actor: "scheduler", action: "turn_delivery_uncertain", target: toId,
             decision: "await_turn_evidence", detail: `turn_epoch=${epoch}` });
         }
+        if (!sent?.ok && work.some(item => item.attempts === 2)) {
+          activity.record("alert", "delivery_failed", toId, `${toId} 连续三次投递失败`, {
+            severity: "warning", alertKey: `delivery:${toId}`, detail: { thread_id: threadId, attempts: 3 },
+          });
+        }
         if (sent?.ok) {
+          activity.clear(`delivery:${toId}`);
           memberQuota.clearHandoff(toId);
           keepalive.counts.delete(toId);
         }
@@ -4740,7 +4882,7 @@ export async function startDaemon({
         const body = await readJsonBody(req);
         if (!body || typeof body !== "object" || Array.isArray(body)) throw memberOperationError("invalid_request", 400);
         const result = action === "retry-quota" ? await memberQuota.retry(id) : await memberQuota.switch(id, body);
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, { ...result, member: memberView(result.member) });
       }
       // P26: native recovery + companion scripts
       if (pathname === "/recovery" || pathname.startsWith("/recovery/")) {
@@ -4753,6 +4895,9 @@ export async function startDaemon({
       // Snapshot & SSE
       if (req.method === "GET" && ["/config/show", "/config/validate"].includes(pathname)) {
         return sendJson(res, 200, queryConfig(pathname.split("/").pop(), url.searchParams.get("cli")));
+      }
+      if (req.method === "GET" && pathname === "/activity") {
+        return sendJson(res, 200, { ok: true, ...activity.read(url.searchParams.get("limit")) });
       }
       if (req.method === "GET" && pathname === "/snapshot") {
         const snap = store.snapshot(url.searchParams.get("run_id"), requestPrincipal());
@@ -4776,6 +4921,7 @@ export async function startDaemon({
         return sendJson(res, 200, {
           ok: true,
           ...snap,
+          ...activity.read(),
           approval_config: approvalConfigPayload(),
           permission_issues,
           waiting_permissions: permission_issues.filter((item) => item.waiting_permission),
@@ -4820,13 +4966,15 @@ export async function startDaemon({
         if (mode === 'compact') {
           // Manual compaction keeps the live session: never dismiss ACP approvals here.
           const result = await guard.compact(id, pane);
-          if (result.ok) latestPaneById.set(id, pane);
+          if (result.ok) {
+            latestPaneById.set(id, pane);
+            activity.observeProvider(id, pane);
+          }
           return sendJson(res, result.ok ? 200 : 409, result);
         }
         const result = await guard.reset(id, pane);
         if (result.ok) {
           latestPaneById.set(id, pane);
-          dismissMemberAcpApprovals(id, "session_reset", { sessionId: pane.rpc_session, trigger: "reset_session" });
         }
         return sendJson(res, result.ok ? 200 : 409, result);
       }
@@ -5000,25 +5148,28 @@ export async function startDaemon({
         } catch {
           return sendJson(res, 400, { ok: false, error: 'invalid_request' });
         }
-        if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'context_limit_tokens')) {
-          return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
+        const seed = memberSeed(id);
+        if (!seed) return sendJson(res, 404, { ok: false, error: "member_not_found" });
+        if (isApproverSeat(id) || seed.is_approver === true) return sendJson(res, 409, { ok: false, error: "approver_protected" });
+        const current = store.getMember(id) ?? seed;
+        const { settings, agent } = memberSettings(seed, current, body);
+        const online = current.state !== "offline" && (current.pane_id != null || store.headless.has(id));
+        const changesAgent = agent && (agent.cli !== normalizeCliName(current.cli)
+          || agent.model !== (current.model ?? "default")
+          || agent.channel !== channelInfo(current.cli, { ...seed, channel: current.channel ?? seed.channel }).channel);
+        if (changesAgent && online) {
+          const result = await memberQuota.switch(id, body, settings);
+          return sendJson(res, 200, { ...result, member: memberView(result.member), restarted: result.replaced });
         }
-        const value = body.context_limit_tokens;
-        if (!(value === null || (Number.isSafeInteger(value) && value > 0))) {
-          return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
+        if (agent && memberQuota.frozen(id)) throw memberOperationError("member_action_in_progress");
+        const saved = saveMemberSettings(id, settings, agent);
+        if (changesAgent) recordAgentChange(saved);
+        if (Object.hasOwn(settings, "context_limit_tokens")) {
+          store.recordAudit({ actor: "human", action: "member.context_limit_updated", target: id,
+            decision: settings.context_limit_tokens === null ? "cleared" : "updated", detail: `context_limit_tokens=${settings.context_limit_tokens}` });
         }
-        const team = readTeamJson();
-        const seed = team?.members?.find(m => m.id === id);
-        if (!seed || !ensureRosterMember(id, seed)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
-        if (isApproverSeat(id) || seed.is_approver === true) return sendJson(res, 409, { ok: false, error: 'approver_protected' });
-        if (value === null) delete seed.context_limit_tokens;
-        else seed.context_limit_tokens = value;
-        writeTeamDoc(team);
-        contextRoster = Array.isArray(team.members) ? team.members : contextRoster;
-        store.recordAudit({ actor: 'human', action: 'member.context_limit_updated', target: id,
-          decision: value === null ? 'cleared' : 'updated', detail: `context_limit_tokens=${value === null ? 'null' : value}` });
         setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, member: memberView(store.getMember(id), seed), restarted: false });
+        return sendJson(res, 200, { ok: true, member: memberView(saved), restarted: false });
       }
       if (req.method === 'POST' && channelMatch) {
         const id = decodeURIComponent(channelMatch[1]);
@@ -5032,6 +5183,7 @@ export async function startDaemon({
         delete seed.transport;
         writeFileAtomicMode(path.join(absBus, 'team.json'), JSON.stringify(team, null, 2) + '\n', 0o644);
         store.db.prepare('UPDATE members SET channel=? WHERE id=?').run(channel, id);
+        recordAgentChange(store.getMember(id));
         return sendJson(res, 200, { ok: true, member: memberView(store.getMember(id), seed), restarted: false });
       }
       const bindMemberMatch = pathname.match(/^\/members\/([^/]+)\/bind$/);
@@ -5226,7 +5378,13 @@ export async function startDaemon({
         }), updated_at: new Date().toISOString() };
         normalizeRosterPendingAgents(next, previousTeam);
         writeFileAtomicMode(path.join(absBus, "team.json"), JSON.stringify(next, null, 2) + "\n", 0o644);
-        engine.configure(loadOrchConfig(absBus).recovery);
+        const updated = loadOrchConfig(absBus);
+        engine.configure(updated.recovery);
+        configureKeepalive(effectiveOrchConfig(updated, configOverrides).keepalive);
+        if (!ephemeral && !keepaliveRunning) {
+          clearTimeout(keepaliveTimer);
+          scheduleKeepalive();
+        }
         for (const member of next.members || []) {
           if (member?.on_leave === true) store.cancelResidentRecovery(member.id);
         }
@@ -5951,7 +6109,7 @@ export async function startDaemon({
         const body = await readJsonBody(req);
         const job = store.enqueueJob(body);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, job });
+        return sendJson(res, 200, attachUnreadInboxHint({ ok: true, job }, req.headers["x-orch-member"]));
       }
       const claimMatch = pathname.match(/^\/jobs\/([^/]+)\/claim$/);
       if (req.method === "POST" && claimMatch) {
@@ -5992,7 +6150,7 @@ export async function startDaemon({
         const body = await readJsonBody(req);
         const job = store.updateQueuedJob(decodeURIComponent(jobEditMatch[1]), body);
         setImmediate(() => reconcile({ scanPanes: enablePebrel }).catch(() => {}));
-        return sendJson(res, 200, { ok: true, job });
+        return sendJson(res, 200, attachUnreadInboxHint({ ok: true, job }, req.headers["x-orch-member"]));
       }
       if (req.method === "DELETE" && jobEditMatch) {
         await readJsonBody(req); // optional { reason } — accepted but not persisted
@@ -6228,6 +6386,30 @@ export async function startDaemon({
           approval_id: escalation.approval_id,
           suggestion_zh: escalation.suggestion_zh,
         });
+      }
+      const aprDismissMatch = pathname.match(/^\/approvals\/([^/]+)\/dismiss$/);
+      if (req.method === "POST" && aprDismissMatch) {
+        if (scopedMember || url.searchParams.has("member") || authHeader !== `Bearer ${token}` || requestPrincipal() !== "human") {
+          throw memberOperationError("member_action_forbidden", 403);
+        }
+        const id = decodeURIComponent(aprDismissMatch[1]);
+        const body = await readJsonBody(req);
+        const before = store.db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
+        if (!before) return sendJson(res, 404, { ok: false, error: "approval_not_found" });
+        const key = acpKeyFromFingerprint(before.fingerprint);
+        const state = acpApprovalBindings.get(id) || (key && acpPermissions.get(key));
+        const row = dismissAcpApprovalRow(id, { actor: "human", trigger: "manual", manual: true,
+          reason: typeof body?.reason === "string" ? body.reason.trim().slice(0, 240) : "manual_dismiss" });
+        if (!row) throw memberOperationError("approval_dismiss_failed", 500);
+        if (state) {
+          acpPermissions.delete(state.key);
+          acpApprovalBindings.delete(id);
+          const result = await rpcSessions?.command(state.memberId, "permission", {
+            id: state.sessionId, permission_id: state.permissionId, decision: "cancel", status: "cancelled",
+          }).catch(() => null);
+          if (result?.session) projectSessionPane(state.memberId, result.session);
+        }
+        return sendJson(res, 200, { ok: true, approval: row, dismissed: true });
       }
       const aprRecoverMatch = pathname.match(/^\/approvals\/([^/]+)\/(recover|retry|retry-delivery)$/);
       if (req.method === "POST" && aprRecoverMatch) {
@@ -6661,6 +6843,7 @@ export async function startDaemon({
             res.setHeader("X-Orch-Delivery-Token", deliveryToken);
             if (resultObj && typeof resultObj === "object" && !Array.isArray(resultObj)) resultObj.delivery_ack_token = deliveryToken;
           }
+          if (unreadHintTools.has(tn)) resultObj = attachUnreadInboxHint(resultObj, memberId);
           const text = JSON.stringify(resultObj, (key, value) =>
             key === 'sender_ctx_tokens' || key === 'sender_ctx_limit' ? undefined : value, 2);
           return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: resultObj?.ok === false } });
@@ -6859,15 +7042,40 @@ export async function startDaemon({
     sessionCacheState,
     sendTurn,
     nowFn,
+    onSent: (id, count, max_count, sessionId) => {
+      keepalive.refresh.set(id, { sessionId: String(sessionId), at: nowFn() });
+      activity.record("keepalive", "keepalive_sent", id,
+        `${id} 已发送缓存保活 ${count}/${max_count}`, { detail: { count, max_count } });
+    },
   });
 
 
   let keepaliveTimer = null;
-  if (keepalive.enabled) {
-    keepaliveTimer = setInterval(() => {
-      keepaliveTick().catch(() => {});
-    }, keepalive.intervalMs);
+  let keepaliveRunning = false;
+  function scheduleKeepalive() {
+    if (stopping) return;
+    keepaliveTimer = setTimeout(async () => {
+      keepaliveRunning = true;
+      try {
+        configureKeepalive(effectiveOrchConfig(loadOrchConfig(absBus), configOverrides).keepalive);
+        if (!keepalive.enabled) keepalive.counts.clear();
+        await keepaliveTick();
+      } catch {} finally {
+        keepaliveRunning = false;
+        scheduleKeepalive();
+      }
+    }, Math.min(keepalive.intervalMs, 30_000));
     keepaliveTimer.unref();
+  }
+  if (!ephemeral) scheduleKeepalive();
+
+  const unreadHintTools = new Set(["team_send", "job_complete", "job_rework", "submit_turn_artifact",
+    "approve_review", "request_rework", "reply_ask", "team_card_send", "team_card_submit", "team_card_close"]);
+  function attachUnreadInboxHint(payload, memberId) {
+    if (payload?.ok !== true || typeof memberId !== "string" || !store.getMember(memberId)) return payload;
+    const count = store.unreadInboxCount(memberId);
+    return count > 0 ? { ...payload, unread_inbox_count: count,
+      unread_hint: `收件箱有 ${count} 条新消息，请适时调用 team_inbox` } : payload;
   }
 
   async function stop() {
@@ -6879,8 +7087,9 @@ export async function startDaemon({
     clearInterval(recoveryTimer);
     clearInterval(memberQuotaTimer);
     await memberQuota.stop();
+    for (const member of store.listMembers()) dismissMemberAcpApprovals(member.id, "team_stopped");
     if (sweepTimer) clearInterval(sweepTimer);
-    if (keepaliveTimer) clearInterval(keepaliveTimer);
+    if (keepaliveTimer) clearTimeout(keepaliveTimer);
     if (hubTimer) clearInterval(hubTimer);
     await Promise.allSettled(residentRecoveryInFlight.values());
     try {
@@ -6915,7 +7124,7 @@ export async function startDaemon({
     if (ephemeral) for (const member of store.listMembers()) store.removeMember(member.id);
     unmountPanes?.();
     store.close();
-    if (mount && readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
+    if (readDaemonMeta(absBus)?.token === token) fs.rmSync(daemonMetaPath(absBus), { force: true });
   }
 
   // P22-4b startup recovery (spec §5.4 / E6): reset rows that were mid-flight

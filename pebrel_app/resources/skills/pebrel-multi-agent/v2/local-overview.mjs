@@ -1,9 +1,14 @@
 import { contextLimit, configuredContextLimit } from './headless-guard.mjs';
-import { channelInfo } from '../scripts/cli-catalog.mjs';
+import { resolveCacheTtl } from "./cache-policy.mjs";
+import { resolveCollaborationRoute } from "./collaboration.mjs";
+import { memberKeepaliveEnabled } from "./keepalive.mjs";
+import { effectiveOrchConfig, loadOrchConfig } from "./orch-config.mjs";
+import { channelInfo, loadCatalog } from '../scripts/cli-catalog.mjs';
 import { pendingAgentOf } from './member-agent-pending.mjs';
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { readTeamActivity } from "./team-activity.mjs";
 import { readJobs, readRuns } from "./orch-history.mjs";
 
 export function readRoster(bus) {
@@ -23,10 +28,11 @@ function historyError(error) {
   return "history_invalid";
 }
 
-function historyView(db, view, runId, degradation) {
+function historyView(db, view, runId, degradation, projectId, activityLimit) {
   const result = {};
   db.exec("BEGIN");
   const queries = {
+    activity: () => readTeamActivity(db, projectId, activityLimit),
     runs: () => readRuns(db),
     jobs: () => readJobs(db, runId).map((job) => ({ ...job, historical: true })),
   };
@@ -40,7 +46,8 @@ function historyView(db, view, runId, degradation) {
   return result;
 }
 
-function readHistory(bus, view, runId, degradation) {
+function readHistory(project, view, runId, degradation, activityLimit) {
+  const { bus, id } = project;
   if (!bus) {
     degradation.push("history_unavailable");
     return {};
@@ -71,7 +78,7 @@ function readHistory(bus, view, runId, degradation) {
       url.searchParams.set("immutable", "1");
       db = new sqlite.DatabaseSync(url, { readOnly: true, timeout: 0 });
       const errors = [];
-      const data = historyView(db, view, runId, errors);
+      const data = historyView(db, view, runId, errors, id, activityLimit);
       db.close();
       db = null;
       const after = fs.statSync(file, { bigint: true });
@@ -81,7 +88,7 @@ function readHistory(bus, view, runId, degradation) {
       }
     }
     db = new sqlite.DatabaseSync(file, { readOnly: true, timeout: 0 });
-    return historyView(db, view, runId, degradation);
+    return historyView(db, view, runId, degradation, id, activityLimit);
   } catch (error) {
     degradation.push(historyError(error));
     return {};
@@ -90,7 +97,7 @@ function readHistory(bus, view, runId, degradation) {
   }
 }
 
-export function localOverview(project, { view = "snapshot", runId = null, daemonStatus, roster } = {}) {
+export function localOverview(project, { view = "snapshot", runId = null, daemonStatus, roster, activityLimit } = {}) {
   const snapshot = { ok: true };
   const degradation = [];
   if (daemonStatus === "unreachable") degradation.push("daemon_unreachable");
@@ -101,9 +108,17 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
     try {
       policyLimit = JSON.parse(fs.readFileSync(path.join(project.bus, 'policy.json'), 'utf8').replace(/^\uFEFF/, '')).context_limit_tokens;
     } catch { /* Optional project policy. */ }
-    snapshot.members = (team?.members || []).filter((member) => typeof member?.id === "string").map((member) => ({
+    const config = team && project.bus ? effectiveOrchConfig(loadOrchConfig(project.bus)) : null;
+    const members = (team?.members || []).filter(member => typeof member?.id === "string");
+    const reviewer = resolveCollaborationRoute(members, team, "review");
+    snapshot.members = members.map((member) => ({
       ...channelInfo(member.cli, member), last_input_tokens: null, context_limit_tokens: contextLimit(member, null, policyLimit),
       configured_context_limit_tokens: configuredContextLimit(member),
+      last_session_active_at: null,
+      ...resolveCacheTtl({ member, teamMember: member, sessionReset: config?.session_reset, catalog: loadCatalog() }),
+      configured_cache_ttl_ms: member.cache_ttl_ms ?? null,
+      auto_ttl_reset: false,
+      keepalive_enabled: Boolean(config && memberKeepaliveEnabled(member, member, config.keepalive, reviewer)),
       id: member.id, role: member.role, cli: member.cli, model: member.model ?? "default", mode: member.mode ?? null,
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,
@@ -113,7 +128,8 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
     }));
   }
   if (view !== "members") {
-    const history = readHistory(project.bus, view, runId, degradation);
+    const history = readHistory(project, view, runId, degradation, activityLimit);
+    if (view === "snapshot" || view === "activity") Object.assign(snapshot, history.activity ?? { activity_events: [], active_alerts: 0 });
     if (view === "snapshot" || view === "runs") snapshot.runs = history.runs ?? [];
     if (view === "snapshot" || view === "jobs") snapshot.jobs = history.jobs ?? [];
   }

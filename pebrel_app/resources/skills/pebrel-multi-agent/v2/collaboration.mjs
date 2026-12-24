@@ -64,14 +64,13 @@ export const COLLABORATION_TOOLS = [
     { message_id: text, card_id: text, reason: text }, []),
 ];
 
-export function resolveCollaborationRoute(store, team, route) {
-  const members = store.listMembers();
+export function resolveCollaborationRoute(members, team, route) {
   const configured = team?.collaboration_routes?.[route];
   if (typeof configured === "string" && configured) {
     if (configured.startsWith("role:")) {
       return members.find((member) => member.role === configured.slice(5))?.id ?? null;
     }
-    return store.getMember(configured)?.id ?? null;
+    return members.find(member => member.id === configured)?.id ?? null;
   }
   const coordinator = members.find((member) => member.is_coordinator || /^(?:CEO|主控|lead)$/i.test(member.role))?.id;
   if (route === "escalation") return coordinator ?? null;
@@ -218,10 +217,10 @@ export class Collaboration {
   send(actor, input, senderContext) {
     if (input.kind === "ask") throw collaborationError("use_team_ask", 400);
     const original = input.reply_to ? this.store.getMessage(input.reply_to) : null;
-    if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
     const turn = this.ledger.active(actor);
     const active = turn?.thread_id;
     if (input.ack_delivery_id != null && String(input.ack_delivery_id).trim()) {
+      if (original?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
       const outcome = this.store.directReplyAndAck({
         memberId: actor, replyTo: input.reply_to, ackDeliveryId: input.ack_delivery_id,
         to: input.to, body: input.body, attachments: input.attachments || [],
@@ -231,14 +230,24 @@ export class Collaboration {
       if (wake && original && original.thread_id === active) wake.replied = true;
       return { ...outcome, deliveryReply: true };
     }
-    const threadId = input.thread_id || original?.thread_id || active || 'general';
+    const wake = this.ledger.wakes.get(turn?.turn_epoch);
+    const wakeMessages = [...(this.ledger.wakeMessageIds?.(turn?.turn_epoch) ?? wake?.messages ?? [])].reverse().map(id => this.store.getMessage(id))
+      .filter(message => message?.thread_id === active && message.kind !== "ask");
+    const matchingWake = wakeMessages.find(message => message.from_id === input.to);
+    const wrongThread = original && active && original.thread_id !== "general" && original.thread_id !== (input.thread_id || active);
+    const unrelated = original && original.to_id !== actor && original.from_id !== input.to
+      && wakeMessages.length > 0 && !wakeMessages.some(message => message.from_id === original.from_id);
+    const candidate = matchingWake ?? (input.reply_to ? wakeMessages[0] : null);
+    const reply = original && !wrongThread && (!unrelated || !candidate) ? original
+      : candidate && (!input.thread_id || active === input.thread_id) ? candidate : null;
+    if (reply?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
+    const threadId = input.thread_id || reply?.thread_id || active || 'general';
     if (active && threadId !== active && threadId !== 'general') throw collaborationError('cross_thread_forbidden', 403);
     const known = this.store.listMembers().map(member => member.id);
     const { ids } = mentionTargets(input.body, known);
     this.checkThread(threadId, actor, ...[input.to, ...ids].filter(id => id !== 'human' && !isBroadcastAlias(id)));
     const message = this.store.sendMessage({ from_id: actor, to_id: input.to, body: input.body, thread_id: threadId,
-      kind: input.kind || (input.reply_to ? "reply" : "chat"), reply_to: input.reply_to, attachments: input.attachments }, senderContext);
-    const wake = this.ledger.wakes.get(turn?.turn_epoch);
+      kind: input.kind || (reply ? "reply" : "chat"), reply_to: reply?.id ?? null, attachments: input.attachments }, senderContext);
     if (wake && threadId === active) wake.replied = true;
     return message;
   }

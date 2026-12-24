@@ -58,7 +58,8 @@ export async function launchMemberAgent({ member, target, key, current, root, bu
   const cwd = path.resolve(member.worktree || root);
   if (!fs.existsSync(cwd)) throw memberOperationError("member_worktree_unavailable");
   const supportsAdapter = rpcSessions?.supportsCli ? rpcSessions.supportsCli(cli) : (cli === "pi" || Boolean(entry?.acp));
-  const rpc = useRpc && rpcSessions && supportsAdapter ? rpcSessions : null;
+  const rpc = (target?.channel ? target.channel !== "pty" : useRpc) && rpcSessions && supportsAdapter ? rpcSessions : null;
+  if (target?.channel && target.channel !== "pty" && !rpc) throw memberOperationError("member_runtime_unavailable", 503);
   let argv = [];
   let tabCwd = cwd;
   if (!rpc) {
@@ -80,7 +81,7 @@ export async function launchMemberAgent({ member, target, key, current, root, bu
   const pebrel_generation = created?.result?.snapshot?.instance_generation;
   const pebrel_process_id = created?.result?.snapshot?.process_id;
   const receipt = { pane_id, window_id, pebrel_generation, pebrel_process_id, rpc_session: null,
-    configuration: { cli, model: configuration.model, mode: configuration.mode, effort: configuration.effort } };
+    configuration: { cli, model: configuration.model, channel: configuration.channel, mode: configuration.mode, effort: configuration.effort } };
   if (!rpc && (!created?.ok || !Number.isSafeInteger(pane_id) || pane_id <= 0)) throw memberOperationError("agent_launch_failed", 502);
   try {
     if (!rpc && (!pebrel_generation || !Number.isSafeInteger(window_id) || window_id <= 0)) throw memberOperationError("agent_launch_unverified");

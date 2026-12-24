@@ -71,7 +71,9 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "interval_ms": {"type": "integer", "minimum": 1000, "maximum": 2147483647},
-        "max_count": {"$ref": "#/$defs/positiveInteger"}
+        "max_count": {"$ref": "#/$defs/positiveInteger"},
+        "trigger_window_ms": {"type": "integer", "minimum": 10000, "maximum": 600000},
+        "include_lead": {"type": "boolean"}
       }
     },
     "recovery": {

@@ -1,4 +1,4 @@
-import { getCli, normalizeCliName } from "../scripts/cli-catalog.mjs";
+import { channelInfo, getCli, normalizeCliName } from "../scripts/cli-catalog.mjs";
 
 const hour = 3_600_000;
 const quotaCodes = /^(?:429|rate[-_ ]limit(?:[-_ ](?:error|exceeded|reached))?|(?:insufficient[-_ ])?quota(?:[-_ ](?:exceeded|error))?|usage[-_ ]limit(?:[-_ ](?:exceeded|reached))?|resource_exhausted)$/i;
@@ -78,7 +78,7 @@ export function switchTarget(seed, member, input) {
     selected = seed.fallbacks?.[input.fallback_index];
     if (!selected) throw targetError("unknown_fallback");
   } else {
-    if (typeof input.model !== "string" && typeof input.cli !== "string") throw targetError("missing_switch_target");
+    if (typeof input.model !== "string" && typeof input.cli !== "string" && !Object.hasOwn(input, "channel")) throw targetError("missing_switch_target");
     const cli = normalizeCliName(input.cli ?? member.cli);
     const sameCli = cli === normalizeCliName(member.cli);
     const model = input.model ?? (sameCli ? member.model : "default");
@@ -98,5 +98,10 @@ export function switchTarget(seed, member, input) {
   }
   const mode = selected.mode || null;
   if (mode && /bypass|yolo|dangerously/i.test(mode)) throw targetError("switch_permission_mode_mismatch");
-  return { cli, model, mode, effort: selected.effort || null };
+  const sameCli = cli === normalizeCliName(member.cli);
+  const supported = channelInfo(cli).supported_channels;
+  const channel = Object.hasOwn(input, "channel") ? input.channel
+    : selected.channel ?? (sameCli ? channelInfo(cli, { ...seed, channel: member.channel ?? seed.channel }).channel : supported[0]);
+  if (!supported.includes(channel)) throw targetError("unsupported_channel");
+  return { cli, model, channel, mode, effort: selected.effort || null };
 }

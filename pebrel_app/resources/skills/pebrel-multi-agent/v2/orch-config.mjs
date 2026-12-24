@@ -234,6 +234,8 @@ export function effectiveOrchConfig(config, overrides = {}, env = process.env) {
       members: memberCacheTtl,
     },
     keepalive: {
+      trigger_window_ms: config.keepalive.trigger_window_ms,
+      include_lead: config.keepalive.include_lead,
       enabled: overrides.keepaliveEnabled ?? (env.ORCH_KEEPALIVE == null ? config.keepalive.enabled : !/^(0|off|false|no)$/i.test(String(env.ORCH_KEEPALIVE).trim())),
       interval_ms: count(overrides.keepaliveIntervalMs ?? env.ORCH_KEEPALIVE_INTERVAL_MS, config.keepalive.interval_ms, 1000),
       max_count: count(overrides.keepaliveMaxCount ?? env.ORCH_KEEPALIVE_MAX_COUNT, config.keepalive.max_count, 1),

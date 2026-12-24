@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
+import { createProviderCacheMonitor } from "./provider-cache-monitor.mjs";
 
 export function codeError(code, status = 409) {
   return Object.assign(new Error(code), { code, status });
@@ -54,6 +55,7 @@ export function assertProviderAdapter(adapter) {
  */
 export class BaseAgentSession extends EventEmitter {
   #adapter;
+  #cacheMonitor;
   #tail = Promise.resolve();
   #history = []; // One bucket per turn, including session state until the next start.
   #turn = 0;
@@ -73,6 +75,7 @@ export class BaseAgentSession extends EventEmitter {
     super();
     this.adapter = assertProviderAdapter(adapter);
     this.#adapter = adapter;
+    this.#cacheMonitor = createProviderCacheMonitor(adapter.kind === "pi" ? "rpc" : "acp");
     this.target = Object.freeze({ ...target });
     this.id = randomUUID();
     this.contextId = initialContextId;
@@ -95,6 +98,7 @@ export class BaseAgentSession extends EventEmitter {
         this.#turnText = '';
         this.#activeTools = 0;
         this.#lastActivity = Date.now();
+        this.#cacheMonitor.start(this.#lastActivity);
         this.#turn++;
         this.#usage = null;
         if (this.#history.length === 40) this.#history.shift();
@@ -105,6 +109,8 @@ export class BaseAgentSession extends EventEmitter {
         const context = data.usage?.context_tokens ?? this.#usage?.context_tokens;
         this.#usage = context == null ? data.usage ?? null : { ...data.usage, context_tokens: context };
         this.#lastInput = contextTokens(this.#usage);
+        this.#cacheMonitor.end({ context, usage: data.usage, first_cache_read: data.first_cache_read,
+          aborted: data.aborted, failed: data.stop_reason === "error" }, this.#lastActivity);
         data.usage = this.#usage;
       }
     } else if (type === 'tool_execution_start' || type === 'tool_execution_end') {
@@ -118,6 +124,7 @@ export class BaseAgentSession extends EventEmitter {
       if (type === 'context_changed') {
         this.#startedAt = Date.now();
         this.#usage = this.#lastInput = null;
+        this.#cacheMonitor.reset();
         this.#turnText = '';
       }
     }
@@ -179,6 +186,11 @@ export class BaseAgentSession extends EventEmitter {
         this.#lastInput = event.context_tokens;
         this.#usage = { context_tokens: this.#lastInput };
       }
+      return;
+    }
+    if (event.kind === "compacted") {
+      const { mode, before_tokens, after_tokens } = event;
+      this.#cacheMonitor.compact({ mode, before_tokens: before_tokens ?? this.#lastInput, after_tokens }, Date.now());
       return;
     }
     if (event.kind === "turn_end") {
@@ -264,6 +276,7 @@ export class BaseAgentSession extends EventEmitter {
       active_tool_count: this.#activeTools,
       waiting_permission: waiting,
       turn_usage: this.#usage,
+      ...(this.#cacheMonitor.notices.length ? { activity_notices: this.#cacheMonitor.notices } : {}),
       task_state: this.state,
       state_change_seq: this.#stateSequence,
       ...(this.quota?.context ? { provider_quota: this.quota } : {}),
@@ -350,7 +363,7 @@ export class BaseAgentSession extends EventEmitter {
     }
   }
 
-  control(action, { text, id, permission_id, confirmed, decision, optionId, method, expected_seq, expected_activity, approval_id, command, status } = {}) {
+  control(action, { text, id, permission_id, confirmed, decision, optionId, method, expected_seq, expected_activity, approval_id, command, status, maintenance_mode } = {}) {
     return this.#serialize(async () => {
       if (action === "pause" || action === "resume") {
         this.paused = action === "pause";
@@ -376,7 +389,11 @@ export class BaseAgentSession extends EventEmitter {
             (expected_seq != null && expected_seq !== this.#stateSequence)) throw codeError('agent_busy');
         if (action === 'compact') {
           if (!this.pane.can_compact) throw codeError('compact_unavailable');
-          await this.#adapter.compact();
+          const before = this.#lastInput;
+          const result = await this.#adapter.compact();
+          this.#cacheMonitor.compact({ mode: maintenance_mode === "auto" ? "auto" : "manual",
+            before_tokens: result?.data?.tokensBefore ?? before, after_tokens: result?.data?.tokensAfter,
+            waitForTurn: this.#adapter.kind !== "pi" }, Date.now());
           return this.snapshot(this.#sequence);
         }
         const res = await this.#adapter.resetSession();

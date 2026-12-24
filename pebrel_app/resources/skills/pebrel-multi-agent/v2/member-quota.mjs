@@ -72,7 +72,7 @@ export class MemberQuota {
     return String(member.state || "").toLowerCase() === "offline" && member.pane_id == null && !this.store.headless?.has?.(id);
   }
 
-  save(id, patch, kind) {
+  save(id, patch, kind, detail = {}) {
     const row = { generation: 0, attempts: 0, phase: "active", paused_at: null, resume_at: null, last_resume_at: null,
       signal_key: null, identity: null, active_key: null, candidate_json: null, handoff_thread: null,
       handoff_identity: null, error: null, ...this.get(id), ...patch, member_id: id };
@@ -83,7 +83,7 @@ export class MemberQuota {
         last_resume_at = excluded.last_resume_at, signal_key = excluded.signal_key, identity = excluded.identity,
         active_key = excluded.active_key, candidate_json = excluded.candidate_json, handoff_thread = excluded.handoff_thread,
         handoff_identity = excluded.handoff_identity, error = excluded.error`).run(row);
-    if (kind) this.store.withTx((emit) => emit(kind, "member", id, this.view(this.store.getMember(id))));
+    if (kind) this.store.withTx((emit) => emit(kind, "member", id, { ...this.view(this.store.getMember(id)), ...detail }));
     return row;
   }
 
@@ -101,7 +101,9 @@ export class MemberQuota {
       ? Math.min(32, (previous?.attempts ?? 0) + 1) : 1;
     this.save(member.id, { phase: "quota", generation: (previous?.generation ?? 0) + 1,
       paused_at: previous?.paused_at ?? now, resume_at: resumeTime(signal, attempts, now, this.random),
-      attempts, signal_key: key, identity, error: null }, "member.quota_paused");
+      attempts, signal_key: key, identity, error: null }, "member.quota_paused", {
+      quota_reason: /429|rate.limit|too many requests/i.test(signal.message ?? "") ? "rate_limit" : "quota",
+    });
     this.runtime.unbindTurn(member.id);
     this.syncProtocolClocks();
     return true;
@@ -164,13 +166,13 @@ export class MemberQuota {
 
   retry(id) { return this.run(id, null); }
 
-  switch(id, input) {
+  switch(id, input, settings = {}) {
     const member = this.store.getMember(id);
     const seed = this.runtime.seed(id);
     if (!member || !seed) throw memberOperationError("member_not_configured", 404);
     if (this.runtime.protected(member)) throw memberOperationError("protected_member", 403);
     if (this.inFlight.has(id)) throw memberOperationError("member_action_in_progress");
-    return this.run(id, switchTarget(seed, member, input));
+    return this.run(id, { ...switchTarget(seed, member, input), settings });
   }
 
   run(id, target) {
@@ -231,7 +233,7 @@ export class MemberQuota {
       }
       if (!current()) throw memberOperationError("stale_member_action");
       this.runtime.validate(member, target);
-      saved = this.release(member, row, candidate, key, null, handoffThread);
+      saved = this.release(member, row, candidate, key, null, handoffThread, target);
     } catch (failure) {
       const error = failure?.code ?? "member_recovery_failed";
       if (candidate) await this.runtime.close(candidate).catch(() => {});
@@ -250,7 +252,7 @@ export class MemberQuota {
     return { ok: true, member: this.view(saved), replaced: Boolean(candidate) };
   }
 
-  release(member, row, candidate, activeKey, error = null, handoffThread = null) {
+  release(member, row, candidate, activeKey, error = null, handoffThread = null, target = null) {
     const now = this.now();
     const commit = (emit, saved) => {
       // Preserve the lease identity and credit back the period spent paused.
@@ -266,7 +268,7 @@ export class MemberQuota {
         ...(candidate ? { handoff_thread: handoffThread, handoff_identity: paneIdentity(candidate) } : {}) });
       emit(error ? "member.agent_action_failed" : "member.agent_ready", "member", member.id, this.view(saved));
     };
-    const saved = candidate ? this.runtime.bind(member, candidate, commit) : this.store.withTx((emit) => {
+    const saved = candidate ? this.runtime.bind(member, candidate, commit, target) : this.store.withTx((emit) => {
       const active = this.store.getMember(member.id);
       commit(emit, active);
       return active;

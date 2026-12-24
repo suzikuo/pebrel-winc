@@ -17,27 +17,27 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.29",
+      "version": "2.8.30",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
           "len": 2408
         },
         "references/cli-catalog.json": {
-          "sha256": "5613bb973793f8450bb16d0ee373264f429270116d31d0dc23de8a40e91c4b44",
-          "len": 38210
+          "sha256": "7b477f296645eeb4fe40f9fc1d49f2ebfb92edf33df4309b92b9df819b6d9012",
+          "len": 39437
         },
         "references/configuration.md": {
           "sha256": "9475d4b6f80abe11364eb8bfc18234735ba896d97f8fe7874f2c2001af06317c",
           "len": 13405
         },
         "references/policy.json": {
-          "sha256": "6f7d328d6b37b83c027a1efbfbaf18a9425079f11d32bb1a1baa2f2242806b5f",
-          "len": 2477
+          "sha256": "6005180bc098ae0a0ebb1245c2e610b5877c324c1f888d47c455c71d29d6fa86",
+          "len": 2528
         },
         "references/policy.schema.json": {
-          "sha256": "ea48e9b18f82ca8ebd6e5c5b6fdc6d6a38bb22e5575c31a168a54e6fdb140812",
-          "len": 4453
+          "sha256": "a62fdcb9c3e47ceb48d1707fb572ce631267c4c37c328b99058ebe9c0c9edc3e",
+          "len": 4585
         },
         "scripts/build-lock.mjs": {
           "sha256": "d6a0b1a6991007aade0f63dbb2323a46893da892e056c78ff8bb2c1f2776f4d0",
@@ -64,8 +64,8 @@
           "len": 6427
         },
         "v2/acp-agent-session.mjs": {
-          "sha256": "484bd7fd92d927fc059bd87f802e863c094b313cbcfe83c79f8ab775a7abd619",
-          "len": 17244
+          "sha256": "bccc693a98e218b284e10f7f20e3f8f0f39e9883648370a2c0b3c70cd6ff99cc",
+          "len": 17307
         },
         "v2/acp-client.mjs": {
           "sha256": "371c0da5fa005bc7fc45932608eee2251d782d7ed4ffe83b1ba8469e207cc406",
@@ -100,16 +100,16 @@
           "len": 29074
         },
         "v2/cache-policy.mjs": {
-          "sha256": "b327579408c279d35d6c4c1896f6e771c351824f74319ef3818dcfa7a29d45ed",
-          "len": 5103
+          "sha256": "7b609685b404c1281e2afc3fe26faffe95df9de9640e098703395fcdec20d35e",
+          "len": 5202
         },
         "v2/cards.mjs": {
           "sha256": "bdec016fa89a3277e1c910d411ed9efce6b3d8c8a16111da454858b3edf05529",
           "len": 16256
         },
         "v2/collaboration.mjs": {
-          "sha256": "8d551e3078f8bb670af5df4b2791538be6c64826cb3b826a1f8ab116dac5eda5",
-          "len": 21435
+          "sha256": "82149e2ddefef83d53c739c9ebf1ae98d789c043aff2e98d6bab541ec18b0120",
+          "len": 22395
         },
         "v2/command-inbox.mjs": {
           "sha256": "79ef22eb601a917cf202ba3ac283f7b7d8adeb6ea6b77ce29169943434eb47e6",
@@ -120,8 +120,8 @@
           "len": 895
         },
         "v2/db.mjs": {
-          "sha256": "75e25b232b2c7b8b96d8d144eed18f4eec88b81bb2f0dc770bdd4ab9f3b1e13b",
-          "len": 217418
+          "sha256": "005a2c7d685d32f723962f0d662307aeb56c29c11353e2e9ee94b2b7c5a24f56",
+          "len": 218687
         },
         "v2/delivery.mjs": {
           "sha256": "f2c4e602a42485e4e5c5d66ad69f093a657128ea027e6d76f257cd4ac28fca4c",
@@ -140,40 +140,44 @@
           "len": 47556
         },
         "v2/headless-guard.mjs": {
-          "sha256": "e3a164a384c82f662fb5af5779f79c460f65d2d9c99b665f911d42c1c76b61df",
-          "len": 7798
+          "sha256": "cb09b5b7bed06fb1720d3045afa4d7dce926b9eae48ef0d3064b8fee60f7763b",
+          "len": 8234
         },
         "v2/joint-review-store.mjs": {
           "sha256": "8b974aef66fcb58707aea2ab3266f96d75394c393037fabc9d9a08df0c70bd1f",
           "len": 4870
         },
         "v2/keepalive.mjs": {
-          "sha256": "8ef7eeca19957d507360af48e8a128ae4e8a4424f4d99422bb110f1c9401c1bb",
-          "len": 3403
+          "sha256": "85301c792d7ccd24b89444b47e72feb9a6e1c01d9146ee1dc1787609b1b305bc",
+          "len": 3902
         },
         "v2/local-overview.mjs": {
-          "sha256": "8155a491a8f2233a7ad7b966e4ed2523f5eba02dab2798ca825637b5b2e8fba4",
-          "len": 6906
+          "sha256": "a2f1d8afd31078d99f7a7bf228326f438bca473d2674e557a58514593d86b349",
+          "len": 8127
         },
         "v2/member-agent-pending.mjs": {
           "sha256": "cd4af23144e11a5b36cb46b2b482f41caca55cd00552d358ad7e322c939fe4a7",
           "len": 7813
         },
         "v2/member-agent-runtime.mjs": {
-          "sha256": "0eb2ca016ef19ccdceb7beb1acedec39f45a92d7c4ec8e4df1b8043c209ace03",
-          "len": 7566
+          "sha256": "5283a9a9e44b0191afa7257264a2a94ea81ce8413b4c8ebb754a59ced23b22f7",
+          "len": 7767
         },
         "v2/member-management.mjs": {
           "sha256": "8a6451e0e3e99fd75b399181b9291adc667af384a02a891c2c2faae6b2533a10",
           "len": 7113
         },
         "v2/member-quota-signals.mjs": {
-          "sha256": "b20951ac402ae26d1c484c54c9689b65b7a47d6731b55bfe299955de553fb138",
-          "len": 5978
+          "sha256": "6afede76351665ba7fafb66bfa018ba2f7eb53772ca907ab049ec63c81245c6f",
+          "len": 6426
         },
         "v2/member-quota.mjs": {
-          "sha256": "b9149a299b5f022438f1f593fe6481491130a8e529f46b344ee41fa894adec8f",
-          "len": 15998
+          "sha256": "2b5838bf0742799fafdd3d40f52527010bc1577a702edb6c998af5a3746121cd",
+          "len": 16210
+        },
+        "v2/member-settings.mjs": {
+          "sha256": "1bfb4b23ac2ba2efc83c9f11bd7d7072229c06c3f71c333426a690d0315c643a",
+          "len": 1541
         },
         "v2/memory.mjs": {
           "sha256": "9ee41734749ba48fd337c66156b3d76b51840c5bb6ab6641de2811e3c210e98b",
@@ -196,20 +200,20 @@
           "len": 10200
         },
         "v2/orch-config.mjs": {
-          "sha256": "e51c6b7ca4ba9d5597c8bcf5382a5a6edfd9dc0c4c67d6a7f812affb58711515",
-          "len": 14920
+          "sha256": "ea8d5c6f16f8d90bd63a9a6c4cd3316100ebaa7c1d871430d0e4a6c32812dd65",
+          "len": 15032
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "346f0d18badee84648c13e3e5b6dbcbed887896924c607cd5706da3e1a0d8a44",
-          "len": 340340
+          "sha256": "cab8c8815298ad6111b480e0e83b5fb6d05b7dbae9714e57302a4ac922c82e57",
+          "len": 352209
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "238b7857d9453c46da8b02623892287096a91c81a4443c7072ac3782bde1f061",
-          "len": 233751
+          "sha256": "818ae55a243703e405d32d5f18d07c434aaf7b8f0562b58485f3550ba1ff1b07",
+          "len": 234611
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",
@@ -232,8 +236,8 @@
           "len": 6164
         },
         "v2/pi-agent-session.mjs": {
-          "sha256": "0efa79584e732a716526c42123903aed9f4e22c33201f7e63af5900b93a0ddb3",
-          "len": 6397
+          "sha256": "2e8f95b4d7f7d1eb60ce2e818e2eb0b26d584acb8ab17273e6e260c0597f4dfc",
+          "len": 6949
         },
         "v2/pi-rpc-client.mjs": {
           "sha256": "1f4015c4bc85781f33a821272c86f2f6181758cf6a29bbc66e83e5fa975893dd",
@@ -280,8 +284,12 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "ad81017d5363849d59ef79fd3a492be0f8cce1dfd6eb1a94163c4a55d70f1c78",
-          "len": 16986
+          "sha256": "b32de7aa433520e3b734baa1d5f740a4d9f292f000174197c89da68f7f7bff61",
+          "len": 18138
+        },
+        "v2/provider-cache-monitor.mjs": {
+          "sha256": "deb4fbb9eca59991322fb4e9e485416309285ee9edf3abee3e97090806bfa14e",
+          "len": 2870
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",
@@ -311,13 +319,17 @@
           "sha256": "60a0458f606b983f593030b7ecccbb0bb2158cf0a8efabf71589ace3b3ceb280",
           "len": 22317
         },
+        "v2/team-activity.mjs": {
+          "sha256": "2ee4fd02610b40b0286a34c801ad573f796a7e28e956c412473f28749efda0a6",
+          "len": 5397
+        },
         "v2/team.mjs": {
           "sha256": "d896563c1b6973c15876c7193b71f5d605bf96c052aa399df0ad14fc36f64e99",
           "len": 35247
         },
         "v2/turn-ledger.mjs": {
-          "sha256": "37f20ad7b25854a12a83e3ecd10e7c838efde90ad855372379e9bc8e51427702",
-          "len": 13093
+          "sha256": "30bf7029b94f8a036b0a464e77d0c0aba848f1b7dcac84d78d844014a1c4f336",
+          "len": 13346
         },
         "v2/worktree.mjs": {
           "sha256": "59c795de44bcbed28726bf9be78fcc27c54d93afbe5647097d2aa898f1d2a906",

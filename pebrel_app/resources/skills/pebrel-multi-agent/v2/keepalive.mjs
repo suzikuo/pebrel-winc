@@ -1,5 +1,14 @@
 import { uniquePaneIds } from "./pebrel-agent-session.mjs";
 
+export function ttlProtected(member) {
+  return member.id === "lead" || Boolean(member.is_coordinator);
+}
+
+export function memberKeepaliveEnabled(member, seed, config, reviewer) {
+  return Boolean(config.enabled && (seed?.keepalive_enabled
+    ?? (ttlProtected(member) ? config.include_lead : member.id === reviewer)));
+}
+
 // One keepalive sweep. A pane's current session must have qualifying TTL
 // activity before a keepalive can be sent; identity, activity and TTL are
 // supplied by the daemon's authoritative runtime and cache policy.
@@ -12,6 +21,7 @@ export function createKeepaliveTick({
   sessionCacheState,
   sendTurn,
   nowFn,
+  onSent = () => {},
 }) {
   return async function keepaliveTick() {
     if (!keepalive.enabled) return { ok: true, sent: 0, skipped: true, running_jobs: 0 };
@@ -44,7 +54,7 @@ export function createKeepaliveTick({
       const current = store.getMember(member.id);
       if (!current || current.pane_id !== member.pane_id || !isKeepaliveTarget(current)) continue;
       const cache = sessionCacheState(current, pane);
-      if (!cache.enabled || cache.expired) continue;
+      if (!cache.enabled || cache.expired || cache.remaining_ms == null || cache.remaining_ms > keepalive.triggerWindowMs) continue;
 
       const count = previous + 1;
       const text =
@@ -59,6 +69,7 @@ export function createKeepaliveTick({
       if (!result || result.ok === false) continue; // pane send failure: don't count, don't crash
       keepalive.counts.set(member.id, count);
       sent += 1;
+      onSent(member.id, count, keepalive.maxCount, pane.agent.session_id);
       const timestamp = new Date(nowFn()).toISOString();
       try {
         store.db.prepare("UPDATE members SET last_active_at=?, updated_at=? WHERE id=?")

@@ -113,9 +113,14 @@ export class PiProviderAdapter {
     return this.#client.close();
   }
 
+  #firstCacheRead;
+  #sawAssistantEnd = false;
+
   #receive(event) {
     if (event.type === "agent_start") {
       this.#usage = {};
+      this.#firstCacheRead = undefined;
+      this.#sawAssistantEnd = false;
       this.#state = "running";
       this.#stopReason = null;
       this.#quota = null;
@@ -126,6 +131,10 @@ export class PiProviderAdapter {
       this.#emit({ kind: event.type, tool_call_id: event.toolCallId, tool_name: event.toolName ?? "", failed: Boolean(event.isError) });
     } else if (event.type === "message_end" && event.message?.role === "assistant") {
       const request = {};
+      if (!this.#sawAssistantEnd) {
+        this.#sawAssistantEnd = true;
+        this.#firstCacheRead = event.message.usage?.cacheRead;
+      }
       for (const [key, field] of Object.entries({ input: 'input_tokens', output: 'output_tokens', cacheRead: 'cache_read_tokens', cacheWrite: 'cache_write_tokens' })) {
         const n = event.message.usage?.[key];
         if (!Number.isSafeInteger(n) || n < 0) continue;
@@ -149,10 +158,14 @@ export class PiProviderAdapter {
       this.#emit({
         kind: "turn_end",
         usage: Object.keys(this.#usage).length ? this.#usage : null,
+        first_cache_read: this.#firstCacheRead,
         stop_reason: this.#stopReason,
         truncated: this.#stopReason === "length",
         aborted: Boolean(event.aborted),
       });
+    } else if (event.type === "auto_compaction_end" && event.result && !event.aborted) {
+      this.#emit({ kind: "compacted", mode: "auto", before_tokens: event.result.tokensBefore,
+        after_tokens: event.result.tokensAfter });
     } else if (event.type === "extension_ui_request") {
       if (["select", "confirm", "input", "editor"].includes(event.method)) {
         this.#dialogs.set(event.id, { method: event.method, options: Array.isArray(event.options) ? event.options : [] });

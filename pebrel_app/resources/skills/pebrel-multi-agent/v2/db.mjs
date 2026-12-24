@@ -242,6 +242,11 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_team_activity_id ON events(entity_id) WHERE kind = 'team.activity';
+CREATE INDEX IF NOT EXISTS idx_team_activity_seq ON events(seq) WHERE kind = 'team.activity';
+CREATE INDEX IF NOT EXISTS idx_team_activity_active ON events(json_extract(payload_json, '$.alert_key'))
+  WHERE kind = 'team.activity' AND json_extract(payload_json, '$.active') = 1;
+
 CREATE TABLE IF NOT EXISTS notice_cursors (
   name TEXT PRIMARY KEY,
   seq INTEGER NOT NULL DEFAULT 0,
@@ -628,6 +633,12 @@ export class OrchStore {
     if (!messageCols.has('revoke_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN revoke_json TEXT');
     }
+    const approvalCols = this.db.prepare("PRAGMA table_info(approvals)").all();
+    if (!approvalCols.some(column => column.name === "delivery_state")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN delivery_state TEXT");
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_acp_approval_archive ON approvals(substr(fingerprint, 18))
+      WHERE source = 'acp' AND delivery_state IN ('dismissed', 'converged')`);
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
@@ -893,6 +904,7 @@ export class OrchStore {
         role: member.role ?? existing?.role ?? id,
         cli: member.cli ?? existing?.cli ?? getDefaultCliValue("member_cli"),
         model: member.model ?? existing?.model ?? "default",
+        channel: member.channel ?? existing?.channel ?? null,
         mode: member.mode !== undefined ? member.mode : (existing?.mode ?? null),
         effort: member.effort !== undefined ? member.effort : (existing?.effort ?? null),
         pane_id: member.pane_id !== undefined ? (member.pane_id == null ? null : Number(member.pane_id)) : (existing?.pane_id ?? null),
@@ -909,17 +921,17 @@ export class OrchStore {
         member.pebrel_generation ? member : null);
       this.db
         .prepare(
-          `INSERT INTO members (id, role, cli, model, mode, effort, pane_id, window_id, worktree, branch, state, current_job_id, persona, is_coordinator, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO members (id, role, cli, model, channel, mode, effort, pane_id, window_id, worktree, branch, state, current_job_id, persona, is_coordinator, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
-             role=excluded.role, cli=excluded.cli, model=excluded.model, mode=excluded.mode,
+             role=excluded.role, cli=excluded.cli, model=excluded.model, channel=excluded.channel, mode=excluded.mode,
              effort=excluded.effort, pane_id=excluded.pane_id, window_id=excluded.window_id,
              worktree=excluded.worktree, branch=excluded.branch, state=excluded.state,
              current_job_id=excluded.current_job_id, persona=excluded.persona,
              is_coordinator=excluded.is_coordinator, updated_at=excluded.updated_at`,
         )
         .run(
-          next.id, next.role, next.cli, next.model, next.mode, next.effort,
+          next.id, next.role, next.cli, next.model, next.channel, next.mode, next.effort,
           next.pane_id, next.window_id, next.worktree, next.branch,
           next.state, next.current_job_id, next.persona, next.is_coordinator, next.updated_at,
         );
@@ -1477,11 +1489,15 @@ export class OrchStore {
     return Boolean(this.getMember(actor)) && this.threadVisibleToMember(actor, row.thread_id);
   }
 
-  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null, currentJointOnly = false } = {}) {
+  unreadInboxCount(memberId) {
+    return this.listInbox(memberId, { currentJointOnly: true, countOnly: true });
+  }
+
+  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null, currentJointOnly = false, countOnly = false } = {}) {
     const placeholders = statuses.map(() => "?").join(", ");
-    const rows = this.db
+    const query = this.db
       .prepare(
-        `SELECT m.*, COALESCE(r.value, m.status) AS inbox_status FROM messages m
+        `SELECT ${countOnly ? "COUNT(*) AS count" : "m.*, COALESCE(r.value, m.status) AS inbox_status"} FROM messages m
          LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
          WHERE (m.to_id = ? OR (r.key IS NOT NULL AND r.key <> m.to_id AND (m.to_id <> 'all' OR m.acked_at IS NULL OR r.value = 'acked')))
          AND COALESCE(r.value, m.status) IN (${placeholders})
@@ -1489,9 +1505,11 @@ export class OrchStore {
            NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
            OR EXISTS (SELECT 1 FROM joint_review_turn j WHERE j.message_id = m.id AND j.member_id = r.key)
          )` : ""}
-         ${thread_id ? "AND thread_id = ?" : ""} ORDER BY created_at ASC, m.id ASC LIMIT ?`,
-      )
-      .all(String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : []), limit);
+         ${thread_id ? "AND thread_id = ?" : ""} ${countOnly ? "" : "ORDER BY created_at ASC, m.id ASC LIMIT ?"}`,
+      );
+    const args = [String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : [])];
+    if (countOnly) return query.get(...args).count;
+    const rows = query.all(...args, limit);
     return rows.map(({ inbox_status, ...r }) => ({ ...this._messageView(r, memberId), status: inbox_status }));
   }
 
@@ -4469,7 +4487,7 @@ export class OrchStore {
     const pruned = this.withTx(() => {
       const del = (sql, params) => Number(this.db.prepare(sql).run(...params).changes || 0);
       const events = del(
-        "DELETE FROM events WHERE created_at < ? AND seq NOT IN (SELECT seq FROM events ORDER BY seq DESC LIMIT ?)",
+        "DELETE FROM events WHERE kind <> 'team.activity' AND created_at < ? AND seq NOT IN (SELECT seq FROM events WHERE kind <> 'team.activity' ORDER BY seq DESC LIMIT ?)",
         [cutoff(eventDays), eventMinRows],
       );
       const audit_log = del(

@@ -36,6 +36,7 @@ export function modelCacheOverride(catalog, cli, model) {
 }
 
 export function resolveCacheTtl({ member = {}, teamMember = null, sessionReset = {}, catalog = null } = {}) {
+  if (teamMember?.cache_ttl_ms === 0) return { cache_ttl_ms: null, cache_ttl_source: "disabled" };
   const cli = cliKey(member.cli);
   const model = modelKeys(member.model);
   const byCli = sessionReset.cache_ttl_by_cli && typeof sessionReset.cache_ttl_by_cli === "object"

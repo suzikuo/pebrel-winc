@@ -304,7 +304,8 @@ export class AcpProviderAdapter {
         this.#limit = reportedLimit(res) ?? this.#limit;
         const native = res?.usage;
         const usage = native ? { input_tokens: native.inputTokens, output_tokens: native.outputTokens,
-          cache_read_tokens: native.cachedReadTokens, cache_write_tokens: native.cachedWriteTokens } : null;
+          cache_read_tokens: native.cachedReadTokens ?? native.cacheReadTokens,
+          cache_write_tokens: native.cachedWriteTokens ?? native.cacheWriteTokens } : null;
         this.#emit({ kind: "turn_end", stop_reason: stopReason, truncated, aborted, usage });
       },
       (error) => {

@@ -944,6 +944,9 @@ test('manual compact keeps the session, audits and preserves ACP approvals', asy
   await reconcile();
   const approval = store.upsertPendingApproval({ id: 'apr-acp-manual', member_id: 'lead', source: 'acp',
     fingerprint: 'rpc:perm-manual', command: 'git status' });
+  const decided = store.upsertPendingApproval({ id: 'apr-acp-decided', member_id: 'lead', source: 'acp',
+    fingerprint: 'rpc:perm-decided', command: 'git diff' });
+  store.decideApprovalIfPending(decided.id, { status: 'allowed' });
   const res = await f.http('/members/lead/reset-session', { mode: 'compact' });
   assert.deepEqual(res, { ok: true, member_id: 'lead', action: 'compact', context_id: 'context' });
   assert.deepEqual(calls.filter(action => action === 'compact'), ['compact']);
@@ -959,6 +962,9 @@ test('manual compact keeps the session, audits and preserves ACP approvals', asy
   assert.equal(reset.context_id, 'new-2');
   assert.equal(calls.filter(action => action === 'new_session').length, 1);
   assert.equal(store.listApprovals('pending').some(row => row.id === approval.id), false);
+  const archived = store.listApprovals('allowed').find(row => row.id === decided.id);
+  assert.equal(archived?.delivery_state, 'converged');
+  assert.ok(store.listAudit().some(row => row.action === 'approval_auto_dismiss' && row.detail.includes(decided.id)));
 });
 
 test('manual compact refuses busy members, unavailable compact and never falls back to new_session', async t => {
@@ -1287,6 +1293,28 @@ test('HTTP and MCP reply_to ack only their own receipt and never overwrite an ea
   assert.equal(store.getMessage(direct.id).acked_at, null);
   await f.mcp('dev', 'team_send', { to: 'qa', body: 'ok', reply_to: direct.id });
   assert.ok(store.getMessage(direct.id).acked_at);
+});
+
+test('MCP repairs reply targets from the active wake and reports unread receipts without marking them seen', async t => {
+  const f = await fixture(t);
+  f.bind('dev', 1);
+  f.bind('qa', 2);
+  const { store } = f.daemon;
+  const wake = threadMessage(store, 'dev', 'general', 'current request', 'human');
+  await f.daemon.reconcile();
+  const active = store.db.prepare("SELECT turn_epoch FROM turns WHERE member_id = 'dev' AND ended_at IS NULL").get();
+  assert.ok(active);
+  const separate = threadMessage(store, 'dev', 'general', 'still unread', 'qa');
+  const posted = await f.mcp('dev', 'team_send', { to: 'human', body: 'finished', reply_to: 'missing-id' });
+  assert.equal(posted.ok, true);
+  assert.equal(posted.message.reply_to, wake.id);
+  assert.equal(posted.unread_inbox_count, 1);
+  assert.equal(store.getMessage(separate.id).status, 'queued');
+  assert.match(posted.unread_hint, /team_inbox/);
+  const done = await f.mcp('dev', 'team_send', { to: 'qa', body: 'seen', reply_to: separate.id });
+  assert.equal(done.ok, true);
+  assert.equal(Object.hasOwn(done, 'unread_inbox_count'), false);
+  assert.equal(Object.hasOwn(done, 'unread_hint'), false);
 });
 
 test('adjacent mentions only ring named participants, old broadcasts skip and joins do not replay', async t => {

@@ -553,8 +553,14 @@ test("pane-less Pi RPC switch-agent verifies the live candidate instead of rejec
       }
     },
   });
-  const result = await f.request("/members/dev/switch-agent", { cli: "pi", model: "default" });
+  const result = await f.request("/members/dev/switch-agent", { cli: "pi", model: "default", channel: "rpc" });
   assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.member.channel, "rpc");
+  assert.equal(f.daemon.store.getMember("dev").channel, "rpc");
+  const persisted = JSON.parse(fs.readFileSync(path.join(f.bus, "team.json"), "utf8")).members.find(entry => entry.id === "dev");
+  assert.equal(persisted.channel, "rpc");
+  assert.equal(persisted.rpc, true);
+  assert.equal(Object.hasOwn(persisted, "transport"), false);
   assert.equal(result.body.member.pane_id, null);
   assert.equal(result.body.member.cli, "pi");
   assert.equal(result.body.member.model, "default");

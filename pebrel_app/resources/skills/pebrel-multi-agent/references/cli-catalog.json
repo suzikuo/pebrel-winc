@@ -272,6 +272,7 @@
         "items": [
           {
             "id": "gemini-4-hydrogen-low",
+            "cache_ttl_ms": 3300000,
             "context_limit_tokens": 1000000,
             "label": "Gemini 4 Hydrogen (Low)",
             "tags": [
@@ -283,96 +284,115 @@
           },
           {
             "id": "gemini-4-hydrogen-medium",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Hydrogen (Medium)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-hydrogen-high",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Hydrogen (High)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-hydrogen-xhigh",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Hydrogen (XHigh)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-neon-low",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Neon (Low)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-neon-medium",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Neon (Medium)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-neon-high",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Neon (High)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-neon-xhigh",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Neon (XHigh)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-carbon-low",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Carbon (Low)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-carbon-medium",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Carbon (Medium)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-4-carbon-high",
+            "cache_ttl_ms": 3300000,
             "label": "Gemini 4 Carbon (High)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-pro-orchestrator",
+            "cache_ttl_ms": 3300000,
             "label": "Orchestrator (Carbon)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-pro-orchestrator-neon",
+            "cache_ttl_ms": 3300000,
             "label": "Orchestrator (Neon)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "gemini-pro-orchestrator-argon",
+            "cache_ttl_ms": 3300000,
             "label": "Orchestrator (Argon)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-opus-5-5-low",
+            "cache_ttl_ms": 300000,
             "label": "Claude Opus 5.5 (Low)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-opus-5-5-medium",
+            "cache_ttl_ms": 300000,
             "label": "Claude Opus 5.5 (Medium)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-opus-5-5-high",
+            "cache_ttl_ms": 300000,
             "label": "Claude Opus 5.5 (High)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-sonnet-5-5-low",
+            "cache_ttl_ms": 300000,
             "label": "Claude Sonnet 5.5 (Low)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-sonnet-5-5-medium",
+            "cache_ttl_ms": 300000,
             "label": "Claude Sonnet 5.5 (Medium)",
             "last_seen": "2026-12-04"
           },
           {
             "id": "claude-sonnet-5-5-high",
+            "cache_ttl_ms": 300000,
             "label": "Claude Sonnet 5.5 (High)",
             "last_seen": "2026-12-04"
           }
@@ -498,6 +518,7 @@
       }
     },
     "claude": {
+      "cache_ttl_ms": 300000,
       "context_limit_tokens": 200000,
       "launch": {"managed_kind": "claude", "permission_passthrough": true},
       "acp": {"command": "claude-agent-acp", "args": [], "transport": "stdio", "protocol_version": 1},
@@ -523,6 +544,7 @@
       "tui": {"clear": null, "compact": "/compact"}
     },
     "gemini": {
+      "cache_ttl_ms": 3300000,
       "context_limit_tokens": 1000000,
       "aliases": ["gemini-cli"],
       "acp": {"args": ["--acp"], "transport": "stdio", "protocol_version": 1, "add_dir_flag": "--include-directories"},
@@ -908,6 +930,7 @@
           },
           {
             "id": "magpie/vanix/claude-fable-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-fable-5",
             "context": "1M",
@@ -917,6 +940,7 @@
           },
           {
             "id": "magpie/vanix/claude-fable-5-1",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-fable-5-1",
             "context": "1M",
@@ -926,6 +950,7 @@
           },
           {
             "id": "magpie/vanix/claude-fable-5-2",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-fable-5-2",
             "context": "1M",
@@ -935,6 +960,7 @@
           },
           {
             "id": "magpie/vanix/claude-haiku-5-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-haiku-5-5",
             "context": "1M",
@@ -944,6 +970,7 @@
           },
           {
             "id": "magpie/vanix/claude-opus-4-6",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-opus-4-6",
             "context": "1M",
@@ -953,6 +980,7 @@
           },
           {
             "id": "magpie/vanix/claude-opus-4-7",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-opus-4-7",
             "context": "1M",
@@ -962,6 +990,7 @@
           },
           {
             "id": "magpie/vanix/claude-opus-4-8",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-opus-4-8",
             "context": "1M",
@@ -971,6 +1000,7 @@
           },
           {
             "id": "magpie/vanix/claude-opus-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-opus-5",
             "context": "1M",
@@ -980,6 +1010,7 @@
           },
           {
             "id": "magpie/vanix/claude-opus-5-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-opus-5-5",
             "context": "1M",
@@ -989,6 +1020,7 @@
           },
           {
             "id": "magpie/vanix/claude-sonnet-4-6",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-sonnet-4-6",
             "context": "1M",
@@ -998,6 +1030,7 @@
           },
           {
             "id": "magpie/vanix/claude-sonnet-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-sonnet-5",
             "context": "1M",
@@ -1007,6 +1040,7 @@
           },
           {
             "id": "magpie/vanix/claude-sonnet-5-5",
+            "cache_ttl_ms": 300000,
             "provider": "magpie",
             "model": "vanix/claude-sonnet-5-5",
             "context": "1M",

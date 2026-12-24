@@ -121,6 +121,13 @@ export class TurnLedger {
     }
   }
 
+  wakeMessageIds(epoch) {
+    if (!epoch) return [];
+    return this.wakes.get(epoch)?.messages ?? this.db.prepare(
+      "SELECT message_id FROM turn_wake_messages WHERE turn_epoch = ? ORDER BY rowid",
+    ).all(epoch).map(row => row.message_id);
+  }
+
   turnAssociated(epoch, messageId) {
     if (!epoch || !messageId) return false;
     return Boolean(this.db.prepare('SELECT 1 FROM turn_wake_messages WHERE turn_epoch = ? AND message_id = ?')
