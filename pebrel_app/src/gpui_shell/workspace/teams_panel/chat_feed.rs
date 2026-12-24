@@ -445,7 +445,7 @@ fn chat_message_card(
             .border_l_2()
             .border_color(theme.primary)
             .rounded_r_md()
-            .bg(theme.secondary.opacity(0.55))
+            .bg(theme.foreground.opacity(0.05))
             .text_size(meta_size)
             .line_height(meta_line)
             .text_color(muted)
@@ -1000,7 +1000,7 @@ fn simple_inline_mentions(body: &str, mentions: &[chat_mentions::Mention<'_>]) -
         && !body.chars().any(|ch| {
             matches!(
                 ch,
-                '`' | '*' | '_' | '#' | '>' | '[' | ']' | '(' | ')' | '|' | '~' | '<' | '>' | '\\'
+                '`' | '*' | '_' | '#' | '>' | '[' | ']' | '(' | ')' | '|' | '~' | '<' | '\\'
             )
         })
         && !body.contains("http://")
@@ -1008,10 +1008,33 @@ fn simple_inline_mentions(body: &str, mentions: &[chat_mentions::Mention<'_>]) -
         && mentions.iter().any(|mention| !mention.broadcast)
 }
 
+/// Plain text runs inside the simple inline mention flow stay selectable
+/// TextView markdown segments, so drag selection and Ctrl/Cmd+C keep working
+/// next to the avatar chips. Each segment is a single paragraph; paragraph gap
+/// is removed so the flex-wrap row keeps one consistent line height.
+fn mention_text_segment(message_id: &str, segment: usize, text: String) -> gpui::AnyElement {
+    let selector = format!("teams-mention-text-{message_id}-{segment}");
+    let markdown_id = SharedString::from(format!("chat-mention-seg-{message_id}-{segment}"));
+    div()
+        .debug_selector(move || selector.clone())
+        .min_w_0()
+        .child(
+            gpui_component::text::TextView::markdown(markdown_id, text)
+                .selectable(true)
+                .style(
+                    gpui_component::text::TextViewStyle::default()
+                        .paragraph_gap(gpui::rems(0.)),
+                )
+                .min_w_0(),
+        )
+        .into_any_element()
+}
+
 /// Compact inline flow used for simple single-paragraph messages that contain
 /// verified member mentions. TextView has no inline custom node renderer, so
-/// this fallback keeps mention chips with mini avatars; complex Markdown and
-/// folded long messages stay on the full TextView pipeline.
+/// this fallback keeps mention chips with mini avatars while plain text runs
+/// remain selectable TextView segments; complex Markdown and folded long
+/// messages stay on the full TextView pipeline.
 fn render_mention_flow(
     message_id: &str,
     body: &str,
@@ -1024,15 +1047,15 @@ fn render_mention_flow(
     let theme = cx.theme().clone();
     let mut children: Vec<gpui::AnyElement> = Vec::new();
     let mut cursor = 0;
+    let mut segment = 0usize;
     for (index, mention) in mentions.iter().enumerate() {
         if mention.span.start > cursor {
-            children.push(
-                div()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(body[cursor..mention.span.start].to_owned())
-                    .into_any_element(),
-            );
+            children.push(mention_text_segment(
+                message_id,
+                segment,
+                body[cursor..mention.span.start].to_owned(),
+            ));
+            segment += 1;
         }
         let label = body[mention.span.clone()].to_owned();
         if mention.broadcast {
@@ -1080,20 +1103,17 @@ fn render_mention_flow(
                     .into_any_element(),
             );
         } else {
-            children.push(
-                div().min_w_0().whitespace_normal().child(label).into_any_element(),
-            );
+            children.push(mention_text_segment(message_id, segment, label));
+            segment += 1;
         }
         cursor = mention.span.end;
     }
     if cursor < body.len() {
-        children.push(
-            div()
-                .min_w_0()
-                .whitespace_normal()
-                .child(body[cursor..].to_owned())
-                .into_any_element(),
-        );
+        children.push(mention_text_segment(
+            message_id,
+            segment,
+            body[cursor..].to_owned(),
+        ));
     }
     h_flex()
         .id(SharedString::from(format!("chat-body-{message_id}")))

@@ -90,7 +90,7 @@ fn context_limit_value(key: &str) -> Option<u64> {
     }
 }
 
-fn context_limit_label(value: Option<u64>) -> String {
+pub(super) fn context_limit_label(value: Option<u64>) -> String {
     match value {
         None => "默认（跟随模型）".to_owned(),
         Some(128_000) => "128K".to_owned(),
@@ -483,8 +483,7 @@ impl TeamsPanel {
                 body = body.child(channels);
             }
             if let Some(member) = member.filter(|member| !is_approver(member)) {
-                let _ = member;
-                let current_value = match selected_limit {
+                            let current_value = match selected_limit {
                     Some(value) => value.to_string(),
                     None => "default".to_owned(),
                 };

@@ -94,7 +94,12 @@ fn load_with_max_edge(path: &Path, max_edge: u32) -> Result<Arc<Thumbnail>, Stri
     let original = reader.decode().map_err(|error| error.to_string())?;
     let width = original.width();
     let height = original.height();
-    let reduced = original.thumbnail(max_edge, max_edge);
+    // Never upscale a source image that already fits the requested bound.
+    let reduced = if width > max_edge || height > max_edge {
+        original.thumbnail(max_edge, max_edge)
+    } else {
+        original
+    };
     let mut png = Cursor::new(Vec::new());
     reduced.write_to(&mut png, image::ImageFormat::Png).map_err(|error| error.to_string())?;
     let thumbnail = Arc::new(Thumbnail { png: png.into_inner().into(), width, height, pages });

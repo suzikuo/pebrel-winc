@@ -5,7 +5,8 @@
 use super::*;
 use crate::gpui_shell::workspace::teams_panel::image_lightbox::LightboxLoad;
 use crate::teams::{HubEndpoint, ThreadInfo};
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
+use gpui_component::WindowExt as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,6 +108,7 @@ fn mention_chips_use_mini_avatars_and_open_the_opaque_member_card(cx: &mut TestA
         msg("head-target", "pm", "dev", "Hello", 1),
         msg("body-mention", "pm", "human", "请 @dev 看一下 @全员 @ghost", 2),
         msg("to-ghost", "pm", "ghost", "hello", 3),
+        msg("selectable-mention", "pm", "human", "alpha beta @dev gamma delta", 4),
     ];
     let (panel, window) = open_conversation_with(cx, data);
 
@@ -118,6 +120,28 @@ fn mention_chips_use_mini_avatars_and_open_the_opaque_member_card(cx: &mut TestA
     assert!(body_avatar.size.width <= px(16.), "{body_avatar:?}");
     assert!(window.debug_bounds("teams-mention-avatar-body-mention-1").is_none());
     assert!(window.debug_bounds("teams-mention-avatar-body-mention-2").is_none());
+
+    // Plain text runs stay inline selectable TextView segments, not full-row blocks.
+    let text_before = window.debug_bounds("teams-mention-text-selectable-mention-0").expect("text segment");
+    let chip = window.debug_bounds("teams-mention-chip-selectable-mention-0").expect("mention chip");
+    let text_after = window.debug_bounds("teams-mention-text-selectable-mention-1").expect("text segment");
+    assert!(text_before.size.width < px(140.), "text segment must not take a full row: {text_before:?}");
+    assert!(text_before.right() <= chip.left() + px(2.), "text {text_before:?} chip {chip:?}");
+    assert!(chip.right() <= text_after.left() + px(2.), "chip {chip:?} text {text_after:?}");
+    assert!((text_before.top() - chip.top()).abs() <= px(8.), "text {text_before:?} chip {chip:?}");
+    assert!((text_after.top() - chip.top()).abs() <= px(8.), "chip {chip:?} text {text_after:?}");
+    let y = text_before.center().y;
+    window.simulate_mouse_down(point(text_before.left() + px(1.), y), MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(point(text_before.right() - px(1.), y), Some(MouseButton::Left), Modifiers::default());
+    window.simulate_mouse_up(point(text_before.right() - px(1.), y), MouseButton::Left, Modifiers::default());
+    draw(window);
+    window.update(|window, cx| {
+        let selected = window.selected_text(cx);
+        assert!(selected.contains("alpha") && selected.contains("beta"), "selected: {selected:?}");
+    });
+    window.simulate_keystrokes("ctrl-c");
+    let copied = window.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    assert!(copied.contains("alpha") && copied.contains("beta"), "copied: {copied:?}");
     // An unknown recipient keeps a text-only target pill (no fake avatar).
     assert!(window.debug_bounds("teams-message-target-to-ghost").is_some());
     assert!(window.debug_bounds("teams-message-target-avatar-to-ghost").is_none());
@@ -212,6 +236,14 @@ fn image_attachments_open_the_lightbox_with_hd_decode_and_quick_close(cx: &mut T
             _ => panic!("expected decoded image"),
         }
     });
+    // The decoded PNG itself must exceed the 640px tooltip bound, while the
+    // tooltip loader still produces a 640px-wide thumbnail.
+    let hd = crate::platform::file_preview::load_hd(&first).expect("hd decode");
+    let hd_image = image::load_from_memory(&hd.png).expect("hd png");
+    assert_eq!((hd_image.width(), hd_image.height()), (1600, 800));
+    let thumb = crate::platform::file_preview::load(&first).expect("thumbnail decode");
+    let thumb_image = image::load_from_memory(&thumb.png).expect("thumbnail png");
+    assert_eq!((thumb_image.width(), thumb_image.height()), (640, 320));
     assert!(window.debug_bounds("teams-image-lightbox").is_some());
     assert!(window.debug_bounds("teams-image-lightbox-image").is_some());
     assert!(window.debug_bounds("teams-image-lightbox-prev").is_some());
@@ -353,9 +385,6 @@ fn recipient_header_only_shows_real_routing_differences(cx: &mut TestAppContext)
     data.recent_messages[8].reply_to = Some("lead-authored".into());
     let (panel, window) = open_conversation_with(cx, data);
 
-    for id in ["to-all", "to-human", "to-empty", "to-mentioned", "reply-lead"] {
-        let _ = id;
-    }
     assert!(window.debug_bounds("teams-message-target-to-all").is_none());
     assert!(window.debug_bounds("teams-message-target-to-human").is_none());
     assert!(window.debug_bounds("teams-message-target-to-empty").is_none());
@@ -629,6 +658,9 @@ fn narrow_drawer_wraps_context_badge_compact_and_reset_without_clipping(cx: &mut
     assert!(compact.right() <= transcript.right() + px(1.));
     assert!(reset.left() >= transcript.left() - px(1.));
     assert!(reset.right() <= transcript.right() + px(1.));
+    let overlap_x = compact.right().min(reset.right()) - compact.left().max(reset.left());
+    let overlap_y = compact.bottom().min(reset.bottom()) - compact.top().max(reset.top());
+    assert!(overlap_x <= px(1.) || overlap_y <= px(1.), "compact {compact:?} reset {reset:?} overlap");
     stop.store(true, Ordering::SeqCst);
 }
 
@@ -707,6 +739,25 @@ fn member_editor_context_limit_uses_immediate_patch_without_touching_agent_confi
     panel.update_in(window, |panel, window, cx| panel.open_member_agent_editor("lead", window, cx));
     draw(window);
     assert!(window.debug_bounds("teams-member-agent-context-limit").is_some());
+    // A hand-written 300K value is echoed verbatim (not silently rewritten to
+    // default): the picker's display label helper yields 300K for this value,
+    // and applying without changes must not submit a null/default PATCH.
+    assert_eq!(
+        crate::gpui_shell::workspace::teams_panel::member_editor::context_limit_label(Some(300_000)),
+        "300K"
+    );
+    let apply_before_edit = window.debug_bounds("teams-member-agent-apply").expect("apply");
+    window.simulate_click(apply_before_edit.center(), Modifiers::default());
+    draw(window);
+    assert!(
+        !requests.lock().unwrap().iter().any(|(method, path, _)| method == "PATCH"
+            && path.ends_with("/members/lead")),
+        "unchanged 300K limit must not be rewritten or submitted"
+    );
+    panel.read_with(window, |panel, _| {
+        let lead = panel.data.members.iter().find(|m| m.id == "lead").unwrap();
+        assert_eq!(lead.configured_context_limit_tokens, Some(300_000));
+    });
     click_control(window, "teams-member-agent-context-limit");
     draw(window);
     assert!(window.debug_bounds("teams-member-agent-context-limit-option-default").is_some());
