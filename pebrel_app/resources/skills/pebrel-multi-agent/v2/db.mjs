@@ -11,7 +11,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { getDefaultCliValue } from "../scripts/cli-catalog.mjs";
-import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds } from "./delivery.mjs";
+import { DELIVERY_SCHEMA, dispatchMessage, allowedAckDeliveryIds, queryInbox } from "./delivery.mjs";
 import { jointReviewCanRespond, jointReviewView, jointSubmittedMembers, listJointReviews, openJointMessageReview } from "./joint-review-store.mjs";
 import { mentionTargets, revokeQueuedSideReceipts, sideMentionIds } from "./mentions.mjs";
 import { TERMINAL_RUN_STATES, ensureNoticeSchema } from "./notice-routing.mjs";
@@ -30,6 +30,8 @@ import {
   validateCardResponse,
 } from "./cards.mjs";
 import { readJobs, readRuns } from "./orch-history.mjs";
+import { TEAM_ACTIVITY_INDEXES } from "./team-activity.mjs";
+import { ensureAcpApprovalSchema } from "./acp-approval-lifecycle.mjs";
 import {
   MAX_SKELETON_LINES,
   buildFtsQuery,
@@ -242,10 +244,7 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_team_activity_id ON events(entity_id) WHERE kind = 'team.activity';
-CREATE INDEX IF NOT EXISTS idx_team_activity_seq ON events(seq) WHERE kind = 'team.activity';
-CREATE INDEX IF NOT EXISTS idx_team_activity_active ON events(json_extract(payload_json, '$.alert_key'))
-  WHERE kind = 'team.activity' AND json_extract(payload_json, '$.active') = 1;
+${TEAM_ACTIVITY_INDEXES}
 
 CREATE TABLE IF NOT EXISTS notice_cursors (
   name TEXT PRIMARY KEY,
@@ -633,12 +632,7 @@ export class OrchStore {
     if (!messageCols.has('revoke_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN revoke_json TEXT');
     }
-    const approvalCols = this.db.prepare("PRAGMA table_info(approvals)").all();
-    if (!approvalCols.some(column => column.name === "delivery_state")) {
-      this.db.exec("ALTER TABLE approvals ADD COLUMN delivery_state TEXT");
-    }
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_acp_approval_archive ON approvals(substr(fingerprint, 18))
-      WHERE source = 'acp' AND delivery_state IN ('dismissed', 'converged')`);
+    ensureAcpApprovalSchema(this.db);
     const memberCols = new Set(this.db.prepare("PRAGMA table_info(members)").all().map((c) => c.name));
     if (!memberCols.has('channel')) this.db.exec('ALTER TABLE members ADD COLUMN channel TEXT');
     if (!memberCols.has("last_run_id")) this.db.exec("ALTER TABLE members ADD COLUMN last_run_id TEXT");
@@ -1493,23 +1487,9 @@ export class OrchStore {
     return this.listInbox(memberId, { currentJointOnly: true, countOnly: true });
   }
 
-  listInbox(memberId, { statuses = ["queued", "delivered"], limit = 50, thread_id = null, currentJointOnly = false, countOnly = false } = {}) {
-    const placeholders = statuses.map(() => "?").join(", ");
-    const query = this.db
-      .prepare(
-        `SELECT ${countOnly ? "COUNT(*) AS count" : "m.*, COALESCE(r.value, m.status) AS inbox_status"} FROM messages m
-         LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
-         WHERE (m.to_id = ? OR (r.key IS NOT NULL AND r.key <> m.to_id AND (m.to_id <> 'all' OR m.acked_at IS NULL OR r.value = 'acked')))
-         AND COALESCE(r.value, m.status) IN (${placeholders})
-         ${currentJointOnly ? `AND (
-           NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
-           OR EXISTS (SELECT 1 FROM joint_review_turn j WHERE j.message_id = m.id AND j.member_id = r.key)
-         )` : ""}
-         ${thread_id ? "AND thread_id = ?" : ""} ${countOnly ? "" : "ORDER BY created_at ASC, m.id ASC LIMIT ?"}`,
-      );
-    const args = [String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : [])];
-    if (countOnly) return query.get(...args).count;
-    const rows = query.all(...args, limit);
+  listInbox(memberId, options) {
+    const rows = queryInbox(this.db, memberId, options);
+    if (options?.countOnly) return rows;
     return rows.map(({ inbox_status, ...r }) => ({ ...this._messageView(r, memberId), status: inbox_status }));
   }
 

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { readTeamActivity } from "./team-activity.mjs";
+import { applyMemberSettings, memberSettings } from "./member-settings.mjs";
 import { readJobs, readRuns } from "./orch-history.mjs";
 
 export function readRoster(bus) {
@@ -95,6 +96,25 @@ function readHistory(project, view, runId, degradation, activityLimit) {
   } finally {
     db?.close();
   }
+}
+
+export function updateOfflineMember(project, id, body, { readTeamFile, writeJsonAtomic, isWsl }) {
+  if (!project.bus) {
+    return { status: 503, body: { ok: false,
+      error: isWsl ? "wsl_daemon_offline_9p_unavailable" : "daemon_offline_team_unavailable" } };
+  }
+  const { team } = readTeamFile(project.bus);
+  const seed = team?.members?.find(entry => entry?.id === id);
+  if (!seed) return { status: 404, body: { ok: false, error: "member_not_found" } };
+  if (id === "approver" || seed.is_approver === true) {
+    return { status: 409, body: { ok: false, error: "approver_protected" } };
+  }
+  const { settings, agent } = memberSettings(seed, seed, body);
+  applyMemberSettings(seed, settings, agent);
+  writeJsonAtomic(path.join(project.bus, "team.json"), { ...team, updated_at: new Date().toISOString() }, 0o644);
+  const overview = localOverview(project, { view: "members" });
+  return { status: 200, body: { ok: true,
+    member: overview.members?.find(member => member.id === id) ?? null, restarted: false } };
 }
 
 export function localOverview(project, { view = "snapshot", runId = null, daemonStatus, roster, activityLimit } = {}) {

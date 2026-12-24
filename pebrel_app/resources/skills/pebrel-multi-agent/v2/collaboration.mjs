@@ -235,10 +235,12 @@ export class Collaboration {
       .filter(message => message?.thread_id === active && message.kind !== "ask");
     const matchingWake = wakeMessages.find(message => message.from_id === input.to);
     const wrongThread = original && active && original.thread_id !== "general" && original.thread_id !== (input.thread_id || active);
-    const unrelated = original && original.to_id !== actor && original.from_id !== input.to
-      && wakeMessages.length > 0 && !wakeMessages.some(message => message.from_id === original.from_id);
+    // General chat allows explicitly quoting a direct message from another sender.
+    const unrelated = original && matchingWake && original.from_id !== input.to
+      && (active !== "general" || original.to_id !== actor)
+      && !wakeMessages.some(message => message.from_id === original.from_id);
     const candidate = matchingWake ?? (input.reply_to ? wakeMessages[0] : null);
-    const reply = original && !wrongThread && (!unrelated || !candidate) ? original
+    const reply = original && !wrongThread && !unrelated ? original
       : candidate && (!input.thread_id || active === input.thread_id) ? candidate : null;
     if (reply?.kind === 'ask') throw collaborationError('use_reply_ask', 400);
     const threadId = input.thread_id || reply?.thread_id || active || 'general';

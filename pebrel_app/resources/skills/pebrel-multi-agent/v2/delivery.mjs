@@ -2,6 +2,27 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { advanceJointDeliveries } from "./joint-review-store.mjs";
 
+export function queryInbox(db, memberId, {
+  statuses = ["queued", "delivered"], limit = 50, thread_id = null, currentJointOnly = false, countOnly = false,
+} = {}) {
+  const placeholders = statuses.map(() => "?").join(", ");
+  const query = db
+    .prepare(
+      `SELECT ${countOnly ? "COUNT(*) AS count" : "m.*, COALESCE(r.value, m.status) AS inbox_status"} FROM messages m
+       LEFT JOIN json_each(m.receipts_json) r ON r.key = ?
+       WHERE (m.to_id = ? OR (r.key IS NOT NULL AND r.key <> m.to_id AND (m.to_id <> 'all' OR m.acked_at IS NULL OR r.value = 'acked')))
+       AND COALESCE(r.value, m.status) IN (${placeholders})
+       ${currentJointOnly ? `AND (
+         NOT EXISTS (SELECT 1 FROM joint_reviews j WHERE j.message_id = m.id)
+         OR EXISTS (SELECT 1 FROM joint_review_turn j WHERE j.message_id = m.id AND j.member_id = r.key)
+       )` : ""}
+       ${thread_id ? "AND thread_id = ?" : ""} ${countOnly ? "" : "ORDER BY created_at ASC, m.id ASC LIMIT ?"}`,
+    );
+  const args = [String(memberId), String(memberId), ...statuses, ...(thread_id ? [thread_id] : [])];
+  if (countOnly) return query.get(...args).count;
+  return query.all(...args, limit);
+}
+
 const TRANSPORT_ERROR = /\b(?:cli_transport_error|10054|ECONNRESET|EPIPE)\b/i;
 
 export async function retryPaneTransport(invoke, beforeRetry = null) {

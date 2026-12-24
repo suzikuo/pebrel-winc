@@ -29,7 +29,7 @@ import {
   deliver as deliverNotification,
 } from "./notifier.mjs";
 import { normalizePathForMatch, parseWslUncPath, pathSignature, wslPathKey } from "./project-paths.mjs";
-import { dismissFromRoster, dismissedRosterIds, localOverview, memberProtection, readRoster } from "./local-overview.mjs";
+import { dismissFromRoster, dismissedRosterIds, localOverview, memberProtection, readRoster, updateOfflineMember } from "./local-overview.mjs";
 import { samePaneBinding, snapshotPaneInfo } from "./runtime-pane-binding.mjs";
 import { PROJECT_MOUNT_PREFIX, ProjectMounts, mountedJson, routeMountedProject } from "./project-mounts.mjs";
 import { lastJsonObject, parseCliArgs } from './control-plane-cli.mjs';
@@ -39,8 +39,7 @@ import { handleProjectInit, listTeamTemplates } from "./project-init.mjs";
 import { handleInboxRequest } from "./command-inbox.mjs";
 import { validateRecoveryPolicy } from "./recovery-engine.mjs";
 import { reclaimWorktree } from "./worktree.mjs";
-import { activityLimit } from "./team-activity.mjs";
-import { applyMemberSettings, memberSettings } from "./member-settings.mjs";
+import { mergeProjectActivity } from "./team-activity.mjs";
 import { channelInfo, getCli, getDefaultCliValue, getTuiCommand, usesAdapterHost, isMemberEffort, isMemberMode, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { APPROVAL_MODES, DEFAULT_POLICY, approvalPolicyErrors, effectiveOrchConfig, loadOrchConfig, normalizeApprovalPolicy } from "./orch-config.mjs";
 import { approvalUpdate, offlineApprovalConfig, onlineApprovalConfig, persistApprovalConfig } from "./approval-config-http.mjs";
@@ -4597,14 +4596,7 @@ export async function startHub({
         });
       }
       if (method === "GET" && pathname === "/api/activity") {
-        const limit = activityLimit(url.searchParams.get("limit"));
-        const projects = await Promise.all(registry.projects.map(project =>
-          readProjectOverview(project, "activity", `?limit=${limit}`)));
-        const activity_events = projects.flatMap(project => project.activity_events ?? [])
-          .sort((a, b) => b.ts.localeCompare(a.ts) || b.seq - a.seq || a.project_id.localeCompare(b.project_id))
-          .slice(0, limit);
-        return sendJson(res, 200, { ok: true, activity_events,
-          active_alerts: projects.reduce((sum, project) => sum + (project.active_alerts ?? 0), 0) });
+        return sendJson(res, 200, await mergeProjectActivity(registry.projects, readProjectOverview, url.searchParams.get("limit")));
       }
       if (method === "GET" && pathname === "/api/projects") {
         return sendJson(res, 200, { ok: true, projects: await listSummaries() });
@@ -5022,22 +5014,7 @@ export async function startHub({
                   if (error.upstream || !offlineDaemonConfirmed(project)) throw error;
                 }
               }
-              if (!project.bus) {
-                return { status: 503, body: { ok: false,
-                  error: isWslProject(project) ? "wsl_daemon_offline_9p_unavailable" : "daemon_offline_team_unavailable" } };
-              }
-              const { team } = readTeamFile(project.bus);
-              const seed = team?.members?.find(entry => entry?.id === id);
-              if (!seed) return { status: 404, body: { ok: false, error: "member_not_found" } };
-              if (id === "approver" || seed.is_approver === true) {
-                return { status: 409, body: { ok: false, error: "approver_protected" } };
-              }
-              const { settings, agent } = memberSettings(seed, seed, body);
-              applyMemberSettings(seed, settings, agent);
-              writeJsonAtomic(path.join(project.bus, "team.json"), { ...team, updated_at: nowIso() }, 0o644);
-              const overview = localOverview(project, { view: "members" });
-              return { status: 200, body: { ok: true,
-                member: overview.members?.find(member => member.id === id) ?? null, restarted: false } };
+              return updateOfflineMember(project, id, body, { readTeamFile, writeJsonAtomic, isWsl: isWslProject(project) });
             });
             return sendJson(res, result.status, result.body);
           } catch (err) {

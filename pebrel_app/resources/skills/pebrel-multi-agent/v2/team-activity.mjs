@@ -4,9 +4,25 @@ import { randomUUID } from "node:crypto";
 const DURABLE_LIMIT = 2000;
 const KIND = "team.activity";
 
+export const TEAM_ACTIVITY_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_team_activity_id ON events(entity_id) WHERE kind = 'team.activity';
+CREATE INDEX IF NOT EXISTS idx_team_activity_seq ON events(seq) WHERE kind = 'team.activity';
+CREATE INDEX IF NOT EXISTS idx_team_activity_active ON events(json_extract(payload_json, '$.alert_key'))
+  WHERE kind = 'team.activity' AND json_extract(payload_json, '$.active') = 1;
+`;
+
 export function activityLimit(value) {
   const limit = Number(value ?? 50);
   return Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+}
+
+export async function mergeProjectActivity(projects, readProjectOverview, requestedLimit) {
+  const limit = activityLimit(requestedLimit);
+  const views = await Promise.all(projects.map(project => readProjectOverview(project, "activity", `?limit=${limit}`)));
+  const activity_events = views.flatMap(view => view.activity_events ?? [])
+    .sort((a, b) => b.ts.localeCompare(a.ts) || b.seq - a.seq || a.project_id.localeCompare(b.project_id))
+    .slice(0, limit);
+  return { ok: true, activity_events, active_alerts: views.reduce((sum, view) => sum + (view.active_alerts ?? 0), 0) };
 }
 
 export function readTeamActivity(db, projectId, limit = 50) {

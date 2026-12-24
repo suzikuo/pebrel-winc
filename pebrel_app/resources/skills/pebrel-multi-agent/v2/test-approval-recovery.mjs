@@ -320,12 +320,23 @@ test("cancel, timeout, process exit and session replacement converge approvals a
 
   const exitRow = await f.permission("p-exit");
   assert.ok(exitRow);
+  const undelivered = f.daemon.store.upsertPendingApproval({
+    member_id: exitRow.member_id, source: "acp", command: "git diff",
+    fingerprint: exitRow.fingerprint.replace(/:[^:]+$/, ":p-exit-undelivered"),
+  });
+  assert.notEqual(undelivered.id, exitRow.id);
+  assert.ok(f.daemon.store.decideApprovalIfPending(undelivered.id, { status: "allowed" }).ok);
   f.child.finish(0);
   await delay(80);
   await f.daemon.reconcile();
   await delay(30);
   assert.equal((await f.approvals("pending")).approvals.length, 0);
-  assert.equal((await f.approvals("all")).approvals.find((row) => row.id === exitRow.id).status, "dismissed");
+  const approvals = (await f.approvals("all")).approvals;
+  assert.equal(approvals.find((row) => row.id === exitRow.id).status, "dismissed");
+  const archived = approvals.find(row => row.id === undelivered.id);
+  assert.equal(archived.status, "allowed");
+  assert.equal(archived.delivery_state, "converged");
+  assert.ok(f.daemon.store.listAudit(100).some(row => row.action === "approval_auto_dismiss" && row.detail.includes(undelivered.id)));
   assert.equal(f.daemon.store.getMember("dev-opus").waiting_permission, undefined);
   const exitSnapshot = await f.snapshot();
   assert.equal(exitSnapshot.members.find((member) => member.id === "dev-opus").waiting_permission, false);
