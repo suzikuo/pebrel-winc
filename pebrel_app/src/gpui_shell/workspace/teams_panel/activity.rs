@@ -196,6 +196,31 @@ pub(super) fn broadcast_candidate<'a>(
     (candidate, max_seq)
 }
 
+/// A poll whose project snapshot failed still arrives as `Ok` with
+/// `project_snapshot_unavailable` and an empty activity page. For the same
+/// team, keep the last successful page and blocking count so unresolved
+/// alerts keep warning; for a team switch, zero the old team's page so it
+/// cannot leak into the new one. Successful pages pass through untouched.
+pub(super) fn merge_degraded_snapshot(
+    snapshot: &mut TeamsSnapshot,
+    previous: &TeamsSnapshot,
+) {
+    if !snapshot.project_snapshot_unavailable {
+        return;
+    }
+    let same_team = snapshot.project.as_ref().map(|project| project.id.clone())
+        == previous.project.as_ref().map(|project| project.id.clone());
+    if same_team {
+        snapshot.activity_events = previous.activity_events.clone();
+        snapshot.active_alerts = previous.active_alerts;
+        snapshot.all_activity_events = previous.all_activity_events.clone();
+    } else {
+        snapshot.activity_events = Vec::new();
+        snapshot.active_alerts = 0;
+        snapshot.all_activity_events = Vec::new();
+    }
+}
+
 /// The page the drawer timeline shows for one scope.
 pub(super) fn timeline_events<'a>(
     data: &'a TeamsSnapshot,
@@ -290,6 +315,11 @@ impl TeamsPanel {
     /// Advance the journal cursor on every snapshot and refresh the gentle
     /// broadcast when a new checked-category event arrives.
     pub(super) fn observe_activity(&mut self, cx: &mut Context<Self>) {
+        if self.data.project_snapshot_unavailable {
+            // Degraded poll: no fresh journal read happened, so the cursor
+            // stays untouched (a first-open failure must not baseline early).
+            return;
+        }
         let toggles = self.activity.reminders;
         let (candidate, max_seq) =
             broadcast_candidate(&self.data.activity_events, &toggles, self.activity.seen_seq);
@@ -1032,6 +1062,53 @@ mod tests {
         assert!(!text.contains("skip"));
         assert!(!text.contains("empty"));
         assert_eq!(detail_text(&Default::default()), "");
+    }
+
+    #[test]
+    fn degraded_polls_keep_the_last_page_only_for_the_same_team() {
+        let mut healthy = TeamsSnapshot::default();
+        healthy.project = Some(crate::teams::ProjectSummary {
+            id: "proj".into(),
+            root: "/work/proj".into(),
+            ..Default::default()
+        });
+        healthy.activity_events = vec![event(3, "alert", true), event(2, "agent", false)];
+        healthy.active_alerts = 1;
+        healthy.all_activity_events = vec![event(9, "cache", false)];
+
+        // Same team: the degraded poll inherits the last successful page.
+        let mut degraded = TeamsSnapshot::default();
+        degraded.project = Some(crate::teams::ProjectSummary {
+            id: "proj".into(),
+            root: "/work/proj".into(),
+            ..Default::default()
+        });
+        degraded.project_snapshot_unavailable = true;
+        merge_degraded_snapshot(&mut degraded, &healthy);
+        assert_eq!(degraded.activity_events.len(), 2);
+        assert_eq!(degraded.active_alerts, 1);
+        assert_eq!(degraded.all_activity_events.len(), 1);
+
+        // Team switch: the old journal never leaks into the new team.
+        let mut degraded = TeamsSnapshot::default();
+        degraded.project = Some(crate::teams::ProjectSummary {
+            id: "beta".into(),
+            root: "/work/beta".into(),
+            ..Default::default()
+        });
+        degraded.project_snapshot_unavailable = true;
+        merge_degraded_snapshot(&mut degraded, &healthy);
+        assert!(degraded.activity_events.is_empty());
+        assert_eq!(degraded.active_alerts, 0);
+        assert!(degraded.all_activity_events.is_empty());
+
+        // Healthy polls pass through untouched.
+        let mut ok = TeamsSnapshot::default();
+        ok.project_snapshot_unavailable = false;
+        ok.active_alerts = 7;
+        merge_degraded_snapshot(&mut ok, &healthy);
+        assert_eq!(ok.active_alerts, 7);
+        assert!(ok.activity_events.is_empty());
     }
 
     #[test]

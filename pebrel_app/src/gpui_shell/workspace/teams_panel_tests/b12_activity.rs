@@ -90,6 +90,40 @@ fn failing_then_fetch(
     })
 }
 
+/// One healthy poll result for the given snapshot.
+fn result_of(snapshot: TeamsSnapshot) -> TeamsFetchResult {
+    TeamsFetchResult {
+        endpoint: Some(endpoint()),
+        online: true,
+        snapshot: Ok(snapshot),
+        matches: Vec::new(),
+    }
+}
+
+/// The real degraded shape `default_fetch` produces when
+/// `/api/projects/:id/snapshot` fails: an outer `Ok` with an empty activity
+/// page and `project_snapshot_unavailable`.
+fn degraded_snapshot(project_id: &str) -> TeamsSnapshot {
+    let mut data = activity_snapshot(Vec::new());
+    data.project = Some(project(project_id, &format!("/work/{project_id}")));
+    data.project_snapshot_unavailable = true;
+    data.discussion_list_failed = true;
+    data
+}
+
+/// Serves canned poll results in order, then repeats the last one.
+fn staged_fetch(pages: Vec<TeamsFetchResult>) -> TeamsFetch {
+    let pages = Arc::new(Mutex::new(pages));
+    Arc::new(move |_query: TeamsFetchQuery| {
+        let mut pages = pages.lock().unwrap();
+        if pages.len() > 1 {
+            pages.remove(0)
+        } else {
+            pages.first().cloned().expect("at least one staged result")
+        }
+    })
+}
+
 fn open_activity_chat(
     cx: &mut TestAppContext,
     state: SharedState,
@@ -586,6 +620,188 @@ fn unchecking_broadcast_category_retires_the_line_and_keeps_the_row(cx: &mut Tes
     window.run_until_parked();
     draw(window);
     panel.read_with(window, |panel, _| {
+        assert!(panel.activity.broadcast.is_none());
+    });
+}
+
+#[gpui::test]
+fn degraded_first_open_keeps_cursor_unset_and_recovers_quietly(cx: &mut TestAppContext) {
+    let healthy = activity_snapshot(vec![activity_event(
+        "a1",
+        1,
+        "alert",
+        false,
+        "打开前已有的事件",
+    )]);
+    let later = activity_snapshot(vec![
+        activity_event("a2", 2, "alert", false, "dev 触发卡顿恢复"),
+        activity_event("a1", 1, "alert", false, "打开前已有的事件"),
+    ]);
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(degraded_snapshot("proj")),
+                matches: Vec::new(),
+            },
+            result_of(healthy),
+            result_of(later),
+        ]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    // The degraded Ok snapshot must not baseline the journal early: the team
+    // may already hold history the panel has never seen.
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.activity.seen_seq, None);
+        assert!(panel.activity.broadcast.is_none());
+    });
+
+    // Recovery baselines from the real history — old events stay quiet.
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.activity.seen_seq, Some(1));
+        assert!(panel.activity.broadcast.is_none());
+    });
+
+    // Only genuinely newer events broadcast afterwards.
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(
+            panel.activity.broadcast.as_ref().map(|b| b.summary.as_str()),
+            Some("dev 触发卡顿恢复")
+        );
+    });
+}
+
+#[gpui::test]
+fn same_team_degraded_poll_keeps_page_count_then_recovery_clears(cx: &mut TestAppContext) {
+    let pending = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a1",
+            1,
+            "alert",
+            true,
+            "m1 等待权限审批",
+        )]);
+        data.active_alerts = 1;
+        data
+    };
+    let resolved = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a1",
+            1,
+            "alert",
+            false,
+            "m1 等待权限审批",
+        )]);
+        data.active_alerts = 0;
+        data
+    };
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![
+            result_of(pending),
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(degraded_snapshot("proj")),
+                matches: Vec::new(),
+            },
+            result_of(resolved),
+        ]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    let wide_bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(wide_bounds.size.width > px(40.0), "unresolved alert warns");
+
+    // Same-team degraded poll: the last page and blocking count survive, so
+    // the warning must not drop while the snapshot read is failing.
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.data.activity_events.len(), 1);
+        assert_eq!(panel.data.active_alerts, 1);
+        assert_eq!(panel.activity.seen_seq, Some(1));
+        assert!(
+            crate::gpui_shell::workspace::teams_panel::activity::active_warning(
+                &panel.data.activity_events,
+                &panel.activity.reminders,
+                panel.data.active_alerts,
+            )
+            .is_some()
+        );
+    });
+    let degraded_bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(
+        degraded_bounds.size.width > px(40.0),
+        "warning must survive the degraded poll"
+    );
+
+    // Recovery with a resolved alert clears the warning.
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.data.active_alerts, 0);
+        assert!(
+            crate::gpui_shell::workspace::teams_panel::activity::active_warning(
+                &panel.data.activity_events,
+                &panel.activity.reminders,
+                panel.data.active_alerts,
+            )
+            .is_none()
+        );
+    });
+    let bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(bounds.size.width < px(30.0), "resolved alerts return to quiet");
+}
+
+#[gpui::test]
+fn degraded_team_switch_drops_the_old_journal(cx: &mut TestAppContext) {
+    let healthy = activity_snapshot(vec![activity_event("a1", 1, "alert", true, "m1 等待权限审批")]);
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![result_of(healthy)]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, Some(1));
+        assert_eq!(panel.data.activity_events.len(), 1);
+    });
+
+    // A degraded poll that also switches the bound team drops the old team's
+    // journal entirely instead of leaking it into the new team.
+    panel.update(window, |panel, cx| {
+        panel.apply(
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(degraded_snapshot("beta")),
+                matches: Vec::new(),
+            },
+            cx,
+        );
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project_snapshot_unavailable);
+        assert!(panel.data.activity_events.is_empty());
+        assert_eq!(panel.data.active_alerts, 0);
+        assert_eq!(panel.activity.seen_seq, None);
         assert!(panel.activity.broadcast.is_none());
     });
 }

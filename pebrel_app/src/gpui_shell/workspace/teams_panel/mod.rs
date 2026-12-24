@@ -786,6 +786,8 @@ impl TeamsPanel {
                 if !snapshot.discussion_list_failed {
                     fetch::normalize_discussions(&mut snapshot.threads, &mut snapshot.protocols);
                 }
+                // Degraded polls carry no fresh activity page (see activity.rs).
+                activity::merge_degraded_snapshot(&mut snapshot, &self.data);
                 // Stash the leaving team's draft before the snapshot swaps it out.
                 if snapshot.project.as_ref().map(|project| project.id.clone()) != previous {
                     self.begin_team_switch(cx);

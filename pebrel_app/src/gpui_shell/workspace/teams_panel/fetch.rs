@@ -89,6 +89,7 @@ impl TeamsSnapshot {
 }
 
 /// One background poll result. `snapshot` keeps the last good data on error.
+#[derive(Clone)]
 pub(in crate::gpui_shell::workspace) struct TeamsFetchResult {
     pub endpoint: Option<HubEndpoint>,
     pub online: bool,
