@@ -327,22 +327,44 @@ impl HubClient {
         Ok(page)
     }
 
-    pub fn reset_session(&self, project: &str, member: &str) -> Result<(), HubError> {
+    fn session_maintenance_request(
+        &self,
+        project: &str,
+        member: &str,
+        mode: Option<&str>,
+    ) -> Result<serde_json::Value, HubError> {
         let path = format!(
             "/api/projects/{}/members/{}/reset-session",
             encode_path_segment(project),
             encode_path_segment(member)
         );
-        let response = self.execute_with_rejection("POST", &self.url(&path), Some(b"{}"))?;
-        #[derive(serde::Deserialize)]
-        struct Reset {
-            ok: bool,
-            member_id: String,
-        }
-        let reset: Reset = serde_json::from_slice(&response.body)
-            .map_err(|error| HubError::Decode(error.to_string()))?;
-        if !reset.ok || reset.member_id != member {
+        let body = match mode {
+            Some(mode) => serde_json::json!({ "mode": mode }).to_string(),
+            None => "{}".to_owned(),
+        };
+        let response = self.execute_with_rejection("POST", &self.url(&path), Some(body.as_bytes()))?;
+        serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))
+    }
+
+    pub fn reset_session(&self, project: &str, member: &str) -> Result<(), HubError> {
+        let value = self.session_maintenance_request(project, member, None)?;
+        let ok = value.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let member_id = value.get("member_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        if !ok || member_id != member {
             return Err(HubError::Decode("未确认该成员的会话已重置".into()));
+        }
+        Ok(())
+    }
+
+    /// Explicitly compact one member's context (`{"mode":"compact"}`).
+    pub fn compact_session(&self, project: &str, member: &str) -> Result<(), HubError> {
+        let value = self.session_maintenance_request(project, member, Some("compact"))?;
+        let ok = value.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let member_id = value.get("member_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let action = value.get("action").and_then(serde_json::Value::as_str);
+        if !ok || member_id != member || action != Some("compact") {
+            return Err(HubError::Decode("未确认该成员的上下文已压缩".into()));
         }
         Ok(())
     }
@@ -624,6 +646,34 @@ impl HubClient {
             });
         }
         Ok(result.restarted)
+    }
+
+    /// Hot-update (or clear, with `None`) a member's optional context soft cap.
+    pub fn update_member_context_limit(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        limit: Option<u64>,
+    ) -> Result<Member, HubError> {
+        #[derive(serde::Deserialize)]
+        struct LimitResponse {
+            ok: bool,
+            member: Member,
+        }
+
+        let url = self.url(&format!(
+            "/api/projects/{}/members/{}",
+            encode_path_segment(project_id),
+            encode_path_segment(member_id)
+        ));
+        let body = serde_json::json!({ "context_limit_tokens": limit }).to_string();
+        let response = self.execute_with_rejection("PATCH", &url, Some(body.as_bytes()))?;
+        let result: LimitResponse = serde_json::from_slice(&response.body)
+            .map_err(|error| HubError::Decode(error.to_string()))?;
+        if !result.ok {
+            return Err(HubError::Decode("未确认上下文上限已更新".into()));
+        }
+        Ok(result.member)
     }
 
     /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
@@ -1352,6 +1402,9 @@ pub struct DaemonInfo {
     pub online: bool,
     #[serde(default)]
     pub url: Option<String>,
+    /// Hub-provided mount/start/config failure reason (`offline_reason`).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -1579,6 +1632,10 @@ pub struct Member {
     #[serde(default)]
     pub context_limit_tokens: Option<u64>,
     #[serde(default)]
+    pub configured_context_limit_tokens: Option<u64>,
+    #[serde(default)]
+    pub can_compact: bool,
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub role: String,
@@ -1672,6 +1729,7 @@ pub struct ApprovalEngine {
 pub struct StreamPage {
     pub last_input_tokens: Option<u64>,
     pub context_limit_tokens: Option<u64>,
+    pub can_compact: Option<bool>,
     pub member_id: String,
     pub seq: u64,
     pub events: Vec<RpcEvent>,

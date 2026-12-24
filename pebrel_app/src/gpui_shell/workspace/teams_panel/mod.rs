@@ -74,6 +74,7 @@ mod feedback;
 mod fetch;
 mod format;
 mod header;
+mod image_lightbox;
 mod member_identity;
 mod member_ops;
 mod route;
@@ -294,6 +295,7 @@ pub(super) struct TeamsPanel {
     chat_files: Vec<String>,
     local_preview: Option<PathBuf>,
     preview_media: Option<Entity<crate::gpui_shell::file_preview::FilePreview>>,
+    pub(super) image_lightbox: Option<image_lightbox::ImageLightbox>,
     pub(super) chat_sending: bool,
     /// Approval config update in flight (re-entry guard).
     pub(super) approval_saving: bool,
@@ -492,6 +494,7 @@ impl TeamsPanel {
             chat_files: Vec::new(),
             local_preview: None,
             preview_media: None,
+            image_lightbox: None,
             chat_sending: false,
             approval_saving: false,
             pending_mode: None,
@@ -708,6 +711,7 @@ impl TeamsPanel {
                     self.in_conversation = false;
                     self.local_preview = None;
                     self.preview_media = None;
+                    self.image_lightbox = None;
                     self.report_preview = None;
                     self.report_task = None;
                     self.card_ui = Default::default();
@@ -842,7 +846,7 @@ impl TeamsPanel {
         let stopping = self.stopping.contains(&member.id);
         let offline = member.state == "offline";
         let daemon_offline = self.data.daemon_offline;
-        let coordinator = member.is_coordinator;
+        let coordinator = format::is_coordinator(&member);
         let pane_id = member.pane_id;
         // The approver is a daemon-owned built-in engine, not a shift seat: it
         // is never stoppable, restartable or dismissible, and its row is managed
@@ -1797,120 +1801,6 @@ impl TeamsPanel {
             });
         }));
         cx.notify();
-    }
-
-    pub(super) fn close_report_preview(&mut self) {
-        self.report_task = None;
-        self.preview_media = None;
-        self.local_preview = None;
-        self.report_preview = None;
-        self.report_loading = None;
-    }
-
-    /// Read-only view of a report the hub proxied. The header names the file and
-    /// badges the source («Hub 只读加载») so the text is never mistaken for a
-    /// local document tab; the body is plain monospaced text, nothing editable.
-    fn render_report_preview(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let Some(preview) = self.report_preview.as_ref() else {
-            return div().into_any_element();
-        };
-        let title = preview.title.clone();
-        let body = preview.body.clone();
-        let error = preview.error.clone();
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let secondary = theme.secondary;
-        let danger = theme.danger;
-        let mono = theme.mono_font_family.clone();
-
-        let mut lines =
-            v_flex().w_full().gap_1().debug_selector(|| "teams-report-preview-body".to_owned());
-        if let Some(media) = &self.preview_media {
-            lines = lines.child(media.clone());
-        } else if body.is_empty() && error.is_none() {
-            lines = lines.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(language.pick("报告内容为空", "The report is empty")),
-            );
-        }
-        for line in body.lines() {
-            lines = lines.child(div().text_xs().font_family(mono.clone()).child(line.to_owned()));
-        }
-
-        v_flex()
-            .mx_2()
-            .mb_2()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .p_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(card_divider_color(cx))
-            .bg(settings_panel_bg(cx))
-            .debug_selector(|| "teams-report-preview".to_owned())
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .debug_selector(|| "teams-report-preview-title".to_owned())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_full()
-                            .bg(secondary)
-                            .text_xs()
-                            .text_color(muted)
-                            .debug_selector(|| "teams-report-preview-proxy".to_owned())
-                            .child(if self.local_preview.is_some() {
-                                "本地只读预览"
-                            } else {
-                                "Hub 代理只读加载"
-                            }),
-                    )
-                    .child(
-                        Button::new("teams-report-preview-close")
-                            .small()
-                            .ghost()
-                            .debug_selector(|| "teams-report-preview-close".to_owned())
-                            .label(language.pick("关闭", "Close"))
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.close_report_preview();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when_some(error, |column, error| {
-                column.child(
-                    div()
-                        .text_xs()
-                        .text_color(danger)
-                        .debug_selector(|| "teams-report-preview-error".to_owned())
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .id("teams-report-preview-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(lines),
-            )
-            .into_any_element()
     }
 
     /// `project.bus/team.json`; `None` (buttons disabled) without a bus path.

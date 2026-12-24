@@ -253,6 +253,59 @@ fn ok_json(body: &str) -> Result<HttpResponse, String> {
     Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec() })
 }
 
+#[test]
+fn compact_and_context_limit_contracts_match_the_daemon_protocol() {
+    let old: super::Member = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.configured_context_limit_tokens, None);
+    assert!(!old.can_compact);
+    let page: super::StreamPage = serde_json::from_str("{}").unwrap();
+    assert_eq!(page.can_compact, None);
+    let configured: super::Member = serde_json::from_str(
+        r#"{"configured_context_limit_tokens":256000,"context_limit_tokens":256000,"can_compact":true}"#,
+    ).unwrap();
+    assert_eq!(configured.configured_context_limit_tokens, Some(256000));
+    assert_eq!(configured.context_limit_tokens, Some(256000));
+    assert!(configured.can_compact);
+    let stream: super::StreamPage = serde_json::from_str(r#"{"can_compact":false}"#).unwrap();
+    assert_eq!(stream.can_compact, Some(false));
+
+    let (client, calls) = scripted_client(vec![
+        ok_json(r#"{"ok":true,"member_id":"dev","action":"compact","context_id":"c"}"#),
+        ok_json(r#"{"ok":true,"member_id":"dev","action":"new_session","context_id":"c"}"#),
+        ok_json(r#"{"ok":true,"member_id":"dev"}"#),
+        ok_json(r#"{"ok":true,"member":{"id":"lead","configured_context_limit_tokens":512000,"context_limit_tokens":512000},"restarted":false}"#),
+        ok_json(r#"{"ok":true,"member":{"id":"lead","configured_context_limit_tokens":null,"context_limit_tokens":1000000},"restarted":false}"#),
+    ]);
+    client.compact_session("p", "dev").unwrap();
+    assert!(matches!(client.compact_session("p", "dev"), Err(HubError::Decode(_))));
+    assert!(matches!(client.compact_session("p", "dev"), Err(HubError::Decode(_))));
+    let updated = client.update_member_context_limit("p", "lead", Some(512_000)).unwrap();
+    assert_eq!(updated.configured_context_limit_tokens, Some(512_000));
+    assert_eq!(updated.context_limit_tokens, Some(512_000));
+    let cleared = client.update_member_context_limit("p", "lead", None).unwrap();
+    assert_eq!(cleared.configured_context_limit_tokens, None);
+    assert_eq!(cleared.context_limit_tokens, Some(1_000_000));
+    let requests = calls.requests();
+    let payload = |i: usize| {
+        serde_json::from_slice::<serde_json::Value>(requests[i].2.as_ref().unwrap()).unwrap()
+    };
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/api/projects/p/members/dev/reset-session"));
+    assert_eq!(payload(0), serde_json::json!({"mode":"compact"}));
+    assert_eq!(requests[3].0, "PATCH");
+    assert!(requests[3].1.ends_with("/api/projects/p/members/lead"));
+    assert_eq!(payload(3), serde_json::json!({"context_limit_tokens":512000}));
+    assert_eq!(payload(4), serde_json::json!({"context_limit_tokens":null}));
+    let (reject, _) = client_with(Ok(HttpResponse {
+        status: 409,
+        body: br#"{"error":"approver_protected"}"#.to_vec(),
+    }));
+    assert_eq!(
+        reject.update_member_context_limit("p", "approver", Some(1)).unwrap_err(),
+        HubError::Rejected { status: 409, message: "approver_protected".into() }
+    );
+}
+
 fn client_with(response: Result<HttpResponse, String>) -> (HubClient, Recorded) {
     let recorded = Recorded::default();
     let transport = Arc::new(MockTransport { response, recorded: recorded.clone() });

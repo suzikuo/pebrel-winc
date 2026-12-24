@@ -645,6 +645,13 @@ fn custom_button_divs_activate_via_keyboard_enter_and_space(cx: &mut TestAppCont
     draw(window);
     assert!(window.debug_bounds("teams-watcher-recovery-row").is_some());
 
+    // Keep the lifecycle action strip out of the Tab order for this keyboard
+    // activation fixture; actions themselves are covered by polish6_drawer.rs.
+    panel.update(window, |panel, cx| {
+        panel.data.daemon_offline = true;
+        cx.notify();
+    });
+    draw(window);
     // Open dev detail; focus `teams-detail-open-job` via Tab and activate with Space.
     click_control(window, "teams-detail-member-dev");
     draw(window);

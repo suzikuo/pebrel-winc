@@ -202,10 +202,10 @@ fn chat_snapshot() -> TeamsSnapshot {
 }
 
 fn open_group_settings(window: &mut VisualTestContext) {
-    click_control(window, "teams-chat-details");
-    draw(window);
-    click_control(window, "teams-group-settings");
-    draw(window);
+    if window.debug_bounds("teams-chat-detail").is_none() {
+        click_control(window, "teams-chat-details"); draw(window);
+    }
+    click_control(window, "teams-group-settings"); draw(window);
 }
 
 fn shared_fetch(state: Arc<std::sync::Mutex<TeamsSnapshot>>) -> TeamsFetch {

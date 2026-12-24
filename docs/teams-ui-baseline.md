@@ -6,7 +6,8 @@
 
 - 范围只包括 Teams 主区：停靠左栏、消息、输入托盘、顶栏、详情抽屉、模态和弹出层。
 - 窗口壳透明度写入 `theme.background` 与 `tokens.background`（侧栏和标题栏等同壳色）。文字 token 不乘这层透明度。
-- 对话框、右侧详情抽屉和自定义弹出层使用不透明 `popover` / `popover_foreground`。`popover` 来自 `solid(panel)`，不得改用会吃壳透明度的 `background`。
+- **常驻面板跟随全局窗口透明度**：停靠左栏、消息气泡、联合处理常驻卡片、输入托盘和右侧详情抽屉等 Teams 常驻表面通过共享辅助函数 `theme::teams_persistent_surface` 跟随全局窗口透明度（`window_opacity`；非统一底图时同时取 `card_surface_opacity` 的较小值），包括静态壁纸统一底图模式（此时 `card_surface_opacity` 为 `0.0`，不得直接相乘导致面板隐形）。无 `VisualEffects` 或窗口与卡片均不透明时原样返回 100% 实色；透明模式按可读性下限与柔和透底系数派生 alpha，保证壁纸柔和透出的同时文字与底色对比度仍清晰可读（深浅主题均按 >= 4.5:1 复核）。右侧详情抽屉比消息气泡略实。
+- **独立浮层严格 100% 实色不透明**：对话框/确认框（`teams_dialog` / `teams_dialog_with_picker`）、下拉选择器（`selectors`）、`PopupMenu` 右键菜单与成员头像快捷浮卡（`member_card`）、协作胶囊浮层，以及窄屏 `overlay` 态弹出的团队列表，一律使用 100% 实色 `popover` / `popover_foreground`（`popover` 来自 `solid(panel)`，alpha == 1.0，不得调用常驻面板透明辅助函数，也不得改用会吃壳透明度的 `background`）。
 - 左栏、气泡、顶栏断点和抽屉宽度由对应界面任务实现。复核时以本文为目标，不以本文提交时的界面截图代替目标。
 
 ## 语义表面
@@ -19,7 +20,8 @@
 | 自己的消息 | `list_active` 叠在底上，文字 `foreground` | 平面填色；引用改为单边线 |
 | 选中会话 | `list_active`，字重 500 | 只用一层选中面 |
 | 输入托盘 | `group_box` / `group_box_foreground` | 常态无硬框；聚焦显示 `ring` |
-| 抽屉、模态、菜单 | `popover` / `popover_foreground` | 不透明；深浅主题和壁纸下都不透底 |
+| 模态、菜单、选单、快捷浮卡、协作浮层 | `popover` / `popover_foreground` | 100% 实色不透明；深浅主题和壁纸下都不透底 |
+| 常驻面板（停靠左栏、气泡、输入托盘、详情抽屉） | `teams_persistent_surface(base, min_alpha, cx)` | 跟随全局窗口透明度并可读性下限；无透明度时回退实色 |
 
 悬停用浅 `secondary` 或 `list_hover`。菜单选项不再逐条描边。
 

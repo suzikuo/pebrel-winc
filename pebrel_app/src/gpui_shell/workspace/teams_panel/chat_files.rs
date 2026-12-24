@@ -1,6 +1,7 @@
 //! Local chat attachments, hosted clipboard images, bounded thumbnail cache and
 //! links that reuse the existing wide chat and report preview.
 use super::*;
+use crate::gpui_shell::theme::{card_divider_color, settings_panel_bg};
 use gpui::ClipboardEntry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
@@ -1124,6 +1125,120 @@ impl TeamsPanel {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn close_report_preview(&mut self) {
+        self.report_task = None;
+        self.preview_media = None;
+        self.local_preview = None;
+        self.report_preview = None;
+        self.report_loading = None;
+    }
+
+    /// Read-only view of a report the hub proxied. The header names the file and
+    /// badges the source («Hub 只读加载») so the text is never mistaken for a
+    /// local document tab; the body is plain monospaced text, nothing editable.
+    pub(super) fn render_report_preview(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let Some(preview) = self.report_preview.as_ref() else {
+            return div().into_any_element();
+        };
+        let title = preview.title.clone();
+        let body = preview.body.clone();
+        let error = preview.error.clone();
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let secondary = theme.secondary;
+        let danger = theme.danger;
+        let mono = theme.mono_font_family.clone();
+
+        let mut lines =
+            v_flex().w_full().gap_1().debug_selector(|| "teams-report-preview-body".to_owned());
+        if let Some(media) = &self.preview_media {
+            lines = lines.child(media.clone());
+        } else if body.is_empty() && error.is_none() {
+            lines = lines.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(language.pick("报告内容为空", "The report is empty")),
+            );
+        }
+        for line in body.lines() {
+            lines = lines.child(div().text_xs().font_family(mono.clone()).child(line.to_owned()));
+        }
+
+        v_flex()
+            .mx_2()
+            .mb_2()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(card_divider_color(cx))
+            .bg(settings_panel_bg(cx))
+            .debug_selector(|| "teams-report-preview".to_owned())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .debug_selector(|| "teams-report-preview-title".to_owned())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_full()
+                            .bg(secondary)
+                            .text_xs()
+                            .text_color(muted)
+                            .debug_selector(|| "teams-report-preview-proxy".to_owned())
+                            .child(if self.local_preview.is_some() {
+                                "本地只读预览"
+                            } else {
+                                "Hub 代理只读加载"
+                            }),
+                    )
+                    .child(
+                        Button::new("teams-report-preview-close")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "teams-report-preview-close".to_owned())
+                            .label(language.pick("关闭", "Close"))
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.close_report_preview();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(error, |column, error| {
+                column.child(
+                    div()
+                        .text_xs()
+                        .text_color(danger)
+                        .debug_selector(|| "teams-report-preview-error".to_owned())
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .id("teams-report-preview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(lines),
+            )
+            .into_any_element()
     }
 }
 

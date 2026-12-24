@@ -30,6 +30,20 @@ impl TeamsPanel {
             .on_click(cx.listener(|panel, _, window, cx| panel.open_create_team(window, cx)))
     }
 
+    pub(super) fn compact_create_team_button(&self, cx: &mut Context<Self>) -> Button {
+        let label = crate::gpui_shell::config::ui_language(cx)
+            .text(Message::WorkspaceTeamsWorkspaceCreate);
+        Button::new("teams-create-header")
+            .small()
+            .ghost()
+            .icon(IconName::Plus)
+            .tooltip(label)
+            .aria_label(label)
+            .debug_selector(|| "teams-create-header".to_owned())
+            .disabled(!self.online || self.endpoint.is_none() || self.create_team.is_some())
+            .on_click(cx.listener(|panel, _, window, cx| panel.open_create_team(window, cx)))
+    }
+
     pub(super) fn render_create_team(&self) -> Option<gpui::AnyElement> {
         self.create_team.as_ref().map(|state| state.form.clone().into_any_element())
     }

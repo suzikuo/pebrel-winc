@@ -4,6 +4,192 @@
 use super::*;
 
 impl TeamsPanel {
+    /// Explicit lifecycle actions for the drawer member detail. Protected
+    /// seats never expose stop/leave/dismiss; approver pages use their own
+    /// engine summary instead. Visibility mirrors the context menu and hides
+    /// every hub-backed action while the daemon snapshot is offline.
+    pub(super) fn render_member_actions(
+        &self,
+        member: &Member,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let project_id = self.data.project.as_ref()?.id.clone();
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let coordinator = format::is_coordinator(member);
+        let approver = format::is_approver(member);
+        if approver || !self.online || self.data.daemon_offline {
+            return None;
+        }
+        let stoppable = !coordinator;
+        let offline = member.state == "offline";
+        let quota_paused = member.quota_paused();
+        let on_leave = member.on_leave;
+        let pane_id = member.pane_id;
+        let restarting = self.restarting.contains(&member.id);
+        let binding = self.binding.contains(&member.id);
+        let stopping = self.stopping.contains(&member.id);
+        let member_name = format::member_name(member);
+        let mut actions: Vec<gpui::AnyElement> = Vec::new();
+
+        if stoppable && (pane_id.is_some() || !offline) {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            let name = member_name.clone();
+            let label = language.text(if stopping {
+                Message::WorkspaceTeamsStopMemberStopping
+            } else {
+                Message::WorkspaceTeamsStopMember
+            });
+            actions.push(
+                Button::new("teams-detail-member-stop")
+                    .small()
+                    .outline()
+                    .label(label)
+                    .disabled(stopping)
+                    .debug_selector(|| "teams-detail-member-stop".to_owned())
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.open_stop_dialog(
+                            pid.clone(),
+                            mid.clone(),
+                            name.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if stoppable && !on_leave {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            actions.push(
+                Button::new("teams-detail-member-leave")
+                    .small()
+                    .outline()
+                    .label(language.text(Message::WorkspaceTeamsFreezeMember))
+                    .disabled(stopping)
+                    .debug_selector(|| "teams-detail-member-leave".to_owned())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.leave_or_dismiss_member(pid.clone(), mid.clone(), false, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if quota_paused || (offline && !coordinator) {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            let label = language.text(if quota_paused {
+                if restarting {
+                    Message::WorkspaceTeamsQuotaRetrying
+                } else {
+                    Message::WorkspaceTeamsQuotaRetry
+                }
+            } else if restarting {
+                Message::WorkspaceTeamsRestarting
+            } else {
+                Message::WorkspaceTeamsRestartMember
+            });
+            actions.push(
+                Button::new("teams-detail-member-restart")
+                    .small()
+                    .outline()
+                    .label(label)
+                    .disabled(restarting)
+                    .debug_selector(|| "teams-detail-member-restart".to_owned())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.resume_member(pid.clone(), mid.clone(), quota_paused, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            let label = language.text(if binding {
+                Message::WorkspaceTeamsBinding
+            } else {
+                Message::WorkspaceTeamsBindCurrentPane
+            });
+            actions.push(
+                Button::new("teams-detail-member-bind")
+                    .small()
+                    .outline()
+                    .label(label)
+                    .disabled(binding)
+                    .debug_selector(|| "teams-detail-member-bind".to_owned())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.bind_member(pid.clone(), mid.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            let name = member_name.clone();
+            actions.push(
+                Button::new("teams-detail-member-bind-pane")
+                    .small()
+                    .outline()
+                    .label(language.text(Message::WorkspaceTeamsBindSpecifiedPane))
+                    .disabled(binding)
+                    .debug_selector(|| "teams-detail-member-bind-pane".to_owned())
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.open_bind_pane_dialog(
+                            pid.clone(),
+                            mid.clone(),
+                            name.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if stoppable {
+            let pid = project_id.clone();
+            let mid = member.id.clone();
+            let name = member_name.clone();
+            actions.push(
+                Button::new("teams-detail-member-remove")
+                    .small()
+                    .danger()
+                    .label(language.text(Message::WorkspaceTeamsRemoveMember))
+                    .disabled(stopping)
+                    .debug_selector(|| "teams-detail-member-remove".to_owned())
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.open_dismiss_dialog(
+                            pid.clone(),
+                            mid.clone(),
+                            name.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if actions.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .debug_selector(|| "teams-detail-member-actions".to_owned())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("成员操作"),
+                )
+                .child(h_flex().w_full().min_w_0().flex_wrap().gap_1().children(actions))
+                .into_any_element(),
+        )
+    }
+
     /// Restart one offline member. The id stays in `restarting` until the hub
     /// answers, so a second click while a restart is in flight is a no-op.
     pub(super) fn restart_member(&mut self, project_id: String, member_id: String, cx: &mut Context<Self>) {
@@ -280,6 +466,7 @@ impl TeamsPanel {
                         .child(div().flex_1())
                         .child(
                             Button::new("teams-dismiss-cancel")
+                                .debug_selector(|| "teams-dismiss-cancel".to_owned())
                                 .label(cancel_label.clone())
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(CancelDialog), cx);
@@ -288,6 +475,7 @@ impl TeamsPanel {
                         .child(
                             Button::new("teams-dismiss-confirm")
                                 .danger()
+                                .debug_selector(|| "teams-dismiss-confirm".to_owned())
                                 .label(confirm_label.clone())
                                 .on_click(move |_, window, cx| {
                                     if let Some(panel) = confirm_owner.upgrade() {

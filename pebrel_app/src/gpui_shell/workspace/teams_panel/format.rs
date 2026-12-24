@@ -4,8 +4,8 @@
 use super::ScriptAction;
 use crate::i18n::{Message, UiLanguage};
 use crate::teams::{
-    ApprovalConfig, DisbandResult, Job, Member, Message as TeamMessage, Run, ScriptItem,
-    ThreadProtocol,
+    ApprovalConfig, DisbandResult, Job, Member, Message as TeamMessage, ProjectSummary, Run,
+    ScriptItem, ThreadProtocol,
 };
 use std::ops::Range;
 
@@ -301,6 +301,44 @@ impl StationState {
 
 pub(super) fn is_approver(member: &Member) -> bool {
     member.is_approver || member.id == "approver"
+}
+
+/// Coordinator/lead seats are protected from stop, leave and dismiss; a
+/// headless one may still restart when quota-paused or bind a pane.
+pub(super) fn is_coordinator(member: &Member) -> bool {
+    member.is_coordinator || member.id == "lead"
+}
+
+/// Hub mount/start/config failure reason shown when a team is offline or degraded.
+pub(super) fn project_daemon_error(project: &ProjectSummary) -> Option<&str> {
+    if !matches!(project.state.as_str(), "degraded" | "offline" | "stopped" | "idle") {
+        return None;
+    }
+    project.daemon.as_ref()?.error.as_deref().map(str::trim).filter(|error| !error.is_empty())
+}
+
+pub(super) fn workspace_team_tip(
+    project: &ProjectSummary,
+    name: &str,
+    status: &str,
+    root_label: Option<&str>,
+) -> String {
+    let mut tip = format!("{name} · {status}");
+    if root_label.is_some() {
+        tip.push_str(&format!("\n{}", project.root));
+    }
+    if let Some(error) = project_daemon_error(project) {
+        tip.push_str(&format!("\n原因：{error}"));
+    }
+    tip
+}
+
+/// Single-line truncated display copy; full reason remains in tooltips/details.
+pub(super) fn daemon_error_summary(error: &str, max_chars: usize) -> String {
+    let single = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{head}…") } else { head }
 }
 
 pub(super) fn short_model_name(model: &str) -> &str {

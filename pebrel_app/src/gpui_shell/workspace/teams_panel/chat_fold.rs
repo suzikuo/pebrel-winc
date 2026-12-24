@@ -6,7 +6,10 @@
 
 use super::chat_mentions;
 use crate::teams::Message as TeamMessage;
+use gpui::{App, Bounds, FocusHandle, Pixels};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
@@ -43,13 +46,36 @@ impl FoldKey {
 
 /// Panel-owned in-memory manual fold overrides that survive polling refreshes
 /// and channel switches (even when the `ChatFeed` view entity is recreated).
-#[derive(Default)]
 pub(super) struct ChatFoldState {
     overrides: HashMap<FoldKey, bool>,
     pending_anchor: Option<String>,
+    /// Transient in-place collaboration popover above the chat capsule.
+    pub(super) collaboration_open: bool,
+    collaboration_focus: Option<FocusHandle>,
+    collaboration_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for ChatFoldState {
+    fn default() -> Self {
+        Self {
+            overrides: HashMap::new(),
+            pending_anchor: None,
+            collaboration_open: false,
+            collaboration_focus: None,
+            collaboration_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
+        }
+    }
 }
 
 impl ChatFoldState {
+    pub(super) fn collaboration_focus(&mut self, cx: &App) -> FocusHandle {
+        self.collaboration_focus.get_or_insert_with(|| cx.focus_handle()).clone()
+    }
+
+    pub(super) fn collaboration_trigger_bounds(&self) -> Rc<Cell<Bounds<Pixels>>> {
+        self.collaboration_trigger_bounds.clone()
+    }
+
     pub(super) fn set_override(
         &mut self,
         project_id: &str,

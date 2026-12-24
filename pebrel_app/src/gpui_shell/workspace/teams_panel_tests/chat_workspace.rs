@@ -409,7 +409,7 @@ fn workspace_member_entries_share_the_editor_and_failed_submission_preserves_inp
 
     window.update(|window, cx| window.close_dialog(cx));
     draw(window);
-    click(window, "teams-chat-details");
+    // Drawer stayed open behind the modal; reuse the same two-click entry path.
     click(window, "teams-agent-capsule-m1");
     assert!(window.debug_bounds("teams-member-agent-dialog").is_some());
     window.update(|window, cx| window.close_dialog(cx));

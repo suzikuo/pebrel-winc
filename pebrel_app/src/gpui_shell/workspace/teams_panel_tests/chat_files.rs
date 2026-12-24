@@ -259,6 +259,7 @@ fn switching_channels_restores_the_hosted_draft_and_removal_releases_its_lease(c
 
 #[gpui::test]
 fn thumbnail_render_image_bypasses_gpui_unbounded_asset_cache(cx: &mut TestAppContext) {
+    let _cache_guard = super::THUMBNAIL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     super::super::chat_files::clear_thumbnail_cache();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sample.png");
@@ -291,6 +292,7 @@ fn evicted_rendered_thumbnails_clear_real_window_atlas_entries_under_pressure(
         }
     }
 
+    let _cache_guard = super::THUMBNAIL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     super::super::chat_files::clear_thumbnail_cache();
     let dir = tempfile::tempdir().unwrap();
     let mut owned = Vec::new();

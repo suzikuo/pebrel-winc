@@ -22,7 +22,14 @@ impl TeamsPanel {
             .ghost()
             .min_w_0()
             .max_w_full()
-            .child(div().min_w_0().truncate().child(format!("# {title}")))
+            .child({
+                let (size, line, weight) = TeamsPanel::channel_title_style(cx.theme());
+                div().min_w_0().truncate()
+                    .text_size(size)
+                    .line_height(line)
+                    .font_weight(weight)
+                    .child(format!("# {title}"))
+            })
             .dropdown_menu(move |menu, _, _| {
                 let owner = owner.clone();
                 if !enabled {

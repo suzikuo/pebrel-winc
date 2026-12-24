@@ -11,11 +11,16 @@ const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EDGE: u32 = 640;
 const MAX_CACHE_ITEMS: usize = 16;
 
+/// High-resolution edge for the full-screen image lightbox (never the 640px
+/// tooltip thumbnail bound).
+pub(crate) const LIGHTBOX_MAX_EDGE: u32 = 2560;
+
 #[derive(Clone, PartialEq, Eq)]
 struct FileKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     length: u64,
+    max_edge: u32,
 }
 
 pub(crate) struct Thumbnail {
@@ -35,6 +40,15 @@ pub(crate) fn supports(path: &Path) -> bool {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Arc<Thumbnail>, String> {
+    load_with_max_edge(path, MAX_EDGE)
+}
+
+/// Decode a full-resolution image for the lightbox overlay.
+pub(crate) fn load_hd(path: &Path) -> Result<Arc<Thumbnail>, String> {
+    load_with_max_edge(path, LIGHTBOX_MAX_EDGE)
+}
+
+fn load_with_max_edge(path: &Path, max_edge: u32) -> Result<Arc<Thumbnail>, String> {
     static CACHE: OnceLock<Mutex<VecDeque<(FileKey, Arc<Thumbnail>)>>> = OnceLock::new();
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
@@ -44,6 +58,7 @@ pub(crate) fn load(path: &Path) -> Result<Arc<Thumbnail>, String> {
         path: path.to_owned(),
         modified: metadata.modified().ok(),
         length: metadata.len(),
+        max_edge,
     };
     let cache = CACHE.get_or_init(Default::default);
     {
@@ -79,12 +94,17 @@ pub(crate) fn load(path: &Path) -> Result<Arc<Thumbnail>, String> {
     let original = reader.decode().map_err(|error| error.to_string())?;
     let width = original.width();
     let height = original.height();
-    let reduced = original.thumbnail(MAX_EDGE, MAX_EDGE);
+    // Never upscale a source image that already fits the requested bound.
+    let reduced = if width > max_edge || height > max_edge {
+        original.thumbnail(max_edge, max_edge)
+    } else {
+        original
+    };
     let mut png = Cursor::new(Vec::new());
     reduced.write_to(&mut png, image::ImageFormat::Png).map_err(|error| error.to_string())?;
     let thumbnail = Arc::new(Thumbnail { png: png.into_inner().into(), width, height, pages });
     let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-    cache.retain(|(cached, _)| cached.path != key.path);
+    cache.retain(|(cached, _)| cached.path != key.path || cached.max_edge != key.max_edge);
     cache.push_back((key, thumbnail.clone()));
     while cache.len() > MAX_CACHE_ITEMS {
         cache.pop_front();
