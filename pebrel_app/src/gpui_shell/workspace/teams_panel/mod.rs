@@ -179,8 +179,8 @@ pub(super) struct SidebarMemberDetail {
     pub(super) previous_segment: Segment,
 }
 
-/// Tail of the live channel projection already counted while the transcript
-/// is pinned to a historical anchor page.
+/// Tail of the per-channel newest message page already counted while the
+/// transcript is pinned to a historical anchor page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AnchorLiveBaseline {
     pub(super) tail: Option<String>,

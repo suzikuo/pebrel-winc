@@ -25,15 +25,29 @@ fn count_messages_after_tail(
     }
 }
 
-/// Count live-projection messages newer than the last accounted tail. A missing
-/// baseline or a tail dropped from the bounded projection counts every visible
-/// message as new.
+/// Count per-channel live messages newer than the last accounted tail. A
+/// missing baseline or a tail dropped from the bounded channel page counts
+/// every visible message as new.
 fn count_live_messages_after(live_ids: &[String], previous_tail: Option<&str>) -> u32 {
     let Some(previous) = previous_tail else { return live_ids.len().min(u32::MAX as usize) as u32 };
     match live_ids.iter().position(|id| id == previous) {
         Some(index) => live_ids.len().saturating_sub(index + 1).min(u32::MAX as usize) as u32,
         None => live_ids.len().min(u32::MAX as usize) as u32,
     }
+}
+
+/// Displayable message ids for one channel from its newest per-channel page.
+fn live_channel_message_ids(
+    messages: &[TeamMessage],
+    channel: &str,
+    language: UiLanguage,
+) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| m.thread_id == channel || (channel == "general" && m.thread_id.is_empty()))
+        .filter(|m| !format::is_noise_message(m, language))
+        .map(|m| m.id.clone())
+        .collect()
 }
 
 struct ResizeComposer(std::cell::Cell<Option<f32>>);
@@ -721,19 +735,6 @@ impl TeamsPanel {
             .filter(move |m| m.thread_id == id || (id == "general" && m.thread_id.is_empty()))
     }
 
-    /// Live channel messages from the team snapshot projection, independent of
-    /// any anchored history page currently replacing `thread_messages`.
-    fn live_channel_message_ids(&self, language: UiLanguage) -> Vec<String> {
-        let id = self.active_thread_id();
-        self.data
-            .recent_messages
-            .iter()
-            .filter(|m| m.thread_id == id || (id == "general" && m.thread_id.is_empty()))
-            .filter(|m| !format::is_noise_message(m, language))
-            .map(|m| m.id.clone())
-            .collect()
-    }
-
     pub(super) fn chat_placeholder(&self) -> String {
         let id = self.active_thread_id();
         let thread = self.data.threads.iter().find(|t| t.id == id);
@@ -800,27 +801,32 @@ impl TeamsPanel {
             self.chat_at_tail = false;
             self.pending_chat_bottom = false;
             self.chat_jump_visible = true;
-            let live_ids =
-                self.live_channel_message_ids(crate::gpui_shell::config::ui_language(cx));
-            let live_tail = live_ids.last().cloned();
-            if self.chat_anchor_live.is_none() {
-                // Existing unread history at entry is the baseline, not new arrivals.
-                self.chat_anchor_live = Some(AnchorLiveBaseline { tail: live_tail });
-                self.chat_unseen_count = 0;
-            } else {
-                let added = count_live_messages_after(
-                    &live_ids,
-                    self.chat_anchor_live
-                        .as_ref()
-                        .and_then(|baseline| baseline.tail.as_deref()),
+            if let Some(live) = self.data.thread_live_messages.as_ref() {
+                let live_ids = live_channel_message_ids(
+                    live,
+                    &self.active_thread_id(),
+                    crate::gpui_shell::config::ui_language(cx),
                 );
-                if added > 0 {
-                    self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
-                }
-                if let Some(tail) = live_tail
-                    && let Some(baseline) = self.chat_anchor_live.as_mut()
-                {
-                    baseline.tail = Some(tail);
+                let live_tail = live_ids.last().cloned();
+                if self.chat_anchor_live.is_none() {
+                    // Existing unread history at entry is the baseline, not new arrivals.
+                    self.chat_anchor_live = Some(AnchorLiveBaseline { tail: live_tail });
+                    self.chat_unseen_count = 0;
+                } else {
+                    let added = count_live_messages_after(
+                        &live_ids,
+                        self.chat_anchor_live
+                            .as_ref()
+                            .and_then(|baseline| baseline.tail.as_deref()),
+                    );
+                    if added > 0 {
+                        self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
+                    }
+                    if let Some(tail) = live_tail
+                        && let Some(baseline) = self.chat_anchor_live.as_mut()
+                    {
+                        baseline.tail = Some(tail);
+                    }
                 }
             }
             if std::mem::take(&mut self.chat_anchor_scroll_pending) {

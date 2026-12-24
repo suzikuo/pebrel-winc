@@ -41,6 +41,11 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub protocols: Vec<ThreadProtocol>,
     pub joint_reviews: Vec<crate::teams::JointReview>,
     pub thread_messages: Vec<TeamMessage>,
+    /// Newest per-channel messages fetched alongside an anchored history page,
+    /// so live arrival counting is independent of the anchor page and the
+    /// team-wide `recent_messages` projection. `None` without an anchor or when
+    /// the per-channel request fails.
+    pub thread_live_messages: Option<Vec<TeamMessage>>,
     pub active_thread_id: Option<String>,
     /// Set when `thread_messages` starts at this first-unread rowid instead of
     /// the newest page (reminder jump).
@@ -512,21 +517,26 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
         }
         let active_thread_id =
             query.thread_id.clone().filter(|id| threads.iter().any(|t| t.id == *id));
-        let thread_messages = match (&project, active_thread_id.as_deref()) {
+        let (thread_messages, live_messages) = match (&project, active_thread_id.as_deref()) {
             (Some(project), Some(tid)) => {
                 if daemon_offline {
-                    fallback_thread_messages(&recent_messages, tid)
+                    (fallback_thread_messages(&recent_messages, tid), None)
                 } else if let Some(anchor) = query.thread_anchor_rowid {
-                    client
+                    let anchored = client
                         .list_thread_messages_around(&project.id, tid, anchor)
-                        .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid))
+                        .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid));
+                    let live = client.list_thread_messages(&project.id, tid).ok();
+                    (anchored, live)
                 } else {
-                    client
-                        .list_thread_messages(&project.id, tid)
-                        .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid))
+                    (
+                        client
+                            .list_thread_messages(&project.id, tid)
+                            .unwrap_or_else(|_| fallback_thread_messages(&recent_messages, tid)),
+                        None,
+                    )
                 }
             },
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
         let approval_config = project
             .as_ref()
@@ -548,6 +558,7 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             protocols,
             joint_reviews,
             thread_messages,
+            thread_live_messages: live_messages,
             active_thread_id,
             thread_anchor_rowid: query.thread_anchor_rowid,
             recovery_summary,

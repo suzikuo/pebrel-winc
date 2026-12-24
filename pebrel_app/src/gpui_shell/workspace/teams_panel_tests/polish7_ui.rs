@@ -485,18 +485,27 @@ fn anchored_page_jump_returns_to_latest_fetch_and_read_cursor(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn anchored_fixed_page_counts_live_messages_without_double_counting(cx: &mut TestAppContext) {
+fn anchored_fixed_page_counts_per_channel_live_messages_despite_team_projection_eviction(
+    cx: &mut TestAppContext,
+) {
     let (panel, window) = open(cx);
     window.simulate_resize(size(px(1000.), px(700.)));
     let anchor_page: Vec<TeamMessage> = (101..=150)
         .map(|seq| chat_msg(&format!("anchor-{seq}"), "general", seq, "锚点历史消息"))
         .collect();
+    let general_live: Vec<TeamMessage> = (161..=200)
+        .map(|seq| chat_msg(&format!("live-{seq}"), "general", seq, "实时消息"))
+        .collect();
     let mut data = chat_snapshot();
     data.active_thread_id = Some("general".to_owned());
     data.thread_messages = anchor_page.clone();
-    data.recent_messages = (161..=200)
-        .map(|seq| chat_msg(&format!("live-{seq}"), "general", seq, "实时消息"))
-        .collect();
+    data.recent_messages = general_live.clone();
+    data.thread_live_messages = Some(general_live);
+    data.threads
+        .iter_mut()
+        .find(|thread| thread.id == "general")
+        .expect("general thread")
+        .unread_count = 3;
     let state = Arc::new(std::sync::Mutex::new(data));
     let fetch_state = state.clone();
     let fetch: TeamsFetch = Arc::new(move |query: TeamsFetchQuery| {
@@ -507,6 +516,7 @@ fn anchored_fixed_page_counts_live_messages_without_double_counting(cx: &mut Tes
         if query.thread_anchor_rowid.is_some() {
             snapshot.thread_messages = anchor_page.clone();
         } else {
+            snapshot.thread_live_messages = None;
             snapshot.thread_messages = snapshot
                 .recent_messages
                 .iter()
@@ -543,53 +553,85 @@ fn anchored_fixed_page_counts_live_messages_without_double_counting(cx: &mut Tes
         assert_eq!(panel.chat_unseen_count, 0, "historical unread must not count as new");
         assert!(panel.chat_jump_visible);
         assert_eq!(
+            panel.data.thread_live_messages.as_ref().and_then(|live| live.last()),
+            Some(&chat_msg("live-200", "general", 200, "实时消息")),
+            "the anchored snapshot carries the per-channel newest page"
+        );
+        assert_eq!(
             panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
             Some("live-200")
         );
     });
     assert!(window.debug_bounds("teams-chat-jump-bottom").is_some());
 
-    // Two live messages arrive while the anchor page remains the same 50 rows.
+    // One general message arrives, then 40 other-channel messages evict it from
+    // the team-wide recent projection while the 50-row anchor page stays put.
     {
         let mut guard = state.lock().unwrap();
-        guard.recent_messages.drain(0..2);
-        guard.recent_messages.push(chat_msg("live-201", "general", 201, "新消息一"));
-        guard.recent_messages.push(chat_msg("live-202", "general", 202, "新消息二"));
-        assert_eq!(guard.thread_messages.len(), 50);
+        let live = guard.thread_live_messages.as_mut().expect("per-channel live page");
+        live.push(chat_msg("live-201", "general", 201, "新消息一"));
+        guard
+            .recent_messages
+            .push(chat_msg("live-201", "general", 201, "新消息一"));
+        for index in 1..=40 {
+            guard.recent_messages.push(chat_msg(
+                &format!("other-{index}"),
+                "second",
+                1000 + index,
+                "其他频道消息",
+            ));
+        }
+        while guard.recent_messages.len() > 40 {
+            guard.recent_messages.remove(0);
+        }
         assert_eq!(guard.recent_messages.len(), 40);
+        assert!(
+            guard.recent_messages.iter().all(|message| message.id != "live-201"),
+            "team-wide projection must not carry the evicted general message"
+        );
+        assert_eq!(guard.thread_messages.len(), 50);
     }
     panel.update(window, |panel, cx| panel.refresh(cx));
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.data.thread_messages.len(), 50);
         assert_eq!(panel.data.thread_messages.last().map(|m| m.id.as_str()), Some("anchor-150"));
-        assert_eq!(panel.chat_unseen_count, 2);
+        assert!(
+            panel.data.recent_messages.iter().all(|message| message.id != "live-201"),
+            "fixture must reproduce the team-projection eviction"
+        );
+        assert_eq!(
+            panel.data.thread_live_messages.as_ref().and_then(|live| live.last()).map(|m| m.id.as_str()),
+            Some("live-201")
+        );
+        assert_eq!(panel.chat_unseen_count, 1, "per-channel live arrival must still count");
         assert!(panel.chat_jump_visible);
         assert_eq!(
             panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
-            Some("live-202")
+            Some("live-201")
         );
     });
     assert!(window.debug_bounds("teams-chat-jump-bottom").is_some());
 
-    // Polling the same live projection again must not count the same rows twice.
+    // Polling the same per-channel snapshot again must not count it twice.
     panel.update(window, |panel, cx| panel.refresh(cx));
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_unseen_count, 2);
+        assert_eq!(panel.chat_unseen_count, 1);
         assert!(panel.chat_jump_visible);
     });
 
-    // Only the newly arrived tail message increments the count.
+    // Noise messages stay hidden from the counter; only the next visible tail
+    // message increments it.
     {
         let mut guard = state.lock().unwrap();
-        guard.recent_messages.drain(0..1);
-        guard.recent_messages.push(chat_msg("live-203", "general", 203, "新消息三"));
+        let live = guard.thread_live_messages.as_mut().expect("per-channel live page");
+        live.push(chat_msg("noise-202", "general", 202, "[orch 调度] 系统噪声"));
+        live.push(chat_msg("live-203", "general", 203, "新消息二"));
     }
     panel.update(window, |panel, cx| panel.refresh(cx));
     draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_unseen_count, 3);
+        assert_eq!(panel.chat_unseen_count, 2);
         assert_eq!(
             panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
             Some("live-203")

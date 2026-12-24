@@ -248,6 +248,7 @@ impl TeamsPanel {
         if self.active_thread_id() == GENERAL {
             self.chat_anchor_rowid = None;
             self.data.thread_anchor_rowid = None;
+            self.data.thread_live_messages = None;
             self.chat_anchor_scroll_pending = false;
             self.chat_anchor_live = None;
             self.pending_chat_bottom = true;
