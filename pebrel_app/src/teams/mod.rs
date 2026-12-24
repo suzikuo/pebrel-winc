@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod approval_recovery;
+mod member_settings;
+pub use member_settings::{MemberAgentSelection, MemberSettingsUpdate, MemberSettingsResult};
 mod command_center;
 mod create;
 mod ephemeral;
@@ -646,34 +648,6 @@ impl HubClient {
             });
         }
         Ok(result.restarted)
-    }
-
-    /// Hot-update (or clear, with `None`) a member's optional context soft cap.
-    pub fn update_member_context_limit(
-        &self,
-        project_id: &str,
-        member_id: &str,
-        limit: Option<u64>,
-    ) -> Result<Member, HubError> {
-        #[derive(serde::Deserialize)]
-        struct LimitResponse {
-            ok: bool,
-            member: Member,
-        }
-
-        let url = self.url(&format!(
-            "/api/projects/{}/members/{}",
-            encode_path_segment(project_id),
-            encode_path_segment(member_id)
-        ));
-        let body = serde_json::json!({ "context_limit_tokens": limit }).to_string();
-        let response = self.execute_with_rejection("PATCH", &url, Some(body.as_bytes()))?;
-        let result: LimitResponse = serde_json::from_slice(&response.body)
-            .map_err(|error| HubError::Decode(error.to_string()))?;
-        if !result.ok {
-            return Err(HubError::Decode("未确认上下文上限已更新".into()));
-        }
-        Ok(result.member)
     }
 
     /// Restart one offline member (`POST /api/projects/:id/members/:member/restart`).
@@ -1368,6 +1342,8 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub pending_approvals: u32,
     #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
     pub jobs: command_center::JobCounts,
     #[serde(default)]
     pub alert_count: u32,
@@ -1629,6 +1605,20 @@ pub struct Member {
     pub effort: Option<String>,
     #[serde(default)]
     pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub last_session_active_at: Option<String>,
+    #[serde(default)]
+    pub cache_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub configured_cache_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub cache_ttl_source: Option<String>,
+    #[serde(default)]
+    pub auto_ttl_reset: bool,
+    #[serde(default)]
+    pub keepalive_enabled: Option<bool>,
+    #[serde(default)]
+    pub configured_keepalive_enabled: Option<bool>,
     #[serde(default)]
     pub context_limit_tokens: Option<u64>,
     #[serde(default)]

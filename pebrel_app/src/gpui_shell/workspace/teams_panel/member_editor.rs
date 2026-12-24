@@ -1,7 +1,7 @@
 //! One member Agent editor for roster rows, group participants and chat avatars.
 
 use super::*;
-use crate::teams::MemberModelUpdateOutcome;
+use crate::teams::{MemberAgentSelection, MemberSettingsResult, MemberSettingsUpdate};
 use gpui_component::input::Input;
 
 pub(super) struct MemberEditorFeedback {
@@ -102,20 +102,65 @@ pub(super) fn context_limit_label(value: Option<u64>) -> String {
     }
 }
 
-fn supports_channel(member: &Member, channel: &str) -> bool {
-    if !member.supported_channels.is_empty() {
+fn supports_channel_for_cli(cli: &str, member: &Member, catalog: &[crate::teams::TeamCli], channel: &str) -> bool {
+    if cli.eq_ignore_ascii_case(&member.cli) && !member.supported_channels.is_empty() {
         return member.supported_channels.iter().any(|supported| supported == channel);
     }
-    channel == "pty"
-        || match member.cli.to_ascii_lowercase().as_str() {
-            "pi" => channel == "rpc",
-            "agy" | "claude" | "codex" | "gemini" => channel == "acp",
-            _ => false,
-        }
+    if let Some(entry) = catalog.iter().find(|entry| entry.id.eq_ignore_ascii_case(cli) && !entry.supported_channels.is_empty()) {
+        return entry.supported_channels.iter().any(|supported| supported == channel);
+    }
+    channel == "pty" || match cli.to_ascii_lowercase().as_str() {
+        "pi" => channel == "rpc",
+        "agy" | "claude" | "codex" | "gemini" => channel == "acp",
+        _ => false,
+    }
 }
 
-fn channel_is_current(member: &Member, channel: &str) -> bool {
-    format::member_channel(member) == if channel == "pty" { "terminal" } else { channel }
+const CHANNELS: [&str; 3] = ["rpc", "acp", "pty"];
+const TTL_OPTIONS: [(Option<u64>, &str); 7] = [
+    (None, "跟随模型默认"), (Some(300_000), "5m"), (Some(900_000), "15m"),
+    (Some(1_800_000), "30m"), (Some(3_300_000), "55m"), (Some(3_600_000), "60m"),
+    (Some(0), "关闭"),
+];
+const KEEPALIVE_OPTIONS: [(Option<bool>, &str); 3] = [
+    (None, "跟随团队默认"), (Some(true), "开启"), (Some(false), "关闭"),
+];
+
+fn current_channel(member: &Member) -> &'static str {
+    match format::member_channel(member) {
+        "terminal" => "pty",
+        channel => channel,
+    }
+}
+
+fn compatible_channel(cli: &str, member: &Member, catalog: &[crate::teams::TeamCli], current: &str) -> &'static str {
+    CHANNELS.into_iter().find(|channel| *channel == current && supports_channel_for_cli(cli, member, catalog, channel))
+        .or_else(|| CHANNELS.into_iter().find(|channel| supports_channel_for_cli(cli, member, catalog, channel)))
+        .unwrap_or("pty")
+}
+
+fn option_picker<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    picker: &selectors::DialogPickerState,
+    state: Entity<Option<T>>,
+    options: &'static [(Option<T>, &str)],
+    label: String,
+    disabled: bool,
+    cx: &App,
+) -> impl IntoElement + use<T> {
+    let selected = options.iter().position(|(value, _)| value == state.read(cx));
+    let choices = options.iter().enumerate().map(|(index, (_, label))| (index.to_string(), (*label).to_owned())).collect();
+    selectors::field_picker(
+        id.into(), picker, selected.map(|index| index.to_string()).unwrap_or_default(),
+        label, choices, disabled,
+        Rc::new(move |value, window, cx| {
+            if let Some((next, _)) = value.parse::<usize>().ok().and_then(|index| options.get(index)) {
+                state.update(cx, |value, cx| { *value = *next; cx.notify(); });
+                window.refresh();
+            }
+        }),
+        Rc::new(move |value| format!("{id}-option-{value}")), None, cx,
+    )
 }
 
 impl TeamsPanel {
@@ -194,7 +239,13 @@ impl TeamsPanel {
         let initial_limit = member.configured_context_limit_tokens;
         let cli = cx.new(|cx| InputState::new(window, cx).default_value(edit_cli));
         let model = cx.new(|cx| InputState::new(window, cx).default_value(edit_model));
+        let initial_channel = current_channel(member);
+        let initial_ttl = member.configured_cache_ttl_ms;
+        let initial_keepalive = member.configured_keepalive_enabled;
         let context_limit = cx.new(|_| initial_limit);
+        let channel = cx.new(|_| initial_channel);
+        let ttl = cx.new(|_| initial_ttl);
+        let keepalive = cx.new(|_| initial_keepalive);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&context_limit, |_, _, cx| cx.notify()).detach();
         self.member_editor_feedback = None;
@@ -222,7 +273,7 @@ impl TeamsPanel {
             } else {
                 Err(Message::WorkspaceTeamsWorkspaceAgentChanged)
             };
-            let current_channel =
+            let channel_label =
                 member.map(|member| format::member_channel_label(language, member)).unwrap_or("—");
             let timing_label = language.text(match timing {
                 Ok(ApplyTiming::Live) => Message::WorkspaceTeamsWorkspaceAgentLive,
@@ -232,23 +283,29 @@ impl TeamsPanel {
             let selected_cli = cli.read(cx).value().trim().to_owned();
             let typed_model = model.read(cx).value().trim().to_owned();
             let selected_limit = *context_limit.read(cx);
+            let catalog = panel.cli_catalog.as_deref().unwrap_or_default();
+            let selected_channel = member.map_or("pty", |member| {
+                compatible_channel(&selected_cli, member, catalog, channel.read(cx))
+            });
+            let selected_ttl = *ttl.read(cx);
+            let selected_keepalive = *keepalive.read(cx);
             let agent_changed = member.is_some_and(|member| {
                 (selected_cli.as_str(), typed_model.as_str()) != editor_agent(member)
+                    || (!is_coordinator(member) && selected_channel != current_channel(member))
             });
-            let limit_changed = member
-                .is_some_and(|member| selected_limit != member.configured_context_limit_tokens);
-            let changed = agent_changed || limit_changed;
-            let can_edit_context_limit =
-                panel.online && member.is_some_and(|member| !is_approver(member));
-            let limit_only = !agent_changed && limit_changed;
-            let catalog = panel.cli_catalog.as_deref().unwrap_or_default();
+            let settings_changed = member.is_some_and(|member| {
+                selected_limit != member.configured_context_limit_tokens
+                    || selected_ttl != member.configured_cache_ttl_ms
+                    || selected_keepalive != member.configured_keepalive_enabled
+            });
+            let can_edit_settings = panel.online && member.is_some_and(|member| !is_approver(member));
             let mut body = v_flex()
                 .gap_2()
                 .w_full()
                 .debug_selector(|| "teams-member-agent-dialog".into())
                 .child(views::detail_row(
                     language.text(Message::WorkspaceTeamsWorkspaceAgentChannel),
-                    current_channel.to_owned(),
+                    channel_label.to_owned(),
                     cx.theme().muted_foreground,
                 ))
                 .child(views::detail_row(
@@ -283,8 +340,15 @@ impl TeamsPanel {
                     .unwrap_or_else(|| selected_cli.clone());
                 let cli_input = cli.clone();
                 let model_reset = model.clone();
+                let channel_reset = channel.clone();
+                let member_for_cli = member.cloned();
+                let channel_catalog = catalog.to_vec();
                 let on_cli_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
                     if &*cli_input.read(cx).value() != value.as_str() {
+                        if let Some(member) = &member_for_cli {
+                            let next = compatible_channel(&value, member, &channel_catalog, channel_reset.read(cx));
+                            channel_reset.update(cx, |channel, cx| { *channel = next; cx.notify(); });
+                        }
                         cli_input.update(cx, |state, cx| {
                             state.set_value(value, window, cx);
                         });
@@ -450,40 +514,26 @@ impl TeamsPanel {
                         cx.theme().muted_foreground,
                     ));
             }
-            if timing.is_ok()
-                && !panel.data.daemon_offline
-                && let Some(member) = member.filter(|member| !is_coordinator(member))
-            {
+            if timing.is_ok() && let Some(member) = member.filter(|member| !is_coordinator(member)) {
                 let mut channels = h_flex().gap_1();
-                for channel in ["pty", "acp", "rpc"]
-                    .into_iter()
-                    .filter(|channel| supports_channel(member, channel))
-                {
-                    let active = channel_is_current(member, channel);
-                    let owner = owner.clone();
-                    let project = project.clone();
-                    let id = id.clone();
+                for choice in CHANNELS.into_iter().filter(|choice| supports_channel_for_cli(&selected_cli, member, catalog, choice)) {
+                    let active = choice == selected_channel;
+                    let channel = channel.clone();
                     channels = channels.child(
-                        selectors::selectable_chip(
-                            format!("teams-member-agent-channel-{channel}"),
-                            active,
-                        )
-                        .debug_selector(move || format!("teams-member-agent-channel-{channel}"))
-                        .label(channel.to_ascii_uppercase())
-                        .disabled(active || changed || busy)
-                        .on_click(move |_, _, cx| {
-                            if let Some(panel) = owner.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.submit_member_channel(&project, &id, channel, cx)
-                                });
-                            }
-                        }),
+                        selectors::selectable_chip(format!("teams-member-agent-channel-{choice}"), active)
+                            .debug_selector(move || format!("teams-member-agent-channel-{choice}"))
+                            .label(choice.to_ascii_uppercase())
+                            .disabled(active || busy)
+                            .on_click(move |_, window, cx| {
+                                channel.update(cx, |value, cx| { *value = choice; cx.notify(); });
+                                window.refresh();
+                            }),
                     );
                 }
                 body = body.child(channels);
             }
-            if let Some(member) = member.filter(|member| !is_approver(member)) {
-                            let current_value = match selected_limit {
+            if member.is_some_and(|member| !is_approver(member)) {
+                let current_value = match selected_limit {
                     Some(value) => value.to_string(),
                     None => "default".to_owned(),
                 };
@@ -514,7 +564,7 @@ impl TeamsPanel {
                         current_value,
                         display_label,
                         choices,
-                        !can_edit_context_limit,
+                        !can_edit_settings || busy,
                         on_limit_select,
                         limit_option_sel,
                         None,
@@ -526,6 +576,31 @@ impl TeamsPanel {
                             .text_color(cx.theme().muted_foreground)
                             .child("未设置沿用模型原生上限；超限且空闲时自动压缩（不超过模型真实上限）"),
                     );
+            }
+            if let Some(member) = member {
+                let selected_ttl_label = match selected_ttl {
+                    None => TTL_OPTIONS[0].1.to_owned(),
+                    Some(value) => ttl_label(value),
+                };
+                let effective_ttl = member.cache_ttl_ms.map(ttl_label).unwrap_or_else(|| "关闭".into());
+                let source = match member.cache_ttl_source.as_deref() {
+                    Some("member:team.json") => "成员配置",
+                    Some("model:cli-catalog") => "模型默认",
+                    Some("baseline") => "团队默认",
+                    _ => "当前策略",
+                };
+                let keepalive_label = KEEPALIVE_OPTIONS.iter().find(|(value, _)| *value == selected_keepalive).unwrap().1;
+                body = body
+                    .child(div().child("缓存过期重置 TTL"))
+                    .child(option_picker("teams-member-agent-cache-ttl", &picker, ttl.clone(), TTL_OPTIONS.as_slice(), selected_ttl_label, !can_edit_settings || busy, cx))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("当前生效 {effective_ttl} · {source}")))
+                    .child(div().child("缓存保活"))
+                    .child(option_picker("teams-member-agent-keepalive", &picker, keepalive.clone(), KEEPALIVE_OPTIONS.as_slice(), keepalive_label.into(), !can_edit_settings || busy, cx))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(match member.keepalive_enabled {
+                        Some(true) => "当前已开启",
+                        Some(false) => "当前已关闭",
+                        None => "当前状态未知",
+                    }));
             }
             if busy {
                 body =
@@ -546,17 +621,9 @@ impl TeamsPanel {
             let owner = owner.clone();
             let project = project.clone();
             let id = id.clone();
-            let cli = cli.clone();
-            let model = model.clone();
-            let context_limit = context_limit.clone();
-            let apply_enabled = !busy
-                && ((timing.is_ok() && agent_changed && !typed_model.is_empty())
-                    || (can_edit_context_limit
-                        && limit_changed
-                        && (!agent_changed || !typed_model.is_empty())));
-            let apply_label = language.text(if limit_only {
-                Message::WorkspaceTeamsSettingsModelApply
-            } else if timing == Ok(ApplyTiming::NextStart) {
+            let apply_enabled = !busy && (agent_changed || settings_changed)
+                && (!agent_changed || (timing.is_ok() && !typed_model.is_empty() && !selected_cli.is_empty()));
+            let apply_label = language.text(if agent_changed && timing == Ok(ApplyTiming::NextStart) {
                 Message::WorkspaceTeamsSettingsModelSaveOffline
             } else {
                 Message::WorkspaceTeamsSettingsModelApply
@@ -572,35 +639,11 @@ impl TeamsPanel {
                             .debug_selector(|| "teams-member-agent-apply".into())
                             .disabled(!apply_enabled)
                             .on_click(move |_, _, cx| {
-                                let cli = cli.read(cx).value().trim().to_owned();
-                                let model = model.read(cx).value().trim().to_owned();
-                                let limit = *context_limit.read(cx);
                                 if let Some(panel) = owner.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        let (agent_changed, limit_changed) = panel
-                                            .member_editor_target(&project, &id)
-                                            .map_or((false, false), |member| {
-                                                (
-                                                    (cli.as_str(), model.as_str()) != editor_agent(member),
-                                                    limit != member.configured_context_limit_tokens,
-                                                )
-                                            });
-                                        match (agent_changed, limit_changed) {
-                                            (false, true) => panel.submit_member_context_limit(
-                                                &project, &id, limit, None, cx,
-                                            ),
-                                            (true, false) => panel.submit_member_agent(
-                                                &project, &id, cli, model, cx,
-                                            ),
-                                            (true, true) => panel.submit_member_context_limit(
-                                                &project,
-                                                &id,
-                                                limit,
-                                                Some((cli, model)),
-                                                cx,
-                                            ),
-                                            (false, false) => {},
-                                        }
+                                        panel.submit_member_editor(&project, &id, MemberAgentSelection {
+                                            cli: selected_cli.clone(), model: typed_model.clone(), channel: Some(selected_channel.into()),
+                                        }, (selected_limit, selected_ttl, selected_keepalive), cx);
                                     });
                                 }
                             }),
@@ -621,316 +664,172 @@ impl TeamsPanel {
         apply_timing(self.online, self.data.daemon_offline, member)
     }
 
-    fn submit_member_agent(
+    fn submit_member_editor(
         &mut self,
         project: &str,
         id: &str,
-        cli: String,
-        model: String,
+        agent: MemberAgentSelection,
+        (limit, ttl, keepalive): (Option<u64>, Option<u64>, Option<bool>),
         cx: &mut Context<Self>,
     ) {
+        let key = (project.to_owned(), id.to_owned());
         let language = crate::gpui_shell::config::ui_language(cx);
-        let timing = match self.member_editor_timing(project, id) {
-            Ok(timing) => timing,
-            Err(reason) => {
-                self.member_editor_feedback = Some(MemberEditorFeedback {
-                    target: (project.to_owned(), id.to_owned()),
-                    success: false,
-                    message: language.text(reason).to_owned(),
-                });
-                cx.notify();
-                return;
-            },
+        let Some(member) = self.member_editor_target(project, id) else {
+            self.member_editor_feedback = Some(MemberEditorFeedback {
+                target: key, success: false, message: language.text(Message::WorkspaceTeamsWorkspaceAgentChanged).into(),
+            });
+            cx.notify();
+            return;
         };
-        if model.is_empty()
-            || self
-                .member_editor_target(project, id)
-                .is_some_and(|member| (cli.as_str(), model.as_str()) == editor_agent(member))
-        {
+        let coordinator = is_coordinator(member);
+        let changed_agent = (agent.cli.as_str(), agent.model.as_str()) != editor_agent(member)
+            || (!coordinator && agent.channel.as_deref() != Some(current_channel(member)));
+        let timing = self.member_editor_timing(project, id);
+        if changed_agent && let Err(reason) = timing {
+            self.member_editor_feedback = Some(MemberEditorFeedback {
+                target: key, success: false, message: language.text(reason).into(),
+            });
+            cx.notify();
             return;
         }
-        let key = (project.to_owned(), id.to_owned());
-        if !self.switching_models.insert(key.clone()) {
+        if !self.online || is_approver(member) || (changed_agent && (agent.cli.is_empty() || agent.model.is_empty())) {
             return;
         }
-        self.member_editor_feedback = None;
-        let request = self.switch_member_model_fn.clone();
-        let coordinator = self.member_editor_target(project, id).is_some_and(is_coordinator);
-        let endpoint = self.endpoint.clone();
-        let generation = self.generation;
-        let page = self.member_editor_page;
-        let group = self.active_thread_id();
-        let lookup = key.clone();
-        let submitted_cli = cli.clone();
-        let submitted_model = model.clone();
-        let task = cx.background_executor().spawn(async move {
+        let mut update = MemberSettingsUpdate {
+            agent: None,
+            context_limit_tokens: (limit != member.configured_context_limit_tokens).then_some(limit),
+            cache_ttl_ms: (ttl != member.configured_cache_ttl_ms).then_some(ttl),
+            keepalive_enabled: (keepalive != member.configured_keepalive_enabled).then_some(keepalive),
+        };
+        let settings_changed = update.context_limit_tokens.is_some() || update.cache_ttl_ms.is_some() || update.keepalive_enabled.is_some();
+        if changed_agent {
+            let mut agent = agent;
             if coordinator {
-                let client = endpoint.map(crate::teams::HubClient::new)
-                    .unwrap_or_else(fetch::default_hub_client);
-                return client.stage_next_start_agent(&lookup.0, &lookup.1, &submitted_cli, &submitted_model)
-                    .map(|agent| (MemberModelUpdateOutcome::SavedNextStart, Some(agent)))
-                    .map_err(|error| error.to_string());
+                agent.channel = None;
+            } else if !agent.channel.as_deref().is_some_and(|channel| {
+                supports_channel_for_cli(&agent.cli, member, self.cli_catalog.as_deref().unwrap_or_default(), channel)
+            }) {
+                return;
             }
-            request(&lookup.0, &lookup.1, &submitted_cli, &submitted_model, timing == ApplyTiming::Live)
-                .map(|outcome| (outcome, None))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.switching_models.remove(&key);
-                if panel.generation != generation
-                    || panel.member_editor_target(&key.0, &key.1).is_none()
-                {
-                    return;
-                }
-                let current_editor = panel.member_editor_page == page && panel.active_thread_id() == group;
-                match result {
-                    Ok((outcome, staged)) => {
-                        let cancelled = staged.as_ref().is_some_and(|result| result.pending_next_start.is_none());
-                        let effective_cli = panel
-                            .member_editor_target(&key.0, &key.1)
-                            .map(
-                                |member| {
-                                    if cli.is_empty() { member.cli.clone() } else { cli.clone() }
-                                },
-                            )
-                            .unwrap_or_default();
-                        let name = panel
-                            .member_editor_target(&key.0, &key.1)
-                            .map(format::member_name)
-                            .unwrap_or_default();
-                        if let Some(member) =
-                            panel.data.members.iter_mut().find(|member| member.id == key.1)
-                        {
-                            if let Some(staged) = staged {
-                                member.pending_next_start = staged.pending_next_start;
-                                member.cli = staged.current_live.cli;
-                                member.model = staged.current_live.model.unwrap_or_default();
-                                member.mode = staged.current_live.mode;
-                                member.effort = staged.current_live.effort;
-                            } else {
-                                if !cli.is_empty() && member.cli != cli {
-                                    member.cli = cli;
-                                    member.channel = None;
-                                    member.rpc = false;
-                                    member.supported_channels.clear();
-                                }
-                                member.model = model.clone();
-                            }
-                        }
-                        panel.reconcile_agent_stream(cx);
-                        let agent = if effective_cli.is_empty() {
-                            model
-                        } else {
-                            format!("{effective_cli} · {model}")
-                        };
-                        let detail = match outcome {
-                            MemberModelUpdateOutcome::HotSwitched => {
-                                Message::WorkspaceTeamsWorkspaceAgentApplied
-                            },
-                            MemberModelUpdateOutcome::SavedNextStart => {
-                                Message::WorkspaceTeamsWorkspaceAgentSaved
-                            },
-                        };
-                        let detail = if cancelled {
-                            "已取消主控待生效配置".to_owned()
-                        } else {
-                            language.format(detail, &[("name", &name), ("agent", &agent)])
-                        };
-                        if current_editor {
-                            panel.member_editor_feedback = Some(MemberEditorFeedback {
-                                target: key,
-                                success: true,
-                                message: detail.clone(),
-                            });
-                        }
-                        panel.feedback_success_detail(detail, cx);
-                        panel.start_fetch(cx);
-                    },
-                    Err(raw) => {
-                        let error = format::format_hub_action_error(language, &raw);
-                        if current_editor {
-                            panel.member_editor_feedback = Some(MemberEditorFeedback {
-                                target: key,
-                                success: false,
-                                message: error.clone(),
-                            });
-                        }
-                        panel.feedback_error(FeedbackSource::Member, error);
-                    },
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn submit_member_context_limit(
-        &mut self,
-        project: &str,
-        id: &str,
-        limit: Option<u64>,
-        then_agent: Option<(String, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(member) = self.member_editor_target(project, id) else { return };
-        if is_approver(member) || !self.online {
-            return;
+            update.agent = Some(agent);
         }
-        if then_agent.is_none() && member.configured_context_limit_tokens == limit {
-            return;
-        }
-        let key = (project.to_owned(), id.to_owned());
-        if !self.switching_models.insert(key.clone()) {
+        if !(changed_agent || settings_changed) || !self.switching_models.insert(key.clone()) {
             return;
         }
         self.member_editor_feedback = None;
+        let request = self.update_member_fn.clone();
         let endpoint = self.endpoint.clone();
-        let lookup = key.clone();
         let generation = self.generation;
         let page = self.member_editor_page;
         let group = self.active_thread_id();
+        let lookup = key.clone();
         let task = cx.background_executor().spawn(async move {
-            let client = endpoint.map(HubClient::new).unwrap_or_else(fetch::default_hub_client);
-            client
-                .update_member_context_limit(&lookup.0, &lookup.1, limit)
-                .map_err(|error| error.to_string())
+            if coordinator && changed_agent {
+                let client = endpoint.map(HubClient::new).unwrap_or_else(fetch::default_hub_client);
+                let staged = client.stage_next_start_member_settings(&lookup.0, &lookup.1, &update)
+                    .map_err(|error| error.to_string())?;
+                Ok((None, Some(staged), update))
+            } else {
+                let updated = request(endpoint, &lookup.0, &lookup.1, &update)?;
+                Ok::<_, String>((Some(updated), None, update))
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let mut proceed_agent = false;
             let _ = this.update(cx, |panel, cx| {
                 panel.switching_models.remove(&key);
-                if panel.generation != generation {
+                if panel.generation != generation || panel.member_editor_target(&key.0, &key.1).is_none() {
                     return;
                 }
-                if panel.member_editor_target(&key.0, &key.1).is_none() {
-                    return;
-                }
-                let language = crate::gpui_shell::config::ui_language(cx);
                 let current_editor = panel.member_editor_page == page && panel.active_thread_id() == group;
-                match result {
-                    Ok(updated) => {
-                        if let Some(member) = panel.data.members.iter_mut().find(|member| member.id == key.1) {
-                            member.configured_context_limit_tokens = updated.configured_context_limit_tokens;
-                            member.context_limit_tokens = updated.context_limit_tokens;
+                let (success, message) = match result {
+                    Ok((updated, staged, update)) => {
+                        let member = panel.data.members.iter_mut().find(|member| member.id == key.1).unwrap();
+                        let restarted = updated.as_ref().is_some_and(|result| result.restarted);
+                        if let Some(MemberSettingsResult { member: updated, .. }) = updated {
+                            apply_updated_member(member, updated, changed_agent);
                         }
+                        let cancelled = staged.as_ref().is_some_and(|result| result.pending_next_start.is_none());
+                        if let Some(staged) = staged {
+                            if let Some(limit) = update.context_limit_tokens {
+                                member.configured_context_limit_tokens = limit;
+                            }
+                            if let Some(ttl) = update.cache_ttl_ms {
+                                member.configured_cache_ttl_ms = ttl;
+                            }
+                            if let Some(keepalive) = update.keepalive_enabled {
+                                member.configured_keepalive_enabled = keepalive;
+                            }
+                            member.pending_next_start = staged.pending_next_start;
+                            member.cli = staged.current_live.cli;
+                            member.model = staged.current_live.model.unwrap_or_default();
+                            member.mode = staged.current_live.mode;
+                            member.effort = staged.current_live.effort;
+                        }
+                        let name = format::member_name(member);
+                        let (cli, model) = editor_agent(member);
+                        let message = if cancelled {
+                            "已取消主控待生效配置".to_owned()
+                        } else if changed_agent {
+                            let label = if restarted { Message::WorkspaceTeamsWorkspaceAgentApplied } else { Message::WorkspaceTeamsWorkspaceAgentSaved };
+                            language.format(label, &[("name", &name), ("agent", &format!("{cli} · {model}"))])
+                        } else if update.cache_ttl_ms.is_none() && update.keepalive_enabled.is_none()
+                            && let Some(limit) = update.context_limit_tokens
+                        {
+                            match limit {
+                                Some(_) => format!("已更新上下文上限为 {}（即时生效）", context_limit_label(limit)),
+                                None => "已恢复跟随模型默认上限（即时生效）".to_owned(),
+                            }
+                        } else {
+                            "已更新成员设置（即时生效）".to_owned()
+                        };
                         panel.reconcile_agent_stream(cx);
                         panel.start_fetch(cx);
-                        let message = match limit {
-                            None => "已恢复跟随模型默认上限（即时生效）".to_owned(),
-                            Some(_) => format!(
-                                "已更新上下文上限为 {}（即时生效）",
-                                context_limit_label(limit)
-                            ),
-                        };
-                        if current_editor {
-                            panel.member_editor_feedback = Some(MemberEditorFeedback {
-                                target: key.clone(),
-                                success: true,
-                                message,
-                            });
-                        }
-                        proceed_agent = then_agent.is_some();
-                    },
-                    Err(raw) => {
-                        let error = format::format_hub_action_error(language, &raw);
-                        if current_editor {
-                            panel.member_editor_feedback = Some(MemberEditorFeedback {
-                                target: key.clone(),
-                                success: false,
-                                message: error.clone(),
-                            });
-                        }
-                        panel.feedback_error(FeedbackSource::Member, error);
-                    },
-                }
-                cx.notify();
-            });
-            if proceed_agent && let Some((cli, model)) = then_agent {
-                let _ = this.update(cx, |panel, cx| {
-                    panel.submit_member_agent(&key.0, &key.1, cli, model, cx);
-                });
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn submit_member_channel(
-        &mut self,
-        project: &str,
-        id: &str,
-        channel: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let Ok(timing) = self.member_editor_timing(project, id) else { return };
-        if self.data.daemon_offline
-            || self.member_editor_target(project, id).is_none_or(|member| {
-                is_coordinator(member) || !supports_channel(member, channel) || channel_is_current(member, channel)
-            })
-        {
-            return;
-        }
-        let Some(endpoint) = self.endpoint.clone() else { return };
-        let key = (project.to_owned(), id.to_owned());
-        if !self.switching_models.insert(key.clone()) {
-            return;
-        }
-        self.member_editor_feedback = None;
-        let lookup = key.clone();
-        let generation = self.generation;
-        let page = self.member_editor_page;
-        let group = self.active_thread_id();
-        let task = cx.background_executor().spawn(async move {
-            HubClient::new(endpoint).set_member_channel(
-                &lookup.0,
-                &lookup.1,
-                channel,
-                timing == ApplyTiming::Live,
-            )
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.switching_models.remove(&key);
-                if panel.generation != generation {
-                    return;
-                }
-                let Some(member) = panel.member_editor_target(&key.0, &key.1) else { return };
-                let language = crate::gpui_shell::config::ui_language(cx);
-                let (success, message) = match result {
-                    Ok(restarted) => {
-                        let name = format::member_name(member);
-                        let label = if restarted {
-                            Message::WorkspaceTeamsWorkspaceAgentChannelFeedback
-                        } else {
-                            Message::WorkspaceTeamsWorkspaceAgentChannelSaved
-                        };
-                        panel.start_fetch(cx);
-                        (
-                            true,
-                            language.format(
-                                label,
-                                &[("member", &name), ("channel", &channel.to_ascii_uppercase())],
-                            ),
-                        )
-                    },
+                        panel.feedback_success_detail(message.clone(), cx);
+                        (true, message)
+                    }
                     Err(error) => {
-                        (false, format::format_hub_action_error(language, &error.to_string()))
-                    },
+                        let message = format::format_hub_action_error(language, &error);
+                        panel.feedback_error(FeedbackSource::Member, message.clone());
+                        (false, message)
+                    }
                 };
-                if panel.member_editor_page == page && panel.active_thread_id() == group {
-                    panel.member_editor_feedback =
-                        Some(MemberEditorFeedback { target: key, success, message });
+                if current_editor {
+                    panel.member_editor_feedback = Some(MemberEditorFeedback { target: key, success, message });
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
         cx.notify();
     }
+}
+
+fn ttl_label(value: u64) -> String {
+    match value {
+        0 => "关闭".into(),
+        _ if value % 60_000 == 0 => format!("{}m", value / 60_000),
+        _ => format!("{value}ms"),
+    }
+}
+
+fn apply_updated_member(member: &mut Member, updated: Member, changed_agent: bool) {
+    if changed_agent {
+        member.cli = updated.cli;
+        member.model = updated.model;
+        member.channel = updated.channel;
+        member.rpc = updated.rpc;
+        member.supported_channels = updated.supported_channels;
+        member.mode = updated.mode;
+        member.effort = updated.effort;
+    }
+    member.configured_context_limit_tokens = updated.configured_context_limit_tokens;
+    member.context_limit_tokens = updated.context_limit_tokens;
+    member.configured_cache_ttl_ms = updated.configured_cache_ttl_ms;
+    member.cache_ttl_ms = updated.cache_ttl_ms;
+    member.cache_ttl_source = updated.cache_ttl_source;
+    member.auto_ttl_reset = updated.auto_ttl_reset;
+    member.keepalive_enabled = updated.keepalive_enabled;
+    member.configured_keepalive_enabled = updated.configured_keepalive_enabled;
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -964,9 +863,9 @@ mod tests {
                 let worker =
                     Member { id: "worker".into(), state: "idle".into(), ..Default::default() };
                 panel.data.members = vec![worker.clone()];
-                panel.switch_member_model_fn = Arc::new(move |_, _, _, _, _| {
+                panel.update_member_fn = Arc::new(move |_, _, _, _| {
                     sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Ok(MemberModelUpdateOutcome::HotSwitched)
+                    unreachable!("invalid edits must not be submitted")
                 });
                 assert_eq!(panel.member_editor_timing("one", "worker"), Ok(ApplyTiming::Live));
                 for (project, member, expected) in [
@@ -988,7 +887,9 @@ mod tests {
                     ("other", worker, Message::WorkspaceTeamsWorkspaceAgentChanged),
                 ] {
                     panel.data.members[0] = member;
-                    panel.submit_member_agent(project, "worker", "pi".into(), "new".into(), cx);
+                    panel.submit_member_editor(project, "worker", MemberAgentSelection {
+                        cli: "pi".into(), model: "new".into(), channel: Some("rpc".into()),
+                    }, (None, None, None), cx);
                     let language = crate::gpui_shell::config::ui_language(cx);
                     let feedback = panel.member_editor_feedback.as_ref().unwrap();
                     assert!(!feedback.success);

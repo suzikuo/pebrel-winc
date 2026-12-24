@@ -74,6 +74,7 @@ fn surface_snapshot() -> TeamsSnapshot {
     ];
     let mut alpha = surface_project("alpha", "Alpha", "running");
     alpha.pending_approvals = 2;
+    alpha.unread_count = 7;
     let mut beta = surface_project("beta", "Beta", "degraded");
     beta.pending_approvals = 1;
     beta.daemon = Some(DaemonInfo {
@@ -356,6 +357,13 @@ fn sidebar_collapses_to_icon_rail_widens_chat_and_switches_team(cx: &mut TestApp
     assert!(window.debug_bounds("teams-workspace-project-alpha").is_some());
     assert!(window.debug_bounds("teams-workspace-project-beta").is_some());
     assert!(window.debug_bounds("teams-workspace-collapsed-badge-alpha").is_some());
+    assert!(window.debug_bounds("teams-workspace-collapsed-unread-alpha").is_some());
+    assert!(window.debug_bounds("teams-workspace-collapsed-unread-beta").is_none());
+    panel.read_with(window, |panel, _| {
+        let alpha = panel.data.all_projects.iter().find(|project| project.id == "alpha").unwrap();
+        let tip = format::workspace_team_attention_tip(alpha, "Alpha", "运行中", None, 2);
+        assert!(tip.contains("\n待审批 2\n未读消息 7"));
+    });
     assert!(window.debug_bounds("teams-workspace-collapsed-status-beta").is_some());
     assert!(window.debug_bounds("teams-workspace-collapsed-error-beta").is_some());
     assert!(window.debug_bounds("teams-chat-thread-design").is_none());
@@ -552,7 +560,7 @@ fn daemon_error_deserializes_and_surfaces_in_team_row_and_tooltip(cx: &mut TestA
     assert!(window.debug_bounds("teams-workspace-daemon-error-beta").is_some());
     panel.read_with(window, |panel, _| {
         let beta = panel.data.all_projects.iter().find(|project| project.id == "beta").unwrap();
-        let tip = format::workspace_team_tip(beta, "Beta", "异常", None);
+        let tip = format::workspace_team_attention_tip(beta, "Beta", "异常", None, beta.pending_approvals as usize);
         assert!(tip.contains("原因：invalid_project_config: policy.json.session_reset.lead_stale_reset_hours"), "{tip}");
         assert_eq!(format::project_daemon_error(beta), beta.daemon.as_ref().unwrap().error.as_deref());
         let running = panel.data.all_projects.iter().find(|project| project.id == "alpha").unwrap();

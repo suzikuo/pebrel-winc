@@ -215,6 +215,21 @@ impl HubClient {
         )
     }
 
+    pub fn stage_next_start_member_settings(
+        &self,
+        project: &str,
+        member: &str,
+        update: &super::MemberSettingsUpdate,
+    ) -> Result<NextStartResult, HubError> {
+        self.post_polish(
+            &format!(
+                "/api/projects/{}/members/{}/next-start-agent",
+                encode_path_segment(project), encode_path_segment(member),
+            ),
+            update,
+        )
+    }
+
     pub fn clear_thread(
         &self,
         project: &str,

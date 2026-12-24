@@ -745,14 +745,17 @@ test("B2 hub offline/online lead next-start staging and approval model offline",
   const project = init.data.project;
   const teamPath = path.join(project.bus, "team.json");
   // Offline staging works without a daemon and never touches member rows.
-  let res = await request(`/api/projects/${project.id}/members/lead/next-start-agent`, { cli: "qodercli", model: "offline-next" });
+  let res = await request(`/api/projects/${project.id}/members/lead/next-start-agent`, { cli: "qodercli", model: "offline-next", cache_ttl_ms: 0, keepalive_enabled: true });
   assert.equal(res.status, 200);
   assert.equal(res.data.pending_next_start.cli, "qodercli");
   assert.equal(res.data.pending_next_start.model, "offline-next");
   assert.equal(res.data.current_live.model, "default");
   let team = JSON.parse(fs.readFileSync(teamPath, "utf8"));
   assert.equal(team.members.find((m) => m.id === "lead").model, "default");
-  assert.equal(team.members.find((m) => m.id === "lead").pending_agent.model, "offline-next");
+  const offlineLead = team.members.find((m) => m.id === "lead");
+  assert.equal(offlineLead.pending_agent.model, "offline-next");
+  assert.equal(offlineLead.cache_ttl_ms, 0);
+  assert.equal(offlineLead.keepalive_enabled, true);
   // Offline approver model save reports next_start and writes approver.json.
   res = await request(`/api/projects/${project.id}/approval/config`, { approver_model: "offline-model" }, "PUT");
   assert.equal(res.status, 200);
@@ -782,13 +785,16 @@ test("B2 hub offline/online lead next-start staging and approval model offline",
     busDir: project.bus, projectRoot: root, port: 0, enablePebrel: false,
     pebrelListFn: () => ({ ok: false, error: "no_panes_in_fixture" }),
   });
-  res = await request(`/api/projects/${project.id}/members/lead/next-start-agent`, { cli: "pi", model: "online-next" });
+  res = await request(`/api/projects/${project.id}/members/lead/next-start-agent`, { cli: "pi", model: "online-next", cache_ttl_ms: null, keepalive_enabled: false });
   assert.equal(res.status, 200);
   assert.equal(res.data.pending_next_start.model, "online-next");
   assert.equal(res.data.apply_timing, "next_start");
   assert.equal(res.data.current_live.model, "default");
   team = JSON.parse(fs.readFileSync(teamPath, "utf8"));
-  assert.equal(team.members.find((m) => m.id === "lead").pending_agent.model, "online-next");
+  const onlineLead = team.members.find((m) => m.id === "lead");
+  assert.equal(onlineLead.pending_agent.model, "online-next");
+  assert.equal(Object.hasOwn(onlineLead, "cache_ttl_ms"), false);
+  assert.equal(onlineLead.keepalive_enabled, false);
   assert.ok(daemon.store.listAudit(20).some((row) => row.action === "member.next_start_agent_saved"));
 });
 

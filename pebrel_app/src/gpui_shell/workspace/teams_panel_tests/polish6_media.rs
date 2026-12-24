@@ -1224,11 +1224,14 @@ fn member_editor_context_limit_uses_immediate_patch_without_touching_agent_confi
     // Regular running member: limit-only patch does not trigger the CLI/model seam.
     let switches = Arc::new(Mutex::new(Vec::new()));
     let sink = switches.clone();
-    let original_switch = panel.read_with(window, |panel, _| panel.switch_member_model_fn.clone());
+    let original_switch = panel.read_with(window, |panel, _| panel.update_member_fn.clone());
+    let update_member = original_switch.clone();
     panel.update(window, |panel, _| {
-        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
-            sink.lock().unwrap().push(format!("{project}/{member}/{cli}/{model}/{live}"));
-            Ok(crate::teams::MemberModelUpdateOutcome::HotSwitched)
+        panel.update_member_fn = Arc::new(move |endpoint, project, member, update| {
+            if let Some(agent) = &update.agent {
+                sink.lock().unwrap().push(agent.cli.clone());
+            }
+            update_member(endpoint, project, member, update)
         });
     });
     panel.update_in(window, |panel, window, cx| panel.open_member_agent_editor("pm", window, cx));
@@ -1275,7 +1278,7 @@ fn member_editor_context_limit_uses_immediate_patch_without_touching_agent_confi
         method == "PATCH" && path.ends_with("/members/pm") && body.contains("\"context_limit_tokens\":null")
     }));
     assert!(switches.lock().unwrap().is_empty());
-    panel.update(window, |panel, _| panel.switch_member_model_fn = original_switch);
+    panel.update(window, |panel, _| panel.update_member_fn = original_switch);
     window.update(|window, cx| window.close_dialog(cx));
     draw(window);
 

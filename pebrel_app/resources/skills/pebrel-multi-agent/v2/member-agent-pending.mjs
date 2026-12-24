@@ -1,3 +1,4 @@
+import { applyMemberSettings, memberSettingOverrides } from "./member-settings.mjs";
 // Staged "next start" Agent configuration for coordinator seats.
 // The running member row stays untouched until a fresh launch actually uses the
 // staged config; re-binding the same session never migrates it.
@@ -154,6 +155,11 @@ export function stageNextStartAgentOnTeam(team, memberId, patch, { now = new Dat
   if (!isCoordinatorMember(member)) return { ok: false, error: "lead_only" };
   const built = buildNextStartAgent(member, patch);
   if (!built.ok) return built;
+  try {
+    applyMemberSettings(member, memberSettingOverrides(patch), null);
+  } catch (error) {
+    return { ok: false, error: error.code };
+  }
   const live = agentFieldsOf(member);
   const sameAsLive = AGENT_FIELDS.every((field) => normalizedField(built.desired, field) === normalizedField(live, field));
   if (sameAsLive) delete member.pending_agent;

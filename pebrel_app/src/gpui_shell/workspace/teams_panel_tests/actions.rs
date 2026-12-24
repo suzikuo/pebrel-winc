@@ -72,8 +72,8 @@ fn member_choices_scope_models_to_the_selected_cli_and_keep_offline_defaults() {
         assert!(fallback.iter().any(|(key, _)| key == id));
     }
     let catalog = [
-        TeamCli { id: "pi".into(), models: vec!["one".into(), "default".into()] },
-        TeamCli { id: "custom".into(), models: (1..=6).map(|i| format!("model-{i}")).collect() },
+        TeamCli { id: "pi".into(), supported_channels: vec![], models: vec!["one".into(), "default".into()] },
+        TeamCli { id: "custom".into(), supported_channels: vec![], models: (1..=6).map(|i| format!("model-{i}")).collect() },
     ];
     assert_eq!(selectors::clis(&catalog).len(), 2);
     let pi = selectors::models(&catalog, "PI", zh);
@@ -460,8 +460,10 @@ fn editor_saves_offline_cli_with_new_model(cx: &mut TestAppContext) {
 fn check_member_editor_cli_switch(cx: &mut TestAppContext, live: bool) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (panel, window) = open(cx);
+    window.simulate_resize(size(px(1050.), px(1080.)));
     let mut data = config_snapshot("manual", 120, false);
-    data.members[0].cli = "qodercli".into();
+    data.members[0].cli = "agy".into();
+    data.members[0].channel = Some("acp".into());
     data.members[0].model = if live { "default" } else { "old-model" }.into();
     data.members[0].state = if live { "idle" } else { "offline" }.into();
     data.members[0].current_job_id = None;
@@ -470,12 +472,15 @@ fn check_member_editor_cli_switch(cx: &mut TestAppContext, live: bool) {
     let sink = switches.clone();
     panel.update(window, |panel, cx| {
         panel.fetch = counting_fetch(data, calls.clone());
-        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
-            sink.lock().unwrap().push(format!("{project}/{member}/{cli}/{model}/{live}"));
-            Ok(if live {
-                crate::teams::MemberModelUpdateOutcome::HotSwitched
-            } else {
-                crate::teams::MemberModelUpdateOutcome::SavedNextStart
+        panel.update_member_fn = Arc::new(move |_, project, member, update| {
+            assert_eq!(update.cache_ttl_ms, Some(Some(0)));
+            assert_eq!(update.keepalive_enabled, Some(Some(true)));
+            let agent = update.agent.as_ref().unwrap();
+            let (cli, model) = (&agent.cli, &agent.model);
+            sink.lock().unwrap().push(format!("{project}/{member}/{cli}/{model}/{}/{live}", agent.channel.as_deref().unwrap()));
+            Ok(crate::teams::MemberSettingsResult {
+                member: Member { cli: cli.clone(), model: model.clone(), channel: agent.channel.clone(), ..Default::default() },
+                restarted: live,
             })
         });
         panel.set_active(true, None, cx);
@@ -487,15 +492,25 @@ fn check_member_editor_cli_switch(cx: &mut TestAppContext, live: bool) {
         click_control(window, selector);
         draw(window);
     }
+    assert!(window.debug_bounds("teams-member-agent-channel-rpc-checked").is_some());
+    assert!(window.debug_bounds("teams-member-agent-channel-acp").is_none());
     if !live {
+        click_control(window, "teams-member-agent-channel-pty");
+        draw(window);
+        assert!(window.debug_bounds("teams-member-agent-channel-pty-checked").is_some());
         click_control(window, "teams-member-agent-model-input");
         window.simulate_keystrokes("ctrl-a");
         window.simulate_input("new-model");
         draw(window);
     }
+    for selector in ["teams-member-agent-cache-ttl", "teams-member-agent-cache-ttl-option-6",
+        "teams-member-agent-keepalive", "teams-member-agent-keepalive-option-1"] {
+        click_control(window, selector);
+        draw(window);
+    }
     click_control(window, "teams-member-agent-apply");
     draw(window);
-    let expected = if live { "proj/m1/pi/default/true" } else { "proj/m1/pi/new-model/false" };
+    let expected = if live { "proj/m1/pi/default/rpc/true" } else { "proj/m1/pi/new-model/pty/false" };
     assert_eq!(*switches.lock().unwrap(), [expected]);
     panel.update(window, |panel, _| {
         let feedback = panel.member_editor_feedback.as_ref().unwrap();

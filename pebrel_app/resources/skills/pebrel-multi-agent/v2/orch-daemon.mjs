@@ -2650,6 +2650,7 @@ export async function startDaemon({
       cache_ttl_source: cache.cache_ttl_source,
       auto_ttl_reset: canAutoTtlReset(member, cache),
       keepalive_enabled: keepaliveEnabledFor(member, seed),
+      configured_keepalive_enabled: seed?.keepalive_enabled ?? null,
       pending_next_start: pendingAgentOf(seed),
       held_total: store.heldCount(member.id), held_batch_version: store.heldBatchVersion(member.id),
       waiting_permission: permissions.waiting_permission,

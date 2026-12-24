@@ -35,6 +35,16 @@ impl HubClient {
 
     /// Retry delivering an already recorded approval decision through the ACP
     /// recovery endpoint, preserving workspace and task ownership.
+    /// Archive an approval whose original delivery can no longer be used.
+    pub fn dismiss_approval(&self, project: &str, approval: &str) -> Result<(), HubError> {
+        let url = self.url(&format!(
+            "/api/projects/{}/approvals/{}/dismiss",
+            encode_path_segment(project), encode_path_segment(approval),
+        ));
+        self.execute_with_rejection("POST", &url, Some(b"{}"))?;
+        Ok(())
+    }
+
     pub fn recover_approval(
         &self,
         project_id: &str,

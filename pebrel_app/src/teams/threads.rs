@@ -667,6 +667,17 @@ impl HubClient {
         cli: &str,
         model: &str,
     ) -> Result<(), HubError> {
+        self.switch_agent(project_id, member_id, cli, model, None)
+    }
+
+    pub fn switch_agent(
+        &self,
+        project_id: &str,
+        member_id: &str,
+        cli: &str,
+        model: &str,
+        channel: Option<&str>,
+    ) -> Result<(), HubError> {
         let model = model.trim();
         if model.is_empty() {
             return Err(HubError::Rejected {
@@ -678,6 +689,9 @@ impl HubClient {
         let cli = cli.trim();
         if !cli.is_empty() {
             payload["cli"] = serde_json::json!(cli);
+        }
+        if let Some(channel) = channel {
+            payload["channel"] = serde_json::json!(channel);
         }
         let body =
             serde_json::to_vec(&payload).map_err(|error| HubError::Decode(error.to_string()))?;

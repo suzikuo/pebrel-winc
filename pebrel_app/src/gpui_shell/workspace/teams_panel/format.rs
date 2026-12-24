@@ -317,13 +317,20 @@ pub(super) fn project_daemon_error(project: &ProjectSummary) -> Option<&str> {
     project.daemon.as_ref()?.error.as_deref().map(str::trim).filter(|error| !error.is_empty())
 }
 
-pub(super) fn workspace_team_tip(
+pub(super) fn workspace_team_attention_tip(
     project: &ProjectSummary,
     name: &str,
     status: &str,
     root_label: Option<&str>,
+    pending_approvals: usize,
 ) -> String {
     let mut tip = format!("{name} · {status}");
+    if pending_approvals > 0 {
+        tip.push_str(&format!("\n待审批 {pending_approvals}"));
+    }
+    if project.unread_count > 0 {
+        tip.push_str(&format!("\n未读消息 {}", project.unread_count));
+    }
     if root_label.is_some() {
         tip.push_str(&format!("\n{}", project.root));
     }

@@ -139,6 +139,7 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
       configured_cache_ttl_ms: member.cache_ttl_ms ?? null,
       auto_ttl_reset: false,
       keepalive_enabled: Boolean(config && memberKeepaliveEnabled(member, member, config.keepalive, reviewer)),
+      configured_keepalive_enabled: member.keepalive_enabled ?? null,
       id: member.id, role: member.role, cli: member.cli, model: member.model ?? "default", mode: member.mode ?? null,
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,

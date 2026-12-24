@@ -12,7 +12,7 @@ use super::*;
 use crate::teams::{
     Approval, ApprovalConfig, ApprovalConfigUpdate, ApprovalDecisionOutcome, ApprovalDelivery,
     ApprovalRecoveryOutcome, CreateThreadOutcome, CreateThreadRequest, HubClient,
-    MemberModelUpdateOutcome, NewTeamMember, PermissionIssue, RecoverySummary, ScriptsSummary,
+    MemberSettingsResult, MemberSettingsUpdate, NewTeamMember, PermissionIssue, RecoverySummary, ScriptsSummary,
     TeamSnapshot, TeamTemplateCatalog, ThreadInfo, ThreadProtocol, discover_hub,
 };
 use std::time::Instant;
@@ -184,9 +184,10 @@ pub(in crate::gpui_shell::workspace) type TeamsRevokeMessage =
 /// Finalize/override a protocol discussion (`POST /api/projects/:id/threads/:tid/human_override`).
 pub(in crate::gpui_shell::workspace) type TeamsOverrideThread =
     Arc<dyn Fn(&str, &str, u64, &ThreadChange) -> Result<ThreadProtocol, String> + Send + Sync>;
-/// Switch or save a member's model (`switch-agent` when live, `PUT /team` when offline).
-pub(in crate::gpui_shell::workspace) type TeamsSwitchMemberModel = Arc<
-    dyn Fn(&str, &str, &str, &str, bool) -> Result<MemberModelUpdateOutcome, String> + Send + Sync,
+/// Apply the selected agent and member settings in one Hub request.
+pub(in crate::gpui_shell::workspace) type TeamsUpdateMember = Arc<
+    dyn Fn(Option<HubEndpoint>, &str, &str, &MemberSettingsUpdate)
+        -> Result<MemberSettingsResult, String> + Send + Sync,
 >;
 /// Fetch available CLI/model catalog (`GET /api/templates`).
 pub(in crate::gpui_shell::workspace) type TeamsTemplates =
@@ -865,26 +866,15 @@ pub(super) fn default_override_thread(
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn default_switch_member_model(
-    project_id: &str,
-    member_id: &str,
-    cli: &str,
-    model: &str,
-    live_switch: bool,
-) -> Result<MemberModelUpdateOutcome, String> {
-    let client = default_hub_client();
-    if live_switch {
-        client
-            .switch_member_model(project_id, member_id, cli, model)
-            .map(|()| MemberModelUpdateOutcome::HotSwitched)
-            .map_err(|error| error.to_string())
-    } else {
-        client
-            .update_member_model_roster(project_id, member_id, cli, model)
-            // Reloading the roster cannot update an Agent that is offline.
-            .map(|_| MemberModelUpdateOutcome::SavedNextStart)
-            .map_err(|error| error.to_string())
-    }
+pub(super) fn default_update_member(
+    endpoint: Option<HubEndpoint>,
+    project: &str,
+    member: &str,
+    update: &MemberSettingsUpdate,
+) -> Result<MemberSettingsResult, String> {
+    endpoint.map(HubClient::new).unwrap_or_else(default_hub_client)
+        .update_member(project, member, update)
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn default_templates() -> Result<TeamTemplateCatalog, String> {

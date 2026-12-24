@@ -60,6 +60,7 @@ mod rail_spinner;
 mod clear_history;
 mod chat_mentions;
 mod chat_joint;
+mod cold_start;
 mod chat_undo;
 mod command_center;
 mod create;
@@ -91,7 +92,7 @@ pub(super) use fetch::{
     TeamsDecide, TeamsFetch, TeamsFetchQuery, TeamsFetchResult, TeamsOverrideThread,
     TeamsRecover, TeamsReportContent, TeamsReports, TeamsResetRecovery, TeamsRestartMember,
     TeamsRevokeMessage, TeamsSendThreadMessage, TeamsSnapshot, TeamsStart, TeamsStop,
-    TeamsStopMember, TeamsSubmitCard, TeamsSwitchMemberModel, TeamsTemplates,
+    TeamsStopMember, TeamsSubmitCard, TeamsUpdateMember, TeamsTemplates,
     TeamsToggleRecovery, TeamsToggleScript, TeamsUpdateApproval, default_fetch,
 };
 use fetch::{
@@ -100,7 +101,7 @@ use fetch::{
     default_override_thread, default_recover, default_report_content, default_reports,
     default_reset_recovery, default_restart_member, default_revoke_message,
     default_send_thread_message, default_start, default_stop, default_stop_member,
-    default_switch_member_model, default_templates, default_toggle_recovery,
+    default_update_member, default_templates, default_toggle_recovery,
     default_toggle_script, default_update_approval, is_wsl_unc,
 };
 use format::{
@@ -440,6 +441,8 @@ pub(super) struct TeamsPanel {
     member_editor_page: u64,
     pub(super) create_thread_fn: TeamsCreateThread,
     pub(super) send_thread_message_fn: TeamsSendThreadMessage,
+    pub(super) cold_start_preference: cold_start::ColdStartPreference,
+    pub(super) reset_chat_session_fn: cold_start::ResetChatSession,
     pub(super) card_ui: cards::CardUiStore,
     pub(super) mark_thread_read_fn: TeamsMarkThreadRead,
     pub(super) revoke_message_fn: TeamsRevokeMessage,
@@ -456,7 +459,7 @@ pub(super) struct TeamsPanel {
     pub(super) save_multi_mention_default_fn: TeamsSaveChatPreference,
     pub(super) patch_thread_fn: fetch::TeamsPatchThread,
     pub(super) override_thread_fn: TeamsOverrideThread,
-    pub(super) switch_member_model_fn: TeamsSwitchMemberModel,
+    pub(super) update_member_fn: TeamsUpdateMember,
     pub(super) templates_fn: TeamsTemplates,
     pub(super) update_approval_fn: TeamsUpdateApproval,
     pub(super) add_member_fn: TeamsAddMember,
@@ -621,6 +624,8 @@ impl TeamsPanel {
             member_editor_page: 0,
             create_thread_fn: Arc::new(default_create_thread),
             send_thread_message_fn: Arc::new(default_send_thread_message),
+            cold_start_preference: cold_start::ColdStartPreference::load(),
+            reset_chat_session_fn: Arc::new(cold_start::reset_chat_session),
             card_ui: Default::default(),
             mark_thread_read_fn: Arc::new(default_mark_thread_read),
             revoke_message_fn: Arc::new(default_revoke_message),
@@ -632,7 +637,7 @@ impl TeamsPanel {
             save_multi_mention_default_fn,
             patch_thread_fn: Arc::new(fetch::default_patch_thread),
             override_thread_fn: Arc::new(default_override_thread),
-            switch_member_model_fn: Arc::new(default_switch_member_model),
+            update_member_fn: Arc::new(default_update_member),
             templates_fn: Arc::new(default_templates),
             update_approval_fn: Arc::new(default_update_approval),
             add_member_fn: Arc::new(default_add_member),

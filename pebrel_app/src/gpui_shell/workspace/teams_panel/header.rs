@@ -672,6 +672,8 @@ impl TeamsPanel {
         let allow_approval = approval_id.clone();
         let retry_project = project_id.clone();
         let retry_approval = approval.id.clone();
+        let dismiss_key = key.clone();
+        let can_dismiss = needs_retry && !approval.id.starts_with("issue:");
         let locate = approval.pane_id.map(|pane_id| {
             let debug = format!("teams-approval-locate-{}", approval.id);
             Button::new(SharedString::from(debug.clone()))
@@ -917,6 +919,17 @@ impl TeamsPanel {
                                     cx,
                                 );
                             })),
+                        )
+                    })
+                    .when(can_dismiss, |row| {
+                        let id = format!("teams-approval-dismiss-{}", dismiss_key.1);
+                        row.child(
+                            Button::new(SharedString::from(id.clone())).small().outline()
+                                .label("忽略").disabled(busy)
+                                .debug_selector(move || id.clone())
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.dismiss_approval(dismiss_key.0.clone(), dismiss_key.1.clone(), cx);
+                                })),
                         )
                     })
                     .children(locate),

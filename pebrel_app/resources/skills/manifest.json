@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.30",
+      "version": "2.8.31",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -156,12 +156,12 @@
           "len": 3902
         },
         "v2/local-overview.mjs": {
-          "sha256": "5aab0c2070881b9044208bfc9ff8b7a45bfc04073a5647eecf5fdebded3bd91a",
-          "len": 9231
+          "sha256": "90083dc8b25373d9a7682a8e6658c87bd440d721559088c57b6895edc09d0f2a",
+          "len": 9301
         },
         "v2/member-agent-pending.mjs": {
-          "sha256": "cd4af23144e11a5b36cb46b2b482f41caca55cd00552d358ad7e322c939fe4a7",
-          "len": 7813
+          "sha256": "9afc3252811a8727f34551204cbb6bf3a9fa39f562910bf918877a64165d5500",
+          "len": 8045
         },
         "v2/member-agent-runtime.mjs": {
           "sha256": "5283a9a9e44b0191afa7257264a2a94ea81ce8413b4c8ebb754a59ced23b22f7",
@@ -180,8 +180,8 @@
           "len": 16210
         },
         "v2/member-settings.mjs": {
-          "sha256": "1bfb4b23ac2ba2efc83c9f11bd7d7072229c06c3f71c333426a690d0315c643a",
-          "len": 1541
+          "sha256": "b29fcc896afe13e4b080affbe66af27402dfe76186e689f2de0f9768aea140c2",
+          "len": 1661
         },
         "v2/memory.mjs": {
           "sha256": "9ee41734749ba48fd337c66156b3d76b51840c5bb6ab6641de2811e3c210e98b",
@@ -208,8 +208,8 @@
           "len": 15032
         },
         "v2/orch-daemon.mjs": {
-          "sha256": "5914a86de0166ae54986d0c71761765c7a3a0ebf355441288f5dfbc1ab705d13",
-          "len": 341207
+          "sha256": "42258830c453a8a110c71c83c10d849b22cac7be6319289123d0001bd36bc303",
+          "len": 341276
         },
         "v2/orch-history.mjs": {
           "sha256": "252822d4a82a699702397d3aaec4df2e5af33f3e82778bcf67793cbbd44d46c7",
@@ -256,8 +256,8 @@
           "len": 7401
         },
         "v2/project-init.mjs": {
-          "sha256": "eeed3cd2d313d766cab11e62a9c201cdc010eb19bd3726c3e7524a976501dac4",
-          "len": 11457
+          "sha256": "cbac0a0d4677b2e82209029d58558467e20c6cefdcd8b0576b4fe5900a8d2a16",
+          "len": 11530
         },
         "v2/project-mounts.mjs": {
           "sha256": "cd8edd62746d0f9103fad8f858fc77e921249fea3c1502922e4fd6fefc48c909",

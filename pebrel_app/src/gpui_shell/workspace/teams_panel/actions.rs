@@ -156,9 +156,7 @@ impl TeamsPanel {
         let Some(key) = self.draft_key() else { return };
         self.update_revoked_reply();
         let submitted = self.draft_snapshot(cx);
-        let body = submitted.text.trim_end().to_owned();
-        let attachments = submitted.files.clone();
-        if body.is_empty() && attachments.is_empty() {
+        if submitted.text.trim_end().is_empty() && submitted.files.is_empty() {
             return;
         }
         if submitted.reply.as_ref().is_some_and(|(_, summary)| summary == chat_follow::REVOKED_REPLY) {
@@ -166,14 +164,35 @@ impl TeamsPanel {
             cx.notify();
             return;
         }
+        let draft = self.draft_state(cx);
+        let joint = chat_joint::sends_joint(self.multi_mention_default, submitted.joint_override, &draft.mentioned);
+        let recipients = self.cold_chat_recipients(&key.1, &draft.mentioned);
+        if recipients.is_empty() {
+            self.send_prepared_chat(key, submitted, joint, Vec::new(), window, cx);
+        } else {
+            self.confirm_cold_send(key, submitted, joint, recipients, window, cx);
+        }
+    }
+
+    pub(super) fn send_prepared_chat(
+        &mut self,
+        key: chat_follow::DraftKey,
+        submitted: chat_follow::SavedDraft,
+        joint: bool,
+        reset_members: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_sending || !self.online || self.data.daemon_offline || self.data.approval_config.daemon_offline {
+            return;
+        }
         let (project_id, thread_id) = key.clone();
+        let body = submitted.text.trim_end().to_owned();
+        let attachments = submitted.files.clone();
         let reply_id = submitted.reply.as_ref().map(|reply| reply.0.clone());
         let root = self.data.project.as_ref().map(|project| PathBuf::from(&project.root)).unwrap_or_default();
-        let joint = chat_joint::sends_joint(
-            self.multi_mention_default,
-            self.draft_joint_override,
-            &self.draft_state(cx).mentioned,
-        );
+        let endpoint = self.endpoint.clone();
+        let reset = self.reset_chat_session_fn.clone();
         if self.feedback.is_some() {
             self.feedback = None;
         }
@@ -182,6 +201,10 @@ impl TeamsPanel {
         let task = cx.background_executor().spawn(async move {
             if let Some(file) = attachments.iter().find(|file| !root.join(file).is_file()) {
                 return Err(format!("附件无法访问，请移除或重新选择：{file}"));
+            }
+            for member in reset_members {
+                reset(endpoint.clone(), &project_id, &member)
+                    .map_err(|error| format!("{member} 重置失败，草稿已保留：{error}"))?;
             }
             let body = if body.is_empty() { "请查看附件" } else { &body };
             (send_thread)(&project_id, &thread_id, body, reply_id.as_deref(), &attachments, joint)

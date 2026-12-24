@@ -30,6 +30,8 @@ pub struct TeamTemplateMember {
 pub struct TeamCli {
     pub id: String,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub supported_channels: Vec<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

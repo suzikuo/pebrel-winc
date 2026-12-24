@@ -375,13 +375,14 @@ fn workspace_member_entries_share_the_editor_and_failed_submission_preserves_inp
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let requests = calls.clone();
     panel.update(window, |panel, _| {
-        panel.switch_member_model_fn = Arc::new(move |project, member, cli, model, live| {
+        panel.update_member_fn = Arc::new(move |_, project, member, update| {
+            let agent = update.agent.as_ref().unwrap();
+            let (cli, model) = (&agent.cli, &agent.model);
             requests.lock().unwrap().push((
                 project.to_owned(),
                 member.to_owned(),
                 cli.to_owned(),
                 model.to_owned(),
-                live,
             ));
             Err("fixture rejected".into())
         });
@@ -402,7 +403,7 @@ fn workspace_member_entries_share_the_editor_and_failed_submission_preserves_inp
         assert_eq!(calls[0], calls[1]);
         assert_eq!(
             calls[0],
-            ("proj".into(), "m1".into(), "codex".into(), "new-model".into(), true)
+            ("proj".into(), "m1".into(), "codex".into(), "new-model".into())
         );
     }
     panel.read_with(window, |panel, _| assert_eq!(panel.data.members[0].model, "current"));
@@ -431,15 +432,15 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
         let mut requests = Vec::new();
         for (status, reply) in [
             ("409 Conflict", r#"{"ok":false,"error":"fixture rejected"}"#),
-            ("200 OK", r#"{"ok":true,"restarted":false}"#),
-            ("200 OK", r#"{"ok":true,"restarted":false}"#),
+            ("200 OK", r#"{"ok":true,"restarted":false,"member":{"cli":"codex","model":"current","channel":"acp"}}"#),
+            ("200 OK", r#"{"ok":true,"restarted":false,"member":{"cli":"codex","model":"current","channel":"pty"}}"#),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /api/projects/proj/members/m1/channel "));
+            assert!(line.starts_with("PATCH /api/projects/proj/members/m1 "));
             let mut len = 0;
             loop {
                 line.clear();
@@ -470,6 +471,22 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     click(window, "teams-chat-details");
     click(window, "teams-agent-capsule-m1");
     click(window, "teams-member-agent-channel-acp");
+    assert!(window.debug_bounds("teams-member-agent-feedback").is_none());
+    let apply_and_wait = |window: &mut VisualTestContext, expected_success: bool| {
+        click(window, "teams-member-agent-apply");
+        for _ in 0..50 {
+            draw(window);
+            if panel.read_with(window, |panel, _| {
+                panel.member_editor_feedback.as_ref().is_some_and(|feedback| feedback.success == expected_success)
+                    && panel.switching_models.is_empty()
+            }) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("member settings request did not complete with expected result");
+    };
+    apply_and_wait(window, false);
     assert!(window.debug_bounds("teams-member-agent-feedback").is_some());
     panel.read_with(window, |panel, _| {
         let feedback = panel.member_editor_feedback.as_ref().unwrap();
@@ -482,7 +499,7 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     saved.members[0].state = "offline".into();
     saved.members[0].channel = Some("acp".into());
     panel.update(window, |panel, _| panel.fetch = snapshot_fetch(saved));
-    click(window, "teams-member-agent-channel-acp");
+    apply_and_wait(window, true);
     panel.read_with(window, |panel, _| {
         let feedback = panel.member_editor_feedback.as_ref().unwrap();
         assert!(feedback.success && feedback.message.contains("下次上线生效"));
@@ -501,6 +518,7 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     });
     draw(window);
     click(window, "teams-member-agent-channel-pty");
+    apply_and_wait(window, true);
     panel.read_with(window, |panel, _| {
         let feedback = panel.member_editor_feedback.as_ref().unwrap();
         assert!(feedback.success && feedback.message.contains("下次上线生效"));
@@ -508,9 +526,9 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     assert_eq!(
         server.join().unwrap(),
         [
-            serde_json::json!({"channel":"acp","restart":false}),
-            serde_json::json!({"channel":"acp","restart":false}),
-            serde_json::json!({"channel":"pty","restart":true}),
+            serde_json::json!({"cli":"codex","model":"current","channel":"acp"}),
+            serde_json::json!({"cli":"codex","model":"current","channel":"acp"}),
+            serde_json::json!({"cli":"codex","model":"current","channel":"pty"}),
         ]
     );
 }
@@ -707,6 +725,143 @@ fn workspace_approval_strip_survives_channel_changes_and_exposes_recovery(cx: &m
     draw(window);
     click(window, "teams-workspace-approval-strip");
     assert!(window.debug_bounds("teams-approval-retry-ap1").is_some());
+}
+
+#[gpui::test]
+fn cold_start_confirms_once_preserves_the_draft_and_resets_serially(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("draft.txt"), "attachment").unwrap();
+    let mut data = workspace_snapshot();
+    data.project.as_mut().unwrap().root = directory.path().to_string_lossy().into_owned();
+    let active = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    data.members[0].last_session_active_at = Some(active.clone());
+    data.members[0].last_input_tokens = Some(52_000);
+    data.members.push(Member { id: "qa".into(), ..data.members[0].clone() });
+    data.members.push(Member { id: "auto".into(), auto_ttl_reset: true, ..data.members[0].clone() });
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reset_calls = calls.clone();
+    let send_calls = calls.clone();
+    let fail_reset = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail = fail_reset.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.cold_start_preference = Default::default();
+        panel.reset_chat_session_fn = Arc::new(move |_, project, member| {
+            assert_eq!(project, "proj");
+            reset_calls.lock().unwrap().push(format!("reset {member}"));
+            if member == "qa" && fail.load(Ordering::SeqCst) { Err("fixture reset rejected".into()) } else { Ok(()) }
+        });
+        panel.send_thread_message_fn = Arc::new(move |project, thread, body, reply, files, _| {
+            assert_eq!((project, thread, body, reply), ("proj", "general", "@m1 @qa @auto Draft", Some("original")));
+            assert_eq!(files, ["draft.txt"]);
+            send_calls.lock().unwrap().push("send".into());
+            Ok(None)
+        });
+        panel.refresh(cx);
+    });
+    draw(window);
+    click(window, "teams-chat-input");
+    window.simulate_input("@m1 @qa @auto Draft");
+    panel.update(window, |panel, cx| {
+        panel.reply = Some(("original".into(), "已知摘要".into()));
+        panel.chat_files = vec!["draft.txt".into()];
+        cx.notify();
+    });
+    draw(window);
+    let original = panel.update(window, |panel, cx| panel.current_draft_text(cx));
+    let assert_draft = |window: &mut VisualTestContext| panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_files, ["draft.txt"]);
+        assert_eq!(panel.reply.as_ref().map(|reply| reply.0.as_str()), Some("original"));
+    });
+    click(window, "teams-chat-send");
+    assert!(window.debug_bounds("teams-cold-start-dialog").is_some());
+    assert!(window.debug_bounds("teams-cold-start-member-m1").is_some());
+    assert!(window.debug_bounds("teams-cold-start-member-qa").is_some());
+    assert!(window.debug_bounds("teams-cold-start-member-auto").is_none());
+    click(window, "teams-cold-start-cancel");
+    assert!(calls.lock().unwrap().is_empty());
+    assert_draft(window);
+    panel.update(window, |panel, cx| assert_eq!(panel.current_draft_text(cx), original));
+
+    click(window, "teams-chat-send");
+    click(window, "teams-cold-start-reset-send");
+    assert_eq!(*calls.lock().unwrap(), ["reset m1", "reset qa"]);
+    assert_draft(window);
+    calls.lock().unwrap().clear();
+    fail_reset.store(false, Ordering::SeqCst);
+    click(window, "teams-chat-send");
+    click(window, "teams-cold-start-reset-send");
+    assert_eq!(*calls.lock().unwrap(), ["reset m1", "reset qa", "send"]);
+}
+
+#[gpui::test]
+fn workspace_dismiss_approval_posts_once_and_removes_the_card(cx: &mut TestAppContext) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = HubEndpoint { url: format!("http://{}", listener.local_addr().unwrap()) };
+    let dismissed = Arc::new(AtomicBool::new(false));
+    let recorded = dismissed.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        assert!(request.starts_with("POST /api/projects/proj/approvals/ap1/dismiss "), "{request}");
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() { break; }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(body, b"{}");
+        recorded.store(true, Ordering::SeqCst);
+        write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{{\"ok\":true}}").unwrap();
+    });
+    let (panel, window) = open_workspace(cx);
+    let mut data = workspace_snapshot();
+    data.approvals = snapshot().approvals;
+    data.approvals[0].delivery = Some(crate::teams::ApprovalDelivery { state: "delivery_failed".into(), ..Default::default() });
+    data.project.as_mut().unwrap().pending_approvals = 1;
+    data.all_projects = vec![data.project.clone().unwrap()];
+    panel.update(window, |panel, cx| {
+        let dismissed = dismissed.clone();
+        panel.fetch = Arc::new(move |_| {
+            let mut snapshot = data.clone();
+            if dismissed.load(Ordering::SeqCst) {
+                snapshot.approvals.clear();
+                snapshot.project.as_mut().unwrap().pending_approvals = 0;
+                snapshot.all_projects[0].pending_approvals = 0;
+            }
+            TeamsFetchResult { endpoint: Some(endpoint.clone()), online: true, snapshot: Ok(snapshot), matches: vec![] }
+        });
+        panel.refresh(cx);
+    });
+    draw(window);
+    click(window, "teams-workspace-approval-strip");
+    click(window, "teams-approval-dismiss-ap1");
+    for _ in 0..50 {
+        draw(window);
+        if panel.read_with(window, |panel, _| panel.data.approvals.is_empty()) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(dismissed.load(Ordering::SeqCst));
+    server.join().unwrap();
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.approvals.is_empty());
+        assert_eq!(panel.data.all_projects[0].pending_approvals, 0);
+    });
+    assert!(window.debug_bounds("teams-approval-ap1").is_none());
+    assert!(window.debug_bounds("teams-workspace-approval-strip").is_none());
 }
 
 #[gpui::test]

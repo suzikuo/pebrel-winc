@@ -344,24 +344,14 @@ impl TeamsPanel {
                     && self.data.project.as_ref().is_some_and(|bound| bound.id == project.id));
             let name = project_name(project).to_owned();
             let status = project_status_label(language, project);
-            let count = self
-                .workspace_approvals()
-                .iter()
-                .filter(|approval| approval.project_id == project.id)
-                .count()
-                .max(project.pending_approvals as usize);
-            let daemon_error = format::project_daemon_error(project).map(str::to_owned);
+            let count = self.workspace_approval_count(project);
+            let daemon_error = format::project_daemon_error(project);
             let busy = rail_spinner::project_busy(project, selected, &self.data);
-            let mut tip = format!("{name} · {status}");
-            if count > 0 {
-                tip.push_str(&format!("\n待审批 {count}"));
-            }
-            if let Some(error) = &daemon_error {
-                tip.push_str(&format!("\n原因：{error}"));
-            }
+            let tip = format::workspace_team_attention_tip(project, &name, &status, None, count);
             let id = project.id.clone();
             let selector = format!("teams-workspace-project-{id}");
             let badge_selector = format!("teams-workspace-collapsed-badge-{id}");
+            let unread_selector = format!("teams-workspace-collapsed-unread-{id}");
             let error_selector = format!("teams-workspace-collapsed-error-{id}");
             let status_selector = format!("teams-workspace-collapsed-status-{id}");
             let spinner_selector = format!("teams-workspace-collapsed-spinner-{id}");
@@ -452,6 +442,14 @@ impl TeamsPanel {
                                     .child(count.min(99).to_string()),
                             )
                         })
+                        .when(project.unread_count > 0, |circle| {
+                            circle.child(
+                                div().absolute().bottom(px(1.)).left(px(1.))
+                                    .size(px(8.)).rounded_full().bg(theme.primary)
+                                    .border_1().border_color(surface)
+                                    .debug_selector(move || unread_selector.clone()),
+                            )
+                        })
                         .when(has_error, |circle| {
                             circle.child(
                                 div()
@@ -506,6 +504,13 @@ impl TeamsPanel {
             .into_any_element()
     }
 
+    fn workspace_approval_count(&self, project: &ProjectSummary) -> usize {
+        self.workspace_approvals().iter()
+            .filter(|approval| approval.project_id == project.id && approval.is_actionable())
+            .count()
+            .max(project.pending_approvals as usize)
+    }
+
     fn workspace_team_row(
         &self,
         project: &ProjectSummary,
@@ -516,11 +521,7 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let status = project_status_label(language, project);
-        let count = self
-            .workspace_approvals()
-            .iter()
-            .filter(|approval| approval.project_id == project.id)
-            .count();
+        let count = self.workspace_approval_count(project);
         let name = project_name(project).to_owned();
         let id = project.id.clone();
         let selector = format!("teams-workspace-project-{id}");
@@ -536,7 +537,7 @@ impl TeamsPanel {
         let daemon_error = format::project_daemon_error(project).map(str::to_owned);
         let error_short = daemon_error.as_deref().map(|error| format::daemon_error_summary(error, 46));
         let error_selector = format!("teams-workspace-daemon-error-{id}");
-        let team_tip = format::workspace_team_tip(project, &name, &status, root_label.as_deref());
+        let team_tip = format::workspace_team_attention_tip(project, &name, &status, root_label.as_deref(), count);
         h_flex()
             .gap_1()
             .w_full()

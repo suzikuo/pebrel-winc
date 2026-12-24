@@ -140,6 +140,48 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    pub(super) fn dismiss_approval(&mut self, project: String, approval_id: String, cx: &mut Context<Self>) {
+        let key = (project, approval_id);
+        let Some(approval) = self.find_approval(&key.0, &key.1) else { return };
+        let Some(endpoint) = self.endpoint.clone() else { return };
+        if !approval.needs_retry() || approval.id.starts_with("issue:") || self.deciding.contains(&key)
+            || !self.recovering.insert(key.clone())
+        {
+            return;
+        }
+        let generation = self.generation;
+        let target = key.clone();
+        let task = cx.background_executor().spawn(async move {
+            HubClient::new(endpoint).dismiss_approval(&target.0, &target.1)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.recovering.remove(&key);
+                if panel.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if approval.is_pending() && panel.find_approval(&key.0, &key.1).is_some() {
+                            for project in panel.data.all_projects.iter_mut().chain(panel.data.project.iter_mut()) {
+                                if project.id == key.0 {
+                                    project.pending_approvals = project.pending_approvals.saturating_sub(1);
+                                }
+                            }
+                        }
+                        panel.remove_approval(&key.0, &key.1);
+                        panel.feedback_success_detail("已忽略审批".into(), cx);
+                        panel.start_fetch(cx);
+                    }
+                    Err(error) => panel.feedback_error(FeedbackSource::ApprovalRecovery, error.to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn apply_recovery_outcome(
         &mut self,
         project_id: &str,

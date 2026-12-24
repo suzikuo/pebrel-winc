@@ -304,6 +304,7 @@ impl TeamsPanel {
                 .default_value(current_timeout.to_string())
         });
 
+        let cold_start = cold_start::ColdStartSettings::new(self.cold_start_preference, window, cx);
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
@@ -419,6 +420,8 @@ impl TeamsPanel {
                     )
                     .child(mention_default_row),
             );
+
+            content = content.child(cold_start.render(owner.clone(), cx));
 
             // 1. Approval mode buttons
             let mut mode_buttons = h_flex().flex_1().min_w_0().items_center().gap_1().flex_wrap();

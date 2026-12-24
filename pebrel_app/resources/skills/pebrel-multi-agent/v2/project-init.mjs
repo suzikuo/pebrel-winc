@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { loadCatalog, modelEntries, normalizeCliName } from "../scripts/cli-catalog.mjs";
+import { channelInfo, loadCatalog, modelEntries, normalizeCliName } from "../scripts/cli-catalog.mjs";
 import { ensureGitExclude } from "../scripts/git-exclude.mjs";
 import { APPROVAL_MODES, loadRoleTemplates } from "./orch-config.mjs";
 import { parseWslUncPath } from "./project-paths.mjs";
@@ -39,6 +39,7 @@ export function listTeamTemplates() {
   const clis = Object.keys(catalog.clis).map((id) => ({
     id,
     models: [...new Set(["default", ...modelEntries(id).map((model) => model.id).filter(Boolean)])],
+    supported_channels: channelInfo(id).supported_channels,
   }));
   return { ok: true, default_template: DEFAULT_TEMPLATE, templates, clis };
 }

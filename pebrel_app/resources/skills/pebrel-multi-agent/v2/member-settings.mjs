@@ -10,7 +10,7 @@ function invalid(code) {
   return Object.assign(new Error(code), { code, status: 400 });
 }
 
-export function memberSettings(seed, member, input) {
+export function memberSettingOverrides(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalid("invalid_request");
   const settings = {};
   for (const [key, valid] of Object.entries(options)) {
@@ -19,6 +19,11 @@ export function memberSettings(seed, member, input) {
     if (value !== null && !valid(value)) throw invalid(`invalid_${key}`);
     settings[key] = value;
   }
+  return settings;
+}
+
+export function memberSettings(seed, member, input) {
+  const settings = memberSettingOverrides(input);
   const hasAgent = ["cli", "model", "channel"].some(key => Object.hasOwn(input, key));
   for (const key of ["cli", "model"]) {
     if (Object.hasOwn(input, key) && typeof input[key] !== "string") throw invalid("invalid_request");

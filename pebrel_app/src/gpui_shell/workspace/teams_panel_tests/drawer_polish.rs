@@ -243,6 +243,7 @@ fn dialog_model_picker_aligns_with_field_and_escape_closes_only_picker(cx: &mut 
         panel.fetch = snapshot_fetch(data);
         panel.cli_catalog = Some(vec![crate::teams::TeamCli {
             id: "claude".into(),
+            supported_channels: vec![],
             models: vec![
                 "anthropic/claude-sonnet-4".into(),
                 "anthropic/claude-opus-4".into(),
@@ -323,6 +324,7 @@ fn dialog_model_picker_flips_upward_when_near_viewport_bottom(cx: &mut TestAppCo
         panel.fetch = snapshot_fetch(data);
         panel.cli_catalog = Some(vec![crate::teams::TeamCli {
             id: "claude".into(),
+            supported_channels: vec![],
             models: (0..12).map(|i| format!("anthropic/claude-model-{i}")).collect(),
         }]);
         panel.refresh(cx);
@@ -428,11 +430,17 @@ fn custom_model_enter_keeps_typed_value_and_does_not_select_dropdown_item(cx: &m
         panel.fetch = snapshot_fetch(data);
         panel.cli_catalog = Some(vec![crate::teams::TeamCli {
             id: "claude".into(),
+            supported_channels: vec![],
             models: vec!["anthropic/claude-sonnet-4".into()],
         }]);
-        panel.switch_member_model_fn = Arc::new(move |_, _, cli, model, _| {
+        panel.update_member_fn = Arc::new(move |_, _, _, update| {
+            let agent = update.agent.as_ref().unwrap();
+            let (cli, model) = (&agent.cli, &agent.model);
             sink.lock().unwrap().push(format!("{cli}/{model}"));
-            Ok(crate::teams::MemberModelUpdateOutcome::HotSwitched)
+            Ok(crate::teams::MemberSettingsResult {
+                member: Member { cli: cli.clone(), model: model.clone(), channel: agent.channel.clone(), ..Default::default() },
+                restarted: true,
+            })
         });
         panel.refresh(cx);
     });
