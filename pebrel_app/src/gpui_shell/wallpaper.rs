@@ -852,6 +852,35 @@ pub(crate) fn test_install_visual_effects(cx: &mut App, opacity: f32, blur: Blur
     });
 }
 
+#[cfg(all(test, feature = "gpui-test-support"))]
+pub(crate) fn test_install_unified_wallpaper_effects(cx: &mut App, opacity: f32) {
+    let pixels = RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+    let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+    cx.set_global(VisualEffects {
+        opacity,
+        blur: BlurModeName::None,
+        tab_bar_material: pebrel_settings::TabBarMaterial::default(),
+        wallpaper: Some(Wallpaper {
+            path: PathBuf::from("test-unified-wallpaper.png"),
+            images: Some(WallpaperImages {
+                sharp: image.clone(),
+                blurred: image.clone(),
+                mica: image,
+            }),
+            stamp: None,
+            width: 2,
+            height: 2,
+        }),
+        generation: Arc::new(AtomicU64::new(0)),
+        loading: false,
+        kind: pebrel_settings::BackgroundMediaKind::Image,
+        layout: WallpaperLayout { cover_chrome: true, ..Default::default() },
+        animated: animated::Animated::default(),
+        #[cfg(feature = "video-background")]
+        scene_media: animated::Sources::default(),
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn test_apply_window_effects(cx: &mut App) {
     apply_window_effects(cx);

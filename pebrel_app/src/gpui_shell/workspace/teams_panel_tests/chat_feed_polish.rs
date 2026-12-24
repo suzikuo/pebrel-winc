@@ -466,7 +466,7 @@ fn message_header_shows_short_model_on_wide_hides_on_narrow_and_keeps_ctx_and_ti
 }
 
 #[gpui::test]
-fn collaboration_capsule_opens_the_same_roster_as_details(cx: &mut TestAppContext) {
+fn collaboration_capsule_opens_in_place_popover_then_member_detail(cx: &mut TestAppContext) {
     let (panel, window) = open(cx);
     window.simulate_resize(size(px(900.), px(640.)));
     let mut data = sample_snapshot();
@@ -481,8 +481,12 @@ fn collaboration_capsule_opens_the_same_roster_as_details(cx: &mut TestAppContex
     assert!(window.debug_bounds("teams-detail-close").is_none());
     click_control(window, "teams-chat-processing");
     draw(window);
+    assert!(window.debug_bounds("teams-collab-popover").is_some());
+    assert!(window.debug_bounds("teams-detail-close").is_none(), "capsule opens its own popover");
+    click_control(window, "teams-collab-member-dev");
+    draw(window);
     panel.read_with(window, |panel, _| {
-        assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Members));
+        assert_eq!(panel.chat_detail.top(), Some(&chat_details::ChatDetailView::Member("dev".into())));
     });
     assert!(window.debug_bounds("teams-detail-close").is_some());
 }

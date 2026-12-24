@@ -8,9 +8,13 @@ pub(super) const WIDE_WORKSPACE: f32 = 1100.;
 pub(super) const OVERLAY_WORKSPACE: f32 = 760.;
 pub(super) const STACKED_HEADER: f32 = 440.;
 
-pub(super) fn team_list_width(width: gpui::Pixels) -> gpui::Pixels {
+pub(super) const COLLAPSED_SIDEBAR_WIDTH: f32 = 56.;
+
+pub(super) fn team_list_width(width: gpui::Pixels, collapsed: bool) -> gpui::Pixels {
     if width < px(OVERLAY_WORKSPACE) {
         width.min(px(280.))
+    } else if collapsed {
+        px(COLLAPSED_SIDEBAR_WIDTH)
     } else if width < px(WIDE_WORKSPACE) {
         px(216.)
     } else {
@@ -43,6 +47,17 @@ pub(super) fn consume_composition_escape(
     }
 }
 
+fn project_status_label(language: crate::display::UiLanguage, project: &ProjectSummary) -> String {
+    match project.state.as_str() {
+        "running" => language.text(Message::WorkspaceTeamsWorkspaceRunning),
+        "idle" | "stopped" => language.text(Message::WorkspaceTeamsWorkspaceStopped),
+        "offline" => language.text(Message::WorkspaceTeamsWorkspaceOffline),
+        "degraded" => language.pick("异常", "Degraded"),
+        _ => language.text(Message::WorkspaceTeamsWorkspaceUnknown),
+    }
+    .to_owned()
+}
+
 fn is_stopped(project: &ProjectSummary) -> bool {
     !project.ephemeral
         && matches!(project.state.as_str(), "idle" | "stopped")
@@ -62,7 +77,7 @@ impl TeamsPanel {
             self.workspace_team_list_open = false;
             self.workspace_team_search_pending = false;
         }
-        let sidebar_width = team_list_width(width);
+        let sidebar_width = team_list_width(width, self.discussion_sidebar.collapsed);
         let content = v_flex()
             .flex_1()
             .min_w_0()
@@ -179,6 +194,9 @@ impl TeamsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if !overlay && self.discussion_sidebar.collapsed {
+            return self.render_collapsed_team_rail(window, cx);
+        }
         let search = (overlay || self.data.all_projects.len() > 6).then(|| {
             self.workspace_team_search
                 .get_or_insert_with(|| {
@@ -200,6 +218,7 @@ impl TeamsPanel {
             .map(|search| search.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
         let mut rows = v_flex().gap_2();
+        let border = cx.theme().border;
         let bound_missing =
             self.data.project.as_ref().filter(|bound| {
                 !self.data.all_projects.iter().any(|project| project.id == bound.id)
@@ -226,13 +245,24 @@ impl TeamsPanel {
             });
             let expanded = self.discussion_sidebar.is_expanded(&project.id);
             let row = self.workspace_team_row(project, selected, expanded, root_label, cx);
+            let group_selector = format!("teams-workspace-team-group-{}", project.id);
             rows = rows.child(
-                v_flex().w_full().min_w_0().gap_1()
-                    .when(selected, |group| group.debug_selector(|| "teams-workspace-active-group".into()))
-                    .child(row)
-                    .when(expanded, |group| group.child(
-                        div().pl_4().min_w_0().child(self.render_discussions(project, cx)),
-                    )),
+                v_flex().w_full().min_w_0()
+                    .debug_selector(move || group_selector.clone())
+                    .child(
+                        v_flex().w_full().min_w_0().gap_1()
+                            .when(selected, |group| group.debug_selector(|| "teams-workspace-active-group".into()))
+                            .child(row)
+                            .when(expanded, |group| group.child(
+                                div()
+                                    .debug_selector({
+                                        let id = project.id.clone();
+                                        move || format!("teams-workspace-thread-guide-{id}")
+                                    })
+                                    .ml(px(8.0)).pl_2().border_l_1().border_color(border).min_w_0()
+                                    .child(self.render_discussions(project, cx)),
+                            )),
+                    ),
             );
         }
         let theme = cx.theme();
@@ -243,11 +273,29 @@ impl TeamsPanel {
             .when_else(overlay, |surface| {
                 surface.bg(theme.popover).text_color(theme.popover_foreground)
             }, |surface| {
-                surface.bg(theme.muted).text_color(theme.foreground)
+                surface
+                    .bg(crate::gpui_shell::theme::teams_persistent_surface(theme.muted, 0.82, cx))
+                    .text_color(theme.foreground)
                     .border_r_1().border_color(theme.border)
             })
             .debug_selector(|| "teams-workspace-list".into())
-            .child(self.command_center_button(cx))
+            .child(
+                h_flex().w_full().min_w_0().items_center().gap_1()
+                    .child(div().flex_1().min_w_0().child(self.command_center_button(cx)))
+                    .when(!overlay, |row| row.child(
+                        Button::new("teams-sidebar-collapse-toggle")
+                            .small()
+                            .ghost()
+                            .icon(IconName::PanelLeft)
+                            .tooltip("收起团队列表")
+                            .aria_label("收起团队列表")
+                            .debug_selector(|| "teams-sidebar-collapse-toggle".into())
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.discussion_sidebar.collapsed = true;
+                                cx.notify();
+                            })),
+                    )),
+            )
             .when_some(search, |list, search| {
                 list.child(
                     div()
@@ -269,6 +317,162 @@ impl TeamsPanel {
             .into_any_element()
     }
 
+    fn render_collapsed_team_rail(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let surface = crate::gpui_shell::theme::teams_persistent_surface(theme.muted, 0.82, cx);
+        let mut rows = v_flex().w_full().items_center().gap_2();
+        let bound_missing = self.data.project.as_ref().filter(|bound| {
+            !self.data.all_projects.iter().any(|project| project.id == bound.id)
+        });
+        for project in self.data.all_projects.iter().chain(bound_missing) {
+            let selected = self.selected_project.as_deref() == Some(project.id.as_str())
+                || (self.selected_project.is_none()
+                    && self.data.project.as_ref().is_some_and(|bound| bound.id == project.id));
+            let name = project_name(project).to_owned();
+            let status = project_status_label(language, project);
+            let count = self
+                .workspace_approvals()
+                .iter()
+                .filter(|approval| approval.project_id == project.id)
+                .count()
+                .max(project.pending_approvals as usize);
+            let daemon_error = format::project_daemon_error(project).map(str::to_owned);
+            let mut tip = format!("{name} · {status}");
+            if count > 0 {
+                tip.push_str(&format!("\n待审批 {count}"));
+            }
+            if let Some(error) = &daemon_error {
+                tip.push_str(&format!("\n原因：{error}"));
+            }
+            let id = project.id.clone();
+            let selector = format!("teams-workspace-project-{id}");
+            let badge_selector = format!("teams-workspace-collapsed-badge-{id}");
+            let error_selector = format!("teams-workspace-collapsed-error-{id}");
+            let status_selector = format!("teams-workspace-collapsed-status-{id}");
+            let state_color = format::state_color(&theme, &project.state);
+            let avatar = member_identity::avatar(&project.id, 34.0);
+            let has_error = daemon_error.is_some();
+            let button = Button::new(SharedString::from(selector.clone()))
+                .small()
+                .ghost()
+                .w(px(44.0))
+                .h(px(44.0))
+                .p_0()
+                .flex_shrink_0()
+                .debug_selector(move || selector.clone())
+                .aria_label(tip.clone())
+                .tooltip(tip)
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.close_workspace_overlays(cx);
+                    panel.workspace_team_list_open = false;
+                    panel.workspace_team_search_pending = false;
+                    panel.workspace_conversation_focus_pending = true;
+                    panel.discussion_sidebar.expand(&id);
+                    panel.switch_project(id.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(40.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .when(selected, |circle| {
+                            circle.bg(theme.list_active).border_2().border_color(theme.ring)
+                        })
+                        .child(avatar)
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(1.0))
+                                .right(px(1.0))
+                                .size(px(9.0))
+                                .rounded_full()
+                                .bg(state_color)
+                                .border_1()
+                                .border_color(theme.muted)
+                                .debug_selector(move || status_selector.clone()),
+                        )
+                        .when(count > 0, |circle| {
+                            circle.child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .right(px(0.0))
+                                    .min_w(px(16.0))
+                                    .h(px(16.0))
+                                    .px_0p5()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(theme.danger)
+                                    .text_color(theme.danger_foreground)
+                                    .text_size(px(10.0))
+                                    .debug_selector(move || badge_selector.clone())
+                                    .child(count.min(99).to_string()),
+                            )
+                        })
+                        .when(has_error, |circle| {
+                            circle.child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.0))
+                                    .left(px(1.0))
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .bg(theme.danger)
+                                    .debug_selector(move || error_selector.clone()),
+                            )
+                        }),
+                );
+            rows = rows.child(button);
+        }
+        let expand = Button::new("teams-sidebar-collapse-toggle")
+            .small()
+            .ghost()
+            .icon(IconName::PanelLeft)
+            .tooltip("展开团队列表")
+            .aria_label("展开团队列表")
+            .debug_selector(|| "teams-sidebar-collapse-toggle".into())
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.discussion_sidebar.collapsed = false;
+                cx.notify();
+            }));
+        let command = self.compact_command_center_button(cx);
+        let create = self.compact_create_team_button(cx);
+        let ephemeral = self.ephemeral_compact_button(cx);
+        v_flex()
+            .size_full()
+            .p_1()
+            .gap_2()
+            .items_center()
+            .bg(surface)
+            .text_color(theme.foreground)
+            .border_r_1()
+            .border_color(theme.border)
+            .debug_selector(|| "teams-workspace-list".into())
+            .child(expand)
+            .child(command)
+            .child(
+                div()
+                    .id("workspace-team-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(rows),
+            )
+            .child(v_flex().w_full().items_center().gap_1().child(create).child(ephemeral))
+            .into_any_element()
+    }
+
     fn workspace_team_row(
         &self,
         project: &ProjectSummary,
@@ -278,12 +482,7 @@ impl TeamsPanel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let status = language.text(match project.state.as_str() {
-            "running" => Message::WorkspaceTeamsWorkspaceRunning,
-            "idle" | "stopped" => Message::WorkspaceTeamsWorkspaceStopped,
-            "offline" => Message::WorkspaceTeamsWorkspaceOffline,
-            _ => Message::WorkspaceTeamsWorkspaceUnknown,
-        });
+        let status = project_status_label(language, project);
         let count = self
             .workspace_approvals()
             .iter()
@@ -301,10 +500,19 @@ impl TeamsPanel {
         });
         let disclosure_label = format!("{verb} · {name}");
         let state_color = format::state_color(cx.theme(), &project.state);
+        let daemon_error = format::project_daemon_error(project).map(str::to_owned);
+        let error_short = daemon_error.as_deref().map(|error| format::daemon_error_summary(error, 46));
+        let error_selector = format!("teams-workspace-daemon-error-{id}");
+        let team_tip = format::workspace_team_tip(project, &name, &status, root_label.as_deref());
         h_flex()
             .gap_1()
             .w_full()
             .min_w_0()
+            .items_center()
+            .px_1()
+            .py_0p5()
+            .rounded(cx.theme().radius)
+            .when(selected, |row| row.border_1().border_color(cx.theme().border))
             .child(
                 Button::new(SharedString::from(disclosure_selector.clone()))
                     .small()
@@ -325,20 +533,30 @@ impl TeamsPanel {
                     .flex_1()
                     .min_w_0()
                     .debug_selector(move || selector.clone())
-                    .aria_label(format!("{name} · {status}"))
-                    .tooltip(if root_label.is_some() {
-                        format!("{name} · {status}\n{}", project.root)
-                    } else {
-                        format!("{name} · {status}")
-                    })
+                    .aria_label(team_tip.clone())
+                    .tooltip(team_tip)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(state_color))
                     .child(v_flex().flex_1().min_w_0()
-                        .child(div().truncate().child(name))
+                        .child(div().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
                         .child(div().truncate()
                             .text_size(cx.theme().font_size * (12. / 14.))
                             .line_height(cx.theme().font_size * (16. / 14.))
                             .font_weight(gpui::FontWeight::NORMAL)
-                            .child(root_label.map_or_else(|| status.to_owned(), |path| format!("{status} · {path}")))))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(root_label.map_or_else(|| status.to_owned(), |path| format!("{status} · {path}"))))
+                        .when_some(error_short, |column, error| {
+                            column.child(
+                                div()
+                                    .truncate()
+                                    .text_size(cx.theme().font_size * (12. / 14.))
+                                    .line_height(cx.theme().font_size * (16. / 14.))
+                                    .font_weight(gpui::FontWeight::NORMAL)
+                                    .text_color(cx.theme().danger)
+                                    .debug_selector(move || error_selector.clone())
+                                    .child(error),
+                            )
+                        }))
                     .when(count > 0, |button| {
                         button.child(
                             div()

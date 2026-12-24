@@ -1170,7 +1170,7 @@ impl TeamsPanel {
         if self.conversation_visible() {
             self.apply_workspace_focus(window, cx);
             let sidebar = if self.wide_chat && width >= px(chat_workspace::OVERLAY_WORKSPACE) {
-                chat_workspace::team_list_width(width)
+                chat_workspace::team_list_width(width, self.discussion_sidebar.collapsed)
             } else {
                 px(0.)
             };

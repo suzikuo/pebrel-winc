@@ -326,7 +326,7 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let theme_border = theme.border;
-        let theme_bg = theme.popover;
+        let theme_bg = crate::gpui_shell::theme::teams_persistent_surface(theme.popover, 0.88, cx);
         let theme_text = theme.popover_foreground;
         let radius_lg = theme.radius_lg;
         let Some(top) = self.chat_detail.top().cloned() else {

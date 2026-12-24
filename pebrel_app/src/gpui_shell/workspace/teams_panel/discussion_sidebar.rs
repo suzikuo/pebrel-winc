@@ -32,6 +32,8 @@ pub(super) struct DiscussionSidebar {
     projects: HashMap<String, ProjectDiscussions>,
     pub(super) new_discussion_project: Option<String>,
     pub(super) list_threads: ListDiscussions,
+    /// Docked left team rail collapsed into a 56px icon strip.
+    pub(super) collapsed: bool,
 }
 
 impl Default for DiscussionSidebar {
@@ -42,6 +44,7 @@ impl Default for DiscussionSidebar {
             list_threads: Arc::new(|endpoint, project_id| {
                 HubClient::new(endpoint).list_threads(project_id)
             }),
+            collapsed: false,
         }
     }
 }

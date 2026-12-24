@@ -73,19 +73,34 @@ impl TeamsPanel {
                 } else {
                     Message::WorkspaceTeamsCommandTitle
                 }))
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.create_team = None;
-                    panel.workspace_team_list_open = false;
-                    panel.report_preview = None;
-                    panel.report_task = None;
-                    panel.report_loading = None;
-                    if !panel.close_command_center() {
-                        panel.command_center = Some(CommandCenter::default());
-                    }
-                    panel.start_fetch(cx);
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_command_center(cx))),
         )
+    }
+
+    pub(super) fn compact_command_center_button(&self, cx: &mut Context<Self>) -> Button {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let label = language.text(Message::WorkspaceTeamsCommandTitle);
+        Button::new("teams-command-center")
+            .small()
+            .ghost()
+            .icon(IconName::PanelBottom)
+            .tooltip(label)
+            .aria_label(label)
+            .debug_selector(|| "teams-command-center".to_owned())
+            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_command_center(cx)))
+    }
+
+    fn toggle_command_center(&mut self, cx: &mut Context<Self>) {
+        self.create_team = None;
+        self.workspace_team_list_open = false;
+        self.report_preview = None;
+        self.report_task = None;
+        self.report_loading = None;
+        if !self.close_command_center() {
+            self.command_center = Some(CommandCenter::default());
+        }
+        self.start_fetch(cx);
+        cx.notify();
     }
 
     pub(super) fn close_command_center(&mut self) -> bool {

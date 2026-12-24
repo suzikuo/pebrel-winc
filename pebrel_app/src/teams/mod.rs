@@ -1352,6 +1352,9 @@ pub struct DaemonInfo {
     pub online: bool,
     #[serde(default)]
     pub url: Option<String>,
+    /// Hub-provided mount/start/config failure reason (`offline_reason`).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]

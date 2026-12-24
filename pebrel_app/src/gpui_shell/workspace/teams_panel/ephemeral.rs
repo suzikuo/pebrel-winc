@@ -129,6 +129,19 @@ impl TeamsPanel {
             .into_any_element()
     }
 
+    pub(super) fn ephemeral_compact_button(&self, cx: &mut Context<Self>) -> Button {
+        let hint = if self.temporary_project().is_some() { "拖入窗格加入本群" } else { "临时组团" };
+        Button::new("teams-ephemeral")
+            .small()
+            .ghost()
+            .tooltip(hint)
+            .aria_label(hint)
+            .debug_selector(|| "teams-ephemeral".into())
+            .disabled(self.ephemeral_busy())
+            .on_click(cx.listener(|panel, _, window, cx| panel.pick_panes(window, cx)))
+            .child(div().text_size(px(14.0)).child("⚡"))
+    }
+
     fn available_panes(&self, cx: &App) -> Vec<(i64, String)> {
         self.pane_choices
             .as_ref()

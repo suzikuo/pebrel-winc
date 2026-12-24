@@ -3,6 +3,7 @@
 mod chat_feed_polish;
 mod ephemeral;
 mod polish6_drawer;
+mod polish6_surfaces;
 mod rpc_stream;
 
 use super::*;

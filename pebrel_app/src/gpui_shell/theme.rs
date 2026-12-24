@@ -667,6 +667,44 @@ pub fn settings_hover_bg(cx: &App, strong: bool) -> Hsla {
     wash(Rgba::new(sk.accent.r, sk.accent.g, sk.accent.b, alpha))
 }
 
+/// Teams persistent panel surface that follows the global window transparency
+/// (including static unified-wallpaper mode where `card_surface_opacity` is 0).
+/// Opaque modes keep `base` untouched; independent popovers/dialogs must never
+/// call this helper and stay 100% opaque `popover`.
+pub fn teams_persistent_surface(base: Hsla, min_alpha: f32, cx: &App) -> Hsla {
+    let window = crate::gpui_shell::wallpaper::window_opacity(cx).clamp(0.0, 1.0);
+    let card = crate::gpui_shell::wallpaper::card_surface_opacity(cx).clamp(0.0, 1.0);
+    if cx.try_global::<crate::gpui_shell::wallpaper::VisualEffects>().is_none()
+        || (window >= 0.999 && card >= 0.999)
+    {
+        return base;
+    }
+    let unified = crate::gpui_shell::wallpaper::unified_workspace_backdrop(cx);
+    let driver = if unified { window } else { window.min(card) };
+    let floor = min_alpha.clamp(0.0, 1.0);
+    // Keep a readable floor while still letting the wallpaper show through
+    // softly even at the opaque end of unified static-wallpaper mode.
+    let alpha = (floor + (1.0 - floor) * 0.88 * driver).clamp(floor, 1.0);
+    // Translucent washes such as `list_active` must first be composited over
+    // the opaque popover panel; scaling their raw alpha would make own bubbles
+    // nearly invisible on a transparent conversation background.
+    let mut surface = if base.a < 0.999 {
+        let foreground = gpui::Rgba::from(base);
+        let background = gpui::Rgba::from(cx.theme().popover);
+        let blend = |front: f32, back: f32| front * foreground.a + back * (1.0 - foreground.a);
+        Hsla::from(gpui::Rgba {
+            r: blend(foreground.r, background.r),
+            g: blend(foreground.g, background.g),
+            b: blend(foreground.b, background.b),
+            a: 1.0,
+        })
+    } else {
+        base
+    };
+    surface.a = alpha;
+    surface
+}
+
 /// 按运行时主题重建窗口 chrome：先切组件库深浅模式垫底（未映射的长尾
 /// token 落在正确的底色系上），再用旧壳 [`Skin`] 覆写全部关键 token——
 /// 所有主题（含 Nord / Nord Light / Warm Sand）共用同一条 token 应用路径。启动、设置变更、系统外观变化
