@@ -586,6 +586,11 @@ impl TeamsPanel {
         if !adopt && let Some(choices) = &mut panes {
             choices.insert(0, (String::new(), language.text(Message::WorkspaceTeamsRosterOnly).to_owned()));
         }
+        let role_choices = selectors::roles(language);
+        let picker = selectors::DialogPickerState::with_ime_inputs(
+            cx,
+            &[&id_input, &role_input, &model_input, &pane_input],
+        );
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let muted = cx.theme().muted_foreground;
             let danger = cx.theme().danger;
@@ -637,6 +642,68 @@ impl TeamsPanel {
             let confirm_pane = pane_input.clone();
             let confirm_existing = existing_ids.clone();
 
+            let role_value = role_input.read(cx).value().to_string();
+            let role_input_sel = role_input.clone();
+            let on_role_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                if &*role_input_sel.read(cx).value() != value.as_str() {
+                    role_input_sel.update(cx, |state, cx| state.set_value(value, window, cx));
+                    window.refresh();
+                }
+            });
+            let role_option_sel: selectors::OptionSelectorFn =
+                Rc::new(|value| format!("teams-member-role-picker-option-{value}"));
+
+            let cli_value = cli_input.read(cx).value().to_string();
+            let cli_label = cli_choices
+                .iter()
+                .find(|(value, _)| value == &cli_value)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| cli_value.clone());
+            let cli_input_sel = cli_input.clone();
+            let model_reset = model_input.clone();
+            let on_cli_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                if &*cli_input_sel.read(cx).value() != value.as_str() {
+                    cli_input_sel.update(cx, |state, cx| state.set_value(value, window, cx));
+                    model_reset.update(cx, |state, cx| state.set_value("default", window, cx));
+                    window.refresh();
+                }
+            });
+            let cli_option_sel: selectors::OptionSelectorFn =
+                Rc::new(|value| format!("teams-member-cli-picker-option-{value}"));
+
+            let model_value = model_input.read(cx).value().to_string();
+            let model_choices = selectors::models(catalog, &cli, language);
+            let model_input_sel = model_input.clone();
+            let on_model_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                if &*model_input_sel.read(cx).value() != value.as_str() {
+                    model_input_sel.update(cx, |state, cx| state.set_value(value, window, cx));
+                    window.refresh();
+                }
+            });
+            let model_option_sel: selectors::OptionSelectorFn =
+                Rc::new(|value| format!("teams-member-model-picker-option-{value}"));
+
+            let pane_value = pane_input.read(cx).value().to_string();
+            let pane_choices = panes.clone();
+            let pane_label_current = pane_choices
+                .as_ref()
+                .and_then(|choices| {
+                    choices
+                        .iter()
+                        .find(|(value, _)| value == &pane_value)
+                        .map(|(_, label)| label.clone())
+                })
+                .unwrap_or_else(|| pane_value.clone());
+            let pane_input_sel = pane_input.clone();
+            let on_pane_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                if &*pane_input_sel.read(cx).value() != value.as_str() {
+                    pane_input_sel.update(cx, |state, cx| state.set_value(value, window, cx));
+                    window.refresh();
+                }
+            });
+            let pane_option_sel: selectors::OptionSelectorFn =
+                Rc::new(|value| format!("teams-member-pane-picker-option-{value}"));
+
             let mut form = v_flex()
                 .w_full()
                 .gap_2()
@@ -653,9 +720,17 @@ impl TeamsPanel {
                     role_label.clone(),
                     "teams-member-role-input",
                     "teams-member-role",
-                    Some(&role_input),
-                    Some(selectors::picker("teams-member-role-picker".into(), &role_input,
-                        selectors::roles(language), None, true, cx)),
+                    None,
+                    Some(selectors::combo_field_picker(
+                        "teams-member-role-picker".into(),
+                        &picker,
+                        &role_input,
+                        role_choices.clone(),
+                        on_role_select,
+                        role_option_sel,
+                        role_label.clone(),
+                        cx,
+                    )),
                     muted,
                 ))
                 .child(member_field(
@@ -663,17 +738,35 @@ impl TeamsPanel {
                     "teams-member-cli-input",
                     "teams-member-cli",
                     None,
-                    Some(selectors::picker("teams-member-cli-picker".into(), &cli_input,
-                        cli_choices, Some(&model_input), false, cx)),
+                    Some(selectors::field_picker(
+                        "teams-member-cli-picker".into(),
+                        &picker,
+                        cli_value,
+                        cli_label,
+                        cli_choices.clone(),
+                        false,
+                        on_cli_select,
+                        cli_option_sel,
+                        None,
+                        cx,
+                    )),
                     muted,
                 ))
                 .child(member_field(
                     model_label.clone(),
                     "teams-member-model-input",
                     "teams-member-model",
-                    Some(&model_input),
-                    Some(selectors::picker("teams-member-model-picker".into(), &model_input,
-                        selectors::models(catalog, &cli, language), None, true, cx)),
+                    None,
+                    Some(selectors::combo_field_picker(
+                        "teams-member-model-picker".into(),
+                        &picker,
+                        &model_input,
+                        model_choices,
+                        on_model_select,
+                        model_option_sel,
+                        model_label.clone(),
+                        cx,
+                    )),
                     muted,
                 ))
                 .child(member_field(
@@ -681,8 +774,20 @@ impl TeamsPanel {
                     "teams-member-pane-input",
                     "teams-member-pane",
                     panes.is_none().then_some(&pane_input),
-                    panes.clone().map(|choices| selectors::picker("teams-member-pane-picker".into(),
-                        &pane_input, choices, None, false, cx)),
+                    pane_choices.map(|choices| {
+                        selectors::field_picker(
+                            "teams-member-pane-picker".into(),
+                            &picker,
+                            pane_value,
+                            pane_label_current,
+                            choices,
+                            false,
+                            on_pane_select,
+                            pane_option_sel,
+                            None,
+                            cx,
+                        )
+                    }),
                     muted,
                 ))
                 .child(div().text_xs().text_color(muted).child(pane_hint.clone()));
@@ -696,7 +801,15 @@ impl TeamsPanel {
                 );
             }
 
-            teams_dialog(dialog, window, cx, 500.0, &scroll, form)
+            dialog::teams_dialog_with_picker(
+                dialog,
+                window,
+                cx,
+                500.0,
+                &scroll,
+                Some(&picker),
+                form,
+            )
                 .overlay_closable(true)
                 .title(title)
                 .footer(

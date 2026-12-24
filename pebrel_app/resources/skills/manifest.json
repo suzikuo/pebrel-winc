@@ -280,8 +280,8 @@
           "len": 530
         },
         "v2/provider-adapter.mjs": {
-          "sha256": "f774e52fb8b8da2b8f83a8fe9eb5bf4ee39b304698f365e2b458059934c7e8c7",
-          "len": 16958
+          "sha256": "ad81017d5363849d59ef79fd3a492be0f8cce1dfd6eb1a94163c4a55d70f1c78",
+          "len": 16986
         },
         "v2/qr.mjs": {
           "sha256": "dbfbe89c1c79338b3efd3ac9ca6e58b95cec8609611d8485bece06c4398c6d52",

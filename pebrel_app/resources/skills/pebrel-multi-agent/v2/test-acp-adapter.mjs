@@ -1054,3 +1054,95 @@ test("ACP compact follows the CLI catalog command and never sends undeclared sla
     }
   }
 });
+
+test("pane-less agy ACP switch-agent verifies the live candidate instead of rejecting stale_member_candidate", async (t) => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "orch-acp-headless-switch-"));
+  const bus = path.join(root, ".agent-bus");
+  const hostDir = path.join(root, "host");
+  await fs.promises.mkdir(bus, { recursive: true });
+  await fs.promises.mkdir(hostDir, { recursive: true });
+  const seed = {
+    id: "dev-acp",
+    role: "dev",
+    cli: "agy",
+    model: "gemini-4-hydrogen-high",
+    transport: "acp",
+    fallbacks: [{ cli: "agy", model: "gemini-4-neon-high" }],
+  };
+  const acpChildren = [];
+  const host = await startAgentRuntimeHost({
+    dir: hostDir,
+    createSession: (options) => {
+      const child = new FakeAcpChild();
+      child.onWrite = (done, msg) => {
+        done();
+        if (msg.method === "session/prompt") {
+          queueMicrotask(() => child.sendResult(msg.id, { stopReason: "end_turn" }));
+        }
+      };
+      acpChildren.push(child);
+      return new AcpAgentSession({ ...options, client: new AcpClient({ child }) });
+    },
+  });
+  await fs.promises.writeFile(path.join(hostDir, "host.json"), JSON.stringify(host.meta));
+  await fs.promises.writeFile(path.join(bus, "team.json"), JSON.stringify({ team: "switch", members: [seed] }));
+
+  let daemon;
+  const server = http.createServer((req, res) => daemon.handleRequest(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const mount = { id: "acp-headless-switch", url: `http://127.0.0.1:${server.address().port}`, runtimeHostDir: hostDir };
+  const panes = new Map();
+  const launchMemberAgentReal = (request) => launchMemberAgent({
+    ...request,
+    recordCandidate: (receipt) => {
+      request.recordCandidate(receipt);
+      if (receipt.rpc_session) {
+        void fetch(`${daemon.meta.url}/member-session/ready`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${daemon.meta.token}`,
+            "Content-Type": "application/json",
+            "X-Orch-Member": request.member.id,
+            "X-Orch-Member-Session": request.key,
+          },
+          body: "{}",
+        }).catch(() => {});
+      }
+    },
+  });
+  daemon = await orchFixture.standalone({
+    projectRoot: root,
+    busDir: bus,
+    mount,
+    pebrelListFn: () => ({ ok: true, result: { instance_generation: "g1", process_id: 1, panes: [...panes.values()] } }),
+    pebrelReadViewportFn: () => "❯\n",
+    pebrelSendFn: () => ({ ok: true }),
+    pebrelPaneCloseFn: () => ({ ok: true }),
+    memberAgentLaunch: launchMemberAgentReal,
+  });
+  t.after(async () => {
+    await daemon?.stop();
+    for (const c of acpChildren) c.stdin.once("finish", () => c.finish(0));
+    await host?.stop();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(root, { recursive: true, force: true });
+  });
+
+  daemon.store.upsertMember({ ...seed, pane_id: null, window_id: null, worktree: root, state: "idle" });
+  const existing = await daemon.rpcSessions.startResult({ ...seed, pane_id: null, window_id: null }, root);
+  assert.ok(existing.session, "expected an existing pane-less ACP session");
+  assert.equal(existing.session.pane.rpc_session, existing.session.id);
+  assert.equal(existing.session.pane.pane_id, null);
+
+  const response = await fetch(`${daemon.meta.url}/members/dev-acp/switch-agent`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${daemon.meta.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fallback_index: 0 }),
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(body.member.pane_id, null);
+  assert.equal(body.member.cli, "agy");
+  assert.equal(body.member.model, "gemini-4-neon-high");
+  assert.equal(daemon.memberQuota.frozen("dev-acp"), false);
+});

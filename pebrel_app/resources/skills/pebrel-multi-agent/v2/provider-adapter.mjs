@@ -255,6 +255,7 @@ export class BaseAgentSession extends EventEmitter {
     const waiting = Boolean(st.waitingInput || this.#pendingPermissions.size > 0);
     return {
       ...this.target,
+      rpc_session: this.id,
       session_started_at: this.#startedAt,
       can_compact: typeof this.#adapter.compact === 'function' && this.#adapter.canCompact !== false,
       context_limit_tokens: st.context_limit_tokens,

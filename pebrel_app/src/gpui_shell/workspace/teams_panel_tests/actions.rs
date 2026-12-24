@@ -546,13 +546,35 @@ fn adopt_pane_dialog_binds_active_pane_through_add_member_seam(cx: &mut TestAppC
     ] {
         assert!(window.debug_bounds(selector).is_some(), "{selector} must render");
     }
-    for pane in ["teams-member-pane-picker-option-4", "teams-member-pane-picker-option-9"] {
-        click_control(window, "teams-member-pane-picker");
-        draw(window);
-        click_control(window, pane);
-        draw(window);
-        assert!(window.debug_bounds("teams-member-pane-picker-checked").is_some());
+    // Collapsed triggers never carry a checkmark; the selected check lives in
+    // the expanded option list and follows the current pane value.
+    for checked in [
+        "teams-member-role-picker-checked",
+        "teams-member-cli-picker-checked",
+        "teams-member-model-picker-checked",
+        "teams-member-pane-picker-checked",
+    ] {
+        assert!(window.debug_bounds(checked).is_none(), "{checked} must not render");
     }
+    click_control(window, "teams-member-pane-picker");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-pane-picker-option-9-check").is_some());
+    assert!(window.debug_bounds("teams-member-pane-picker-option-4-check").is_none());
+    click_control(window, "teams-member-pane-picker-option-4");
+    draw(window);
+    click_control(window, "teams-member-pane-picker");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-pane-picker-option-4-check").is_some());
+    assert!(window.debug_bounds("teams-member-pane-picker-option-9-check").is_none());
+    click_control(window, "teams-member-pane-picker-option-9");
+    draw(window);
+    click_control(window, "teams-member-pane-picker");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-pane-picker-option-9-check").is_some());
+    window.simulate_keystrokes("escape");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-pane-picker-popup").is_none());
+    assert!(window.debug_bounds("teams-member-dialog").is_some());
     let confirm = window.debug_bounds("teams-add-member-confirm").expect("confirm button");
     window.simulate_click(confirm.center(), Modifiers::default());
     window.run_until_parked();

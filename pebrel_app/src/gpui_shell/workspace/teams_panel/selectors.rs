@@ -1,6 +1,7 @@
 //! Shared choice lists and dialog-compatible anchored pickers for Teams dialogs.
 use super::*;
 use crate::i18n::UiLanguage;
+use gpui_component::input::Input;
 use crate::teams::TeamCli;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,11 +35,27 @@ pub(super) fn selectable_row(
     label: String,
     selected: bool,
     highlighted: bool,
+    check_selector: Option<String>,
     cx: &App,
 ) -> gpui::Div {
     let theme = cx.theme();
     let highlight_bg = theme.list_active;
     let hover_bg = theme.secondary;
+    let check = div()
+        .w(px(14.0))
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .text_color(theme.primary);
+    let check = if selected {
+        let check = check.child("✓");
+        match check_selector {
+            Some(selector) => check.debug_selector(move || selector.clone()),
+            None => check,
+        }
+    } else {
+        check
+    };
     h_flex()
         .w_full()
         .min_w_0()
@@ -53,15 +70,7 @@ pub(super) fn selectable_row(
         .when(!highlighted && !selected, |row| row.hover(move |row| row.bg(hover_bg)))
         .text_color(if selected { theme.primary } else { theme.popover_foreground })
         .child(div().flex_1().min_w_0().truncate().child(label))
-        .child(
-            div()
-                .w(px(14.0))
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
-                .text_color(theme.primary)
-                .child(if selected { "✓" } else { "" }),
-        )
+        .child(check)
 }
 
 pub(super) type Choices = Vec<(String, String)>;
@@ -456,7 +465,13 @@ impl DialogPickerState {
                         gpui_component::tooltip::Tooltip::new(row_tip.clone()).build(window, cx)
                     })
                     .debug_selector(move || selector_copy.clone())
-                    .child(selectable_row(label, is_selected, is_highlighted, cx))
+                    .child(selectable_row(
+                        label,
+                        is_selected,
+                        is_highlighted,
+                        Some(format!("{selector}-check")),
+                        cx,
+                    ))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         on_select(row_value.clone(), window, cx);
@@ -641,61 +656,122 @@ pub(super) fn field_picker(
     measure_field(id, picker, trigger).into_any_element()
 }
 
-/// Legacy button-anchored picker for dialogs that don't yet own a
-/// `DialogPickerState` (keeps non-drawer dialogs working unchanged).
-pub(super) fn picker(
+/// Editable text field with a trailing chevron that opens the same dialog-owned
+/// anchored picker as `field_picker`. The collapsed trigger never shows a
+/// checkmark; the selected check stays in the expanded option list.
+pub(super) fn combo_field_picker(
     id: String,
+    picker: &DialogPickerState,
     input: &Entity<InputState>,
     choices: Choices,
-    model_to_reset: Option<&Entity<InputState>>,
-    editable: bool,
+    on_select: SelectFn,
+    option_selector: OptionSelectorFn,
+    aria_label: String,
     cx: &App,
 ) -> gpui::AnyElement {
-    let input = input.clone();
-    let model_to_reset = model_to_reset.cloned();
-    let current = input.read(cx).value();
-    let label = choices
-        .iter()
-        .find(|(value, _)| value.as_str() == &*current)
-        .map(|(_, label)| label.clone())
-        .unwrap_or_else(|| current.to_string());
-    let chosen = choices.iter().any(|(value, _)| value.as_str() == &*current);
-    let picker_id = id.clone();
-    selectable_chip(id.clone(), chosen)
-        .small()
-        .debug_selector(move || id.clone())
-        .dropdown_caret(true)
-        .when(!editable, |button| button.w_full().label(label))
-        .disabled(choices.is_empty())
-        .dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.scrollable(true).max_h(px(280.0));
-            for (value, label) in &choices {
-                let value = value.clone();
-                let input = input.clone();
-                let model = model_to_reset.clone();
-                let selected = value.as_str() == &*current;
-                let selector = format!("{picker_id}-option-{value}");
-                let label = label.clone();
-                menu = menu.item(
-                    PopupMenuItem::element(move |_, cx| {
-                        let selector = selector.clone();
-                        selectable_row(label.clone(), selected, false, cx)
-                            .debug_selector(move || selector.clone())
-                    })
-                    .on_click(move |_, window, cx| {
-                        if &*input.read(cx).value() != value.as_str() {
-                            input
-                                .update(cx, |state, cx| state.set_value(value.clone(), window, cx));
-                            if let Some(model) = &model {
-                                model
-                                    .update(cx, |state, cx| state.set_value("default", window, cx));
+    let theme = cx.theme();
+    let open = picker.is_open(&id);
+    let focus = picker.trigger_focus(&id, cx);
+    let state = picker.clone();
+    let key_state = picker.clone();
+    let close_state = picker.clone();
+    let toggle_id = id.clone();
+    let key_id = id.clone();
+    let debug_id = id.clone();
+    let close_id = id.clone();
+    let current_value = input.read(cx).value().to_string();
+    let key_current = current_value.clone();
+    let click_current = current_value.clone();
+    let key_choices = choices.clone();
+    let key_select = on_select.clone();
+    let key_option = option_selector.clone();
+    let key_focus = focus.clone();
+    let input_entity = input.clone();
+    let key_ime = input_entity.clone();
+    let toggle_enabled = !choices.is_empty();
+    let hover_bg = theme.secondary.opacity(0.6);
+    let ring = theme.ring;
+    let border = if open { theme.ring } else { theme.input };
+    let bg = theme.popover;
+    let icon_color = theme.muted_foreground;
+    let field = h_flex()
+        .w_full()
+        .min_w_0()
+        .h(px(32.0))
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .in_focus(move |style| style.border_color(ring))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .capture_any_mouse_down(move |_, window, cx| {
+                    if close_state.is_open(&close_id) {
+                        close_state.close(false, window, cx);
+                    }
+                })
+                .child(Input::new(input).appearance(false).w_full()),
+        )
+        .child(
+            h_flex()
+                .id(SharedString::from(id.clone()))
+                .track_focus(&focus)
+                .tab_index(0)
+                .role(gpui::Role::Button)
+                .aria_label(aria_label.clone())
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(aria_label.clone()).build(window, cx)
+                })
+                .debug_selector(move || debug_id.clone())
+                .h_full()
+                .w(px(28.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded_r_md()
+                .border_l_1()
+                .border_color(theme.border)
+                .when(toggle_enabled, |btn| {
+                    btn.cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
+                        .on_key_down(move |event, window, cx| {
+                            if is_activate_key(event, true) {
+                                cx.stop_propagation();
+                                key_state.toggle(
+                                    key_id.clone(),
+                                    key_choices.clone(),
+                                    key_current.clone(),
+                                    key_select.clone(),
+                                    key_option.clone(),
+                                    Some(key_focus.clone()),
+                                    Some(key_ime.clone()),
+                                    window,
+                                    cx,
+                                );
                             }
-                            window.refresh();
-                        }
-                    }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
+                        })
+                        .on_click(move |_, window, cx| {
+                            state.toggle(
+                                toggle_id.clone(),
+                                choices.clone(),
+                                click_current.clone(),
+                                on_select.clone(),
+                                option_selector.clone(),
+                                Some(focus.clone()),
+                                Some(input_entity.clone()),
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child(
+                    Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown })
+                        .xsmall()
+                        .text_color(icon_color),
+                ),
+        );
+    measure_field(id, picker, field).into_any_element()
 }

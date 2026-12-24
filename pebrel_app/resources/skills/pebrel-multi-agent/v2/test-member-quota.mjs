@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { launchMemberAgent } from "./member-agent-runtime.mjs";
+import { launchMemberAgent, verifyMemberCandidate } from "./member-agent-runtime.mjs";
 import { providerQuota, resumeTime, terminalQuota } from "./member-quota-signals.mjs";
 import { MemberQuota, memberOperationError, paneIdentity } from "./member-quota.mjs";
 import { PiAgentSession } from "./pi-agent-session.mjs";
@@ -528,4 +528,54 @@ test("a paused pane-less RPC member restarts once after stop and ignores late cl
   assert.equal(daemon.memberQuota.frozen("relay"), false);
   assert.equal(daemon.store.getMember("qa").state, "idle");
   assert.equal(probe.frozen("qa"), true);
+});
+
+test("pane-less Pi RPC switch-agent verifies the live candidate instead of rejecting stale_member_candidate", async (t) => {
+  const f = await fixture(t, { rpc: true });
+  const seed = member("dev", { cli: "pi", model: "default", transport: "rpc", worktree: f.root });
+  f.daemon.store.upsertMember({ ...seed, pane_id: null, window_id: null, pebrel_generation: null, pebrel_process_id: null, state: "idle" });
+  f.panes.delete(1);
+  const existing = await f.daemon.rpcSessions.startResult({ ...seed, pane_id: null, window_id: null }, f.root);
+  assert.ok(existing.session, "expected an existing pane-less RPC session");
+  assert.equal(existing.session.pane.rpc_session, existing.session.id);
+  assert.equal(existing.session.pane.pane_id, null);
+
+  // Use the real launcher and acknowledge MCP readiness as soon as the RPC candidate exists.
+  f.launch = (request) => launchMemberAgent({
+    ...request,
+    recordCandidate: (receipt) => {
+      request.recordCandidate(receipt);
+      if (receipt.rpc_session) {
+        void f.request("/member-session/ready", {}, {
+          "X-Orch-Member": request.member.id,
+          "X-Orch-Member-Session": request.key,
+        }).catch(() => {});
+      }
+    },
+  });
+  const result = await f.request("/members/dev/switch-agent", { cli: "pi", model: "default" });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.member.pane_id, null);
+  assert.equal(result.body.member.cli, "pi");
+  assert.equal(result.body.member.model, "default");
+  assert.equal(f.daemon.memberQuota.frozen("dev"), false);
+});
+
+test("pane-less candidate verification rejects a genuinely stale session identity with 409", async () => {
+  const candidate = { member_id: "dev", pane_id: null, window_id: null, rpc_session: "rpc-1",
+    agent: { kind: "pi", session_id: "session-a", generation: "gen-a" } };
+  const session = (sessionId) => ({
+    target: { member_id: "dev" },
+    pane: { member_id: "dev", pane_id: null, window_id: null, rpc_session: "rpc-1",
+      agent: { kind: "pi", session_id: sessionId, generation: "gen-a" } },
+  });
+  await verifyMemberCandidate(candidate, async () => ({ ok: true, result: { panes: [] } }), {
+    candidateSnapshot: async () => session("session-a"),
+  });
+  await assert.rejects(
+    verifyMemberCandidate(candidate, async () => ({ ok: true, result: { panes: [] } }), {
+      candidateSnapshot: async () => session("session-b"),
+    }),
+    (error) => error.code === "stale_member_candidate" && error.status === 409,
+  );
 });
