@@ -805,3 +805,159 @@ fn degraded_team_switch_drops_the_old_journal(cx: &mut TestAppContext) {
         assert!(panel.activity.broadcast.is_none());
     });
 }
+
+#[gpui::test]
+fn mixed_failure_keeps_the_fresh_aggregate_page(cx: &mut TestAppContext) {
+    // Same team: `/snapshot` fails while the independent `GET /api/activity`
+    // read succeeds with a page that also covers the other team.
+    let healthy = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a1",
+            1,
+            "alert",
+            true,
+            "m1 等待权限审批",
+        )]);
+        data.active_alerts = 1;
+        data.all_activity_events = vec![activity_event("x1", 7, "cache", false, "旧聚合页")];
+        data
+    };
+    let mixed = {
+        let mut data = degraded_snapshot("proj");
+        data.all_activity_events = vec![
+            activity_event("x2", 9, "cache", false, "新聚合页含 beta 团队"),
+            activity_event("x1", 7, "cache", false, "旧聚合页"),
+        ];
+        data
+    };
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![result_of(healthy), result_of(mixed)]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    click_control(window, "teams-segment-messages");
+    draw(window);
+    click_control(window, "teams-chat-thread-general");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, Some(1));
+    });
+
+    // The degraded poll inherits the per-team page and blocking count, but
+    // the aggregate page must be the fresh one, not the stale previous page.
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.data.activity_events.len(), 1);
+        assert_eq!(panel.data.active_alerts, 1);
+        let aggregate = &panel.data.all_activity_events;
+        assert_eq!(aggregate.len(), 2, "fresh aggregate page must survive");
+        assert_eq!(aggregate[0].id, "x2", "stale page must not be re-served");
+        // The aggregate request stayed on-demand: ordinary polls skip it, so
+        // only the drawer-driven poll carried the fresh page here.
+    });
+
+    // The all-teams timeline renders the fresh page, including the beta row.
+    click_control(window, "teams-activity-capsule");
+    draw(window);
+    click_control(window, "teams-activity-scope-all");
+    draw(window);
+    assert!(window.debug_bounds("teams-activity-row-x2").is_some());
+    assert!(window.debug_bounds("teams-activity-row-x1").is_some());
+}
+
+#[gpui::test]
+fn degraded_team_switch_keeps_the_fresh_aggregate_page(cx: &mut TestAppContext) {
+    let healthy = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a1",
+            1,
+            "alert",
+            false,
+            "proj 团队事件",
+        )]);
+        data.all_activity_events = vec![activity_event("x1", 7, "cache", false, "proj 旧聚合页")];
+        data
+    };
+    let mixed = {
+        let mut data = degraded_snapshot("beta");
+        data.all_activity_events = vec![activity_event("x2", 9, "cache", false, "beta 新聚合页")];
+        data
+    };
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![result_of(healthy), result_of(mixed.clone())]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, Some(1));
+    });
+
+    // The switch drops the old team's journal and cursor, but the fresh
+    // aggregate page rides the same poll and must not be zeroed.
+    panel.update(window, |panel, cx| {
+        panel.apply(
+            TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Ok(mixed.clone()),
+                matches: Vec::new(),
+            },
+            cx,
+        );
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.project_snapshot_unavailable);
+        assert_eq!(panel.data.project.as_ref().map(|p| p.id.as_str()), Some("beta"));
+        assert!(panel.data.activity_events.is_empty());
+        assert_eq!(panel.activity.seen_seq, None);
+        let aggregate = &panel.data.all_activity_events;
+        assert_eq!(aggregate.len(), 1);
+        assert_eq!(aggregate[0].id, "x2");
+    });
+}
+
+#[gpui::test]
+fn successful_empty_aggregate_clears_stale_entries(cx: &mut TestAppContext) {
+    let with_aggregate = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a1",
+            1,
+            "agent",
+            false,
+            "proj 团队事件",
+        )]);
+        data.all_activity_events = vec![activity_event("x1", 7, "cache", false, "旧聚合页")];
+        data
+    };
+    // A healthy poll whose aggregate read succeeded but returned an empty
+    // page: the stale entries must go, per-team events stay untouched.
+    let mut emptied = activity_snapshot(vec![activity_event(
+        "a1",
+        1,
+        "agent",
+        false,
+        "proj 团队事件",
+    )]);
+    assert!(emptied.all_activity_events.is_empty());
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = staged_fetch(vec![result_of(with_aggregate), result_of(emptied)]);
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.all_activity_events.len(), 1);
+    });
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.data.all_activity_events.is_empty());
+        assert_eq!(panel.data.activity_events.len(), 1);
+        assert_eq!(panel.activity.seen_seq, Some(1));
+    });
+}

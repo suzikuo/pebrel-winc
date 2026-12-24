@@ -201,6 +201,11 @@ pub(super) fn broadcast_candidate<'a>(
 /// team, keep the last successful page and blocking count so unresolved
 /// alerts keep warning; for a team switch, zero the old team's page so it
 /// cannot leak into the new one. Successful pages pass through untouched.
+///
+/// The all-teams aggregate page is owned by the independent
+/// `GET /api/activity` read, which succeeds even when the team snapshot
+/// fails, so it always passes through untouched — including an empty page
+/// clearing stale entries.
 pub(super) fn merge_degraded_snapshot(
     snapshot: &mut TeamsSnapshot,
     previous: &TeamsSnapshot,
@@ -213,11 +218,9 @@ pub(super) fn merge_degraded_snapshot(
     if same_team {
         snapshot.activity_events = previous.activity_events.clone();
         snapshot.active_alerts = previous.active_alerts;
-        snapshot.all_activity_events = previous.all_activity_events.clone();
     } else {
         snapshot.activity_events = Vec::new();
         snapshot.active_alerts = 0;
-        snapshot.all_activity_events = Vec::new();
     }
 }
 
@@ -1084,12 +1087,19 @@ mod tests {
             ..Default::default()
         });
         degraded.project_snapshot_unavailable = true;
+        // A fresh aggregate page rode the same degraded poll (the independent
+        // `GET /api/activity` read succeeded while the snapshot failed).
+        degraded.all_activity_events = vec![event(8, "cache", false)];
         merge_degraded_snapshot(&mut degraded, &healthy);
         assert_eq!(degraded.activity_events.len(), 2);
         assert_eq!(degraded.active_alerts, 1);
+        // The fresh aggregate page passes through; the stale one is not
+        // inherited over it.
         assert_eq!(degraded.all_activity_events.len(), 1);
+        assert_eq!(degraded.all_activity_events[0].id, "e8");
 
-        // Team switch: the old journal never leaks into the new team.
+        // Team switch: the old per-team journal never leaks into the new
+        // team, and the fresh aggregate page survives the switch.
         let mut degraded = TeamsSnapshot::default();
         degraded.project = Some(crate::teams::ProjectSummary {
             id: "beta".into(),
@@ -1097,9 +1107,21 @@ mod tests {
             ..Default::default()
         });
         degraded.project_snapshot_unavailable = true;
+        degraded.all_activity_events = vec![event(8, "cache", false)];
         merge_degraded_snapshot(&mut degraded, &healthy);
         assert!(degraded.activity_events.is_empty());
         assert_eq!(degraded.active_alerts, 0);
+        assert_eq!(degraded.all_activity_events.len(), 1);
+
+        // A successful but empty aggregate read clears stale entries.
+        let mut degraded = TeamsSnapshot::default();
+        degraded.project = Some(crate::teams::ProjectSummary {
+            id: "proj".into(),
+            root: "/work/proj".into(),
+            ..Default::default()
+        });
+        degraded.project_snapshot_unavailable = true;
+        merge_degraded_snapshot(&mut degraded, &healthy);
         assert!(degraded.all_activity_events.is_empty());
 
         // Healthy polls pass through untouched.
