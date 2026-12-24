@@ -60,10 +60,17 @@ fn member_field(
     picker: Option<gpui::AnyElement>,
     muted: gpui::Hsla,
 ) -> gpui::AnyElement {
+    let label_debug = format!("{selector}-label-{label}");
     v_flex()
         .w_full()
         .gap_1()
-        .child(div().text_xs().text_color(muted).child(label))
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .debug_selector(move || label_debug.clone())
+                .child(label),
+        )
         .child(
             h_flex()
                 .gap_1()
@@ -642,7 +649,6 @@ impl TeamsPanel {
             let confirm_pane = pane_input.clone();
             let confirm_existing = existing_ids.clone();
 
-            let role_value = role_input.read(cx).value().to_string();
             let role_input_sel = role_input.clone();
             let on_role_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
                 if &*role_input_sel.read(cx).value() != value.as_str() {
@@ -654,7 +660,7 @@ impl TeamsPanel {
                 Rc::new(|value| format!("teams-member-role-picker-option-{value}"));
 
             let cli_value = cli_input.read(cx).value().to_string();
-            let cli_label = cli_choices
+            let cli_label_current = cli_choices
                 .iter()
                 .find(|(value, _)| value == &cli_value)
                 .map(|(_, label)| label.clone())
@@ -671,7 +677,6 @@ impl TeamsPanel {
             let cli_option_sel: selectors::OptionSelectorFn =
                 Rc::new(|value| format!("teams-member-cli-picker-option-{value}"));
 
-            let model_value = model_input.read(cx).value().to_string();
             let model_choices = selectors::models(catalog, &cli, language);
             let model_input_sel = model_input.clone();
             let on_model_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
@@ -725,6 +730,7 @@ impl TeamsPanel {
                         "teams-member-role-picker".into(),
                         &picker,
                         &role_input,
+                        "teams-member-role",
                         role_choices.clone(),
                         on_role_select,
                         role_option_sel,
@@ -742,7 +748,7 @@ impl TeamsPanel {
                         "teams-member-cli-picker".into(),
                         &picker,
                         cli_value,
-                        cli_label,
+                        cli_label_current,
                         cli_choices.clone(),
                         false,
                         on_cli_select,
@@ -761,6 +767,7 @@ impl TeamsPanel {
                         "teams-member-model-picker".into(),
                         &picker,
                         &model_input,
+                        "teams-member-model",
                         model_choices,
                         on_model_select,
                         model_option_sel,
@@ -866,7 +873,6 @@ impl TeamsPanel {
                                 }),
                         ),
                 )
-                .on_ok(|_, _, _| false)
         });
     }
 

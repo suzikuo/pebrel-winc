@@ -1,6 +1,7 @@
 //! Hotfix regressions for the member add/adopt dialog picker migration.
 
 use super::*;
+use crate::i18n::{Message, UiLanguage};
 use crate::teams::NewTeamMember;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
 
@@ -110,6 +111,17 @@ fn add_member_dialog_pickers_align_stay_opaque_and_backfill_selection(cx: &mut T
         assert_picker_geometry(window, trigger, field, popup);
     }
 
+    // The CLI field title stays the localized field label instead of the selected CLI name.
+    let cli_title = UiLanguage::ZhCn.text(Message::WorkspaceTeamsCreateCli);
+    assert!(
+        window
+            .debug_bounds(Box::leak(
+                format!("teams-member-cli-input-label-{cli_title}").into_boxed_str()
+            ))
+            .is_some()
+    );
+    assert!(window.debug_bounds("teams-member-cli-input-label-qodercli").is_none());
+
     // Selected checks live in the expanded list only.
     click_control(window, "teams-member-cli-picker");
     draw(window);
@@ -123,11 +135,61 @@ fn add_member_dialog_pickers_align_stay_opaque_and_backfill_selection(cx: &mut T
     window.simulate_keystrokes("escape");
     draw(window);
 
+    // Role picker selection backfills the editable role field.
+    let role_value = selectors::roles(UiLanguage::ZhCn)[1].0.clone();
+    click_control(window, "teams-member-role-picker");
+    draw(window);
+    click_control(
+        window,
+        Box::leak(format!("teams-member-role-picker-option-{role_value}").into_boxed_str()),
+    );
+    draw(window);
+    assert_collapsed_triggers_have_no_checks(window);
+    click_control(window, "teams-member-role-picker");
+    draw(window);
+    assert!(
+        window
+            .debug_bounds(Box::leak(
+                format!("teams-member-role-picker-option-{role_value}-check").into_boxed_str()
+            ))
+            .is_some()
+    );
+    window.simulate_keystrokes("escape");
+    draw(window);
+
+    // Editing the model and switching CLI resets the model back to default.
+    let model_input = window.debug_bounds("teams-member-model-input").expect("model input");
+    window.simulate_click(model_input.center(), Modifiers::default());
+    window.simulate_keystrokes("ctrl-a");
+    window.simulate_input("custom-model");
+    draw(window);
+    click_control(window, "teams-member-cli-picker");
+    draw(window);
+    click_control(window, "teams-member-cli-picker-option-pi");
+    draw(window);
+    assert!(
+        window
+            .debug_bounds(Box::leak(
+                format!("teams-member-cli-input-label-{cli_title}").into_boxed_str()
+            ))
+            .is_some()
+    );
+    assert!(window.debug_bounds("teams-member-cli-input-label-pi").is_none());
+    click_control(window, "teams-member-model-picker");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-model-picker-option-default-check").is_some());
+    window.simulate_keystrokes("escape");
+    draw(window);
+
+    // Keyboard Down + Enter selects the next pane option and backfills it.
     click_control(window, "teams-member-pane-picker");
     draw(window);
     assert!(window.debug_bounds("teams-member-pane-picker-option--check").is_some());
-    click_control(window, "teams-member-pane-picker-option-4");
+    window.simulate_keystrokes("down");
     draw(window);
+    window.simulate_keystrokes("enter");
+    draw(window);
+    assert!(window.debug_bounds("teams-member-pane-picker-popup").is_none());
     assert_collapsed_triggers_have_no_checks(window);
     click_control(window, "teams-member-pane-picker");
     draw(window);
@@ -136,7 +198,7 @@ fn add_member_dialog_pickers_align_stay_opaque_and_backfill_selection(cx: &mut T
     window.simulate_keystrokes("escape");
     draw(window);
 
-    // Selecting pane 4 backfills the form value used by confirmation.
+    // Selecting role/pane and switching CLI/model backfills the form values used by confirmation.
     let id_input = window.debug_bounds("teams-member-id-input").expect("member id input");
     window.simulate_click(id_input.center(), Modifiers::default());
     window.simulate_input("dev2");
@@ -148,8 +210,9 @@ fn add_member_dialog_pickers_align_stay_opaque_and_backfill_selection(cx: &mut T
     assert!(window.debug_bounds("teams-member-dialog").is_none());
     let recorded = recorded.lock().unwrap();
     assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].role, role_value);
     assert_eq!(recorded[0].pane_id, Some(4));
-    assert_eq!(recorded[0].cli, "qodercli");
+    assert_eq!(recorded[0].cli, "pi");
     assert_eq!(recorded[0].model, "default");
 }
 

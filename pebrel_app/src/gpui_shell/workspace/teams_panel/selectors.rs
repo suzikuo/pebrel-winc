@@ -663,6 +663,7 @@ pub(super) fn combo_field_picker(
     id: String,
     picker: &DialogPickerState,
     input: &Entity<InputState>,
+    accessibility_id: &'static str,
     choices: Choices,
     on_select: SelectFn,
     option_selector: OptionSelectorFn,
@@ -699,7 +700,7 @@ pub(super) fn combo_field_picker(
         .min_w_0()
         .h(px(32.0))
         .items_center()
-        .rounded_md()
+        .rounded(theme.radius)
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -713,7 +714,12 @@ pub(super) fn combo_field_picker(
                         close_state.close(false, window, cx);
                     }
                 })
-                .child(Input::new(input).appearance(false).w_full()),
+                .child(
+                    Input::new(input)
+                        .appearance(false)
+                        .w_full()
+                        .accessibility_id(accessibility_id),
+                ),
         )
         .child(
             h_flex()
