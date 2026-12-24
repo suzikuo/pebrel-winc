@@ -41,6 +41,7 @@ pub(super) fn chat_listener<E: ?Sized>(
 }
 
 mod actions;
+mod activity;
 mod approvals;
 mod agent_stream;
 mod cards;
@@ -413,6 +414,8 @@ pub(super) struct TeamsPanel {
     /// Main-chat member/task detail stack and its focus owner.
     chat_detail: chat_details::ChatDetailState,
     pub(super) detail_focus: gpui::FocusHandle,
+    /// B12 activity journal UI state (capsule, timeline scope, toggles).
+    pub(super) activity: activity::ActivityUiState,
     rendered_chat_tail: Option<String>,
     chat_folds: chat_fold::ChatFoldState,
     /// Message stream cached independently of the composer so composer
@@ -607,6 +610,7 @@ impl TeamsPanel {
             follow_deferred: false,
             chat_detail: Default::default(),
             detail_focus: cx.focus_handle(),
+            activity: activity::ActivityUiState::new(cx),
             rendered_chat_tail: None,
             chat_folds: Default::default(),
             chat_feed: None,
@@ -829,6 +833,8 @@ impl TeamsPanel {
                     self.chat_anchor_live = None;
                     self.chat_jump_visible = false;
                     self.chat_unseen_count = 0;
+                    // The journal cursor and broadcast belong to one team.
+                    self.activity.reset_for_team_switch();
                     if self
                         .pending_reminder_jump
                         .as_ref()
@@ -847,6 +853,9 @@ impl TeamsPanel {
                     self.finish_team_switch(next.is_some(), None, cx);
                     changed = true;
                 }
+                // Journal cursor + gentle broadcast refresh on every snapshot,
+                // after the team-switch reset so a new team baselines quietly.
+                self.observe_activity(cx);
                 changed |= self.reconcile_agent_stream(cx);
                 self.sync_watchers_fold();
                 if self.resolve_pending_reminder_jump(cx) {

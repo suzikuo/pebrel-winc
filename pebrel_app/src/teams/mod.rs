@@ -411,8 +411,15 @@ impl HubClient {
         Ok(approvals)
     }
 
+    /// Team journal events for the bound team, newest first (`/snapshot`).
     pub fn snapshot(&self, project_id: &str) -> Result<TeamSnapshot, HubError> {
         self.get_json(&format!("/api/projects/{}/snapshot", encode_path_segment(project_id)))
+    }
+
+    /// Aggregate activity across every team (`GET /api/activity`), newest
+    /// first; feeds the all-teams timeline scope.
+    pub fn all_activity(&self, limit: u32) -> Result<ActivityPage, HubError> {
+        self.get_json(&format!("/api/activity?limit={limit}"))
     }
 
     /// Effective approval settings are available offline too (`daemon_offline`).
@@ -1468,6 +1475,13 @@ pub struct TeamSnapshot {
     /// Degradation codes (`history_missing`, `roster_invalid`, …).
     #[serde(default)]
     pub degradation: Vec<String>,
+    /// Team journal events, newest first. Hubs that predate the B12 activity
+    /// journal omit the field and decode to the empty page.
+    #[serde(default)]
+    pub activity_events: Vec<ActivityEvent>,
+    /// Backend count of unresolved blocking alerts for the bound team.
+    #[serde(default)]
+    pub active_alerts: u32,
 }
 
 impl Default for TeamSnapshot {
@@ -1490,8 +1504,108 @@ impl Default for TeamSnapshot {
             daemon_status: String::new(),
             degraded: false,
             degradation: Vec::new(),
+            activity_events: Vec::new(),
+            active_alerts: 0,
         }
     }
+}
+
+/// The five activity categories in the daemon's team journal (B12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActivityCategory {
+    /// Blocking/throttling alerts: quota pauses, approvals, recovery circuits.
+    Alert,
+    /// Cache invalidation and cold starts.
+    Cache,
+    /// Context resets and compaction.
+    ResetCompact,
+    /// Automatic keepalive refreshes.
+    Keepalive,
+    /// Agent configuration changes.
+    Agent,
+}
+
+impl ActivityCategory {
+    pub const ALL: [ActivityCategory; 5] = [
+        ActivityCategory::Alert,
+        ActivityCategory::Cache,
+        ActivityCategory::ResetCompact,
+        ActivityCategory::Keepalive,
+        ActivityCategory::Agent,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActivityCategory::Alert => "alert",
+            ActivityCategory::Cache => "cache",
+            ActivityCategory::ResetCompact => "reset_compact",
+            ActivityCategory::Keepalive => "keepalive",
+            ActivityCategory::Agent => "agent",
+        }
+    }
+
+    /// Unknown future categories decode as raw strings and never match.
+    pub fn parse(raw: &str) -> Option<ActivityCategory> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alert" => Some(ActivityCategory::Alert),
+            "cache" => Some(ActivityCategory::Cache),
+            "reset_compact" => Some(ActivityCategory::ResetCompact),
+            "keepalive" => Some(ActivityCategory::Keepalive),
+            "agent" => Some(ActivityCategory::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// One team journal event (B12). `category` stays a raw string so a future
+/// server-side category cannot fail the snapshot decode; unknown values render
+/// in the timeline but never drive the reminder capsule.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ActivityEvent {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub member_id: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub summary: String,
+    /// Structured payload (`idle_ms`, `prev_ctx`, `curr_ctx`, …) shown when a
+    /// timeline row is expanded.
+    #[serde(default)]
+    pub detail: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ActivityEvent {
+    pub fn category(&self) -> Option<ActivityCategory> {
+        ActivityCategory::parse(&self.category)
+    }
+
+    /// Stable timeline key when the journal has no explicit id.
+    pub fn row_key(&self) -> String {
+        if self.id.is_empty() { format!("seq:{}", self.seq) } else { self.id.clone() }
+    }
+}
+
+/// One activity page (`GET /api/activity` or the `/snapshot` projection).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ActivityPage {
+    #[serde(default)]
+    pub activity_events: Vec<ActivityEvent>,
+    #[serde(default)]
+    pub active_alerts: u32,
 }
 
 /// Self-healing counters shown in the overview watcher strip (spec §5.2).

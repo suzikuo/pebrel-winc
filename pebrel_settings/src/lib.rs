@@ -46,6 +46,8 @@ pub use custom_theme::{
     ThemeLayout, ThemeTypography, ThemeUiColors, ThemeValidationError, foreground_recommendations,
     meets_wcag_aa, wcag_contrast_ratio,
 };
+mod activity_preferences;
+pub use activity_preferences::ActivityReminderToggles;
 mod chat_preferences;
 pub use chat_preferences::MultiMentionDefault;
 mod ligatures;

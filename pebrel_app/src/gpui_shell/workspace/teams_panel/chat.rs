@@ -1329,6 +1329,7 @@ impl TeamsPanel {
             }))
             .children(status_bar)
             .children(self.pending_held_button(cx))
+            .child(self.render_activity_capsule(available, cx))
             .child(self.render_chat_detail_trigger(cx));
         v_flex().w_full().min_w_0().debug_selector(|| "teams-chat-header".into())
             .children(team)

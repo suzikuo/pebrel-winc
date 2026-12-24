@@ -22,6 +22,9 @@ pub(super) enum ChatDetailView {
     Tasks,
     Approvals,
     RunReports,
+    /// Team activity journal timeline (B12): mutually exclusive with the
+    /// other drawer roots, reusing the same slot, breakpoints and Esc stack.
+    Activity,
     Member(String),
     Task(String),
     Report(ChatReportRef),
@@ -84,6 +87,7 @@ impl TeamsPanel {
             self.reports_task = None;
             self.reports_loading = false;
         }
+        self.activity.filter_open = false;
         let previous = std::mem::take(&mut self.chat_detail);
         self.chat_detail = ChatDetailState::default();
         self.chat_detail.preserve_trigger_from(&previous);
@@ -197,6 +201,9 @@ impl TeamsPanel {
         if matches!(popped, ChatDetailView::RunReports) {
             self.reports_task = None;
             self.reports_loading = false;
+        }
+        if matches!(popped, ChatDetailView::Activity) {
+            self.activity.filter_open = false;
         }
         if self.chat_detail.report_body.is_some()
             || self.chat_detail.report_error.is_some()
@@ -323,6 +330,7 @@ impl TeamsPanel {
             ChatDetailView::HeldMembers => "有暂缓投递的成员".to_owned(),
             ChatDetailView::Approvals => language.text(Message::WorkspaceTeamsPendingApprovals).to_owned(),
             ChatDetailView::RunReports => language.text(Message::WorkspaceTeamsWorkspaceReportsByRun).to_owned(),
+            ChatDetailView::Activity => language.text(Message::WorkspaceTeamsActivityTitle).to_owned(),
             ChatDetailView::Members => {
                 let thread = self.active_thread_id();
                 self.data.threads.iter().find(|entry| entry.id == thread)
@@ -397,6 +405,7 @@ impl TeamsPanel {
             ],
             ChatDetailView::Approvals => self.render_detail_approvals(window, cx),
             ChatDetailView::RunReports => vec![self.render_reports_view(cx)],
+            ChatDetailView::Activity => vec![self.render_activity_timeline(cx)],
             ChatDetailView::Tasks => vec![self.render_task_list(cx)],
             ChatDetailView::HeldMembers => vec![self.render_held_members(cx)],
             ChatDetailView::Member(id) => vec![self.render_member_detail(id, cx)],

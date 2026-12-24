@@ -1670,4 +1670,74 @@ fn switch_cli_with_default_model_and_save_offline_roster() {
     }
 }
 
+#[test]
+fn snapshot_decodes_activity_events_and_alerts_or_defaults() {
+    let (client, _) = client_with(ok_json(
+        r#"{"members":[],
+            "activity_events":[
+              {"id":"a1","seq":12,"ts":"2026-12-24T10:00:00Z","project_id":"proj",
+               "member_id":"dev","category":"cache","kind":"cache_miss",
+               "severity":"warning","active":false,"summary":"dev 可能发生缓存失效",
+               "detail":{"idle_ms":4200,"prev_ctx":51000,"curr_ctx":98000}},
+              {"id":"a2","seq":11,"ts":"2026-12-24T09:00:00Z","member_id":null,
+               "category":"alert","kind":"approval_blocked","severity":"warning",
+               "active":true,"summary":"团队 等待权限审批","detail":{"approval_id":"ap1"}},
+              {"id":"a3","seq":10,"ts":"2026-12-24T08:00:00Z","category":"quantum"}
+            ],
+            "active_alerts":1}"#,
+    ));
+    let snapshot = client.snapshot("proj").expect("snapshot");
+    assert_eq!(snapshot.active_alerts, 1);
+    assert_eq!(snapshot.activity_events.len(), 3);
+    let cache = &snapshot.activity_events[0];
+    assert_eq!(cache.id, "a1");
+    assert_eq!(cache.seq, 12);
+    assert_eq!(cache.project_id, "proj");
+    assert_eq!(cache.member_id.as_deref(), Some("dev"));
+    assert_eq!(cache.category(), Some(crate::teams::ActivityCategory::Cache));
+    assert!(!cache.active);
+    assert_eq!(cache.detail.get("idle_ms"), Some(&serde_json::json!(4200)));
+    let alert = &snapshot.activity_events[1];
+    assert_eq!(alert.category(), Some(crate::teams::ActivityCategory::Alert));
+    assert!(alert.active);
+    assert_eq!(alert.member_id, None);
+    // Unknown future categories stay readable and never match a toggle.
+    assert_eq!(snapshot.activity_events[2].category(), None);
+    // Hubs that predate the journal decode to the empty page.
+    let (client, _) = client_with(ok_json(r#"{"members":[]}"#));
+    let snapshot = client.snapshot("p").expect("snapshot");
+    assert!(snapshot.activity_events.is_empty());
+    assert_eq!(snapshot.active_alerts, 0);
+    let empty: crate::teams::ActivityEvent = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty.seq, 0);
+    assert!(!empty.active);
+}
+
+#[test]
+fn all_activity_reads_the_aggregate_page() {
+    let (client, recorded) = client_with(ok_json(
+        r#"{"ok":true,
+            "activity_events":[
+              {"id":"x","seq":9,"ts":"2026-12-24T10:00:00Z","project_id":"beta",
+               "member_id":"qa","category":"keepalive","kind":"refresh",
+               "severity":"info","active":false,"summary":"qa 已保活"},
+              {"id":"y","seq":8,"ts":"2026-12-24T09:30:00Z","project_id":"alpha",
+               "category":"reset_compact","kind":"compact","severity":"info",
+               "active":false,"summary":"dev 已压缩会话上下文"}
+            ],
+            "active_alerts":0}"#,
+    ));
+    let page = client.all_activity(50).expect("activity page");
+    assert_eq!(page.activity_events.len(), 2);
+    assert_eq!(page.activity_events[0].project_id, "beta");
+    assert_eq!(
+        page.activity_events[0].category(),
+        Some(crate::teams::ActivityCategory::Keepalive)
+    );
+    assert_eq!(page.active_alerts, 0);
+    let requests = recorded.requests();
+    assert_eq!(requests[0].0, "GET");
+    assert_eq!(requests[0].1, "http://127.0.0.1:4318/api/activity?limit=50");
+}
+
 mod approval_recovery;

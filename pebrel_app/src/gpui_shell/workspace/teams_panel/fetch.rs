@@ -38,6 +38,13 @@ pub(in crate::gpui_shell::workspace) struct TeamsSnapshot {
     pub project_snapshot_unavailable: bool,
     /// Neither the project snapshot nor the lightweight endpoint returned a list.
     pub discussion_list_failed: bool,
+    /// Team journal events for the bound team, newest first (`/snapshot`).
+    pub activity_events: Vec<crate::teams::ActivityEvent>,
+    /// Unresolved blocking alerts counted by the backend for the bound team.
+    pub active_alerts: u32,
+    /// Aggregate cross-team events (`GET /api/activity`) fetched while the
+    /// timeline is scoped to all teams; empty otherwise.
+    pub all_activity_events: Vec<crate::teams::ActivityEvent>,
     pub protocols: Vec<ThreadProtocol>,
     pub joint_reviews: Vec<crate::teams::JointReview>,
     pub thread_messages: Vec<TeamMessage>,
@@ -120,6 +127,9 @@ pub(in crate::gpui_shell::workspace) struct TeamsFetchQuery {
     pub cached_matches: Vec<CachedHubMatch>,
     pub thread_id: Option<String>,
     pub thread_anchor_rowid: Option<u64>,
+    /// Also read the aggregate cross-team activity page this poll (all-teams
+    /// timeline scope). Ordinary polls skip the extra request.
+    pub activity_all: bool,
 }
 
 pub(in crate::gpui_shell::workspace) type TeamsFetch =
@@ -279,6 +289,9 @@ impl TeamsPanel {
             } else {
                 self.chat_anchor_rowid
             },
+            // The all-teams activity timeline only pays for its aggregate read
+            // while it is actually visible.
+            activity_all: self.activity_drawer_all_open(),
             ..Default::default()
         };
         if self.wide_chat {
@@ -418,6 +431,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             daemon_status,
             degraded,
             degradation,
+            activity_events,
+            active_alerts,
         ) = match &project {
             Some(project) => match client.snapshot(&project.id) {
                 Ok(TeamSnapshot {
@@ -438,6 +453,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     daemon_status,
                     degraded,
                     degradation,
+                    activity_events,
+                    active_alerts,
                 }) => (
                     pending_held,
                     members,
@@ -455,6 +472,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                     daemon_status,
                     degraded,
                     degradation,
+                    activity_events,
+                    active_alerts,
                 ),
                 Err(_) => {
                     project_snapshot_unavailable = true;
@@ -476,6 +495,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                         String::new(),
                         false,
                         Vec::new(),
+                        Vec::new(),
+                        0,
                     )
                 },
             },
@@ -496,6 +517,8 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
                 String::new(),
                 false,
                 Vec::new(),
+                Vec::new(),
+                0,
             ),
         };
         if let Some(project) = &project {
@@ -543,6 +566,15 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             .as_ref()
             .and_then(|project| client.approval_config(&project.id).ok())
             .unwrap_or_default();
+        // The all-teams timeline reuses the hub aggregate page; ordinary polls
+        // never pay for this extra read.
+        let all_activity_events = if query.activity_all {
+            client.all_activity(ACTIVITY_PAGE_LIMIT)
+                .map(|page| page.activity_events)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok(TeamsSnapshot {
             all_projects: projects,
             pending_held,
@@ -573,10 +605,17 @@ pub(in crate::gpui_shell::workspace) fn default_fetch(query: TeamsFetchQuery) ->
             missing_project,
             ambiguous_projects,
             hub_matches,
+            activity_events,
+            active_alerts,
+            all_activity_events,
         })
     })();
     TeamsFetchResult { endpoint: Some(endpoint), online: true, snapshot, matches }
 }
+
+/// One activity page size shared by the snapshot projection and the aggregate
+/// all-teams read.
+pub(super) const ACTIVITY_PAGE_LIMIT: u32 = 50;
 
 pub(super) fn merge_permission_issues(
     approvals: &mut Vec<Approval>,

@@ -1952,6 +1952,7 @@ fn narrow_drawer_views_keep_long_lines_inside_the_panel(cx: &mut TestAppContext)
 
 
 mod actions;
+mod b12_activity;
 mod board;
 mod chat;
 mod chat_files;
