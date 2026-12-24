@@ -3,6 +3,8 @@
 mod floating;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod native_tests;
+#[cfg(test)]
+mod team_tests;
 
 use super::*;
 use crate::gpui_shell::widgets::{TOOLBAR_BUTTON_SIZE, toolbar_button};
@@ -10,7 +12,7 @@ use crate::i18n::Message;
 use crate::runtime_api::tabs::TabId;
 use crate::session::LaunchSession;
 use pebrel_settings::{ScratchPlacement, ScratchTerminal};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const KEY_CONTEXT: &str = "ScratchTerminalEnabled";
 pub(super) const ESCAPE_CONTEXT: &str = "ScratchTerminalEscape";
@@ -71,10 +73,16 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ScratchOwner {
+    Tab(TabId),
+    Team(String),
+}
+
 pub(super) struct State {
     pub(super) settings: ScratchTerminal,
     available: bool,
-    panels: HashMap<TabId, Panel>,
+    panels: HashMap<ScratchOwner, Panel>,
     floating: floating::Floating,
 }
 
@@ -92,9 +100,9 @@ impl State {
         }
     }
 
-    pub(super) fn busy_process(&self, tab_id: &TabId, cx: &App) -> Option<String> {
+    pub(super) fn busy_process(&self, owner: &ScratchOwner, cx: &App) -> Option<String> {
         self.panels
-            .get(tab_id)?
+            .get(owner)?
             .sessions
             .iter()
             .find_map(|session| session.pane.view.read(cx).busy_process())
@@ -108,9 +116,21 @@ impl State {
 }
 
 impl NebulaWorkspace {
-    fn scratch_owner(&self) -> Option<&TabId> {
-        (!self.settings_open).then_some(())?;
-        Some(&self.tab_meta.get(self.active)?.runtime_id)
+    fn scratch_team_context(&self, cx: &App) -> Option<teams_panel::TeamContext> {
+        if !self.chat_in_main() {
+            return None;
+        }
+        self.teams_panel()?.read(cx).active_team_context()
+    }
+
+    fn scratch_owner(&self, cx: &App) -> Option<ScratchOwner> {
+        if self.settings_open {
+            return None;
+        }
+        if self.chat_in_main() {
+            return self.scratch_team_context(cx).map(|team| ScratchOwner::Team(team.id));
+        }
+        Some(ScratchOwner::Tab(self.tab_meta.get(self.active)?.runtime_id.clone()))
     }
 
     fn scratch_origin(&self, cx: &App) -> Option<&Entity<TerminalView>> {
@@ -129,16 +149,24 @@ impl NebulaWorkspace {
         Some(view)
     }
 
+    fn scratch_can_start(&self, cx: &App) -> bool {
+        if self.chat_in_main() {
+            self.scratch_team_context(cx).is_some()
+        } else {
+            self.scratch_origin(cx).is_some()
+        }
+    }
+
     pub(super) fn scratch_terminal_enabled(&self, cx: &App) -> bool {
         self.scratch.available
-            && self.scratch_owner().is_some_and(|id| {
-                self.scratch.panels.get(id).and_then(Panel::active).is_some()
-                    || self.scratch_origin(cx).is_some()
+            && self.scratch_owner(cx).is_some_and(|id| {
+                self.scratch.panels.get(&id).and_then(Panel::active).is_some()
+                    || self.scratch_can_start(cx)
             })
     }
 
-    fn visible_scratch(&self) -> Option<&Panel> {
-        let panel = self.scratch.panels.get(self.scratch_owner()?)?;
+    fn visible_scratch(&self, cx: &App) -> Option<&Panel> {
+        let panel = self.scratch.panels.get(&self.scratch_owner(cx)?)?;
         (self.scratch.available && panel.visible).then_some(panel)
     }
 
@@ -147,18 +175,43 @@ impl NebulaWorkspace {
         window: &Window,
         cx: &App,
     ) -> Option<&Entity<TerminalView>> {
-        let view = &self.visible_scratch()?.active()?.view;
+        let view = &self.visible_scratch(cx)?.active()?.view;
         view.read(cx).focus_handle(cx).is_focused(window).then_some(view)
     }
 
     pub(super) fn sync_scratch_terminals(&mut self, cx: &mut Context<Self>) {
-        self.discard_stale_scratch_float_drag();
+        self.discard_stale_scratch_float_drag(cx);
         if self.scratch.panels.is_empty() {
             return;
         }
-        let active = self.scratch_owner().cloned().filter(|_| !self.window_hidden);
+        let team_scope: Option<HashSet<String>> = match self.teams_panel() {
+            Some(panel) => {
+                let panel = panel.read(cx);
+                if panel.data.all_projects.is_empty() {
+                    None
+                } else {
+                    let mut ids: HashSet<String> = panel
+                        .data
+                        .all_projects
+                        .iter()
+                        .map(|project| project.id.clone())
+                        .collect();
+                    if let Some(project) = &panel.data.project {
+                        ids.insert(project.id.clone());
+                    }
+                    Some(ids)
+                }
+            },
+            None => Some(HashSet::new()),
+        };
+        let active = self.scratch_owner(cx).filter(|_| !self.window_hidden);
         self.scratch.panels.retain(|id, panel| {
-            if !self.tab_meta.iter().any(|meta| &meta.runtime_id == id) {
+            let alive = scratch_owner_alive(
+                id,
+                |tab_id| self.tab_meta.iter().any(|meta| &meta.runtime_id == tab_id),
+                team_scope.as_ref(),
+            );
+            if !alive {
                 for session in &panel.sessions {
                     session.pane.view.read(cx).shutdown();
                 }
@@ -178,11 +231,11 @@ impl NebulaWorkspace {
             cx.propagate();
             return;
         }
-        if self.visible_scratch().is_some() {
+        if self.visible_scratch(cx).is_some() {
             self.hide_scratch_terminal(window, cx);
             return;
         }
-        let Some(id) = self.scratch_owner().cloned() else { return };
+        let Some(id) = self.scratch_owner(cx) else { return };
         if let Some(panel) =
             self.scratch.panels.get_mut(&id).filter(|panel| panel.active().is_some())
         {
@@ -200,11 +253,22 @@ impl NebulaWorkspace {
         if !self.scratch.available {
             return;
         }
-        let Some(id) = self.scratch_owner().cloned() else { return };
-        let Some(origin) = self.scratch_origin(cx) else { return };
-        let origin = origin.read(cx);
-        let grid = (origin.grid_cols() as u16, origin.grid_rows() as u16);
-        let launch = scratch_launch(origin, self.scratch.settings.inherit_directory);
+        let Some(id) = self.scratch_owner(cx) else { return };
+        let inherit = self.scratch.settings.inherit_directory;
+        let (grid, launch) = match &id {
+            ScratchOwner::Tab(_) => {
+                let Some(origin) = self.scratch_origin(cx) else { return };
+                let origin = origin.read(cx);
+                (
+                    (origin.grid_cols() as u16, origin.grid_rows() as u16),
+                    scratch_launch(origin, inherit),
+                )
+            },
+            ScratchOwner::Team(_) => {
+                let Some(team) = self.scratch_team_context(cx) else { return };
+                (self.inherited_grid(cx), scratch_team_launch(&team, inherit))
+            },
+        };
         let pane = self.new_pane(grid, launch, None, window, cx);
         pane.view.update(cx, |view, cx| view.use_scratch_font_size(cx));
         focus_view(&pane.view, window, cx);
@@ -218,7 +282,7 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.scratch_owner().cloned() else { return };
+        let Some(id) = self.scratch_owner(cx) else { return };
         let Some(panel) = self.scratch.panels.get_mut(&id).filter(|panel| panel.visible) else {
             return;
         };
@@ -232,7 +296,7 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn hide_scratch_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.scratch_owner().cloned() else { return };
+        let Some(id) = self.scratch_owner(cx) else { return };
         if let Some(panel) = self.scratch.panels.get_mut(&id) {
             panel.visible = false;
             self.focus_active(window, cx);
@@ -242,12 +306,12 @@ impl NebulaWorkspace {
 
     fn end_scratch_terminals(
         &mut self,
-        id: &TabId,
+        id: &ScratchOwner,
         panes: &[u64],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_active = self.scratch_owner() == Some(id);
+        let was_active = self.scratch_owner(cx).as_ref() == Some(id);
         let Some(panel) = self.scratch.panels.get_mut(id) else { return };
         let move_focus = was_active
             && panel.visible
@@ -286,8 +350,8 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(id), Some(panel)) = (self.scratch_owner().cloned(), self.visible_scratch())
-        else {
+        let Some(id) = self.scratch_owner(cx) else { return };
+        let Some(panel) = self.visible_scratch(cx) else {
             return;
         };
         let sessions = if all {
@@ -365,7 +429,7 @@ impl NebulaWorkspace {
             },
             TerminalViewEvent::FocusRequested
                 if self
-                    .visible_scratch()
+                    .visible_scratch(cx)
                     .and_then(Panel::active)
                     .is_some_and(|pane| pane.id == pane_id) =>
             {
@@ -403,7 +467,7 @@ impl NebulaWorkspace {
                 Icon::new(Icon::empty()).path(crate::gpui_shell::assets::nav::TERMINAL),
                 !self.scratch_terminal_enabled(cx),
             )
-            .selected(self.visible_scratch().is_some())
+            .selected(self.visible_scratch(cx).is_some())
             .debug_selector(|| "scratch-terminal-toggle".into())
             .aria_label(language.text(Message::ScratchTerminalTitle))
             .tooltip(tooltip)
@@ -417,7 +481,7 @@ impl NebulaWorkspace {
         scratch_focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some(scratch) = self.visible_scratch() else { return content };
+        let Some(scratch) = self.visible_scratch(cx) else { return content };
         let Some(pane) = scratch.active() else { return content };
         let language = crate::gpui_shell::config::ui_language(cx);
         let mode = floating::Mode::from_placement(self.scratch.settings.placement);
@@ -448,7 +512,7 @@ impl NebulaWorkspace {
                         toolbar_button(
                             "scratch-terminal-add",
                             IconName::Plus,
-                            self.scratch_origin(cx).is_none(),
+                            !self.scratch_can_start(cx),
                         )
                         .debug_selector(|| "scratch-terminal-add".into())
                         .aria_label(language.text(Message::ScratchTerminalAdd))
@@ -587,6 +651,48 @@ fn scratch_launch(
     let cwd = inherit_directory
         .then(|| origin.working_directory().map(std::path::PathBuf::from))
         .flatten();
+    let shell = crate::shell_detect::resolve_id(&crate::platform::shell::default_shell_id());
+    TerminalLaunch::Local { cwd, shell: shell.map(|shell| shell.shell()), shell_name: None }
+}
+
+fn scratch_owner_alive(
+    owner: &ScratchOwner,
+    mut tab_alive: impl FnMut(&TabId) -> bool,
+    team_scope: Option<&HashSet<String>>,
+) -> bool {
+    match owner {
+        ScratchOwner::Tab(tab_id) => tab_alive(tab_id),
+        ScratchOwner::Team(team_id) => team_scope.is_none_or(|ids| ids.contains(team_id)),
+    }
+}
+
+fn scratch_team_launch(
+    team: &teams_panel::TeamContext,
+    inherit_directory: bool,
+) -> crate::gpui_shell::terminal::view::TerminalLaunch {
+    use crate::gpui_shell::terminal::view::TerminalLaunch;
+    use pebrel_terminal::tty::Shell;
+
+    if let Some(distro) = team.wsl_distribution() {
+        let mut args = vec!["--distribution".into(), distro.to_owned()];
+        if inherit_directory && let Some(guest) = team.wsl_guest_root() {
+            args.extend(["--cd".into(), guest]);
+        } else {
+            args.extend(["--cd".into(), "~".into()]);
+        }
+        return TerminalLaunch::Local {
+            cwd: None,
+            shell: Some(Shell::new("wsl.exe".into(), args)),
+            shell_name: Some("WSL".into()),
+        };
+    }
+    let cwd = if inherit_directory {
+        let root = team.root.trim();
+        let path = std::path::PathBuf::from(root);
+        (!root.is_empty() && path.is_absolute()).then_some(path)
+    } else {
+        None
+    };
     let shell = crate::shell_detect::resolve_id(&crate::platform::shell::default_shell_id());
     TerminalLaunch::Local { cwd, shell: shell.map(|shell| shell.shell()), shell_name: None }
 }

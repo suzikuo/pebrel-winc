@@ -12,8 +12,8 @@ fn floating_title_distinguishes_session_clicks_from_panel_drags(cx: &mut TestApp
     let modifiers = Modifiers::default();
     window.simulate_mouse_down(first, MouseButton::Left, modifiers);
     window.simulate_mouse_up(first + point(px(2.), px(0.)), MouseButton::Left, modifiers);
-    workspace.read_with(&window, |view, _| {
-        assert_eq!(view.visible_scratch().unwrap().selected, 0);
+    workspace.read_with(&window, |view, cx| {
+        assert_eq!(view.visible_scratch(cx).unwrap().selected, 0);
         assert!(!view.has_scratch_float_gesture());
     });
 
@@ -28,8 +28,8 @@ fn floating_title_distinguishes_session_clicks_from_panel_drags(cx: &mut TestApp
     );
     window.simulate_mouse_up(destination, MouseButton::Left, modifiers);
     redraw(&mut window);
-    workspace.read_with(&window, |view, _| {
-        assert_eq!(view.visible_scratch().unwrap().selected, 0);
+    workspace.read_with(&window, |view, cx| {
+        assert_eq!(view.visible_scratch(cx).unwrap().selected, 0);
         assert!(!view.has_scratch_float_gesture());
     });
 
@@ -47,7 +47,7 @@ fn floating_title_distinguishes_session_clicks_from_panel_drags(cx: &mut TestApp
 
     let hide = window.debug_bounds("scratch-terminal-hide").unwrap().center();
     window.simulate_click(hide, modifiers);
-    workspace.read_with(&window, |view, _| assert!(view.visible_scratch().is_none()));
+    workspace.read_with(&window, |view, cx| assert!(view.visible_scratch(cx).is_none()));
 }
 
 #[gpui::test]
@@ -138,7 +138,7 @@ fn open_floating_panel(
             view.active = 0;
             view.scratch.set_available(true);
             view.scratch.settings.placement = ScratchPlacement::FloatingBottom;
-            let owner = view.scratch_owner().unwrap().clone();
+            let owner = view.scratch_owner(cx).unwrap();
             let mut panel = Panel::default();
             for _ in 0..2 {
                 let pane = view.new_pane((80, 24), launch(), None, window, cx);

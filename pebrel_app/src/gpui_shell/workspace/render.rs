@@ -47,7 +47,9 @@ impl Render for NebulaWorkspace {
                     let dragging = self.pane_drag.as_ref().is_some_and(|drag| drag.active)
                         || self.tab_drag.as_ref().is_some_and(|drag| drag.active);
                     panel.update(cx, |panel, cx| panel.set_ephemeral_dragging(dragging, cx));
-                    Some(panel.clone().into_any_element())
+                    let scratch_focused = self.focused_scratch_view(window, cx).is_some();
+                    let chat = panel.clone().into_any_element();
+                    Some(self.render_with_scratch(chat, scratch_focused, cx))
                 },
                 Some(WorkspaceTab::Settings { view, .. }) => {
                     Some(gpui::IntoElement::into_any_element(view.clone()))
@@ -474,7 +476,7 @@ impl Render for NebulaWorkspace {
             .children(self.split_drag_visual(cx))
             .children(self.render_left_sidebar_resize_overlay(cx))
             .children(self.scratch_float_drag_overlay())
-            .when(self.pointer_drag_active() || self.scratch_float_visible(), |root| {
+            .when(self.pointer_drag_active() || self.scratch_float_visible(cx), |root| {
                 // The floating title can receive both press and release in one frame.
                 // Its window listener must already be registered before the press.
                 root.child(self.render_pointer_drag_capture(cx))

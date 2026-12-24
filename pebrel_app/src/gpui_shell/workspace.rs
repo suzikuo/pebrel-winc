@@ -575,7 +575,15 @@ fn log_file_manager_spawn(kind: &str, path: &Path, result: std::io::Result<()>) 
 /// “在文件管理器中显示”与单纯打开路径不是一个动作。Windows 的 `/select,`
 /// 命令构造（引号只包路径，见 `platform::file_manager`）不在这里重复实现。
 pub(super) fn reveal_in_file_manager(path: &Path) {
-    log_file_manager_spawn("reveal", path, crate::platform::file_manager::reveal(path));
+    reveal_in_file_manager_with_distro(path, None);
+}
+
+pub(super) fn reveal_in_file_manager_with_distro(path: &Path, wsl_distro: Option<&str>) {
+    log_file_manager_spawn(
+        "reveal",
+        path,
+        crate::platform::file_manager::reveal_with_distro(path, wsl_distro),
+    );
 }
 
 fn workspace_ui_language() -> crate::display::UiLanguage {
@@ -1379,8 +1387,12 @@ impl NebulaWorkspace {
             .filter(|pane| pane_id.is_none_or(|id| pane.id == id))
             .find_map(|pane| pane.view.read(cx).busy_process())
             .or_else(|| {
-                (pane_id.is_none())
-                    .then(|| self.scratch.busy_process(&self.tab_meta.get(tab_ix)?.runtime_id, cx))
+                let owner = scratch_terminal::ScratchOwner::Tab(
+                    self.tab_meta.get(tab_ix)?.runtime_id.clone(),
+                );
+                pane_id
+                    .is_none()
+                    .then(|| self.scratch.busy_process(&owner, cx))
                     .flatten()
             })
     }

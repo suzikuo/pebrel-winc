@@ -3,6 +3,7 @@
 use super::*;
 use crate::gpui_shell::widgets::{TOOLBAR_BUTTON_SIZE, toolbar_button};
 use crate::i18n::Message;
+use super::teams_panel::TeamContext;
 use crate::plugins::Grant;
 use crate::plugins::directory::{Launcher, LauncherIcon, Target};
 use crate::plugins::install::{Installed, Library};
@@ -37,10 +38,28 @@ impl State {
     }
 }
 
+fn team_directory_target(team: Option<&TeamContext>) -> Option<Target> {
+    let team = team?;
+    if let Some(distro) = team.wsl_distribution() {
+        let directory = team.wsl_guest_root()?;
+        return Some(Target::Wsl { distribution: distro.to_owned(), directory });
+    }
+    let root = team.root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let directory = std::path::PathBuf::from(root);
+    directory.is_absolute().then_some(Target::Windows(directory))
+}
+
 impl NebulaWorkspace {
     fn plugin_directory_target(&self, cx: &App) -> Option<Target> {
         if self.settings_open {
             return None;
+        }
+        if self.chat_in_main() {
+            let team = self.teams_panel()?.read(cx).active_team_context();
+            return team_directory_target(team.as_ref());
         }
         let view = self.tabs.get(self.active)?.focused_view()?.read(cx);
         if view.ssh_destination.is_some() {
@@ -158,5 +177,58 @@ impl NebulaWorkspace {
             });
         }));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team(root: &str, runtime: Option<&str>, distro: Option<&str>) -> TeamContext {
+        TeamContext {
+            id: "team-one".into(),
+            root: root.into(),
+            runtime: runtime.map(str::to_owned),
+            wsl_distro: distro.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn team_directory_target_uses_the_selected_team_root() {
+        let local = team(r"C:\work\repo", None, None);
+        let Some(Target::Windows(directory)) = team_directory_target(Some(&local)) else {
+            panic!("local team must target Windows");
+        };
+        assert_eq!(directory, std::path::PathBuf::from(r"C:\work\repo"));
+    }
+
+    #[test]
+    fn wsl_team_directory_target_normalizes_the_guest_directory() {
+        for root in [r"\\wsl.localhost\Ubuntu\home\me\repo\", r"\\wsl$\Ubuntu\home\me\repo", "/home/me/repo/"] {
+            let wsl = team(root, Some("wsl"), Some("Ubuntu"));
+            let Some(Target::Wsl { distribution, directory }) =
+                team_directory_target(Some(&wsl))
+            else {
+                panic!("WSL team must target WSL: {root}");
+            };
+            assert_eq!(distribution, "Ubuntu");
+            assert_eq!(directory, "/home/me/repo");
+        }
+    }
+
+    #[test]
+    fn team_directory_target_rejects_missing_or_invalid_context() {
+        assert!(team_directory_target(None).is_none());
+        assert!(team_directory_target(Some(&team("", None, None))).is_none());
+        assert!(team_directory_target(Some(&team("relative/repo", None, None))).is_none());
+        assert!(
+            team_directory_target(Some(&team("/home/me/repo", Some("wsl"), None))).is_none()
+        );
+        assert!(team_directory_target(Some(&team(
+            r"\\wsl.localhost\Other\home\me",
+            Some("wsl"),
+            Some("Ubuntu")
+        )))
+        .is_none());
     }
 }

@@ -126,6 +126,54 @@ pub(in crate::gpui_shell::workspace) type TeamsDisband =
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const HUB_START_GRACE: Duration = Duration::from_millis(700);
 
+/// Read-only identity of the team currently bound to the panel. The workspace
+/// uses it to route directory launchers and temporary terminals without going
+/// through a terminal pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpui_shell::workspace) struct TeamContext {
+    pub id: String,
+    pub root: String,
+    pub runtime: Option<String>,
+    pub wsl_distro: Option<String>,
+}
+
+impl TeamContext {
+    pub(in crate::gpui_shell::workspace) fn wsl_distribution(&self) -> Option<&str> {
+        if self.runtime.as_deref() != Some("wsl") {
+            return None;
+        }
+        self.wsl_distro.as_deref().map(str::trim).filter(|distro| !distro.is_empty())
+    }
+
+    /// Guest path for the team's WSL root, accepting both POSIX guest paths
+    /// (`/home/...`) and WSL UNC roots (`\\wsl.localhost\<distro>\home\...`).
+    pub(in crate::gpui_shell::workspace) fn wsl_guest_root(&self) -> Option<String> {
+        let distro = self.wsl_distribution()?;
+        let raw = self.root.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.starts_with('/') && !raw.starts_with("//") {
+            let guest = crate::display::side_panel::normalize_wsl_guest_path(raw);
+            return guest.starts_with('/').then_some(guest);
+        }
+        let slashed = raw.replace('\\', "/");
+        let rest = slashed.strip_prefix("//")?;
+        let mut parts = rest.splitn(3, '/');
+        let host = parts.next()?.to_ascii_lowercase();
+        if host != "wsl.localhost" && host != "wsl$" {
+            return None;
+        }
+        let embedded = parts.next()?;
+        if !embedded.eq_ignore_ascii_case(distro) {
+            return None;
+        }
+        let tail = parts.next().unwrap_or_default();
+        let guest = crate::display::side_panel::normalize_wsl_guest_path(&format!("/{tail}"));
+        Some(guest)
+    }
+}
+
 /// Emitted when a member row is clicked; the workspace resolves the pane.
 pub(super) struct FocusPaneRequested {
     pub pane_id: i64,
@@ -580,6 +628,22 @@ impl TeamsPanel {
             reset_recovery_fn: Arc::new(default_reset_recovery),
             disband_fn: Arc::new(default_disband),
         }
+    }
+
+    /// Current team as seen by the workspace chrome. Read-only: the panel still
+    /// owns selection and polling.
+    pub(in crate::gpui_shell::workspace) fn active_team_context(&self) -> Option<TeamContext> {
+        let project = self.data.project.as_ref()?;
+        let id = project.id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        Some(TeamContext {
+            id: id.to_owned(),
+            root: project.root.trim().to_owned(),
+            runtime: project.runtime.clone(),
+            wsl_distro: project.wsl_distro.clone(),
+        })
     }
 
     /// The workspace keeps polling while the drawer or the chat tab is visible.

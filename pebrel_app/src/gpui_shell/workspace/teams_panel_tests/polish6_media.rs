@@ -313,6 +313,214 @@ fn image_attachments_open_the_lightbox_with_hd_decode_and_quick_close(cx: &mut T
     crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
 }
 
+fn wait_lightbox_ready(panel: &Entity<TeamsPanel>, window: &mut VisualTestContext) {
+    wait_media(window, |window| {
+        panel.read_with(window, |panel, _| {
+            matches!(
+                panel.image_lightbox.as_ref().map(|lightbox| &lightbox.load),
+                Some(LightboxLoad::Ready { .. })
+            )
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        draw(window);
+        if panel.read_with(window, |panel, _| {
+            panel.image_lightbox.as_ref().is_some_and(|lightbox| lightbox.media_size.is_some())
+        }) {
+            return;
+        }
+        window.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+        });
+        assert!(Instant::now() < deadline, "lightbox never measured its media bounds");
+    }
+}
+
+#[gpui::test]
+fn image_lightbox_fits_container_zooms_pans_and_resets_when_switching(cx: &mut TestAppContext) {
+    let _cache_guard = super::THUMBNAIL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
+    let root = tempfile::tempdir().unwrap();
+    let wide = root.path().join("wide.png");
+    let small = root.path().join("small.png");
+    image::RgbImage::from_pixel(1600, 800, image::Rgb([40, 120, 210])).save(&wide).unwrap();
+    image::RgbImage::from_pixel(160, 100, image::Rgb([200, 80, 40])).save(&small).unwrap();
+    let mut data = media_snapshot();
+    data.project.as_mut().unwrap().root = root.path().to_string_lossy().into_owned();
+    data.project.as_mut().unwrap().wsl_distro = Some("Ubuntu".into());
+    let mut message = msg("media-zoom", "dev", "human", "images", 1);
+    message.attachments = vec!["wide.png".into(), "small.png".into()];
+    data.recent_messages = vec![message];
+    let (panel, window) = open_conversation_with(cx, data);
+    wait_media(window, |window| {
+        window.debug_bounds("teams-attachment-thumbnail-media-zoom-0").is_some()
+    });
+
+    click_control(window, "teams-attachment-thumbnail-media-zoom-0");
+    wait_lightbox_ready(&panel, window);
+    let (media_w, media_h, fit) = panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().expect("lightbox open");
+        assert_eq!(lightbox.paths.get(lightbox.index), Some(&wide));
+        assert_eq!(lightbox.zoom, 1.0);
+        assert_eq!(lightbox.pan, (0.0, 0.0));
+        assert_eq!(lightbox.wsl_distro.as_deref(), Some("Ubuntu"));
+        let (max_w, max_h) = lightbox.media_size.expect("media bounds measured");
+        (max_w, max_h, (max_w / 1600.0).min(max_h / 800.0).min(1.0).max(0.05))
+    });
+    assert!(fit < 1.0, "wide image must fit rather than enlarge: {fit}");
+    let bounds = window.debug_bounds("teams-image-lightbox-image").expect("image");
+    assert!((f32::from(bounds.size.width) - 1600.0 * fit).abs() <= 2.0, "{bounds:?} fit {fit}");
+    assert!((f32::from(bounds.size.height) - 800.0 * fit).abs() <= 2.0, "{bounds:?} fit {fit}");
+    assert!(f32::from(bounds.size.width) <= media_w + 1.0, "{bounds:?} media {media_w}");
+    assert!(f32::from(bounds.size.height) <= media_h + 1.0, "{bounds:?} media {media_h}");
+
+    // Clicking the picture itself never closes the backdrop.
+    window.simulate_click(bounds.center(), Modifiers::default());
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(panel.image_lightbox.is_some()));
+
+    // Double click toggles from fit to absolute 100% and back to fit.
+    let center = window.debug_bounds("teams-image-lightbox-image").unwrap().center();
+    window.simulate_event(gpui::MouseDownEvent {
+        position: center,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    window.simulate_event(gpui::MouseUpEvent {
+        position: center,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        let zoom = panel.image_lightbox.as_ref().unwrap().zoom;
+        assert!((zoom - 1.0 / fit).abs() <= 0.01, "double click must reach 100%: {zoom}");
+    });
+    let absolute = window.debug_bounds("teams-image-lightbox-image").unwrap();
+    assert!((f32::from(absolute.size.width) - 1600.0).abs() <= 2.0, "{absolute:?}");
+    assert!(f32::from(absolute.size.width) > media_w + 1.0);
+
+    // Dragging a picture larger than the container pans and clamps to the edges.
+    let drag_from = absolute.center();
+    window.simulate_mouse_down(drag_from, MouseButton::Left, Modifiers::default());
+    window.simulate_mouse_move(
+        drag_from + point(px(80.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    draw(window);
+    let panned = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().pan);
+    assert!(panned.0 > 0.0, "drag must pan a 100% image: {panned:?}");
+    window.simulate_mouse_move(
+        drag_from + point(px(450.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    draw(window);
+    let clamped = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().pan);
+    let max_x = ((1600.0 - media_w) / 2.0).max(0.0);
+    assert!((clamped.0 - max_x).abs() <= 1.0, "pan {} must clamp to {max_x}", clamped.0);
+    window.simulate_mouse_up(
+        drag_from + point(px(450.), px(0.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    draw(window);
+
+    // Switching images keeps the gallery order, resets zoom/pan, and never enlarges a small image.
+    click_control(window, "teams-image-lightbox-next");
+    wait_lightbox_ready(&panel, window);
+    panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().unwrap();
+        assert_eq!(lightbox.index, 1);
+        assert_eq!(lightbox.paths.get(lightbox.index), Some(&small));
+        assert_eq!(lightbox.zoom, 1.0);
+        assert_eq!(lightbox.pan, (0.0, 0.0));
+    });
+    let small_bounds = window.debug_bounds("teams-image-lightbox-image").expect("small image");
+    assert!((f32::from(small_bounds.size.width) - 160.0).abs() <= 2.0, "{small_bounds:?}");
+    assert!((f32::from(small_bounds.size.height) - 100.0).abs() <= 2.0, "{small_bounds:?}");
+    assert!(window.debug_bounds("teams-image-lightbox-prev").is_some());
+    assert!(window.debug_bounds("teams-image-lightbox-next").is_some());
+
+    // Keyboard left and prev/next buttons still walk the same message gallery.
+    window.simulate_keystrokes("left");
+    wait_lightbox_ready(&panel, window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.image_lightbox.as_ref().unwrap().index, 0);
+    });
+    click_control(window, "teams-image-lightbox-next");
+    wait_lightbox_ready(&panel, window);
+    click_control(window, "teams-image-lightbox-prev");
+    wait_lightbox_ready(&panel, window);
+    panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().unwrap();
+        assert_eq!(lightbox.index, 0);
+        assert_eq!(lightbox.zoom, 1.0);
+        assert_eq!(lightbox.pan, (0.0, 0.0));
+    });
+
+    // Wheel and toolbar controls scale the fitted image, with a readable percent.
+    let image_center = window.debug_bounds("teams-image-lightbox-image").unwrap().center();
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position: image_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(120.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        modifiers: Modifiers::default(),
+    });
+    draw(window);
+    let wheel_in = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().zoom);
+    assert!(wheel_in > 1.0, "wheel up must zoom in: {wheel_in}");
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position: image_center,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        modifiers: Modifiers::default(),
+    });
+    draw(window);
+    let wheel_out = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().zoom);
+    assert!(wheel_out < wheel_in, "wheel down must zoom out: {wheel_out}");
+    assert!(window.debug_bounds("teams-image-lightbox-zoom").is_some());
+
+    click_control(window, "teams-image-lightbox-zoom-in");
+    draw(window);
+    let plus = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().zoom);
+    assert!(plus > wheel_out, "+ must zoom in: {plus}");
+    click_control(window, "teams-image-lightbox-zoom-out");
+    draw(window);
+    let minus = panel.read_with(window, |panel, _| panel.image_lightbox.as_ref().unwrap().zoom);
+    assert!(minus < plus, "- must zoom out: {minus}");
+
+    // Double click from a non-fit zoom returns to fit; backdrop still closes.
+    let image_center = window.debug_bounds("teams-image-lightbox-image").unwrap().center();
+    window.simulate_event(gpui::MouseDownEvent {
+        position: image_center,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    window.simulate_event(gpui::MouseUpEvent {
+        position: image_center,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!((panel.image_lightbox.as_ref().unwrap().zoom - 1.0).abs() <= 0.001);
+    });
+    let overlay = window.debug_bounds("teams-image-lightbox").unwrap();
+    window.simulate_click(point(overlay.left() + px(6.), overlay.top() + px(6.)), Modifiers::default());
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(panel.image_lightbox.is_none()));
+    crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
+}
+
 #[gpui::test]
 fn bubbles_layer_header_quote_and_body_with_breathing_room_and_jump_to_origin(
     cx: &mut TestAppContext,

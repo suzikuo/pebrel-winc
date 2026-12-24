@@ -103,7 +103,7 @@ fn resize_axis(start: f32, end: f32, delta: f32, minimum: f32, edge: Edge) -> (f
 }
 
 struct Drag {
-    owner: TabId,
+    owner: ScratchOwner,
     mode: Mode,
     gesture: Gesture,
     start: Point<Pixels>,
@@ -134,8 +134,8 @@ impl NebulaWorkspace {
         Mode::from_placement(self.scratch.settings.placement)
     }
 
-    pub(in crate::gpui_shell::workspace) fn scratch_float_visible(&self) -> bool {
-        self.scratch_float_mode().is_some() && self.visible_scratch().is_some()
+    pub(in crate::gpui_shell::workspace) fn scratch_float_visible(&self, cx: &App) -> bool {
+        self.scratch_float_mode().is_some() && self.visible_scratch(cx).is_some()
     }
 
     pub(in crate::gpui_shell::workspace) fn has_scratch_float_gesture(&self) -> bool {
@@ -153,10 +153,10 @@ impl NebulaWorkspace {
         true
     }
 
-    pub(super) fn discard_stale_scratch_float_drag(&mut self) {
+    pub(super) fn discard_stale_scratch_float_drag(&mut self, cx: &App) {
         if self.scratch.floating.drag.as_ref().is_some_and(|drag| {
-            self.scratch_owner() != Some(&drag.owner)
-                || self.visible_scratch().is_none()
+            self.scratch_owner(cx).as_ref() != Some(&drag.owner)
+                || self.visible_scratch(cx).is_none()
                 || self.scratch_float_mode() != Some(drag.mode)
         }) {
             self.scratch.floating.drag = None;
@@ -192,7 +192,7 @@ impl NebulaWorkspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.discard_stale_scratch_float_drag();
+        self.discard_stale_scratch_float_drag(cx);
         let Some(mut drag) = self.scratch.floating.drag.take() else { return false };
         let moved = drag.activate_at(position);
         if let Some(panel) = self.scratch.panels.get_mut(&drag.owner) {
@@ -217,8 +217,11 @@ impl NebulaWorkspace {
         event: &gpui::MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let (Some(mode), Some(owner), Some(panel)) =
-            (self.scratch_float_mode(), self.scratch_owner(), self.visible_scratch())
+        let (Some(mode), Some(owner), Some(panel)) = (
+            self.scratch_float_mode(),
+            self.scratch_owner(cx),
+            self.visible_scratch(cx),
+        )
         else {
             return;
         };
@@ -227,9 +230,9 @@ impl NebulaWorkspace {
             return;
         }
         let active = gesture != Gesture::Move;
-        let original = self.scratch_float_frame(mode, panel);
+        let original = self.scratch_float_frame(mode, panel, cx);
         self.scratch.floating.drag = Some(Drag {
-            owner: owner.clone(),
+            owner,
             mode,
             gesture,
             start: event.position,
@@ -246,12 +249,14 @@ impl NebulaWorkspace {
         }
     }
 
-    fn scratch_float_frame(&self, mode: Mode, panel: &Panel) -> Frame {
+    fn scratch_float_frame(&self, mode: Mode, panel: &Panel, cx: &App) -> Frame {
         self.scratch
             .floating
             .drag
             .as_ref()
-            .filter(|drag| Some(&drag.owner) == self.scratch_owner() && mode == drag.mode)
+            .filter(|drag| {
+                self.scratch_owner(cx).as_ref() == Some(&drag.owner) && mode == drag.mode
+            })
             .map(|drag| drag.preview)
             .or(panel.frames[mode as usize])
             .unwrap_or_else(|| mode.default_frame(f32::from(self.scratch.settings.size) / 100.0))
@@ -265,7 +270,7 @@ impl NebulaWorkspace {
         panel: gpui::Stateful<gpui::Div>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let frame = self.scratch_float_frame(mode, scratch);
+        let frame = self.scratch_float_frame(mode, scratch, cx);
         let bounds = self.scratch.floating.bounds.clone();
         div()
             .size_full()
@@ -402,7 +407,7 @@ mod tests {
     fn a_title_click_stays_pending_but_a_drag_stays_active_after_returning_to_its_start() {
         let original = Mode::Right.default_frame(0.5);
         let mut drag = Drag {
-            owner: TabId("test-tab".into()),
+            owner: ScratchOwner::Tab(TabId("test-tab".into())),
             mode: Mode::Right,
             gesture: Gesture::Move,
             start: gpui::point(px(20.), px(20.)),
