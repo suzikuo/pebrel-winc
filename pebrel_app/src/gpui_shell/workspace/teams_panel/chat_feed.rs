@@ -25,6 +25,7 @@ pub(super) struct ReplyPreview {
 pub(super) struct ChatFeedModel {
     pub(super) project_id: Option<String>,
     pub(super) project_root: Option<PathBuf>,
+    pub(super) project_wsl_distro: Option<String>,
     pub(super) thread_id: String,
     pub(super) members: Vec<Member>,
     /// Visible messages in render order (oldest first).
@@ -91,12 +92,18 @@ impl ChatFeed {
     pub(super) fn set_model(&mut self, model: ChatFeedModel) {
         if self.model.project_id != model.project_id
             || self.model.project_root != model.project_root
+            || self.model.project_wsl_distro != model.project_wsl_distro
             || self.model.thread_id != model.thread_id
         {
             self.thumbnails.clear();
             self.draft_thumbnails.clear();
         }
         self.model = model;
+    }
+
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(super) fn thumbnail_keys(&self) -> Vec<String> {
+        self.thumbnails.keys()
     }
 }
 
@@ -117,7 +124,11 @@ impl Render for ChatFeed {
                 .cloned()
                 .collect();
             // Reconcile before resolving new tiles, including on decode completion.
-            self.thumbnails.retain(&images, root);
+            self.thumbnails.retain(
+                &images,
+                root,
+                self.model.project_wsl_distro.as_deref(),
+            );
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         // Make every message row a direct child of the tracked scroll container
@@ -660,7 +671,8 @@ fn chat_message_card(
             }
         }
         if !files.is_empty()
-            && let Some(project) = model.project_id.as_deref().zip(model.project_root.as_deref())
+            && let Some(project_id) = model.project_id.as_deref()
+            && let Some(root) = model.project_root.as_deref()
         {
             let id = message.id.clone();
             card = card.child(
@@ -670,7 +682,7 @@ fn chat_message_card(
                     .debug_selector(move || format!("teams-message-files-{id}"))
                     .child(attachment_tiles(
                         &files,
-                        project,
+                        (project_id, root, model.project_wsl_distro.as_deref()),
                         AttachmentLocation::Message {
                             id: &message.id,
                             attachment_count: message.attachments.len(),
@@ -822,7 +834,7 @@ pub(super) enum AttachmentLocation<'a> {
 
 pub(super) fn attachment_tiles<T: 'static>(
     files: &[String],
-    (project_id, root): (&str, &Path),
+    (project_id, root, wsl_distro): (&str, &Path, Option<&str>),
     location: AttachmentLocation<'_>,
     thumbnails: &chat_files::ThumbnailRegistry,
     panel: &gpui::WeakEntity<TeamsPanel>,
@@ -837,7 +849,7 @@ pub(super) fn attachment_tiles<T: 'static>(
     let image_paths: Vec<PathBuf> = files
         .iter()
         .filter(|file| chat_files::is_image_attachment(file))
-        .filter_map(|file| chat_files::attachment_path(file, root))
+        .filter_map(|file| chat_files::attachment_path(file, root, wsl_distro))
         .collect();
     for (index, file) in files.iter().enumerate() {
         let is_image = chat_files::is_image_attachment(file);
@@ -849,7 +861,7 @@ pub(super) fn attachment_tiles<T: 'static>(
         let bound_project = project_id.to_owned();
         let id = format!("{key}-{index}");
         let image_position = is_image.then(|| {
-            chat_files::attachment_path(file, root)
+            chat_files::attachment_path(file, root, wsl_distro)
                 .and_then(|path| image_paths.iter().position(|candidate| *candidate == path))
         }).flatten();
         let gallery = image_paths.clone();
@@ -869,8 +881,8 @@ pub(super) fn attachment_tiles<T: 'static>(
                 }
             }));
         // Bare paths retain their existing click-to-open behavior.
-        let thumbnail =
-            (index < inline_count && is_image).then(|| thumbnails.resolve(file, root, cx));
+        let thumbnail = (index < inline_count && is_image)
+            .then(|| thumbnails.resolve(file, root, wsl_distro, cx));
         let icon = if is_image { "▧" } else { "↗" };
         let file_label = || div().min_w_0().truncate().child(format!("{icon} {name}"));
         let button = button.max_w(gpui::relative(1.));

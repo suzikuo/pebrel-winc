@@ -691,6 +691,10 @@ impl TeamsPanel {
         super::chat_feed::ChatFeedModel {
             project_id,
             project_root: self.data.project.as_ref().map(|project| PathBuf::from(&project.root)),
+            project_wsl_distro: self.data.project.as_ref().and_then(|project| {
+                wsl_distro_for(project.runtime.as_deref(), project.wsl_distro.as_deref())
+                    .map(str::to_owned)
+            }),
             thread_id: id,
             members: self.data.members.clone(),
             messages,
@@ -1450,13 +1454,15 @@ impl TeamsPanel {
         let thumbnails = feed.read(cx).draft_thumbnails.clone();
         let files = self.data.project.as_ref().and_then(|project| {
             let root = Path::new(&project.root);
+            let wsl_distro =
+                wsl_distro_for(project.runtime.as_deref(), project.wsl_distro.as_deref());
             let images: Vec<_> = self
                 .chat_files
                 .iter()
                 .filter(|file| chat_files::is_image_attachment(file))
                 .cloned()
                 .collect();
-            thumbnails.retain(&images, root);
+            thumbnails.retain(&images, root, wsl_distro);
             if self.chat_files.is_empty() {
                 return None;
             }
@@ -1464,7 +1470,7 @@ impl TeamsPanel {
             let thread = self.active_thread_id();
             Some(chat_feed::attachment_tiles(
                 &self.chat_files,
-                (&project.id, root),
+                (&project.id, root, wsl_distro),
                 chat_feed::AttachmentLocation::Draft { thread: &thread, sending: self.chat_sending },
                 &thumbnails,
                 &panel,

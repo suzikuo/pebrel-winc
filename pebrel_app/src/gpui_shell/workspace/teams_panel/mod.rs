@@ -137,40 +137,55 @@ pub(in crate::gpui_shell::workspace) struct TeamContext {
     pub wsl_distro: Option<String>,
 }
 
+/// Effective WSL distro for a team context. Local projects ignore any stale
+/// `wsl_distro` field so attachment resolution keeps host semantics.
+pub(super) fn wsl_distro_for<'a>(
+    runtime: Option<&str>,
+    wsl_distro: Option<&'a str>,
+) -> Option<&'a str> {
+    if runtime != Some("wsl") {
+        return None;
+    }
+    wsl_distro.map(str::trim).filter(|distro| !distro.is_empty())
+}
+
+/// Guest path for a team root, accepting both POSIX guest paths (`/home/...`)
+/// and WSL UNC roots (`\\wsl.localhost\<distro>\home\...`).
+pub(super) fn wsl_guest_root_for(root: &str, distro: &str) -> Option<String> {
+    let distro = distro.trim();
+    let raw = root.trim();
+    if raw.is_empty() || distro.is_empty() {
+        return None;
+    }
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        let guest = crate::display::side_panel::normalize_wsl_guest_path(raw);
+        return guest.starts_with('/').then_some(guest);
+    }
+    let slashed = raw.replace('\\', "/");
+    let rest = slashed.strip_prefix("//")?;
+    let mut parts = rest.splitn(3, '/');
+    let host = parts.next()?.to_ascii_lowercase();
+    if host != "wsl.localhost" && host != "wsl$" {
+        return None;
+    }
+    let embedded = parts.next()?;
+    if !embedded.eq_ignore_ascii_case(distro) {
+        return None;
+    }
+    let tail = parts.next().unwrap_or_default();
+    let guest = crate::display::side_panel::normalize_wsl_guest_path(&format!("/{tail}"));
+    Some(guest)
+}
+
 impl TeamContext {
     pub(in crate::gpui_shell::workspace) fn wsl_distribution(&self) -> Option<&str> {
-        if self.runtime.as_deref() != Some("wsl") {
-            return None;
-        }
-        self.wsl_distro.as_deref().map(str::trim).filter(|distro| !distro.is_empty())
+        wsl_distro_for(self.runtime.as_deref(), self.wsl_distro.as_deref())
     }
 
     /// Guest path for the team's WSL root, accepting both POSIX guest paths
     /// (`/home/...`) and WSL UNC roots (`\\wsl.localhost\<distro>\home\...`).
     pub(in crate::gpui_shell::workspace) fn wsl_guest_root(&self) -> Option<String> {
-        let distro = self.wsl_distribution()?;
-        let raw = self.root.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        if raw.starts_with('/') && !raw.starts_with("//") {
-            let guest = crate::display::side_panel::normalize_wsl_guest_path(raw);
-            return guest.starts_with('/').then_some(guest);
-        }
-        let slashed = raw.replace('\\', "/");
-        let rest = slashed.strip_prefix("//")?;
-        let mut parts = rest.splitn(3, '/');
-        let host = parts.next()?.to_ascii_lowercase();
-        if host != "wsl.localhost" && host != "wsl$" {
-            return None;
-        }
-        let embedded = parts.next()?;
-        if !embedded.eq_ignore_ascii_case(distro) {
-            return None;
-        }
-        let tail = parts.next().unwrap_or_default();
-        let guest = crate::display::side_panel::normalize_wsl_guest_path(&format!("/{tail}"));
-        Some(guest)
+        wsl_guest_root_for(&self.root, self.wsl_distribution()?)
     }
 }
 

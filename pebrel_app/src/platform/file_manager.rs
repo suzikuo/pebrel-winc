@@ -61,8 +61,7 @@ fn reveal_command(platform: Platform, path: &Path, wsl_distro: Option<&str>) -> 
 fn windows_reveal_command(path: &Path, wsl_distro: Option<&str>) -> Command {
     use std::os::windows::process::CommandExt;
     let mut command = command("explorer.exe");
-    let normalized = normalize_windows_reveal_path(path, wsl_distro);
-    command.raw_arg(windows_select_arg(Path::new(&normalized)));
+    command.raw_arg(windows_reveal_argument(path, wsl_distro));
     command
 }
 
@@ -71,9 +70,15 @@ fn windows_reveal_command(path: &Path, wsl_distro: Option<&str>) -> Command {
 #[cfg(not(windows))]
 fn windows_reveal_command(path: &Path, wsl_distro: Option<&str>) -> Command {
     let mut command = command("explorer.exe");
-    let normalized = normalize_windows_reveal_path(path, wsl_distro);
-    command.arg(windows_select_arg(Path::new(&normalized)));
+    command.arg(windows_reveal_argument(path, wsl_distro));
     command
+}
+
+/// Explorer `select` argument for `path`, applying the same path normalization
+/// on every platform build so tests can assert the exact raw argument.
+pub(crate) fn windows_reveal_argument(path: &Path, wsl_distro: Option<&str>) -> std::ffi::OsString {
+    let normalized = normalize_windows_reveal_path(path, wsl_distro);
+    windows_select_arg(Path::new(&normalized))
 }
 
 fn strip_prefix_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -195,6 +200,23 @@ mod tests {
             [windows_select_arg(Path::new(
                 r"\\wsl.localhost\Ubuntu\home\me\My Projects\pic.png"
             ))]
+        );
+    }
+
+    #[test]
+    fn windows_reveal_argument_selects_resolved_wsl_host_paths() {
+        let host = Path::new(r"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\pic.png");
+        assert_eq!(
+            windows_reveal_argument(host, Some("PebrelTestDistro")),
+            OsString::from(
+                r#"/select,"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\pic.png""#
+            )
+        );
+        assert_eq!(
+            windows_reveal_argument(host, None),
+            OsString::from(
+                r#"/select,"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\pic.png""#
+            )
         );
     }
 }

@@ -25,7 +25,7 @@ mod hosted_attachment_tests {
         let relative = host_pasted_image(project.path(), &bmp).unwrap();
         assert!(relative.starts_with(".agent-bus/attachments/paste-"), "{relative}");
         assert!(relative.ends_with(".png"), "{relative}");
-        let hosted = attachment_path(&relative, project.path()).unwrap();
+        let hosted = attachment_path(&relative, project.path(), None).unwrap();
         assert_eq!(
             hosted,
             attachments_dir(project.path()).join(Path::new(&relative).file_name().unwrap())
@@ -59,7 +59,7 @@ mod hosted_attachment_tests {
         let project = tempfile::tempdir().unwrap();
         let png = png_bytes(16, 8, [0, 255, 0, 255]);
         let relative = host_pasted_image(project.path(), &png).unwrap();
-        let hosted = attachment_path(&relative, project.path()).unwrap();
+        let hosted = attachment_path(&relative, project.path(), None).unwrap();
         assert_eq!(std::fs::read(&hosted).unwrap(), png);
         assert!(is_image_attachment(&relative));
         assert!(is_image_attachment("C:\\Temp\\old.PNG"));
@@ -78,7 +78,7 @@ mod hosted_attachment_tests {
         // Hosted paste removed from draft: lease is dropped immediately, while
         // physical deletion is delegated to GC (which sees persistent SQLite refs).
         let unsent = host_pasted_image(root, &png_bytes(8, 8, [1, 2, 3, 255])).unwrap();
-        let unsent_path = attachment_path(&unsent, root).unwrap();
+        let unsent_path = attachment_path(&unsent, root, None).unwrap();
         let unsent_name = unsent_path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(draft_ref_names(root).contains(&unsent_name));
         release_draft_attachment(root, &unsent, false);
@@ -86,7 +86,7 @@ mod hosted_attachment_tests {
         assert!(unsent_path.exists(), "desktop app delegates physical unlink to GC");
         // Still referenced by another draft: keep both the file and lease.
         let shared = host_pasted_image(root, &png_bytes(8, 8, [4, 5, 6, 255])).unwrap();
-        let shared_path = attachment_path(&shared, root).unwrap();
+        let shared_path = attachment_path(&shared, root, None).unwrap();
         let shared_name = shared_path.file_name().unwrap().to_string_lossy().into_owned();
         release_draft_attachment(root, &shared, true);
         assert!(shared_path.exists());
@@ -106,7 +106,7 @@ mod hosted_attachment_tests {
         let root = project.path();
         let bytes = png_bytes(8, 8, [9, 9, 9, 255]);
         let relative = host_pasted_image(root, &bytes).unwrap();
-        let hosted = attachment_path(&relative, root).unwrap();
+        let hosted = attachment_path(&relative, root, None).unwrap();
         let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
         // Simulate a previous session closing and the file aging past 24h.
         clear_draft_leases();
@@ -151,7 +151,7 @@ mod hosted_attachment_tests {
         let root = project.path();
         // Holder A creates the hosted image (gets holder A's draft lease).
         let relative = host_pasted_image(root, &png_bytes(8, 8, [33, 44, 55, 255])).unwrap();
-        let hosted = attachment_path(&relative, root).unwrap();
+        let hosted = attachment_path(&relative, root, None).unwrap();
         let name = hosted.file_name().unwrap().to_string_lossy().into_owned();
 
         // Holder B reuses the same content-addressed image, sends it (persisted
@@ -175,7 +175,7 @@ mod hosted_attachment_tests {
 
         // Corrupt sidecar: release must fail closed without touching the sidecar or file.
         let other = host_pasted_image(root, &png_bytes(8, 8, [66, 77, 88, 255])).unwrap();
-        let other_path = attachment_path(&other, root).unwrap();
+        let other_path = attachment_path(&other, root, None).unwrap();
         std::fs::write(&refs_path, "{corrupt").unwrap();
         release_draft_attachment(root, &other, false);
         assert!(other_path.exists());
@@ -208,7 +208,7 @@ mod hosted_attachment_tests {
         // deleting the pre-existing file.
         std::fs::remove_file(dir.join(lease::DRAFT_REFS_FILE)).unwrap();
         let existing = host_pasted_image(root, &fresh_png).unwrap();
-        let existing_path = attachment_path(&existing, root).unwrap();
+        let existing_path = attachment_path(&existing, root, None).unwrap();
         std::fs::write(dir.join(lease::DRAFT_REFS_FILE), "{still-corrupt").unwrap();
         assert!(host_pasted_image(root, &fresh_png).is_err());
         assert!(existing_path.exists(), "failed reuse must not delete existing file");
@@ -372,7 +372,7 @@ mod hosted_attachment_tests {
         // Simulate an app restart: leases and caches are gone.
         clear_draft_leases();
         clear_thumbnail_cache();
-        let reopened = attachment_path(&relative, root).unwrap();
+        let reopened = attachment_path(&relative, root, None).unwrap();
         assert!(reopened.is_file());
         let thumbnail = load_thumbnail(&reopened).unwrap();
         assert_eq!((thumbnail.width, thumbnail.height), (24, 16));
@@ -381,12 +381,76 @@ mod hosted_attachment_tests {
         let legacy = temp.path().join("pebrel-chat-old.bmp");
         let bmp = encoded(10, 10, [1, 2, 3, 255], image::ImageFormat::Bmp);
         std::fs::write(&legacy, bmp).unwrap();
-        let resolved = attachment_path(legacy.to_str().unwrap(), root).unwrap();
+        let resolved = attachment_path(legacy.to_str().unwrap(), root, None).unwrap();
         assert_eq!(resolved, legacy);
         let legacy_thumbnail = load_thumbnail(&resolved).unwrap();
         assert_eq!((legacy_thumbnail.width, legacy_thumbnail.height), (10, 10));
         clear_thumbnail_cache();
         clear_draft_leases();
+    }
+
+    #[test]
+    fn wsl_attachments_resolve_guest_and_root_relative_paths_to_host_unc() {
+        let posix_root = Path::new("/home/me/My Projects");
+        let unc_root = Path::new(r"\\wsl.localhost\Ubuntu\home\me\My Projects");
+        let legacy_unc_root = Path::new(r"\\wsl$\Ubuntu\home\me\My Projects");
+        assert_eq!(
+            attachment_path("/home/me/My Projects/pic.png", posix_root, Some("Ubuntu")),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\My Projects\pic.png"))
+        );
+        assert_eq!(
+            attachment_path("\"/tmp/a%20b.png\"", posix_root, Some("Ubuntu")),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\tmp\a b.png"))
+        );
+        assert_eq!(
+            attachment_path(".agent-bus/attachments/paste-a.png", posix_root, Some("  Ubuntu  ")),
+            Some(PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\me\My Projects\.agent-bus\attachments\paste-a.png"
+            ))
+        );
+        assert_eq!(
+            attachment_path(".agent-bus\\attachments\\paste-b.png", unc_root, Some("Ubuntu")),
+            Some(PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\me\My Projects\.agent-bus\attachments\paste-b.png"
+            ))
+        );
+        assert_eq!(
+            attachment_path("tmp/pic.png", legacy_unc_root, Some("Ubuntu")),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\My Projects\tmp\pic.png"))
+        );
+        assert_eq!(
+            attachment_path("pic.png", Path::new("/"), Some("Ubuntu")),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\pic.png"))
+        );
+    }
+
+    #[test]
+    fn local_attachments_keep_host_paths_and_wsl_rejects_traversal() {
+        let local = tempfile::tempdir().unwrap();
+        let relative = ".agent-bus/attachments/paste-a.png";
+        assert_eq!(
+            attachment_path(relative, local.path(), None),
+            Some(local.path().join(relative))
+        );
+        assert_eq!(
+            attachment_path(relative, local.path(), Some("Ubuntu")),
+            Some(local.path().join(relative))
+        );
+        let absolute = std::env::temp_dir().join("pebrel-pic.png");
+        assert_eq!(
+            attachment_path(&absolute.to_string_lossy(), Path::new("/home/me"), Some("Ubuntu")),
+            Some(absolute)
+        );
+        assert_eq!(
+            attachment_path(relative, local.path(), Some("  ")),
+            Some(local.path().join(relative))
+        );
+        assert_eq!(attachment_path("../escape.png", Path::new("/home/me"), Some("Ubuntu")), None);
+        assert_eq!(
+            attachment_path("/home/me/../escape.png", Path::new("/home/me"), Some("Ubuntu")),
+            None
+        );
+        assert_eq!(attachment_path("../escape.png", local.path(), Some("Ubuntu")), None);
     }
 }
 
@@ -577,7 +641,7 @@ mod thumbnail_cache_tests {
         let first = load_thumbnail(&path).unwrap();
         let identity = thumbnail_identity(&path);
         // forget + re-request: the stale task's answer must be ignored.
-        registry.forget(&key, dir.path());
+        registry.forget(&key, dir.path(), None);
         let newer = match registry.state.lock().unwrap().admit(&key, 0) {
             Admission::Start(generation) => generation,
             _ => panic!("expected restart"),
@@ -603,7 +667,7 @@ mod thumbnail_cache_tests {
         assert!(matches!(registry.state.lock().unwrap().state_for(&key), ThumbnailState::Failed));
 
         // retain recycles slots outside the visible window.
-        registry.retain(&[], dir.path());
+        registry.retain(&[], dir.path(), None);
         assert!(registry.state.lock().unwrap().entries.is_empty());
         clear_thumbnail_cache();
     }

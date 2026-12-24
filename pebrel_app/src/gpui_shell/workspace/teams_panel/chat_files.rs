@@ -46,7 +46,58 @@ fn local_path(raw: &str, root: &Path) -> Option<PathBuf> {
 /// Resolve a draft/message attachment against the project root. Hosted pastes
 /// (`.agent-bus/attachments/...`), user-picked absolute paths and historical
 /// `%TEMP%/pebrel-chat-*` files all resolve through this single entry point.
-pub(super) fn attachment_path(raw: &str, root: &Path) -> Option<PathBuf> {
+/// WSL teams map guest POSIX paths and WSL-root-relative paths onto the host
+/// UNC share so thumbnails, galleries, HD decode and Explorer reveal all see
+/// one host location.
+pub(super) fn attachment_path(
+    raw: &str,
+    root: &Path,
+    wsl_distro: Option<&str>,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches(['"', '`', '<', '>']);
+    let distro = wsl_distro.map(str::trim).filter(|distro| !distro.is_empty());
+    if let Some(distro) = distro {
+        if !trimmed.is_empty() && !trimmed.starts_with("file://") && !trimmed.contains("://") {
+            let decoded = trimmed.replace("%20", " ");
+            if decoded.starts_with('/') && !decoded.starts_with("//") {
+                if Path::new(&decoded)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let guest = crate::display::side_panel::normalize_wsl_guest_path(&decoded);
+                return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
+            }
+            if !decoded.starts_with("//") && !decoded.starts_with("\\\\") {
+                let path = Path::new(&decoded);
+                if !path.is_absolute() {
+                    let root_raw = root.to_string_lossy();
+                    if let Some(guest_root) = wsl_guest_root_for(&root_raw, distro) {
+                        if path.components().any(|part| {
+                            matches!(
+                                part,
+                                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                            )
+                        }) {
+                            return None;
+                        }
+                        let relative = decoded.replace('\\', "/");
+                        let relative = relative.trim_start_matches('/');
+                        if relative.is_empty() {
+                            return None;
+                        }
+                        let guest = if guest_root == "/" {
+                            format!("/{relative}")
+                        } else {
+                            format!("{guest_root}/{relative}")
+                        };
+                        return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
+                    }
+                }
+            }
+        }
+    }
     local_path(raw, root)
 }
 
@@ -739,9 +790,10 @@ impl ThumbnailRegistry {
         &self,
         raw: &str,
         root: &Path,
+        wsl_distro: Option<&str>,
         cx: &mut Context<T>,
     ) -> ThumbnailState {
-        let Some(path) = attachment_path(raw, root) else {
+        let Some(path) = attachment_path(raw, root, wsl_distro) else {
             schedule_retirement_flush(cx);
             return ThumbnailState::Failed;
         };
@@ -844,10 +896,10 @@ impl ThumbnailRegistry {
     /// Recycle settled slots that are no longer part of the rendered window so
     /// a long transcript can admit newly visible images. In-flight requests
     /// and every path in `raws` are kept.
-    pub(super) fn retain(&self, raws: &[String], root: &Path) {
+    pub(super) fn retain(&self, raws: &[String], root: &Path, wsl_distro: Option<&str>) {
         let keep: HashSet<String> = raws
             .iter()
-            .filter_map(|raw| attachment_path(raw, root))
+            .filter_map(|raw| attachment_path(raw, root, wsl_distro))
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -859,8 +911,8 @@ impl ThumbnailRegistry {
     /// Drop one slot so the next render retries (for example after the file
     /// was replaced or restored). Any in-flight decode for the old generation
     /// is ignored when it lands.
-    pub(super) fn forget(&self, raw: &str, root: &Path) {
-        let Some(path) = attachment_path(raw, root) else { return };
+    pub(super) fn forget(&self, raw: &str, root: &Path, wsl_distro: Option<&str>) {
+        let Some(path) = attachment_path(raw, root, wsl_distro) else { return };
         let key = path.to_string_lossy().into_owned();
         self.state.lock().unwrap_or_else(|error| error.into_inner()).entries.remove(&key);
     }
@@ -868,6 +920,20 @@ impl ThumbnailRegistry {
     pub(super) fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<_> = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
     }
 }
 
@@ -911,11 +977,11 @@ fn bare_paths_stop_at_inline_code_end_and_trailing_punctuation() {
     assert!(bare_paths("详见 [报告](pebrel_app/src/main.rs)。").is_empty());
 }
 
-fn same_attachment(left: &str, right: &str, root: &Path) -> bool {
+fn same_attachment(left: &str, right: &str, root: &Path, wsl_distro: Option<&str>) -> bool {
     if left == right {
         return true;
     }
-    match (attachment_path(left, root), attachment_path(right, root)) {
+    match (attachment_path(left, root, wsl_distro), attachment_path(right, root, wsl_distro)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
@@ -998,14 +1064,19 @@ impl TeamsPanel {
         self.chat_files.retain(|item| item != file);
         if let Some(project) = &self.data.project {
             let root = Path::new(&project.root);
+            let wsl_distro =
+                wsl_distro_for(project.runtime.as_deref(), project.wsl_distro.as_deref());
             let current_project_id = project.id.as_str();
             let still_referenced = self
                 .chat_files
                 .iter()
-                .any(|item| same_attachment(item, file, root))
+                .any(|item| same_attachment(item, file, root, wsl_distro))
                 || self.drafts.iter().any(|((draft_project_id, _), draft)| {
                     draft_project_id == current_project_id
-                        && draft.files.iter().any(|item| same_attachment(item, file, root))
+                        && draft
+                            .files
+                            .iter()
+                            .any(|item| same_attachment(item, file, root, wsl_distro))
                 });
             release_draft_attachment_for_panel(root, file, still_referenced, Some(cx.entity_id()));
         }
@@ -1044,9 +1115,12 @@ impl TeamsPanel {
                 }
             } else if let Some(text) = item.text() {
                 let Some(project) = &self.data.project else { return };
+                let root = Path::new(&project.root);
+                let wsl_distro =
+                    wsl_distro_for(project.runtime.as_deref(), project.wsl_distro.as_deref());
                 for line in text.lines() {
                     let Some(path) =
-                        local_path(line, Path::new(&project.root)).filter(|p| p.is_file())
+                        attachment_path(line, root, wsl_distro).filter(|p| p.is_file())
                     else {
                         return;
                     };
@@ -1065,7 +1139,11 @@ impl TeamsPanel {
 
     pub(super) fn open_chat_path(&mut self, raw: &str, cx: &mut Context<Self>) {
         let Some(project) = &self.data.project else { return };
-        let Some(path) = local_path(raw, Path::new(&project.root)) else { return };
+        let root = Path::new(&project.root);
+        let reveal_distro =
+            wsl_distro_for(project.runtime.as_deref(), project.wsl_distro.as_deref())
+                .map(str::to_owned);
+        let Some(path) = attachment_path(raw, root, reveal_distro.as_deref()) else { return };
         let generation = self.generation;
         let load = cx.background_executor().spawn(async move {
             let meta = std::fs::metadata(&path).ok().filter(|meta| meta.is_file())?;
@@ -1112,7 +1190,7 @@ impl TeamsPanel {
                     ) {
                         panel.open_document(path, cx);
                     } else {
-                        reveal_in_file_manager(&path);
+                        reveal_in_file_manager_with_distro(&path, reveal_distro.as_deref());
                     }
                     return;
                 };
