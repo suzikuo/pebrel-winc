@@ -166,7 +166,7 @@ impl TeamsPanel {
         }
         let draft = self.draft_state(cx);
         let joint = chat_joint::sends_joint(self.multi_mention_default, submitted.joint_override, &draft.mentioned);
-        let recipients = self.cold_chat_recipients(&key.1, &draft.mentioned);
+        let recipients = self.cold_chat_recipients(&key.1, submitted.text.trim_end());
         if recipients.is_empty() {
             self.send_prepared_chat(key, submitted, joint, Vec::new(), window, cx);
         } else {

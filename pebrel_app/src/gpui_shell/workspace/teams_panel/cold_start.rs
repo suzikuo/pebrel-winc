@@ -149,10 +149,13 @@ pub(super) fn reset_chat_session(endpoint: Option<HubEndpoint>, project: &str, m
 }
 
 impl TeamsPanel {
-    pub(super) fn cold_chat_recipients(&self, thread: &str, mentioned: &[String]) -> Vec<ColdRecipient> {
+    pub(super) fn cold_chat_recipients(&self, thread: &str, body: &str) -> Vec<ColdRecipient> {
+        // Routing recognizes team-wide handles before intersecting with channel membership.
+        let mut mentioned = chat_mentions::mention_tokens(body, &self.data.members, true);
+        mentioned.retain(|id| id != "approver");
         let target = self.data.threads.iter().find(|item| item.id == thread)
             .and_then(|item| item.default_target_id.as_deref());
-        cold_recipients(self.chat_targets(), mentioned, target, self.cold_start_preference, Utc::now())
+        cold_recipients(self.chat_targets(), &mentioned, target, self.cold_start_preference, Utc::now())
     }
 
     pub(super) fn confirm_cold_send(

@@ -428,6 +428,11 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = HubEndpoint { url: format!("http://{}", listener.local_addr().unwrap()) };
+    let mut initial = workspace_snapshot();
+    initial.members[0].state = "offline".into();
+    initial.members[0].channel = Some("pty".into());
+    let snapshot = Arc::new(std::sync::Mutex::new(initial));
+    let server_snapshot = snapshot.clone();
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, reply) in [
@@ -454,7 +459,13 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
             }
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
-            requests.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            let update = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+            if status == "200 OK" {
+                let mut data = server_snapshot.lock().unwrap();
+                data.members[0].channel = update["channel"].as_str().map(str::to_owned);
+                data.members[0].state = "offline".into();
+            }
+            requests.push(update);
             write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         }
         requests
@@ -462,10 +473,14 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
 
     let (panel, window) = open_workspace(cx);
     panel.update(window, |panel, cx| {
-        panel.data.members[0].state = "offline".into();
-        panel.data.members[0].channel = Some("pty".into());
-        panel.endpoint = Some(endpoint.clone());
-        cx.notify();
+        let snapshot = snapshot.clone();
+        panel.fetch = Arc::new(move |_| TeamsFetchResult {
+            endpoint: Some(endpoint.clone()),
+            online: true,
+            snapshot: Ok(snapshot.lock().unwrap().clone()),
+            matches: Vec::new(),
+        });
+        panel.refresh(cx);
     });
     draw(window);
     click(window, "teams-chat-details");
@@ -474,7 +489,8 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     assert!(window.debug_bounds("teams-member-agent-feedback").is_none());
     let apply_and_wait = |window: &mut VisualTestContext, expected_success: bool| {
         click(window, "teams-member-agent-apply");
-        for _ in 0..50 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
             draw(window);
             if panel.read_with(window, |panel, _| {
                 panel.member_editor_feedback.as_ref().is_some_and(|feedback| feedback.success == expected_success)
@@ -484,7 +500,10 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        panic!("member settings request did not complete with expected result");
+        let feedback = panel.read_with(window, |panel, _| {
+            panel.member_editor_feedback.as_ref().map(|feedback| feedback.message.clone())
+        });
+        panic!("expected member settings success={expected_success}, got {feedback:?}");
     };
     apply_and_wait(window, false);
     assert!(window.debug_bounds("teams-member-agent-feedback").is_some());
@@ -495,10 +514,6 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
         assert_eq!(panel.data.members[0].channel.as_deref(), Some("pty"));
     });
 
-    let mut saved = workspace_snapshot();
-    saved.members[0].state = "offline".into();
-    saved.members[0].channel = Some("acp".into());
-    panel.update(window, |panel, _| panel.fetch = snapshot_fetch(saved));
     apply_and_wait(window, true);
     panel.read_with(window, |panel, _| {
         let feedback = panel.member_editor_feedback.as_ref().unwrap();
@@ -507,15 +522,8 @@ fn workspace_member_channel_reports_confirmed_save_and_retries_rejections(cx: &m
     });
 
     // A live request can reach the Hub after the member goes offline.
-    let mut saved = workspace_snapshot();
-    saved.members[0].state = "offline".into();
-    saved.members[0].channel = Some("pty".into());
-    panel.update(window, |panel, cx| {
-        panel.data.members[0].state = "idle".into();
-        panel.endpoint = Some(endpoint);
-        panel.fetch = snapshot_fetch(saved);
-        cx.notify();
-    });
+    snapshot.lock().unwrap().members[0].state = "idle".into();
+    panel.update(window, |panel, cx| panel.refresh(cx));
     draw(window);
     click(window, "teams-member-agent-channel-pty");
     apply_and_wait(window, true);
@@ -793,6 +801,74 @@ fn cold_start_confirms_once_preserves_the_draft_and_resets_serially(cx: &mut Tes
     click(window, "teams-chat-send");
     click(window, "teams-cold-start-reset-send");
     assert_eq!(*calls.lock().unwrap(), ["reset m1", "reset qa", "send"]);
+}
+
+#[gpui::test]
+fn cold_start_uses_explicit_team_mentions_before_defaulting_in_a_protocol_channel(cx: &mut TestAppContext) {
+    let (panel, window) = open_workspace(cx);
+    let mut data = workspace_snapshot();
+    let active = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    data.members[0].last_session_active_at = Some(active);
+    data.members[0].last_input_tokens = Some(52_000);
+    data.members.push(Member { id: "dev".into(), ..data.members[0].clone() });
+    data.members.push(Member { id: "qa".into(), ..data.members[0].clone() });
+    let thread = data.threads.iter_mut().find(|thread| thread.id == "review").unwrap();
+    thread.default_target_id = Some("m1".into());
+    thread.members.push("dev".into());
+    data.protocols.push(crate::teams::ThreadProtocol {
+        thread_id: "review".into(),
+        state: "active".into(),
+        participants: [("m1".into(), "lead".into()), ("dev".into(), "dev".into())].into(),
+        ..Default::default()
+    });
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resets = events.clone();
+    let sends = events.clone();
+    panel.update(window, |panel, cx| {
+        panel.fetch = snapshot_fetch(data);
+        panel.cold_start_preference = Default::default();
+        panel.reset_chat_session_fn = Arc::new(move |_, project, member| {
+            assert_eq!(project, "proj");
+            resets.lock().unwrap().push(format!("reset {member}"));
+            Ok(())
+        });
+        panel.send_thread_message_fn = Arc::new(move |_, thread, body, _, _, _| {
+            assert_eq!(thread, "review");
+            sends.lock().unwrap().push(body.to_owned());
+            Ok(None)
+        });
+        panel.refresh(cx);
+    });
+    draw(window);
+    click(window, "teams-chat-thread-review");
+
+    let send = |window: &mut VisualTestContext, body: &str| {
+        panel.update_in(window, |panel, window, cx| {
+            panel.chat_input.as_ref().unwrap().update(cx, |input, cx| input.set_value(body, window, cx));
+        });
+        draw(window);
+        click(window, "teams-chat-send");
+    };
+
+    send(window, "@qa outside the channel");
+    assert!(window.debug_bounds("teams-cold-start-dialog").is_none());
+    assert_eq!(*events.lock().unwrap(), ["@qa outside the channel"]);
+
+    send(window, "@qa @dev review this");
+    assert!(window.debug_bounds("teams-cold-start-member-dev").is_some());
+    assert!(window.debug_bounds("teams-cold-start-member-m1").is_none());
+    assert!(window.debug_bounds("teams-cold-start-member-qa").is_none());
+    click(window, "teams-cold-start-reset-send");
+
+    send(window, "Use the default target");
+    assert!(window.debug_bounds("teams-cold-start-member-m1").is_some());
+    assert!(window.debug_bounds("teams-cold-start-member-dev").is_none());
+    click(window, "teams-cold-start-reset-send");
+    assert_eq!(*events.lock().unwrap(), [
+        "@qa outside the channel", "reset dev", "@qa @dev review this",
+        "reset m1", "Use the default target",
+    ]);
 }
 
 #[gpui::test]
