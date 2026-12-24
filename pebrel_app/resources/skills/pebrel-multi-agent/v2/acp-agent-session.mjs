@@ -2,6 +2,17 @@ import { randomUUID } from "node:crypto";
 import { AcpClient } from "./acp-client.mjs";
 import { BaseAgentSession, codeError, reportedLimit } from "./provider-adapter.mjs";
 import { providerQuota } from "./member-quota-signals.mjs";
+import { getCli } from "../scripts/cli-catalog.mjs";
+
+const TUI_COMMAND = /^\/[a-z][a-z0-9_-]*$/i;
+const DEFAULT_COMPACT_CANDIDATES = ["compact", "compress"];
+
+function compactCandidates(configured) {
+  if (configured === null) return [];
+  if (configured === undefined) return DEFAULT_COMPACT_CANDIDATES;
+  if (typeof configured === "string" && TUI_COMMAND.test(configured)) return [configured.slice(1).toLowerCase()];
+  return [];
+}
 
 const EDIT_TOOL_RE = /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|create_file|delete_file|write|edit|apply_patch|str_replace_editor|notebook_edit)$/i;
 const EXEC_TOOL_RE = /^(?:run_command|bash|sh|powershell|execute|execute_command|terminal|command)$/i;
@@ -116,11 +127,15 @@ export class AcpProviderAdapter {
   #mode;
   #effort;
   #sessionId = null;
-  #canCompact = false;
+  #compactCandidates = [];
+  #compactCommand = null;
 
-  get canCompact() { return this.#canCompact; }
+  get canCompact() { return Boolean(this.#compactCommand); }
 
-  compact() { return this.send('/compact'); }
+  compact() {
+    if (!this.#compactCommand) throw codeError("compact_unavailable");
+    return this.send(`/${this.#compactCommand}`);
+  }
   #contextId = randomUUID();
   #state = "idle";
   #stopReason = null;
@@ -143,6 +158,7 @@ export class AcpProviderAdapter {
     model = null,
     mode = null,
     effort = null,
+    compactCommand,
     requestTimeoutMs,
     shutdownGraceMs,
     maxFrameBytes,
@@ -154,6 +170,9 @@ export class AcpProviderAdapter {
     this.#model = model;
     this.#mode = mode;
     this.#effort = effort;
+    this.#compactCandidates = compactCandidates(
+      compactCommand !== undefined ? compactCommand : getCli(kind)?.tui?.compact,
+    );
     this.#client =
       client ??
       new AcpClient({
@@ -303,7 +322,7 @@ export class AcpProviderAdapter {
 
   async resetSession() {
     await this.start();
-    this.#canCompact = false;
+    this.#compactCommand = null;
     const prevId = this.#sessionId;
     if (prevId) {
       await this.#client.closeSession(prevId).catch(() => {});
@@ -382,7 +401,10 @@ export class AcpProviderAdapter {
       this.#emit({ kind: 'context_usage', context_tokens: u.used });
     }
     if (kind === 'available_commands_update') {
-      this.#canCompact = Boolean(u.availableCommands?.some(command => command.name === 'compact'));
+      const names = new Set((Array.isArray(u.availableCommands) ? u.availableCommands : [])
+        .map(command => String(command?.name ?? "").replace(/^\//, "").toLowerCase())
+        .filter(Boolean));
+      this.#compactCommand = this.#compactCandidates.find(name => names.has(name)) ?? null;
       return;
     }
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {

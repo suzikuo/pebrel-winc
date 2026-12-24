@@ -100,6 +100,13 @@ function resolveSection(name, project, team, errors) {
           Boolean(name.trim()) && Number.isSafeInteger(value) && value >= (valueRule?.minimum ?? 1) && value <= (valueRule?.maximum ?? Number.MAX_SAFE_INTEGER));
       }
       else if (rule?.type === "integer") valid = Number.isSafeInteger(item) && item >= rule.minimum && item <= rule.maximum;
+      else if (Array.isArray(rule?.type)) {
+        valid = (item === null && rule.type.includes("null")) ||
+          (rule.type.includes("number") && typeof item === "number" && Number.isFinite(item)
+            && (rule.minimum === undefined || item >= rule.minimum)
+            && (rule.exclusiveMinimum === undefined || item > rule.exclusiveMinimum)
+            && (rule.maximum === undefined || item <= rule.maximum));
+      }
       else if (rule?.type === "boolean") valid = typeof item === "boolean";
       else if (rule?.type === "string") valid = typeof item === "string" && new RegExp(rule.pattern).test(item);
       if (valid) resolved[key] = item;
@@ -174,7 +181,7 @@ export function loadOrchConfig(busDir) {
   return {
     errors,
     team,
-    contextLimitTokens: policy.context_limit_tokens ?? DEFAULT_POLICY.context_limit_tokens,
+    contextLimitTokens: Object.hasOwn(policy, "context_limit_tokens") ? policy.context_limit_tokens : undefined,
     sources: { defaults: DEFAULT_POLICY_PATH, policy: policyPath, team: teamPath },
     approval,
     approvalMode,

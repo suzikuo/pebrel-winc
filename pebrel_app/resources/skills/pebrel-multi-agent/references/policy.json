@@ -25,7 +25,7 @@
     "preauth_commands": ["git", "ls", "dir", "pwd", "cat", "type", "head", "tail", "wc", "rg", "grep", "findstr", "sed", "find", "unzip", "command", "which", "where", "test", "echo", "printf", "cut", "tr", "diff", "cmp", "select-string", "get-content", "get-childitem", "test-path", "resolve-path", "get-item", "get-location", "select-object", "where-object", "sort-object", "measure-object", "format-table", "format-list", "out-string"],
     "readonly_git_subcommands": ["status", "diff", "log", "show", "rev-parse", "ls-tree", "ls-files", "blame", "describe", "cat-file", "show-ref", "for-each-ref"]
   },
-  "session_reset": {"cache_ttl_ms": 300000, "cache_expiry_lead_ms": 30000, "cross_run": true, "on_expiry": true},
+  "session_reset": {"cache_ttl_ms": 300000, "cache_expiry_lead_ms": 30000, "cross_run": true, "on_expiry": true, "lead_stale_reset_hours": null},
   "keepalive": {"enabled": true, "interval_ms": 240000, "max_count": 3},
   "recovery": {
     "resident_roles": ["pm"],

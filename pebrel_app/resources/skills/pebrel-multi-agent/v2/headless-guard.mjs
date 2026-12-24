@@ -6,16 +6,23 @@ function positive(name, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+const isPositive = n => Number.isSafeInteger(n) && n > 0;
+
 export function contextLimit(member = {}, pane, policyLimit) {
   const runtime = reportedLimit(pane) ?? reportedLimit(pane?.turn_usage);
-  const configured = member.context_limit_tokens;
-  if (runtime) return runtime;
-  if (Number.isSafeInteger(configured) && configured > 0) return configured;
   const cli = getCli(member.cli);
   const model = member.model && cli?.models?.items?.find(item =>
     [item.id, item.full, item.model, ...(item.aliases ?? [])].includes(member.model));
-  return [model?.context_limit_tokens, cli?.context_limit_tokens, Number(process.env.ORCH_CONTEXT_LIMIT_TOKENS),
-    Number(process.env.ORCH_CTX_LIMIT_TOKENS), policyLimit].find(n => Number.isSafeInteger(n) && n > 0) ?? 512000;
+  const base = runtime ?? [model?.context_limit_tokens, cli?.context_limit_tokens].find(isPositive);
+  const explicitCap = [member.context_limit_tokens, Number(process.env.ORCH_CONTEXT_LIMIT_TOKENS),
+    Number(process.env.ORCH_CTX_LIMIT_TOKENS), policyLimit].find(isPositive);
+  if (explicitCap) return base ? Math.min(explicitCap, base) : explicitCap;
+  return base ?? 512000;
+}
+
+export function configuredContextLimit(member = {}) {
+  const value = member?.context_limit_tokens;
+  return isPositive(value) ? value : null;
 }
 
 export function headlessGuard({ store, ledger, sessions, start, now, policyLimit }) {
@@ -31,13 +38,22 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
   const view = (pane, member) => ({
     last_input_tokens: contextTokens(pane?.turn_usage) ?? pane?.last_input_tokens ?? null,
     context_limit_tokens: contextLimit(member, pane, policyLimit),
+    configured_context_limit_tokens: configuredContextLimit(member),
+    can_compact: pane?.can_compact === true,
   });
 
-  async function reset(id, pane, limit = null) {
+  // Shared idle/maintenance gate for every session-maintenance operation.
+  function maintenanceFailure(id, pane) {
     const member = store.getMember(id);
-    if (!member || member.pane_id != null || !pane?.rpc_session) return { ok: false, error: 'agent_session_unavailable' };
+    if (!member || member.pane_id != null || !pane?.rpc_session) return 'agent_session_unavailable';
     if (maintenance.has(id) || member.state === 'running' || member.current_job_id || ledger.active(id) ||
-        pane.task_state === 'running' || pane.waiting_permission || pane.rpc_paused) return { ok: false, error: 'member_busy' };
+        pane.task_state === 'running' || pane.waiting_permission || pane.rpc_paused) return 'member_busy';
+    return null;
+  }
+
+  async function reset(id, pane, limit = null) {
+    const blocked = maintenanceFailure(id, pane);
+    if (blocked) return { ok: false, error: blocked };
     maintenance.add(id);
     try {
       let action = limit && pane.can_compact ? 'compact' : 'new_session';
@@ -55,6 +71,23 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
       Object.assign(pane, current);
       observed.set(id, `${pane.rpc_session}:${current.state_change_seq}:${limit}`);
       return { ok: true, member_id: id, context_id: current.agent.session_id };
+    } finally { maintenance.delete(id); }
+  }
+
+  // Manual compaction is explicit: a failed compact NEVER falls back to new_session.
+  async function compact(id, pane) {
+    const blocked = maintenanceFailure(id, pane);
+    if (blocked) return { ok: false, error: blocked };
+    if (pane.can_compact !== true) return { ok: false, error: 'compact_unavailable' };
+    maintenance.add(id);
+    try {
+      const reply = await sessions.command(id, 'compact', { id: pane.rpc_session, expected_seq: pane.state_change_seq });
+      audit(id, 'context_maintenance', reply.ok ? 'compact' : 'failed', reply.error ?? 'manual');
+      if (!reply.ok) return { ok: false, error: reply.error === 'agent_busy' ? 'member_busy' : reply.error };
+      pending.delete(id);
+      const current = reply.session.pane;
+      Object.assign(pane, current);
+      return { ok: true, member_id: id, action: 'compact', context_id: current.agent.session_id };
     } finally { maintenance.delete(id); }
   }
 
@@ -121,5 +154,5 @@ export function headlessGuard({ store, ledger, sessions, start, now, policyLimit
     restarting.set(id, now());
     await tick(id);
   }
-  return { view, reset, tick, restarting, maintenance };
+  return { view, reset, compact, tick, restarting, maintenance };
 }

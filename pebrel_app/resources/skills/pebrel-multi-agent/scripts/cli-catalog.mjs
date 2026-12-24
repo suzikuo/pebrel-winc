@@ -437,9 +437,9 @@ export function validateCatalog(catalog = loadCatalog({ fresh: true })) {
         errors.push(`${key}: model ${item.id || "?"} cache_ttl_ms must be a positive integer`);
       }
     }
-    for (const action of ["clear", "exit"]) {
+    for (const action of ["clear", "exit", "compact"]) {
       const command = entry.tui?.[action];
-      if (action === "exit" && command === undefined) continue;
+      if ((action === "exit" || action === "compact") && command === undefined) continue;
       if (command !== null && (typeof command !== "string" || !TUI_COMMAND.test(command))) {
         errors.push(`${key}: tui.${action} must be a slash command or null`);
       }

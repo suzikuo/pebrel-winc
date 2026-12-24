@@ -775,21 +775,34 @@ test('legacy message and thread rows survive idempotent CTX and pin migration', 
 });
 
 test('context priority and offline overview', t => {
-  const key = 'ORCH_CONTEXT_LIMIT_TOKENS';
-  const saved = process.env[key];
-  t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
-  process.env[key] = '42000';
+  const keys = ['ORCH_CONTEXT_LIMIT_TOKENS', 'ORCH_CTX_LIMIT_TOKENS'];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  for (const key of keys) delete process.env[key];
   const member = { id: 'lead', cli: 'pi', model: 'magpie/muyuan/gpt-6.2-sol', context_limit_tokens: 12345 };
-  assert.equal(contextLimit(member, { maxContextTokens: 128000 }), 128000);
+  // An explicit soft cap clamps the live runtime window instead of being overridden by it.
+  assert.equal(contextLimit(member, { maxContextTokens: 128000 }), 12345);
   assert.equal(contextLimit(member, { contextWindow: 0 }), 12345);
   assert.equal(contextLimit({ ...member, context_limit_tokens: -1 }), 1000000);
   assert.equal(contextLimit({ cli: 'claude' }), 200000);
+  assert.equal(contextLimit({}, null, 55555), 55555);
+  assert.equal(contextLimit(), 512000);
+  const key = 'ORCH_CONTEXT_LIMIT_TOKENS';
+  process.env[key] = '42000';
+  assert.equal(contextLimit({ ...member, context_limit_tokens: -1 }), 42000);
+  assert.equal(contextLimit({ cli: 'claude' }), 42000);
   assert.equal(contextLimit({}, null, 55555), 42000);
   delete process.env[key];
   assert.equal(contextLimit({}, null, 55555), 55555);
-  assert.equal(contextLimit(), 512000);
   const roster = { team: { members: [member] } };
-  assert.equal(localOverview({}, { view: 'members', roster }).members[0].context_limit_tokens, 12345);
+  const offline = localOverview({}, { view: 'members', roster }).members[0];
+  assert.equal(offline.context_limit_tokens, 12345);
+  assert.equal(offline.configured_context_limit_tokens, 12345);
 });
 
 test('noninteractive login discovers user CLI bins', async t => {
@@ -876,6 +889,276 @@ async function headlessFixture(t) {
   store.headless.add('lead');
   return { f, store, pane, calls, reconcile: f.daemon.reconcile };
 }
+
+async function compactFixture(t, { canCompact = true, compactReply = null } = {}) {
+  const pane = { member_id: 'lead', pane_id: null, rpc_session: 'rpc', task_state: 'idle', state_change_seq: 1,
+    agent: { session_id: 'context' }, last_input_tokens: 1000, can_compact: canCompact };
+  const calls = [];
+  const f = await fixture(t, { agentSessions: {
+    wantsRpc: id => id === 'lead',
+    decorate: async panes => [...panes, { ...pane }],
+    command: async (_, action) => {
+      calls.push(action);
+      if (action === 'compact' && compactReply) return compactReply;
+      if (action === 'new_session') {
+        pane.state_change_seq++;
+        Object.assign(pane, { agent: { session_id: `new-${pane.state_change_seq}` }, last_input_tokens: null, task_state: 'idle' });
+      }
+      return { ok: true, session: { id: pane.rpc_session, paused: Boolean(pane.paused), pane, last_seq: 1, events: [] } };
+    },
+  } });
+  const { store } = f.daemon;
+  store.upsertMember({ id: 'lead', cli: 'agy', state: 'idle', pane_id: null });
+  store.headless.add('lead');
+  return { f, store, pane, calls, reconcile: f.daemon.reconcile };
+}
+
+test('member views expose can_compact and configured_context_limit_tokens', async t => {
+  const { f, pane, reconcile } = await compactFixture(t, { canCompact: false });
+  await reconcile();
+  for (const view of ['/members', '/snapshot']) {
+    assert.equal((await f.http(view)).members.find(m => m.id === 'lead').can_compact, false, view);
+  }
+  assert.equal((await f.http('/members/lead/stream')).can_compact, false);
+  assert.equal((await f.http('/members/lead/stream')).configured_context_limit_tokens, null);
+  pane.can_compact = true; pane.state_change_seq++;
+  await reconcile();
+  for (const view of ['/members', '/snapshot']) {
+    assert.equal((await f.http(view)).members.find(m => m.id === 'lead').can_compact, true, view);
+  }
+  assert.equal((await f.http('/members/lead/stream')).can_compact, true);
+  fs.writeFileSync(path.join(f.root, '.agent-bus', 'team.json'), JSON.stringify({
+    members: [{ id: 'lead', cli: 'agy', context_limit_tokens: 256000 }],
+  }));
+  await reconcile();
+  const stream = await f.http('/members/lead/stream');
+  assert.equal(stream.configured_context_limit_tokens, 256000);
+  assert.equal(stream.context_limit_tokens, 256000);
+  for (const view of ['/members', '/snapshot']) {
+    assert.equal((await f.http(view)).members.find(m => m.id === 'lead').configured_context_limit_tokens, 256000, view);
+  }
+});
+
+test('manual compact keeps the session, audits and preserves ACP approvals', async t => {
+  const { f, store, calls, reconcile } = await compactFixture(t);
+  await reconcile();
+  const approval = store.upsertPendingApproval({ id: 'apr-acp-manual', member_id: 'lead', source: 'acp',
+    fingerprint: 'rpc:perm-manual', command: 'git status' });
+  const res = await f.http('/members/lead/reset-session', { mode: 'compact' });
+  assert.deepEqual(res, { ok: true, member_id: 'lead', action: 'compact', context_id: 'context' });
+  assert.deepEqual(calls.filter(action => action === 'compact'), ['compact']);
+  assert.equal(calls.includes('new_session'), false);
+  const audit = store.listAudit().find(row => row.action === 'context_maintenance');
+  assert.equal(audit.actor, 'daemon:headless');
+  assert.equal(audit.decision, 'compact');
+  assert.equal(audit.detail, 'manual');
+  assert.equal(store.listApprovals('pending').some(row => row.id === approval.id), true);
+  // Explicit reset mode still replaces the session and dismisses stale ACP approvals.
+  const reset = await f.http('/members/lead/reset-session', { mode: 'reset' });
+  assert.equal(reset.ok, true);
+  assert.equal(reset.context_id, 'new-2');
+  assert.equal(calls.filter(action => action === 'new_session').length, 1);
+  assert.equal(store.listApprovals('pending').some(row => row.id === approval.id), false);
+});
+
+test('manual compact refuses busy members, unavailable compact and never falls back to new_session', async t => {
+  const { f, store, pane, calls, reconcile } = await compactFixture(t);
+  await reconcile();
+  const call = async body => {
+    const response = await fetch(`${f.daemon.meta.url}/members/lead/reset-session`, {
+      method: 'POST', headers: { Authorization: `Bearer ${f.daemon.meta.token}`, 'Content-Type': 'application/json' },
+      ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  // Invalid input never reaches the guard.
+  assert.deepEqual(await call({ mode: 'unknown' }), { status: 400, body: { ok: false, error: 'invalid_reset_mode' } });
+  assert.deepEqual(await call({ mode: 123 }), { status: 400, body: { ok: false, error: 'invalid_reset_mode' } });
+  assert.deepEqual(await call('{'), { status: 400, body: { ok: false, error: 'invalid_json' } });
+
+  // running member (route precheck)
+  store.db.prepare("UPDATE members SET state='running' WHERE id='lead'").run();
+  let res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'member_busy');
+  store.db.prepare("UPDATE members SET state='idle' WHERE id='lead'").run();
+
+  // ledger.active (route precheck)
+  store.ensureThread({ id: 'general' });
+  const turn = store.db.prepare(`INSERT INTO turns (thread_id, member_id, pane_id, session_id, start_seq, started_at)
+    VALUES ('general', 'lead', NULL, 'rpc', 1, ?)`).run(Date.now());
+  res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'member_busy');
+  store.db.prepare('DELETE FROM turns WHERE turn_epoch = ?').run(Number(turn.lastInsertRowid));
+
+  // waiting_permission / rpc_paused / current_job_id (guard gate)
+  pane.waiting_permission = true;
+  res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'member_busy');
+  pane.waiting_permission = false;
+  pane.paused = true;
+  res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'member_busy');
+  pane.paused = false;
+  store.db.prepare("UPDATE members SET current_job_id='job-1' WHERE id='lead'").run();
+  res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'member_busy');
+  store.db.prepare('UPDATE members SET current_job_id=NULL WHERE id=\'lead\'').run();
+  assert.equal(calls.includes('compact'), false);
+  assert.equal(calls.includes('new_session'), false);
+
+  // can_compact false
+  pane.can_compact = false; pane.state_change_seq++;
+  res = await call({ mode: 'compact' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'compact_unavailable');
+  assert.equal(calls.includes('new_session'), false);
+});
+
+for (const [reply, expected] of [
+  [{ ok: false, error: 'compact_unavailable' }, 'compact_unavailable'],
+  [{ ok: false, error: 'PI_RPC_COMMAND' }, 'PI_RPC_COMMAND'],
+  [{ ok: false, error: 'agent_busy' }, 'member_busy'],
+]) test(`manual compact surfaces backend failure ${expected} without fallback`, async t => {
+  const { f, store, calls, reconcile } = await compactFixture(t, { compactReply: reply });
+  await reconcile();
+  const res = await f.http('/members/lead/reset-session', { mode: 'compact' });
+  assert.deepEqual(res, { ok: false, error: expected });
+  assert.deepEqual(calls.filter(action => action === 'compact'), ['compact']);
+  assert.equal(calls.includes('new_session'), false);
+  const audit = store.listAudit().find(row => row.action === 'context_maintenance');
+  assert.equal(audit.decision, 'failed');
+  assert.equal(audit.detail, reply.error);
+});
+
+test('context soft cap is opt-in and only an explicit positive limit triggers auto compact', async t => {
+  const keys = ['ORCH_CONTEXT_LIMIT_TOKENS', 'ORCH_CTX_LIMIT_TOKENS'];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  for (const key of keys) delete process.env[key];
+  const { f, pane, calls, reconcile } = await headlessFixture(t);
+  Object.assign(pane, { context_limit_tokens: 1000000, last_input_tokens: 512000, can_compact: true,
+    task_state: 'finished', state_change_seq: 2 });
+  await reconcile();
+  assert.equal(calls.includes('compact') || calls.includes('new_session'), false, 'no explicit cap keeps the 1M runtime window');
+  let stream = await f.http('/members/lead/stream');
+  assert.equal(stream.context_limit_tokens, 1000000);
+  assert.equal(stream.configured_context_limit_tokens, null);
+  const teamPath = path.join(f.root, '.agent-bus', 'team.json');
+  fs.writeFileSync(teamPath, JSON.stringify({ members: [{ id: 'lead', cli: 'agy', context_limit_tokens: 512000 }] }));
+  await reconcile();
+  assert.equal(calls.filter(action => action === 'compact').length, 1);
+  stream = await f.http('/members/lead/stream');
+  assert.equal(stream.context_limit_tokens, 512000);
+  assert.equal(stream.configured_context_limit_tokens, 512000);
+  // A cap above the live window clamps to the window and does not trigger compact.
+  fs.writeFileSync(teamPath, JSON.stringify({ members: [{ id: 'lead', cli: 'agy', context_limit_tokens: 2000000 }] }));
+  await reconcile();
+  assert.equal(calls.filter(action => action === 'compact').length, 1);
+  stream = await f.http('/members/lead/stream');
+  assert.equal(stream.context_limit_tokens, 1000000);
+  assert.equal(stream.configured_context_limit_tokens, 2000000);
+  // Env cap is an explicit soft limit too.
+  fs.writeFileSync(teamPath, JSON.stringify({ members: [{ id: 'lead', cli: 'agy' }] }));
+  process.env.ORCH_CONTEXT_LIMIT_TOKENS = '512000';
+  await reconcile();
+  assert.equal(calls.filter(action => action === 'compact').length, 2);
+  stream = await f.http('/members/lead/stream');
+  assert.equal(stream.context_limit_tokens, 512000);
+  assert.equal(stream.configured_context_limit_tokens, null);
+});
+
+test('PATCH /members/:id hot-updates context_limit_tokens without restarting the member', async t => {
+  const { f, store, calls, reconcile } = await compactFixture(t);
+  await reconcile();
+  const teamPath = path.join(f.root, '.agent-bus', 'team.json');
+  const writeTeam = members => fs.writeFileSync(teamPath, JSON.stringify({ members }, null, 2));
+  writeTeam([
+    { id: 'lead', role: 'lead', cli: 'agy', is_coordinator: true },
+    { id: 'dev', role: 'dev', cli: 'agy' },
+    { id: 'approver', role: 'approver', cli: 'agy' },
+    { id: 'custom-approver', role: 'qa', cli: 'agy', is_approver: true },
+  ]);
+  store.upsertMember({ id: 'approver', role: 'approver', cli: 'agy', state: 'idle', pane_id: null });
+  store.upsertMember({ id: 'custom-approver', role: 'qa', cli: 'agy', state: 'idle', pane_id: null });
+  const patch = async (id, body, headers = {}) => {
+    const response = await fetch(`${f.daemon.meta.url}/members/${id}`, {
+      method: 'PATCH', headers: { Authorization: `Bearer ${f.daemon.meta.token}`, 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const leadSeed = () => JSON.parse(fs.readFileSync(teamPath, 'utf8')).members.find(m => m.id === 'lead');
+
+  // Running lead: hot update without restart or staged pending config.
+  store.db.prepare("UPDATE members SET state='running' WHERE id='lead'").run();
+  let res = await patch('lead', { context_limit_tokens: 256000 });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.restarted, false);
+  assert.equal(res.body.member.configured_context_limit_tokens, 256000);
+  assert.equal(res.body.member.pending_next_start, null);
+  assert.equal(leadSeed().context_limit_tokens, 256000);
+  assert.equal(leadSeed().pending_agent, undefined);
+  assert.equal(store.getMember('lead').state, 'running');
+  assert.equal(calls.includes('new_session'), false);
+  assert.ok(store.listAudit().some(row => row.action === 'member.context_limit_updated' && row.target === 'lead'));
+  await reconcile();
+  const stream = await f.http('/members/lead/stream');
+  assert.equal(stream.configured_context_limit_tokens, 256000);
+  assert.equal(stream.context_limit_tokens, 256000);
+  assert.equal((await f.http('/members')).members.find(m => m.id === 'lead').configured_context_limit_tokens, 256000);
+
+  // Clearing removes the field and returns to the model window.
+  res = await patch('lead', { context_limit_tokens: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.member.configured_context_limit_tokens, null);
+  assert.equal(Object.hasOwn(leadSeed(), 'context_limit_tokens'), false);
+
+  // A regular running member is hot-updatable too.
+  store.upsertMember({ id: 'dev', role: 'dev', cli: 'agy', state: 'running', pane_id: null });
+  res = await patch('dev', { context_limit_tokens: 128000 });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.restarted, false);
+  assert.equal(res.body.member.configured_context_limit_tokens, 128000);
+  assert.equal(store.getMember('dev').state, 'running');
+
+  // Approver seats are protected.
+  for (const id of ['approver', 'custom-approver']) {
+    res = await patch(id, { context_limit_tokens: 128000 });
+    assert.equal(res.status, 409, id);
+    assert.equal(res.body.error, 'approver_protected');
+  }
+  res = await patch('ghost', { context_limit_tokens: 128000 });
+  assert.equal(res.status, 404);
+  assert.equal(res.body.error, 'member_not_found');
+
+  // Invalid values/body never rewrite team.json.
+  const before = fs.readFileSync(teamPath, 'utf8');
+  for (const bad of [0, -1, 1.5, '512K']) {
+    res = await patch('lead', { context_limit_tokens: bad });
+    assert.equal(res.status, 400, String(bad));
+    assert.equal(res.body.error, 'invalid_context_limit_tokens');
+  }
+  res = await patch('lead', {});
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error, 'invalid_context_limit_tokens');
+  assert.equal(fs.readFileSync(teamPath, 'utf8'), before);
+
+  // Member-scoped callers cannot patch another member.
+  res = await patch('lead', { context_limit_tokens: 128000 }, { 'x-orch-member': 'dev' });
+  assert.equal(res.status, 403);
+  assert.equal(res.body.error, 'member_action_forbidden');
+});
 
 test('headless chat validates team_send in the active group and bridges only unsent text once', async t => {
   const { f, store, pane, reconcile } = await headlessFixture(t);

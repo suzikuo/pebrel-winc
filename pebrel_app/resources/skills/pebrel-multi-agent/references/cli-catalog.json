@@ -471,7 +471,8 @@
       "tui": {
         "exit": "/quit",
         "exit_verified": false,
-        "clear": "/clear"
+        "clear": "/clear",
+        "compact": "/compact"
       },
       "windows": {
         "direct_spawn": true,
@@ -504,7 +505,7 @@
       "hooks": {"native": true},
       "mcp": {"config_flag": "--mcp-config"},
       "worker_guardrails": {"deny_flag": "--disallowedTools", "deny_format": "comma", "prompt_flag": "--append-system-prompt"},
-      "tui": {"clear": "/clear", "exit": "/exit"}
+      "tui": {"clear": "/clear", "exit": "/exit", "compact": "/compact"}
     },
     "cursor": {
       "launch": {"managed_kind": "cursor"},
@@ -514,12 +515,12 @@
       "context_limit_tokens": 400000,
       "launch": {"managed_kind": "codex"},
       "acp": {"command": "codex-acp", "args": [], "transport": "stdio", "protocol_version": 1},
-      "tui": {"clear": null}
+      "tui": {"clear": null, "compact": "/compact"}
     },
     "opencode": {
       "launch": {"managed_kind": "opencode", "display_name": "ocode"},
       "acp": {"args": ["acp"], "transport": "stdio", "protocol_version": 1},
-      "tui": {"clear": null}
+      "tui": {"clear": null, "compact": "/compact"}
     },
     "gemini": {
       "context_limit_tokens": 1000000,
@@ -536,7 +537,7 @@
           "yolo": {"value": "yolo", "yolo": true, "prompts": "none"}
         }
       },
-      "tui": {"clear": "/clear", "exit": "/quit"}
+      "tui": {"clear": "/clear", "exit": "/quit", "compact": "/compress"}
     },
     "omp": {"launch": {"managed_kind": "omp"}, "tui": {"clear": null}},
     "kimi": {"launch": {"managed_kind": "kimi"}, "tui": {"clear": null}},

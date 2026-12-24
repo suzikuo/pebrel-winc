@@ -107,3 +107,15 @@ export function resolveSessionCache({ member, teamMember, sessionReset, catalog,
   });
   return { ...state, cache_ttl_source };
 }
+
+// Opt-in overnight/long-idle reset for protected lead/coordinator sessions.
+// Disabled by default (null): a lead's live conversation is never silently
+// cleared by short cache TTLs or thread switches. Only a recorded positive
+// activity timestamp idle for at least the configured hours is eligible.
+export function isLeadStaleResetDue({ sessionReset = {}, activity_ms, now } = {}) {
+  const hours = sessionReset?.lead_stale_reset_hours;
+  if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) return false;
+  if (typeof activity_ms !== "number" || !Number.isFinite(activity_ms)) return false;
+  const clock = Number.isFinite(now) ? now : Date.now();
+  return clock - activity_ms >= hours * 3_600_000;
+}
