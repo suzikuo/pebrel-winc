@@ -1075,6 +1075,63 @@ impl TeamsPanel {
             .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))))
     }
 
+    /// Single top-right 「详情」 entry. It owns the stable trigger focus
+    /// handle so every close path returns focus here instead of the composer.
+    fn render_chat_detail_trigger(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let theme = cx.theme();
+        let open = self.chat_detail.is_open();
+        let focus = self.chat_detail.trigger_focus(cx);
+        let label = language.text(Message::WorkspaceTeamsWorkspaceDetails);
+        let tooltip = language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel);
+        let hover_bg = if cx.theme().mode.is_dark() {
+            theme.secondary.lighten(0.1).opacity(0.8)
+        } else {
+            theme.secondary.darken(0.1).opacity(0.8)
+        };
+        let active_bg = theme.tokens.secondary_active;
+        let fg = theme.secondary_foreground;
+        let ring = theme.ring;
+        h_flex()
+            .id("chat-detail")
+            .debug_selector(|| "teams-chat-details".into())
+            .track_focus(&focus)
+            .tab_index(0)
+            .role(gpui::Role::Button)
+            .aria_label(tooltip)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx)
+            })
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .text_color(fg)
+            .text_size(px(13.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .when(open, move |button| button.bg(active_bg))
+            .hover(move |button| button.bg(hover_bg))
+            .focus(move |button| button.border_color(ring))
+            .on_key_down(cx.listener(|panel, event, window, cx| {
+                if selectors::is_activate_key(event, false) {
+                    cx.stop_propagation();
+                    panel.toggle_workspace_details(window, cx);
+                }
+            }))
+            .on_click(cx.listener(|panel, _, window, cx| {
+                panel.toggle_workspace_details(window, cx);
+            }))
+            .child(Icon::new(IconName::PanelRight).xsmall().flex_shrink_0())
+            .child(div().flex_none().line_height(gpui::relative(1.0)).child(label))
+            .into_any_element()
+    }
+
     pub(super) fn render_conversation_header(
         &self,
         width: gpui::Pixels,
@@ -1153,14 +1210,7 @@ impl TeamsPanel {
             }))
             .children(status_bar)
             .children(self.pending_held_button(cx))
-            .child(Button::new("chat-detail").small().ghost().flex_shrink_0()
-                .icon(IconName::PanelRight)
-                .selected(self.chat_detail.is_open())
-                .label(language.text(Message::WorkspaceTeamsWorkspaceDetails))
-                .aria_label(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))
-                .tooltip(language.text(Message::WorkspaceTeamsWorkspaceDetailsLabel))
-                .debug_selector(|| "teams-chat-details".into())
-                .on_click(cx.listener(|panel, _, window, cx| panel.open_workspace_details(window, cx))));
+            .child(self.render_chat_detail_trigger(cx));
         v_flex().w_full().min_w_0().debug_selector(|| "teams-chat-header".into())
             .children(team)
             .child(row)
@@ -1471,7 +1521,7 @@ impl TeamsPanel {
                 .gap_1()
                 .bg(theme.popover)
                 .text_color(theme.popover_foreground)
-                .rounded_md();
+                .rounded(theme.radius_lg);
             if candidates.is_empty() {
                 list = list.child(
                     div()
@@ -1589,7 +1639,7 @@ impl TeamsPanel {
                     .text_color(theme.popover_foreground)
                     .border_1()
                     .border_color(theme.border)
-                    .rounded_md()
+                    .rounded(theme.radius_lg)
                     .shadow_sm()
                     .child(list),
             )

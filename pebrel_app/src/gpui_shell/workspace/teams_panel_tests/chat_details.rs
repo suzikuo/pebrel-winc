@@ -284,7 +284,7 @@ fn browser_back_action_pops_the_stack_and_never_leaves_the_group(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn members_returns_to_full_roster_and_closing_restores_input_focus(
+fn members_returns_to_full_roster_and_closing_returns_trigger_focus(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = open_conversation(cx);
@@ -292,16 +292,23 @@ fn members_returns_to_full_roster_and_closing_restores_input_focus(
     draw(window);
     click_control(window, "teams-detail-member-m1");
     draw(window);
-    // Members always opens the full roster, including from a member detail.
-    click_control(window, "teams-chat-details");
+    // Back from a member detail returns to the full roster.
+    click_control(window, "teams-detail-back");
     draw(window);
     panel.read_with(window, |panel, _| {
         assert_eq!(panel.chat_detail.stack, vec![ChatDetailView::Members]);
     });
-    click_control(window, "teams-detail-close");
+    // Top-bar trigger is a strict toggle: clicking while open closes it and
+    // returns focus to itself (baseline docs/teams-ui-baseline.md:45).
+    click_control(window, "teams-chat-details");
     draw(window);
     assert!(window.debug_bounds("teams-chat-detail").is_none());
+    window.update(|window, cx| {
+        let panel = panel.read(cx);
+        assert!(panel.chat_detail.trigger_focus(cx).is_focused(window));
+    });
     // The draft typed before opening survives opening and closing the detail.
+    click_control(window, "teams-chat-input");
     window.simulate_input("draft text");
     draw(window);
     open_tasks(window);

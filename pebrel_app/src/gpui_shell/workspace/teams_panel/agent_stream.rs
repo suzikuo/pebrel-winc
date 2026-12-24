@@ -326,6 +326,12 @@ struct StreamSeat {
 
 impl StreamSeat {
     fn from_member(member: &Member) -> Option<Self> {
+        // The approver is a daemon-owned rules/HTTP engine, not a session seat:
+        // its detail page must never poll `/stream`, `/pending` or reset and
+        // surface a 409 agent_session_unavailable banner.
+        if format::is_approver(member) || member.id == "approver" {
+            return None;
+        }
         let channel = format::member_channel(member);
         if !matches!(channel, "acp" | "rpc")
             || member.on_leave
@@ -742,7 +748,7 @@ impl TeamsPanel {
                         .gap_y_0p5()
                         .text_xs()
                         .font_family(theme.mono_font_family.clone())
-                        .text_color(theme.muted_foreground.opacity(0.85))
+                        .text_color(theme.muted_foreground)
                         .debug_selector(move || format!("agent-turn-usage-{seq}"));
                     if !block.usage_fields.is_empty() {
                         if let Some(status) = status_prefix.filter(|s| !s.is_empty()) {

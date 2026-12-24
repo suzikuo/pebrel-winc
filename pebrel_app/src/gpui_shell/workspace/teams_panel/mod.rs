@@ -842,7 +842,7 @@ impl TeamsPanel {
         let stopping = self.stopping.contains(&member.id);
         let offline = member.state == "offline";
         let daemon_offline = self.data.daemon_offline;
-        let coordinator = member.is_coordinator;
+        let coordinator = format::is_coordinator(&member);
         let pane_id = member.pane_id;
         // The approver is a daemon-owned built-in engine, not a shift seat: it
         // is never stoppable, restartable or dismissible, and its row is managed

@@ -40,6 +40,9 @@ pub(super) struct ChatDetailState {
     pub report_loading: bool,
     pub(super) report_task: Option<Task<()>>,
     pub(super) watchers_header_focus: Option<gpui::FocusHandle>,
+    /// Stable `chat-detail` trigger handle so every close path returns focus
+    /// to the top-bar button instead of the composer.
+    trigger_focus: std::cell::OnceCell<gpui::FocusHandle>,
 }
 
 impl ChatDetailState {
@@ -49,6 +52,16 @@ impl ChatDetailState {
 
     pub(super) fn top(&self) -> Option<&ChatDetailView> {
         self.stack.last()
+    }
+
+    pub(super) fn trigger_focus(&self, cx: &App) -> gpui::FocusHandle {
+        self.trigger_focus.get_or_init(|| cx.focus_handle()).clone()
+    }
+
+    fn preserve_trigger_from(&mut self, previous: &ChatDetailState) {
+        if let Some(handle) = previous.trigger_focus.get() {
+            let _ = self.trigger_focus.set(handle.clone());
+        }
     }
 
     fn row_focus_handle(&mut self, key: &str, cx: &App) -> gpui::FocusHandle {
@@ -71,16 +84,50 @@ impl TeamsPanel {
             self.reports_task = None;
             self.reports_loading = false;
         }
+        let previous = std::mem::take(&mut self.chat_detail);
         self.chat_detail = ChatDetailState::default();
+        self.chat_detail.preserve_trigger_from(&previous);
     }
 
     pub(super) fn show_chat_detail(&mut self, root: ChatDetailView, cx: &App) {
         if self.chat_detail.top() != Some(&root) {
             self.clear_chat_details(cx);
+            let previous = std::mem::take(&mut self.chat_detail);
             self.chat_detail = ChatDetailState {
                 stack: vec![root],
                 ..ChatDetailState::default()
             };
+            self.chat_detail.preserve_trigger_from(&previous);
+        }
+    }
+
+    pub(super) fn focus_chat_detail_trigger(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_detail.trigger_focus(cx).focus(window, cx);
+    }
+
+    pub(super) fn close_workspace_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_chat_details(cx);
+        self.focus_chat_detail_trigger(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_workspace_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_detail.is_open() {
+            self.close_workspace_details(window, cx);
+        } else {
+            self.open_workspace_details(window, cx);
         }
     }
 
@@ -175,11 +222,9 @@ impl TeamsPanel {
             self.chat_detail.report_task = None;
         }
         if self.chat_detail.stack.is_empty() {
-            // Detail closed: the composer was never unmounted, so the draft
-            // and transcript scroll position are intact; restore input focus.
-            if let Some(input) = self.chat_input.clone() {
-                input.update(cx, |state, cx| state.focus(window, cx));
-            }
+            // Detail closed: return focus to the top-bar trigger rather than
+            // stealing the composer; the draft and scroll stay intact.
+            self.focus_chat_detail_trigger(window, cx);
         } else {
             let top = self.chat_detail.top().cloned().expect("non-empty stack");
             let mut focused_row = false;
@@ -283,6 +328,7 @@ impl TeamsPanel {
         let theme_border = theme.border;
         let theme_bg = theme.popover;
         let theme_text = theme.popover_foreground;
+        let radius_lg = theme.radius_lg;
         let Some(top) = self.chat_detail.top().cloned() else {
             return div().into_any_element();
         };
@@ -341,11 +387,7 @@ impl TeamsPanel {
             .tooltip(language.text(Message::CommonClose))
             .debug_selector(|| "teams-detail-close".to_owned())
             .on_click(cx.listener(|panel, _, window, cx| {
-                panel.clear_chat_details(cx);
-                if let Some(input) = panel.chat_input.clone() {
-                    input.update(cx, |state, cx| state.focus(window, cx));
-                }
-                cx.notify();
+                panel.close_workspace_details(window, cx);
             }));
         let header = h_flex()
             .w_full()
@@ -423,7 +465,7 @@ impl TeamsPanel {
             .min_h_0()
             .gap_2()
             .p_3()
-            .rounded_md()
+            .rounded(radius_lg)
             .border_1()
             .border_color(theme_border)
             .bg(theme_bg)
@@ -495,7 +537,7 @@ impl TeamsPanel {
             .min_w_0()
             .px_2()
             .py_1()
-            .rounded_md()
+            .rounded(theme.radius)
             .cursor_pointer()
             .track_focus(&focus)
             .tab_index(0)
@@ -517,6 +559,7 @@ impl TeamsPanel {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let hover_bg = theme.secondary;
+        let selected_hover_bg = theme.list_hover;
         let selected_bg = theme.primary.opacity(0.15);
         let focus_bg = theme.primary.opacity(0.12);
         let ring = theme.ring;
@@ -601,14 +644,16 @@ impl TeamsPanel {
                 .child(status_group);
             let name_target_id = format!("{selector}-row");
             let name_focus = self.chat_detail.row_focus_handle(&key, cx);
+            let row_focus = name_focus.clone();
             let view = ChatDetailView::Member(id.clone());
+            let member_for_menu = member.clone();
             let name_area = div()
                 .id(SharedString::from(name_target_id))
                 .debug_selector(move || selector.clone())
                 .flex_1()
                 .min_w_0()
                 .py_1()
-                .rounded_md()
+                .rounded(theme.radius)
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .cursor_pointer()
@@ -629,15 +674,31 @@ impl TeamsPanel {
                 cx,
             );
             let is_selected = index == self.chat_detail.selection;
+            let row_selector = format!("teams-detail-member-row-{id}");
+            let row_debug = row_selector.clone();
             let outer_row = v_flex()
+                .id(SharedString::from(row_selector))
+                .debug_selector(move || row_debug.clone())
+                .track_focus(&row_focus)
                 .w_full()
                 .min_w_0()
                 .px_2()
                 .py_0p5()
-                .rounded_md()
+                .rounded(theme.radius)
                 .when(is_selected, |row| row.bg(selected_bg))
-                .hover(move |row| row.bg(hover_bg))
-                .in_focus(move |row| row.bg(focus_bg))
+                .hover(move |row| {
+                    row.bg(if is_selected { selected_hover_bg } else { hover_bg })
+                })
+                .in_focus(move |row| {
+                    row.bg(if is_selected { selected_bg } else { focus_bg })
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        panel.open_member_menu(member_for_menu.clone(), event.position, window, cx);
+                    }),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -983,7 +1044,7 @@ impl TeamsPanel {
         let owner = cx.entity().downgrade();
         let scroll = gpui::ScrollHandle::new();
         let title = format!("解散临时团队 · {team_name}");
-        let body = format!("确定要解散临时团队「{team_name}」吗？解散后可依据失败提示重试。");
+        let body = format!("确定要解散临时团队「{team_name}」吗？若解散失败，可依据提示重试。");
         crate::gpui_shell::prelude::open_dialog(window, cx, move |dialog, window, cx| {
             let confirm_owner = owner.clone();
             let confirm_pid = project_id.clone();
@@ -1128,6 +1189,7 @@ impl TeamsPanel {
         let muted = theme.muted_foreground;
         let hover_bg = theme.secondary;
         let ring = theme.ring;
+        let row_radius = theme.radius;
         let Some(member) = self.data.members.iter().find(|member| member.id == id).cloned()
         else {
             return div()
@@ -1174,6 +1236,57 @@ impl TeamsPanel {
                         muted,
                     )),
             );
+        if self.is_approver_id(id) || format::is_approver(&member) {
+            let theme = cx.theme();
+            let engine = views::approval_engine_state_label(
+                language,
+                &self.data.approval_config.approval_engine.state,
+            );
+            let mode = self.effective_approval_mode().unwrap_or("");
+            let mode_label = format::approval_mode_label(language, mode);
+            let model = super::settings_dialog::approver_model_capsule_label(
+                self.data.approval_config.approver_model.as_ref(),
+            );
+            let note = language.text(Message::WorkspaceTeamsApprovalEngineNote);
+            let can_settings = self.data.project.is_some();
+            return column
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .debug_selector(|| "teams-detail-approver-engine".to_owned())
+                        .child(div().text_xs().text_color(muted).child(note))
+                        .child(views::detail_row("审批引擎", engine.to_owned(), muted))
+                        .child(views::detail_row("审批模式", mode_label, muted))
+                        .child(views::detail_row("审批模型", model, muted))
+                        .when(can_settings, |card| {
+                            card.child(
+                                h_flex().w_full().justify_start().child(
+                                    Button::new("teams-detail-approver-settings")
+                                        .small()
+                                        .outline()
+                                        .label("审批设置")
+                                        .debug_selector(|| {
+                                            "teams-detail-approver-settings".to_owned()
+                                        })
+                                        .on_click(cx.listener(|panel, _, window, cx| {
+                                            panel.open_team_settings_dialog(window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        if let Some(actions) = self.render_member_actions(&member, cx) {
+            column = column.child(actions);
+        }
         if let Some(job_id) = member.current_job_id.clone() && self.chat_detail.is_open() {
             let title = self.job_title(&member).unwrap_or("").to_owned();
             let job_tip = if title.is_empty() { job_id.clone() } else { format!("{title}\n{job_id}") };
@@ -1197,7 +1310,7 @@ impl TeamsPanel {
                             .min_w_0()
                             .px_1p5()
                             .py_1()
-                            .rounded_md()
+                            .rounded(row_radius)
                             .border_1()
                             .border_color(gpui::transparent_black())
                             .cursor_pointer()
@@ -1560,7 +1673,7 @@ impl TeamsPanel {
             .min_h_0()
             .gap_2()
             .p_2()
-            .rounded_md()
+            .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)

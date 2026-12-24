@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) fn teams_dialog(
     dialog: Dialog,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
     estimated: f32,
     scroll: &gpui::ScrollHandle,
@@ -16,7 +16,7 @@ pub(super) fn teams_dialog(
 /// anchored picker layer (painted at priority 11, above the modal at 10).
 pub(super) fn teams_dialog_with_picker(
     dialog: Dialog,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
     estimated: f32,
     scroll: &gpui::ScrollHandle,
@@ -90,6 +90,7 @@ pub(super) fn teams_dialog_with_picker(
     let cancel_picker = picker.cloned();
     let ok_picker = picker.cloned();
     center_modal_dialog(dialog, window, estimated)
+        .rounded(theme.radius_lg)
         .bg(popover)
         .text_color(popover_fg)
         .close_button(false)

@@ -55,7 +55,7 @@ fn apply_timing(
 }
 
 fn is_coordinator(member: &Member) -> bool {
-    member.is_coordinator || member.id == "lead"
+    format::is_coordinator(member)
 }
 
 fn is_approver(member: &Member) -> bool {

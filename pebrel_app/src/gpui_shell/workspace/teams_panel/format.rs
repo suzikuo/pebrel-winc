@@ -303,6 +303,12 @@ pub(super) fn is_approver(member: &Member) -> bool {
     member.is_approver || member.id == "approver"
 }
 
+/// Coordinator/lead seats are protected from stop, leave and dismiss; a
+/// headless one may still restart when quota-paused or bind a pane.
+pub(super) fn is_coordinator(member: &Member) -> bool {
+    member.is_coordinator || member.id == "lead"
+}
+
 pub(super) fn short_model_name(model: &str) -> &str {
     let trimmed = model.trim();
     if trimmed.is_empty() || trimmed == "default" {

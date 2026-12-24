@@ -16,8 +16,14 @@ pub(super) fn selectable_chip(id: impl Into<SharedString>, selected: bool) -> Bu
     }
 }
 
-/// Matches Enter/Space (and optionally ArrowDown) for custom Role::Button divs.
+/// Matches plain Enter/Space (and optionally ArrowDown) for custom
+/// Role::Button divs. Modified shortcuts such as Ctrl/Alt/Win/Fn+Enter must
+/// never activate a row or picker trigger.
 pub(super) fn is_activate_key(event: &gpui::KeyDownEvent, allow_down: bool) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return false;
+    }
     let key = event.keystroke.key.as_str();
     matches!(key, "enter" | "space" | " ") || (allow_down && key == "down")
 }
@@ -40,7 +46,7 @@ pub(super) fn selectable_row(
         .gap_2()
         .px_2()
         .py_1()
-        .rounded_md()
+        .rounded(theme.radius)
         .border_1()
         .border_color(if highlighted { theme.ring } else { gpui::transparent_black() })
         .when(highlighted || selected, |row| row.bg(highlight_bg))
@@ -308,7 +314,7 @@ impl DialogPickerState {
 
     /// Paint the active selector on priority 11 (strictly above the modal layer
     /// at priority 10 and strictly below toasts at priority 12).
-    pub(super) fn render_layer(&self, window: &Window, cx: &App) -> Option<gpui::AnyElement> {
+    pub(super) fn render_layer(&self, window: &mut Window, cx: &App) -> Option<gpui::AnyElement> {
         let (id, choices, selected, highlight, on_select, option_selector, anchor, scroll_bounds, scroll, list_focus) = {
             let inner = self.0.borrow();
             let active = inner.active.as_ref()?;
@@ -335,8 +341,13 @@ impl DialogPickerState {
         {
             let mut inner = self.0.borrow_mut();
             inner.popup_bounds = None;
-            inner.active = None;
+            let closed = inner.active.take().is_some();
             drop(inner);
+            // Flip the trigger's open/closed chevron on the very next frame;
+            // once active is None this branch cannot refresh again.
+            if closed {
+                window.on_next_frame(|window, _| window.refresh());
+            }
             return None;
         }
         let viewport = window.viewport_size();
@@ -381,7 +392,7 @@ impl DialogPickerState {
             .gap_0p5()
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .rounded_md()
+            .rounded(theme.radius_lg)
             .border_1()
             .border_color(border)
             .bg(popover_bg)
@@ -571,7 +582,7 @@ pub(super) fn field_picker(
         .px_2()
         .gap_2()
         .items_center()
-        .rounded_md()
+        .rounded(theme.radius)
         .border_1()
         .border_color(if open { theme.ring } else { theme.input })
         .bg(theme.popover)
