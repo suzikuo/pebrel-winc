@@ -33,6 +33,6 @@
     "resident_backoff_sec": [15, 30, 60],
     "resident_max_restarts": 3
   },
-  "temporary_workers": {"max_concurrent": 2, "id_prefix": "temp-", "same_model_tier": true},
+  "temporary_workers": {"max_concurrent": 2, "id_prefix": "temp-", "same_model_tier": false},
   "role_templates": "team-templates.json"
 }

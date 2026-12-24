@@ -2237,8 +2237,11 @@ export async function startHub({
       scheduleProjectsPush();
       return { pid, url, port, already_running: alreadyRunning, mounted: true };
     } catch (error) {
+      const reason = error.code && error.message && error.message !== error.code
+        ? `${error.code}: ${error.message}`
+        : (error.code || error.message);
       upsertDaemonEntry({ project_id: project.id, pid: null, url: null, port: null, status: "degraded",
-        offline_reason: error.code || error.message });
+        offline_reason: reason });
       summaryCache.delete(project.id);
       scheduleProjectsPush();
       throw error;

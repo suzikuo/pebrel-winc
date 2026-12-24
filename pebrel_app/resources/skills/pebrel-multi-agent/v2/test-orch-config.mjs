@@ -151,6 +151,22 @@ test("invalid strategy reports the field and preserves valid sibling settings", 
   assert.deepEqual(JSON.parse(cli.stdout).errors, checked.errors);
 });
 
+test("temporary worker model tier check is opt-in via policy.json", (t) => {
+  const dir = fixture(t);
+  writeJson(dir, "team.json", {
+    members: [
+      { id: "dev", role: "dev", cli: "pi", model: "group/workbuddy" },
+      { id: "temp-dev", role: "dev", cli: "pi", model: "magpie/codex/gpt-6.2-sol" },
+    ],
+  });
+  assert.deepEqual(loadOrchConfig(dir).errors, []);
+
+  writeJson(dir, "policy.json", { temporary_workers: { same_model_tier: true } });
+  const strict = loadOrchConfig(dir);
+  assert.equal(strict.errors.length, 1);
+  assert.equal(strict.errors[0].path, "members.temp-dev.model");
+});
+
 test("CLI and MCP see live effective configuration including hot approval updates", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pebrel-live-config-"));
   let daemon;

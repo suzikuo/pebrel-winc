@@ -17,7 +17,7 @@
     },
     {
       "name": "pebrel-multi-agent",
-      "version": "2.8.27",
+      "version": "2.8.28",
       "files": {
         "SKILL.md": {
           "sha256": "e5da207766c967461ac354bd9332619009c2cd9c32ab3e1bd6986f0928967600",
@@ -32,8 +32,8 @@
           "len": 12226
         },
         "references/policy.json": {
-          "sha256": "63d0ece3368d6bb4e0393a4d8658494a617052f884e0cc119fbc36ce15bf5e4c",
-          "len": 2444
+          "sha256": "151a4ff696d6d425f8e56febb972f045f9dbeb81845b27a19cd087284f84b179",
+          "len": 2445
         },
         "references/policy.schema.json": {
           "sha256": "0ffd809ffaf64e65137b02fb5b8f818c674e9436f543e70dd91d3eeb89951dbc",
@@ -208,8 +208,8 @@
           "len": 587
         },
         "v2/orch-hub.mjs": {
-          "sha256": "957ccfc518363309175e4d28440f5e0ee75fda5538f453f1af8938accf6c36be",
-          "len": 223975
+          "sha256": "4c4094e4a272be955a9f771f9e86e88fdd54894d2eb4f7f850d4275b5ef94465",
+          "len": 224120
         },
         "v2/orch-mcp.mjs": {
           "sha256": "dcfa369b17a44ac07c6e502aa08b11f2ffe089c523bbf904cfaaf234f990e4a3",
