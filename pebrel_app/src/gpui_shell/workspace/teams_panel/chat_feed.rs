@@ -15,6 +15,12 @@ use std::collections::HashMap;
 /// is shown beside CTX and timestamp; narrower bubbles keep CTX + time intact.
 pub(super) const MODEL_BADGE_MIN_WIDTH: f32 = 420.0;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReplyPreview {
+    pub(super) author_id: String,
+    pub(super) text: String,
+}
+
 #[derive(Default, PartialEq)]
 pub(super) struct ChatFeedModel {
     pub(super) project_id: Option<String>,
@@ -24,7 +30,7 @@ pub(super) struct ChatFeedModel {
     /// Visible messages in render order (oldest first).
     pub(super) messages: Vec<TeamMessage>,
     /// Pre-quoted reply previews keyed by target message id.
-    pub(super) replies: HashMap<String, String>,
+    pub(super) replies: HashMap<String, ReplyPreview>,
     /// Per-card local drafts/errors/submit overrides mirrored from the panel.
     pub(super) card_entries: HashMap<String, cards::CardEntry>,
     /// Native text inputs for card feedback keyed by (message id, question id).
@@ -184,13 +190,24 @@ fn chat_message_card(
     let theme = cx.theme().clone();
     let from = participant_label(language, &model.members, &message.from_id);
     let mentions = chat_mentions::scan_mentions(&message.body, &model.members);
-    let targets = match message.to_id.trim() {
-        "" | "human" | "user" => Vec::new(),
-        "all" => chat_mentions::group_target_ids(message, &mentions),
-        id => vec![id],
-    };
     let display_mentions = if message.card.is_none() { mentions } else { Vec::new() };
     let (body, display_mentions) = chat_mentions::sanitize_body(&message.body, language, display_mentions);
+    let display_mentions = chat_mentions::effective_mentions(&body, display_mentions);
+    // Deduplicate the header recipient: only a real routing difference stays visible.
+    let reply_author = message
+        .reply_to
+        .as_deref()
+        .and_then(|id| model.replies.get(id))
+        .map(|preview| preview.author_id.as_str());
+    let target = match message.to_id.trim() {
+        "" | "human" | "user" | "all" => None,
+        id => {
+            let mentioned = display_mentions.iter().any(|mention| !mention.broadcast && mention.id == id);
+            let same_author = reply_author == Some(id);
+            let same_sender = message.from_id == id;
+            (!mentioned && !same_author && !same_sender).then_some(id)
+        },
+    };
     let fold_plan = chat_fold::plan_message_fold(
         message,
         &body,
@@ -216,12 +233,14 @@ fn chat_message_card(
     let model_badge = (!own && model.show_model_badge)
         .then(|| member.and_then(format::short_model_badge))
         .flatten();
-    let fg = if own { theme.foreground } else { theme.secondary_foreground };
+    // Body text stays high-contrast in both own and other bubbles.
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
     let bubble = crate::gpui_shell::theme::teams_persistent_surface(
         if own { theme.list_active } else { theme.secondary }, 0.82, cx,
     );
     let font = theme.font_size;
-    let meta_size = font * (12. / 14.);
+    let meta_size = font * (11. / 14.);
     let meta_line = font * (16. / 14.);
     let avatar_badge =
         member_identity::avatar(&message.from_id, 26.).text_size(meta_size.min(px(14.)));
@@ -233,9 +252,222 @@ fn chat_message_card(
         && !fold_plan.is_foldable()
         && body.chars().take(5).count() <= 4
         && body.chars().all(char::is_alphanumeric);
+
+    let target_pill = target.map(|target| {
+        let selector = format!("teams-message-target-{}", message.id);
+        let display_name = participant_label(language, &model.members, target);
+        let label = format!("→ {display_name}");
+        let tip = format!("实际投递给 {display_name}");
+        let matched = model.members.iter().find(|member| member.id == target);
+        let Some(_) = matched else {
+            let id = format!("teams-message-target-{}", message.id);
+            let selector = selector.clone();
+            let tip = tip.clone();
+            return div()
+                .id(SharedString::from(id))
+                .px_1()
+                .rounded_full()
+                .bg(theme.primary.opacity(0.10))
+                .text_color(muted)
+                .debug_selector(move || selector.clone())
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(label)
+                .into_any_element();
+        };
+        let member_id = target.to_owned();
+        let avatar_selector = format!("teams-message-target-avatar-{}", message.id);
+        Button::new(SharedString::from(selector.clone()))
+            .xsmall()
+            .max_w(gpui::relative(1.))
+            .text_size(meta_size)
+            .rounded(px(12.))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(theme.primary.opacity(0.14))
+                    .foreground(fg)
+                    .hover(theme.primary.opacity(0.23))
+                    .active(theme.primary.opacity(0.32)),
+            )
+            .debug_selector(move || selector.clone())
+            .tooltip(tip)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .debug_selector(move || avatar_selector.clone())
+                            .child(member_identity::avatar(target, 14.0)),
+                    )
+                    .child(div().min_w_0().truncate().child(label)),
+            )
+            .on_click(chat_listener(panel, move |panel, event: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                let position = match event {
+                    gpui::ClickEvent::Mouse(click) => click.up.position,
+                    _ => window.mouse_position(),
+                };
+                panel.member_card(&member_id, position, window, cx);
+            }))
+            .into_any_element()
+    });
+
+    let mut header_left = h_flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(font)
+                .line_height(font * (20. / 14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(from),
+        );
+    if let Some(pill) = target_pill {
+        header_left = header_left.child(pill);
+    }
+    if show_kind {
+        header_left = header_left.child(
+            div()
+                .flex_shrink_0()
+                .px_1()
+                .rounded_full()
+                .bg(kind_color.opacity(0.12))
+                .text_color(muted)
+                .debug_selector({
+                    let id = message.id.clone();
+                    move || format!("teams-message-kind-{}", id)
+                })
+                .child(kind_label),
+        );
+    }
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .text_size(meta_size)
+        .line_height(meta_line)
+        .debug_selector({
+            let id = message.id.clone();
+            move || format!("teams-message-header-{id}")
+        })
+        .child(header_left)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .max_w(gpui::relative(1.))
+                .flex_wrap()
+                .flex_shrink(1.0)
+                .justify_end()
+                .text_color(muted)
+                .when_some(model_badge, |row, (short_label, full_label)| {
+                    let id = message.id.clone();
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("teams-message-model-{id}")))
+                            .min_w_0()
+                            .flex_shrink(1.0)
+                            .max_w(px(140.))
+                            .truncate()
+                            .whitespace_nowrap()
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(full_label.clone())
+                                    .build(window, cx)
+                            })
+                            .debug_selector(move || format!("teams-message-model-{id}"))
+                            .child(short_label),
+                    )
+                })
+                .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
+                    let limit = message
+                        .sender_ctx_limit
+                        .filter(|n| *n > 0)
+                        .or_else(|| member.and_then(|m| m.context_limit_tokens));
+                    let (label, color) = agent_stream::context_badge(tokens, limit, &theme);
+                    let id = message.id.clone();
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(color)
+                            .debug_selector(move || format!("teams-message-ctx-{id}"))
+                            .child(label),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("teams-message-time-{}", message.id)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .when(!time_tooltip.is_empty(), |el| {
+                            el.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(time_tooltip.clone())
+                                    .build(window, cx)
+                            })
+                        })
+                        .debug_selector({
+                            let id = message.id.clone();
+                            move || format!("teams-message-time-{id}")
+                        })
+                        .child(time),
+                ),
+        );
+
+    let quote_card = message.reply_to.as_deref().map(|target_id| {
+        let line = model
+            .replies
+            .get(target_id)
+            .map(|preview| preview.text.clone())
+            .unwrap_or_else(|| format!("↩ 回复 {target_id}"));
+        let target = target_id.to_owned();
+        let selector = format!("teams-message-reply-quote-{}", message.id);
+        let tip = format!("跳转到原消息：{line}");
+        let aria = line.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .min_w_0()
+            .pl_2()
+            .pr_2()
+            .py_1()
+            .border_l_2()
+            .border_color(theme.primary)
+            .rounded_r_md()
+            .bg(theme.secondary.opacity(0.55))
+            .text_size(meta_size)
+            .line_height(meta_line)
+            .text_color(muted)
+            .truncate()
+            .cursor_pointer()
+            .aria_label(aria)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                chat_listener(panel, move |panel, _, _, cx| {
+                    cx.stop_propagation();
+                    panel.jump_to_reply_target(&target, cx);
+                }),
+            )
+            .child(line)
+    });
+
     let mut card = v_flex()
         .id(SharedString::from(format!("teams-message-row-{}", message.id)))
-        .gap_1()
+        .gap(px(7.))
         .px_3()
         .py_2()
         .rounded_lg()
@@ -256,153 +488,12 @@ fn chat_message_card(
                 }
             }),
         )
-        .when_some(message.reply_to.as_deref(), |card, id| {
-            let line = model.replies.get(id).cloned().unwrap_or_else(|| format!("↩ 回复 {id}"));
-            card.child(div().border_l_2().border_color(theme.border).pl_2()
-                .text_size(meta_size).line_height(meta_line).truncate().child(line))
-        })
         .debug_selector({
             let id = message.id.clone();
             move || format!("teams-message-{}", id)
         })
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .min_w_0()
-                .text_size(meta_size)
-                .line_height(meta_line)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(font * (13. / 14.))
-                                .line_height(font * (20. / 14.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(from),
-                        )
-                        .children(targets.into_iter().enumerate().map(|(index, target)| {
-                            let selector = if index == 0 {
-                                format!("teams-message-target-{}", message.id)
-                            } else {
-                                format!("teams-message-target-{}-{index}", message.id)
-                            };
-                            let member = model.members.iter().find(|member| member.id == target);
-                            let label = format!("@{}", participant_label(language, &model.members, target));
-                            if member.is_none() {
-                                return div()
-                                    .px_1()
-                                    .rounded_full()
-                                    .bg(theme.primary.opacity(0.14))
-                                    .debug_selector(move || selector.clone())
-                                    .child(label)
-                                    .into_any_element();
-                            }
-                            let member_id = target.to_owned();
-                            let project_id = model.project_id.clone();
-                            Button::new(SharedString::from(selector.clone()))
-                                .xsmall()
-                                .max_w(gpui::relative(1.))
-                                .text_size(meta_size)
-                                .rounded(px(12.))
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme.primary.opacity(0.14))
-                                        .foreground(fg)
-                                        .hover(theme.primary.opacity(0.23))
-                                        .active(theme.primary.opacity(0.32)),
-                                )
-                                .debug_selector(move || selector.clone())
-                                .child(div().min_w_0().truncate().child(label))
-                                .on_click(chat_listener(panel, move |panel, _, window, cx| {
-                                    panel.open_chat_message_member(project_id.as_deref(), &member_id, window, cx);
-                                }))
-                                .into_any_element()
-                        }))
-                        .when(show_kind, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .rounded_full()
-                                    .bg(kind_color.opacity(0.15))
-                                    .debug_selector({
-                                        let id = message.id.clone();
-                                        move || format!("teams-message-kind-{}", id)
-                                    })
-                                    .child(kind_label),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .max_w(gpui::relative(1.))
-                        .flex_wrap()
-                        .flex_shrink(1.0)
-                        .justify_end()
-                        .when_some(model_badge, |row, (short_label, full_label)| {
-                            let id = message.id.clone();
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!("teams-message-model-{id}")))
-                                    .min_w_0()
-                                    .flex_shrink(1.0)
-                                    .max_w(px(140.))
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(full_label.clone())
-                                            .build(window, cx)
-                                    })
-                                    .debug_selector(move || format!("teams-message-model-{id}"))
-                                    .child(short_label),
-                            )
-                        })
-                        .when_some(message.sender_ctx_tokens.filter(|_| !own), |row, tokens| {
-                            let limit = message
-                                .sender_ctx_limit
-                                .filter(|n| *n > 0)
-                                .or_else(|| member.and_then(|m| m.context_limit_tokens));
-                            let (label, _) = agent_stream::context_badge(tokens, limit, &theme);
-                            let id = message.id.clone();
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .debug_selector(move || format!("teams-message-ctx-{id}"))
-                                    .child(label),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("teams-message-time-{}", message.id)))
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .when(!time_tooltip.is_empty(), |el| {
-                                    el.tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(time_tooltip.clone())
-                                            .build(window, cx)
-                                    })
-                                })
-                                .debug_selector({
-                                    let id = message.id.clone();
-                                    move || format!("teams-message-time-{id}")
-                                })
-                                .child(time),
-                        ),
-                ),
-        );
+        .child(header)
+        .when_some(quote_card, |card, quote| card.child(quote));
 
     let id = message.id.clone();
     let owner = panel.clone();
@@ -438,19 +529,29 @@ fn chat_message_card(
                 )),
         );
     } else {
-        let project_id = model.project_id.clone();
         match fold_plan {
             chat_fold::FoldPlan::None => {
                 let markdown = chat_mentions::mentioned_markdown(&body, &display_mentions).into_owned();
-                card = card.child(render_markdown_body(
-                    &id,
-                    format!("chat-markdown-{id}"),
-                    markdown,
-                    format!("teams-message-full-{id}"),
-                    owner,
-                    project_id,
-                    fg,
-                ));
+                card = card.child(if simple_inline_mentions(&body, &display_mentions) {
+                    render_mention_flow(
+                        &id,
+                        &body,
+                        &display_mentions,
+                        model,
+                        panel,
+                        fg,
+                        cx,
+                    )
+                } else {
+                    render_markdown_body(
+                        &id,
+                        format!("chat-markdown-{id}"),
+                        markdown,
+                        format!("teams-message-full-{id}"),
+                        owner,
+                        fg,
+                    )
+                });
             },
             chat_fold::FoldPlan::CardResult { expanded: false } => {
                 let label = language.text(Message::WorkspaceTeamsChatCardResultExpand).to_owned();
@@ -480,7 +581,6 @@ fn chat_message_card(
                         markdown,
                         format!("teams-message-full-{id}"),
                         owner,
-                        project_id,
                         fg,
                     ))
                     .child(
@@ -513,7 +613,6 @@ fn chat_message_card(
                         markdown,
                         format!("teams-message-collapsed-{id}"),
                         owner,
-                        project_id,
                         fg,
                     ))
                     .child(
@@ -536,7 +635,6 @@ fn chat_message_card(
                         markdown,
                         format!("teams-message-full-{id}"),
                         owner,
-                        project_id,
                         fg,
                     ))
                     .child(
@@ -733,6 +831,12 @@ pub(super) fn attachment_tiles<T: 'static>(
         AttachmentLocation::Draft { .. } => ("draft", files.len(), 44., 72.),
     };
     let mut row = h_flex().w_full().min_w_0().flex_wrap().gap_1().items_center();
+    // Every image of this message/draft opens in the same lightbox gallery.
+    let image_paths: Vec<PathBuf> = files
+        .iter()
+        .filter(|file| chat_files::is_image_attachment(file))
+        .filter_map(|file| chat_files::attachment_path(file, root))
+        .collect();
     for (index, file) in files.iter().enumerate() {
         let is_image = chat_files::is_image_attachment(file);
         let name = Path::new(file)
@@ -742,15 +846,24 @@ pub(super) fn attachment_tiles<T: 'static>(
         let open = file.clone();
         let bound_project = project_id.to_owned();
         let id = format!("{key}-{index}");
+        let image_position = is_image.then(|| {
+            chat_files::attachment_path(file, root)
+                .and_then(|path| image_paths.iter().position(|candidate| *candidate == path))
+        }).flatten();
+        let gallery = image_paths.clone();
         let button = Button::new(SharedString::from(format!("file-{id}")))
             .small()
             .min_w_0()
             .flex_shrink(1.)
             .tooltip(name.to_string())
             .aria_label(format!("打开 {name}"))
-            .on_click(chat_listener(panel, move |panel, _, _, cx| {
+            .on_click(chat_listener(panel, move |panel, _, window, cx| {
                 if panel.data.project.as_ref().is_some_and(|project| project.id == bound_project) {
-                    panel.open_chat_path(&open, cx);
+                    if let Some(position) = image_position {
+                        panel.open_image_lightbox(&bound_project, gallery.clone(), position, window, cx);
+                    } else {
+                        panel.open_chat_path(&open, cx);
+                    }
                 }
             }));
         // Bare paths retain their existing click-to-open behavior.
@@ -878,13 +991,133 @@ fn joint_review_block(
     block.into_any_element()
 }
 
+fn simple_inline_mentions(body: &str, mentions: &[chat_mentions::Mention<'_>]) -> bool {
+    let trimmed = body.trim_start();
+    !body.contains('\n')
+        && !trimmed.starts_with("- ")
+        && !trimmed.starts_with("+ ")
+        && !trimmed.starts_with("> ")
+        && !body.chars().any(|ch| {
+            matches!(
+                ch,
+                '`' | '*' | '_' | '#' | '>' | '[' | ']' | '(' | ')' | '|' | '~' | '<' | '>' | '\\'
+            )
+        })
+        && !body.contains("http://")
+        && !body.contains("https://")
+        && mentions.iter().any(|mention| !mention.broadcast)
+}
+
+/// Compact inline flow used for simple single-paragraph messages that contain
+/// verified member mentions. TextView has no inline custom node renderer, so
+/// this fallback keeps mention chips with mini avatars; complex Markdown and
+/// folded long messages stay on the full TextView pipeline.
+fn render_mention_flow(
+    message_id: &str,
+    body: &str,
+    mentions: &[chat_mentions::Mention<'_>],
+    model: &ChatFeedModel,
+    panel: &gpui::WeakEntity<TeamsPanel>,
+    fg: gpui::Hsla,
+    cx: &mut Context<ChatFeed>,
+) -> gpui::AnyElement {
+    let theme = cx.theme().clone();
+    let mut children: Vec<gpui::AnyElement> = Vec::new();
+    let mut cursor = 0;
+    for (index, mention) in mentions.iter().enumerate() {
+        if mention.span.start > cursor {
+            children.push(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(body[cursor..mention.span.start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        let label = body[mention.span.clone()].to_owned();
+        if mention.broadcast {
+            children.push(
+                div()
+                    .px_1()
+                    .rounded_full()
+                    .bg(theme.primary.opacity(0.12))
+                    .text_color(fg)
+                    .debug_selector({
+                        let selector = format!("teams-mention-chip-{message_id}-{index}");
+                        move || selector.clone()
+                    })
+                    .child(label)
+                    .into_any_element(),
+            );
+        } else if model.members.iter().any(|member| member.id == mention.id) {
+            let member_id = mention.id.to_owned();
+            let chip_selector = format!("teams-mention-chip-{message_id}-{index}");
+            let avatar_selector = format!("teams-mention-avatar-{message_id}-{index}");
+            children.push(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded_full()
+                    .bg(theme.primary.opacity(0.14))
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .debug_selector(move || chip_selector.clone())
+                    .child(
+                        div()
+                            .debug_selector(move || avatar_selector.clone())
+                            .child(member_identity::avatar(&member_id, 14.0)),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        chat_listener(panel, move |panel, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            panel.member_card(&member_id, event.position, window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            children.push(
+                div().min_w_0().whitespace_normal().child(label).into_any_element(),
+            );
+        }
+        cursor = mention.span.end;
+    }
+    if cursor < body.len() {
+        children.push(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .child(body[cursor..].to_owned())
+                .into_any_element(),
+        );
+    }
+    h_flex()
+        .id(SharedString::from(format!("chat-body-{message_id}")))
+        .debug_selector({
+            let selector = format!("teams-message-full-{message_id}");
+            move || selector.clone()
+        })
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap_x_1()
+        .gap_y_0p5()
+        .text_color(fg)
+        .children(children)
+        .into_any_element()
+}
+
 fn render_markdown_body(
     id: &str,
     markdown_id: String,
     markdown: String,
     selector: String,
     owner: gpui::WeakEntity<TeamsPanel>,
-    project_id: Option<String>,
     fg: gpui::Hsla,
 ) -> gpui::AnyElement {
     div()
@@ -899,10 +1132,14 @@ fn render_markdown_body(
                 .selectable(true)
                 .w_full()
                 .min_w_0()
-                .on_link_click(move |url, _, window, cx| {
+                .on_link_click(move |url, event, window, cx| {
                     if let Some(id) = chat_mentions::member_link_id(url) {
+                        let position = match event {
+                            gpui::ClickEvent::Mouse(click) => click.up.position,
+                            _ => window.mouse_position(),
+                        };
                         let _ = owner.update(cx, |panel, cx| {
-                            panel.open_chat_message_member(project_id.as_deref(), &id, window, cx);
+                            panel.member_card(&id, position, window, cx);
                         });
                     } else if url.starts_with("https://")
                         || url.starts_with("http://")

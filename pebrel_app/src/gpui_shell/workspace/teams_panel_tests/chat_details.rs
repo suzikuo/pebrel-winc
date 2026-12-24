@@ -113,10 +113,22 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
             cx.notify();
         });
         draw(window);
+        // to_id == all never duplicates body mentions in the header.
         assert!(window.debug_bounds("teams-message-target-broadcast-mention").is_none());
+        assert!(window.debug_bounds("teams-message-target-group-mention").is_none());
         assert!(window.debug_bounds("teams-message-target-group-mention-1").is_none());
+        assert!(window.debug_bounds("teams-message-target-avatar-direct-mention").is_some());
+        // Broadcast mentions keep a text chip without a fake avatar.
+        assert!(window.debug_bounds("teams-mention-avatar-broadcast-mention-0").is_none());
+        assert!(window.debug_bounds("teams-mention-avatar-broadcast-mention-1").is_some());
 
-        let assert_drawer = |window: &mut VisualTestContext| {
+        let assert_card_then_drawer = |window: &mut VisualTestContext| {
+            draw(window);
+            assert!(window.debug_bounds("teams-member-agent-editor").is_some());
+            assert!(window.debug_bounds("teams-member-output").is_some());
+            assert!(window.debug_bounds("teams-detail-member").is_none());
+            window.update(|_, cx| assert_eq!(cx.theme().popover.a, 1.0));
+            click_control(window, "teams-member-output");
             draw(window);
             assert!(window.debug_bounds("teams-detail-member").is_some());
             window.update(|window, cx| {
@@ -124,31 +136,31 @@ fn message_mentions_open_the_member_drawer_from_chips_and_markdown(cx: &mut Test
                 assert_eq!(panel.chat_detail.top(), Some(&ChatDetailView::Member("m1".into())));
                 assert!(panel.detail_focus.contains_focused(window, cx));
             });
-            assert!(window.debug_bounds("teams-detail-back").is_none());
+            // Member card → details keeps the Members list underneath as a back level.
+            assert!(window.debug_bounds("teams-detail-back").is_some());
             click_control(window, "teams-detail-close");
             draw(window);
             panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
         };
         click_control(window, "teams-message-target-direct-mention");
-        assert_drawer(window);
-        click_control(window, "teams-message-target-group-mention");
-        assert_drawer(window);
+        assert_card_then_drawer(window);
+        click_control(window, "teams-mention-chip-group-mention-0");
+        assert_card_then_drawer(window);
 
+        // Broadcast chips never open a card; complex Markdown text stays inert.
+        click_control(window, "teams-mention-chip-broadcast-mention-0");
+        draw(window);
+        assert!(window.debug_bounds("teams-member-agent-editor").is_none());
         for (selector, opens) in [
             ("teams-message-full-broadcast-mention", false),
             ("teams-message-full-cleaned-mention", false),
-            ("teams-message-full-group-mention", true),
         ] {
             let body = window.debug_bounds(selector).unwrap();
-            let x = if opens { 14. } else { 5. };
-            let first_character = gpui::point(body.left() + px(x), body.top() + px(9.));
+            let first_character = gpui::point(body.left() + px(5.), body.top() + px(9.));
             window.simulate_click(first_character, Modifiers::default());
-            if opens {
-                assert_drawer(window);
-            } else {
-                draw(window);
-                panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
-            }
+            draw(window);
+            assert_eq!(window.debug_bounds("teams-member-agent-editor").is_some(), opens, "{selector}");
+            panel.read_with(window, |panel, _| assert!(!panel.chat_detail.is_open()));
         }
     }
 }

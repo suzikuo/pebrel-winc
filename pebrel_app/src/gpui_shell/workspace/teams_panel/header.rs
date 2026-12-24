@@ -1139,12 +1139,23 @@ impl TeamsPanel {
 
 impl Render for TeamsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.wide_chat {
+        let content = if self.wide_chat {
             let width = self.workspace_bounds.map_or(window.viewport_size().width, |bounds| bounds.width);
             let body = self.render_teams_content(width, window, cx);
             self.render_workspace_layout(body, width, window, cx)
         } else {
             self.render_teams_content(window.viewport_size().width, window, cx)
+        };
+        let lightbox = self.render_image_lightbox(window, cx);
+        if lightbox.is_some() {
+            div()
+                .relative()
+                .size_full()
+                .child(content)
+                .when_some(lightbox, |root, lightbox| root.child(lightbox))
+                .into_any_element()
+        } else {
+            content
         }
     }
 }

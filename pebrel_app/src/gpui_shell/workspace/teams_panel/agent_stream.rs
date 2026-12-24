@@ -10,6 +10,7 @@ struct Transcript {
     state: String,
     tokens: Option<u64>,
     limit: Option<u64>,
+    can_compact: Option<bool>,
     blocks: VecDeque<Block>,
 }
 
@@ -66,6 +67,7 @@ impl Transcript {
         }
         self.limit = page.context_limit_tokens.or(self.limit);
         self.tokens = page.last_input_tokens.or(self.tokens);
+        self.can_compact = page.can_compact.or(self.can_compact);
         for event in page.events {
             if event.seq > self.seq {
                 self.seq = event.seq;
@@ -360,7 +362,8 @@ pub(super) struct AgentStream {
     scroll: gpui::ScrollHandle,
     error: Option<String>,
     send_error: Option<String>,
-    busy: bool,
+    busy_action: Option<&'static str>,
+    compact_done: bool,
     resets: u64,
     _poll: Task<()>,
     write: Option<Task<()>>,
@@ -370,6 +373,30 @@ impl AgentStream {
     fn running(&self, members: &[Member]) -> bool {
         self.transcript.state == "running"
             || members.iter().any(|m| m.id == self.member && m.state == "running")
+    }
+
+    pub(super) fn busy_action(&self) -> Option<&'static str> {
+        self.busy_action
+    }
+
+    pub(super) fn compact_done(&self) -> bool {
+        self.compact_done
+    }
+
+    pub(super) fn tokens(&self) -> Option<u64> {
+        self.transcript.tokens
+    }
+
+    pub(super) fn resets(&self) -> u64 {
+        self.resets
+    }
+
+    pub(super) fn send_error(&self) -> Option<&str> {
+        self.send_error.as_deref()
+    }
+
+    pub(super) fn can_compact(&self) -> Option<bool> {
+        self.transcript.can_compact
     }
 }
 
@@ -520,7 +547,7 @@ impl TeamsPanel {
                         if !visible {
                             return true;
                         }
-                        if !stream.busy && stream.resets == resets {
+                        if stream.busy_action.is_none() && stream.resets == resets {
                             stream.error = match outcome {
                                 Ok(Update::Session(ref session))
                                     if session.pane.pane_id != pane
@@ -539,6 +566,7 @@ impl TeamsPanel {
                                             && since == page.seq
                                             && page.last_input_tokens.is_none_or(|n| Some(n) == stream.transcript.tokens)
                                             && page.context_limit_tokens.is_none_or(|n| Some(n) == stream.transcript.limit)
+                                            && page.can_compact.is_none_or(|c| Some(c) == stream.transcript.can_compact)
                                             && stream.error.is_none()
                                             && stream.session.is_some()
                                         {
@@ -588,7 +616,8 @@ impl TeamsPanel {
             expanded: HashSet::new(),
             error: None,
             send_error: None,
-            busy: false,
+            busy_action: None,
+            compact_done: false,
             resets: 0,
             _poll: poll,
             write: None,
@@ -607,7 +636,7 @@ impl TeamsPanel {
                     && self.conversation_visible()))
     }
 
-    fn control_agent_stream(
+    pub(super) fn control_agent_stream(
         &mut self,
         action: &'static str,
         window: &mut Window,
@@ -618,27 +647,44 @@ impl TeamsPanel {
             return;
         }
         let Some(stream) = self.agent_stream.as_mut() else { return };
-        let Some(session) = &stream.session else { return };
-        if stream.busy
-            || (action == "reset" && (stream.pane.is_some() || stream.running(&self.data.members)))
-            || stream.error.is_some()
-            || !self.online
-            || (action == "inject" && !session.paused)
-        {
+        let running = stream.running(&self.data.members);
+        let can_compact = stream.transcript.can_compact.unwrap_or_else(|| {
+            self.data.members.iter().find(|m| m.id == stream.member).is_some_and(|m| m.can_compact)
+        });
+        if stream.busy_action.is_some() || stream.error.is_some() || !self.online {
             return;
+        }
+        if action == "compact" {
+            if stream.pane.is_some() || !can_compact || running {
+                return;
+            }
+        } else {
+            let Some(session) = &stream.session else { return };
+            if (action == "reset" && (stream.pane.is_some() || running))
+                || (action == "inject" && !session.paused)
+            {
+                return;
+            }
         }
         let text = stream.input.read(cx).value().trim().to_owned();
         if matches!(action, "inject" | "send") && text.is_empty() {
             return;
         }
-        stream.busy = true;
+        stream.busy_action = Some(action);
+        stream.compact_done = false;
         stream.send_error = None;
-        let (project, member, id) =
-            (stream.project.clone(), stream.member.clone(), session.id.clone());
+        let (project, member, id) = (
+            stream.project.clone(),
+            stream.member.clone(),
+            stream.session.as_ref().map(|session| session.id.clone()).unwrap_or_default(),
+        );
         let input = stream.input.clone();
         let client = HubClient::new(endpoint);
         let submitted = text.clone();
         let call = cx.background_executor().spawn(async move {
+            if action == "compact" {
+                return client.compact_session(&project, &member).map(|_| None);
+            }
             if action == "reset" {
                 return client.reset_session(&project, &member).map(|_| None);
             }
@@ -655,15 +701,18 @@ impl TeamsPanel {
                     return;
                 }
                 let Some(stream) = panel.agent_stream.as_mut() else { return };
-                let Some(session) = &mut stream.session else { return };
-                stream.busy = false;
+                stream.busy_action = None;
                 match outcome {
                     Ok(None) if action == "reset" => {
                         stream.resets += 1;
                         stream.transcript.tokens = Some(0);
                     },
+                    Ok(None) if action == "compact" => {
+                        // Compaction keeps the live context and reset counter.
+                        stream.compact_done = true;
+                    },
                     Ok(next) => {
-                        if let Some(next) = next {
+                        if let (Some(next), Some(session)) = (next, stream.session.as_mut()) {
                             session.paused = next.paused;
                             session.queued = next.queued;
                         }
@@ -684,6 +733,21 @@ impl TeamsPanel {
                             HubError::Decode(_) => "重置失败，无法确认会话状态".into(),
                             HubError::Rejected { status, .. } | HubError::Http(status) =>
                                 format!("重置失败，服务返回 HTTP {status}"),
+                        });
+                    },
+                    Err(error) if action == "compact" => {
+                        use crate::teams::HubError;
+                        stream.send_error = Some(match error {
+                            HubError::Rejected { message, .. } if message == "member_busy" =>
+                                "成员忙碌，请稍后压缩".into(),
+                            HubError::Rejected { message, .. } if message == "compact_unavailable" =>
+                                "当前会话不支持压缩".into(),
+                            HubError::Rejected { message, .. } if message == "agent_session_unavailable" =>
+                                "会话不可用，请检查成员是否在线".into(),
+                            HubError::Unavailable(_) => "压缩失败，无法连接团队服务".into(),
+                            HubError::Decode(_) => "压缩失败，无法确认会话状态".into(),
+                            HubError::Rejected { status, .. } | HubError::Http(status) =>
+                                format!("压缩失败，服务返回 HTTP {status}"),
                         });
                     },
                     Err(error) => stream.send_error = Some(error.to_string()),
@@ -709,7 +773,7 @@ impl TeamsPanel {
                 &view.transcript.state[..]
             }
         });
-        let enabled = !view.busy
+        let enabled = view.busy_action.is_none()
             && view.error.is_none()
             && self.online
             && !matches!(state, None | Some("exited" | "offline" | "stopped"));
@@ -917,18 +981,50 @@ impl TeamsPanel {
                         let (label, color) = tokens.map(|n| context_badge(n, limit, theme))
                             .unwrap_or_else(|| ("CTX —".into(), theme.muted_foreground));
                         let reset = view.resets > 0 && tokens == Some(0);
+                        let can_compact = view.transcript.can_compact
+                            .unwrap_or_else(|| member.is_some_and(|m| m.can_compact));
+                        let compact_done = view.compact_done && !running;
+                        let compact_label = if view.busy_action == Some("compact") {
+                            "压缩中…"
+                        } else if compact_done {
+                            "已压缩"
+                        } else {
+                            "压缩"
+                        };
+                        let compact_tip = if view.busy_action == Some("compact") {
+                            "正在压缩上下文…"
+                        } else if running {
+                            "成员运行中，请稍后压缩"
+                        } else {
+                            "压缩上下文 /compact，保留摘要"
+                        };
                         row.child(
                             h_flex()
-                                .flex_shrink_0()
+                                .flex_wrap()
+                                .max_w_full()
                                 .items_center()
                                 .gap_1()
                                 .child(div().flex_shrink_0().text_color(color).child(label)
-                                    .when(reset, |badge| badge.debug_selector(|| "teams-agent-reset-done".to_owned())))
+                                    .when(reset, |badge| badge.debug_selector(|| "teams-agent-reset-done".to_owned()))
+                                    .when(compact_done, |badge| badge.debug_selector(|| "teams-agent-compact-done".to_owned())))
+                                .when(view.pane.is_none() && can_compact, |group| {
+                                    group.child(Button::new("teams-agent-compact")
+                                        .debug_selector(|| "teams-agent-compact".to_owned())
+                                        .small().ghost()
+                                        .flex_shrink_0()
+                                        .label(compact_label)
+                                        .tooltip(compact_tip)
+                                        .disabled(!enabled || running)
+                                        .on_click(cx.listener(|panel, _, window, cx| {
+                                            panel.control_agent_stream("compact", window, cx)
+                                        })))
+                                })
                                 .child(Button::new("teams-agent-reset")
                                     .debug_selector(|| "teams-agent-reset".to_owned())
                                     .small().ghost()
-                                    .label(if running { "运行中" } else if reset { "已重置" } else { "重置会话" })
-                                    .tooltip(if running { "成员运行中，请稍后重置" } else { "重置会话" })
+                                    .flex_shrink_0()
+                                    .label(if reset { "已重置" } else { "重置" })
+                                    .tooltip(if running { "成员运行中，请稍后重置" } else { "清空上下文，新建干净会话" })
                                     .disabled(!enabled || running)
                                     .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.control_agent_stream("reset", window, cx)

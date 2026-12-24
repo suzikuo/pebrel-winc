@@ -79,6 +79,29 @@ fn model_value(member: &Member) -> &str {
     if model.is_empty() { "default" } else { model }
 }
 
+fn context_limit_value(key: &str) -> Option<u64> {
+    match key {
+        "default" => None,
+        "128000" => Some(128_000),
+        "256000" => Some(256_000),
+        "512000" => Some(512_000),
+        "1000000" => Some(1_000_000),
+        other => other.parse::<u64>().ok(),
+    }
+}
+
+fn context_limit_label(value: Option<u64>) -> String {
+    match value {
+        None => "默认（跟随模型）".to_owned(),
+        Some(128_000) => "128K".to_owned(),
+        Some(256_000) => "256K".to_owned(),
+        Some(512_000) => "512K".to_owned(),
+        Some(1_000_000) => "1M".to_owned(),
+        Some(value) if value % 1000 == 0 => format!("{}K", value / 1000),
+        Some(value) => value.to_string(),
+    }
+}
+
 fn supports_channel(member: &Member, channel: &str) -> bool {
     if !member.supported_channels.is_empty() {
         return member.supported_channels.iter().any(|supported| supported == channel);
@@ -168,9 +191,12 @@ impl TeamsPanel {
         let name = format::member_name(member);
         let id = id.to_owned();
         let (edit_cli, edit_model) = editor_agent(member);
+        let initial_limit = member.configured_context_limit_tokens;
         let cli = cx.new(|cx| InputState::new(window, cx).default_value(edit_cli));
         let model = cx.new(|cx| InputState::new(window, cx).default_value(edit_model));
+        let context_limit = cx.new(|_| initial_limit);
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&context_limit, |_, _, cx| cx.notify()).detach();
         self.member_editor_feedback = None;
         self.member_editor_page = self.member_editor_page.wrapping_add(1);
         let page = self.member_editor_page;
@@ -205,9 +231,16 @@ impl TeamsPanel {
             });
             let selected_cli = cli.read(cx).value().trim().to_owned();
             let typed_model = model.read(cx).value().trim().to_owned();
-            let changed = member.is_some_and(|member| {
+            let selected_limit = *context_limit.read(cx);
+            let agent_changed = member.is_some_and(|member| {
                 (selected_cli.as_str(), typed_model.as_str()) != editor_agent(member)
             });
+            let limit_changed = member
+                .is_some_and(|member| selected_limit != member.configured_context_limit_tokens);
+            let changed = agent_changed || limit_changed;
+            let can_edit_context_limit =
+                panel.online && member.is_some_and(|member| !is_approver(member));
+            let limit_only = !agent_changed && limit_changed;
             let catalog = panel.cli_catalog.as_deref().unwrap_or_default();
             let mut body = v_flex()
                 .gap_2()
@@ -449,6 +482,52 @@ impl TeamsPanel {
                 }
                 body = body.child(channels);
             }
+            if let Some(member) = member.filter(|member| !is_approver(member)) {
+                let _ = member;
+                let current_value = match selected_limit {
+                    Some(value) => value.to_string(),
+                    None => "default".to_owned(),
+                };
+                let display_label = context_limit_label(selected_limit);
+                let choices: selectors::Choices = vec![
+                    ("default".into(), "默认（跟随模型）".into()),
+                    ("128000".into(), "128K".into()),
+                    ("256000".into(), "256K".into()),
+                    ("512000".into(), "512K".into()),
+                    ("1000000".into(), "1M".into()),
+                ];
+                let limit_entity = context_limit.clone();
+                let on_limit_select: selectors::SelectFn = Rc::new(move |value, window, cx| {
+                    let next = context_limit_value(&value);
+                    limit_entity.update(cx, |state, cx| {
+                        *state = next;
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+                let limit_option_sel: selectors::OptionSelectorFn =
+                    Rc::new(|value| format!("teams-member-agent-context-limit-option-{value}"));
+                body = body
+                    .child(div().child("上下文上限"))
+                    .child(selectors::field_picker(
+                        "teams-member-agent-context-limit".into(),
+                        &picker,
+                        current_value,
+                        display_label,
+                        choices,
+                        !can_edit_context_limit,
+                        on_limit_select,
+                        limit_option_sel,
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("未设置沿用模型原生上限；超限且空闲时自动压缩（不超过模型真实上限）"),
+                    );
+            }
             if busy {
                 body =
                     body.child(div().child(language.text(Message::WorkspaceTeamsSettingsSaving)));
@@ -470,6 +549,19 @@ impl TeamsPanel {
             let id = id.clone();
             let cli = cli.clone();
             let model = model.clone();
+            let context_limit = context_limit.clone();
+            let apply_enabled = !busy
+                && ((timing.is_ok() && agent_changed && !typed_model.is_empty())
+                    || (can_edit_context_limit
+                        && limit_changed
+                        && (!agent_changed || !typed_model.is_empty())));
+            let apply_label = language.text(if limit_only {
+                Message::WorkspaceTeamsSettingsModelApply
+            } else if timing == Ok(ApplyTiming::NextStart) {
+                Message::WorkspaceTeamsSettingsModelSaveOffline
+            } else {
+                Message::WorkspaceTeamsSettingsModelApply
+            });
             dialog::teams_dialog_with_picker(dialog, window, cx, 360., &scroll, Some(&picker), body)
                 .title(title)
                 .overlay_closable(true)
@@ -477,19 +569,39 @@ impl TeamsPanel {
                     DialogFooter::new().child(div().flex_1()).child(
                         Button::new("teams-member-agent-apply")
                             .primary()
-                            .label(language.text(if timing == Ok(ApplyTiming::NextStart) {
-                                Message::WorkspaceTeamsSettingsModelSaveOffline
-                            } else {
-                                Message::WorkspaceTeamsSettingsModelApply
-                            }))
+                            .label(apply_label)
                             .debug_selector(|| "teams-member-agent-apply".into())
-                            .disabled(busy || timing.is_err() || !changed || typed_model.is_empty())
+                            .disabled(!apply_enabled)
                             .on_click(move |_, _, cx| {
                                 let cli = cli.read(cx).value().trim().to_owned();
                                 let model = model.read(cx).value().trim().to_owned();
+                                let limit = *context_limit.read(cx);
                                 if let Some(panel) = owner.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.submit_member_agent(&project, &id, cli, model, cx)
+                                        let (agent_changed, limit_changed) = panel
+                                            .member_editor_target(&project, &id)
+                                            .map_or((false, false), |member| {
+                                                (
+                                                    (cli.as_str(), model.as_str()) != editor_agent(member),
+                                                    limit != member.configured_context_limit_tokens,
+                                                )
+                                            });
+                                        match (agent_changed, limit_changed) {
+                                            (false, true) => panel.submit_member_context_limit(
+                                                &project, &id, limit, None, cx,
+                                            ),
+                                            (true, false) => panel.submit_member_agent(
+                                                &project, &id, cli, model, cx,
+                                            ),
+                                            (true, true) => panel.submit_member_context_limit(
+                                                &project,
+                                                &id,
+                                                limit,
+                                                Some((cli, model)),
+                                                cx,
+                                            ),
+                                            (false, false) => {},
+                                        }
                                     });
                                 }
                             }),
@@ -655,6 +767,98 @@ impl TeamsPanel {
         cx.notify();
     }
 
+    fn submit_member_context_limit(
+        &mut self,
+        project: &str,
+        id: &str,
+        limit: Option<u64>,
+        then_agent: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(member) = self.member_editor_target(project, id) else { return };
+        if is_approver(member) || !self.online {
+            return;
+        }
+        if then_agent.is_none() && member.configured_context_limit_tokens == limit {
+            return;
+        }
+        let key = (project.to_owned(), id.to_owned());
+        if !self.switching_models.insert(key.clone()) {
+            return;
+        }
+        self.member_editor_feedback = None;
+        let endpoint = self.endpoint.clone();
+        let lookup = key.clone();
+        let generation = self.generation;
+        let page = self.member_editor_page;
+        let group = self.active_thread_id();
+        let task = cx.background_executor().spawn(async move {
+            let client = endpoint.map(HubClient::new).unwrap_or_else(fetch::default_hub_client);
+            client
+                .update_member_context_limit(&lookup.0, &lookup.1, limit)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let mut proceed_agent = false;
+            let _ = this.update(cx, |panel, cx| {
+                panel.switching_models.remove(&key);
+                if panel.generation != generation {
+                    return;
+                }
+                if panel.member_editor_target(&key.0, &key.1).is_none() {
+                    return;
+                }
+                let language = crate::gpui_shell::config::ui_language(cx);
+                let current_editor = panel.member_editor_page == page && panel.active_thread_id() == group;
+                match result {
+                    Ok(updated) => {
+                        if let Some(member) = panel.data.members.iter_mut().find(|member| member.id == key.1) {
+                            member.configured_context_limit_tokens = updated.configured_context_limit_tokens;
+                            member.context_limit_tokens = updated.context_limit_tokens;
+                        }
+                        panel.reconcile_agent_stream(cx);
+                        panel.start_fetch(cx);
+                        let message = match limit {
+                            None => "已恢复跟随模型默认上限（即时生效）".to_owned(),
+                            Some(_) => format!(
+                                "已更新上下文上限为 {}（即时生效）",
+                                context_limit_label(limit)
+                            ),
+                        };
+                        if current_editor {
+                            panel.member_editor_feedback = Some(MemberEditorFeedback {
+                                target: key.clone(),
+                                success: true,
+                                message,
+                            });
+                        }
+                        proceed_agent = then_agent.is_some();
+                    },
+                    Err(raw) => {
+                        let error = format::format_hub_action_error(language, &raw);
+                        if current_editor {
+                            panel.member_editor_feedback = Some(MemberEditorFeedback {
+                                target: key.clone(),
+                                success: false,
+                                message: error.clone(),
+                            });
+                        }
+                        panel.feedback_error(FeedbackSource::Member, error);
+                    },
+                }
+                cx.notify();
+            });
+            if proceed_agent && let Some((cli, model)) = then_agent {
+                let _ = this.update(cx, |panel, cx| {
+                    panel.submit_member_agent(&key.0, &key.1, cli, model, cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn submit_member_channel(
         &mut self,
         project: &str,
@@ -733,6 +937,20 @@ impl TeamsPanel {
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_limit_labels_cover_presets_and_custom_values() {
+        assert_eq!(context_limit_label(None), "默认（跟随模型）");
+        assert_eq!(context_limit_label(Some(128_000)), "128K");
+        assert_eq!(context_limit_label(Some(256_000)), "256K");
+        assert_eq!(context_limit_label(Some(512_000)), "512K");
+        assert_eq!(context_limit_label(Some(1_000_000)), "1M");
+        assert_eq!(context_limit_label(Some(300_000)), "300K");
+        assert_eq!(context_limit_label(Some(300_500)), "300500");
+        assert_eq!(context_limit_value("default"), None);
+        assert_eq!(context_limit_value("512000"), Some(512_000));
+        assert_eq!(context_limit_value("300000"), Some(300_000));
+    }
 
     #[gpui::test]
     fn member_submit_rechecks_live_constraints_and_project_identity(cx: &mut gpui::TestAppContext) {

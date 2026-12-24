@@ -567,6 +567,26 @@ impl TeamsPanel {
         changed
     }
 
+    /// Jump the chat transcript to the original message of a reply quote.
+    /// Missing targets (outside the loaded window) are a safe no-op.
+    pub(super) fn jump_to_reply_target(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        let Some(feed) = &self.chat_feed else { return };
+        let Some(index) = feed
+            .read(cx)
+            .model()
+            .messages
+            .iter()
+            .position(|message| message.id == target_id)
+        else {
+            return;
+        };
+        self.chat_feed_dirty = false;
+        self.chat_at_tail = false;
+        self.pending_chat_bottom = false;
+        self.chat_scroll.scroll_to_top_of_item(index);
+        cx.notify();
+    }
+
     pub(super) fn toggle_message_fold(
         &mut self,
         project_id: Option<String>,
@@ -614,10 +634,13 @@ impl TeamsPanel {
             if let Some(source) = self.messages(&id).find(|m| m.id == target) {
                 replies.insert(
                     target.to_owned(),
-                    quote(
-                        &participant_label(language, &self.data.members, &source.from_id),
-                        &source.body,
-                    ),
+                    super::chat_feed::ReplyPreview {
+                        author_id: source.from_id.clone(),
+                        text: quote(
+                            &participant_label(language, &self.data.members, &source.from_id),
+                            &source.body,
+                        ),
+                    },
                 );
             }
         }

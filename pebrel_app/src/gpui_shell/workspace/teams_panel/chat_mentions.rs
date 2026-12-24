@@ -6,7 +6,7 @@
 
 use super::format;
 use crate::i18n::UiLanguage;
-use crate::teams::{Member, Message as TeamMessage};
+use crate::teams::Member;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use markdown::mdast::Node;
 use std::{borrow::Cow, ops::Range};
@@ -251,6 +251,22 @@ pub(super) fn sanitize_body<'a>(
     (body, mentions)
 }
 
+/// Mentions that actually render as chips/bold (outside code blocks, links and
+/// paths). Used for header recipient dedupe and fold planning.
+pub(super) fn effective_mentions<'a>(body: &str, mentions: Vec<Mention<'a>>) -> Vec<Mention<'a>> {
+    if mentions.is_empty() {
+        return mentions;
+    }
+    let protected = display_protection(body);
+    mentions
+        .into_iter()
+        .filter(|mention| {
+            mention.span.end <= protected.len()
+                && !protected[mention.span.clone()].iter().any(|&byte| byte)
+        })
+        .collect()
+}
+
 pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) -> Cow<'a, str> {
     if mentions.is_empty() {
         return Cow::Borrowed(body);
@@ -304,41 +320,6 @@ pub(super) fn mentioned_markdown<'a>(body: &'a str, mentions: &[Mention<'_>]) ->
 pub(super) fn member_link_id(url: &str) -> Option<String> {
     let encoded = url.strip_prefix(MEMBER_LINK_PREFIX)?;
     String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()
-}
-
-/// Resolve group targets from explicit body mentions and their delivery
-/// records. Missing records are common on historical messages.
-pub(super) fn group_target_ids<'a>(
-    message: &TeamMessage,
-    mentions: &[Mention<'a>],
-) -> Vec<&'a str> {
-    if mentions.iter().any(|mention| mention.broadcast)
-        || message.card.is_some()
-        || !matches!(message.kind.trim(), "" | "chat" | "reply")
-    {
-        return Vec::new();
-    }
-    let receipts = match message.receipts_json.as_deref() {
-        None | Some("" | "null") => None,
-        Some(raw) => match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
-            Ok(receipts) => Some(receipts),
-            Err(_) => return Vec::new(),
-        },
-    };
-    let mut targets: Vec<_> = mentions
-        .iter()
-        .map(|mention| mention.id)
-        .filter(|id| {
-            !matches!(*id, "human" | "user" | "approver")
-                && receipts.as_ref().is_none_or(|receipts| {
-                    receipts.get(*id).and_then(serde_json::Value::as_str)
-                        .is_some_and(|status| !status.is_empty())
-                })
-        })
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
-    targets
 }
 
 /// Replaces the active `@term` token with `@id ` and leaves surrounding text
@@ -590,32 +571,5 @@ mod tests {
             ("@pm".into(), None),
         ]);
         assert!(children.iter().any(|node| matches!(node, Node::Strong(_)) && node.to_string() == "@所有人"));
-    }
-
-    #[test]
-    fn group_chips_require_explicit_mentions_and_respect_available_receipts() {
-        let members = [member("pm", ""), member("dev", ""), member("qa", "")];
-        let mut message = TeamMessage {
-            kind: "chat".into(),
-            to_id: "all".into(),
-            ..Default::default()
-        };
-        let targets = |message: &TeamMessage, body: &str| {
-            group_target_ids(message, &scan_mentions(body, &members))
-        };
-        let body = "@pm @dev @pm @removed";
-        assert_eq!(targets(&message, body), ["dev", "pm"]);
-        message.receipts_json = Some(r#"{"pm":"seen","dev":null,"qa":"delivered","removed":"queued"}"#.into());
-        assert_eq!(targets(&message, body), ["pm"]);
-        assert!(targets(&message, "@所有人在吗 @pm").is_empty());
-        assert!(targets(&message, "No mention").is_empty());
-        message.receipts_json = Some("{}".into());
-        assert!(targets(&message, body).is_empty());
-        message.receipts_json = Some("malformed".into());
-        assert!(targets(&message, body).is_empty());
-        message.receipts_json = Some("null".into());
-        assert_eq!(targets(&message, body), ["dev", "pm"]);
-        message.kind = "decision".into();
-        assert!(targets(&message, body).is_empty());
     }
 }

@@ -3,6 +3,7 @@
 mod chat_feed_polish;
 mod ephemeral;
 mod polish6_drawer;
+mod polish6_media;
 mod polish6_surfaces;
 mod rpc_stream;
 
@@ -276,6 +277,9 @@ impl Render for PanelRoot {
             .children(Root::render_dialog_layer(window, cx))
     }
 }
+
+/// Serializes tests that assert on the process-wide thumbnail cache counters.
+pub(super) static THUMBNAIL_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn open<'a>(cx: &'a mut TestAppContext) -> (Entity<TeamsPanel>, &'a mut VisualTestContext) {
     let (panel, window) = open_default(cx);

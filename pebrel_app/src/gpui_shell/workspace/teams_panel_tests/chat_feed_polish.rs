@@ -545,7 +545,14 @@ fn attachments_render_thumbnails_with_file_fallback_and_remove_drafts(cx: &mut T
     assert!(window.debug_bounds("teams-attachment-thumbnail-draft-0").is_none());
     click_control(window, "teams-attachment-thumbnail-media-0");
     window.run_until_parked();
-    panel.read_with(window, |panel, _| assert_eq!(panel.local_preview.as_ref(), Some(&png)));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().expect("image lightbox");
+        assert_eq!(lightbox.paths.get(lightbox.index), Some(&png));
+    });
+    assert!(window.debug_bounds("teams-image-lightbox").is_some());
+    assert!(window.debug_bounds("teams-report-preview").is_none());
+    panel.read_with(window, |panel, _| assert!(panel.local_preview.is_none()));
 }
 
 #[gpui::test]
