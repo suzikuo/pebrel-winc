@@ -4800,12 +4800,29 @@ export async function startDaemon({
       const resetRoute = pathname.match(/^\/members\/([^/]+)\/reset-session$/);
       if (req.method === 'POST' && resetRoute) {
         const id = decodeURIComponent(resetRoute[1]);
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: 'invalid_json' });
+        }
+        const mode = body && typeof body === 'object' && !Array.isArray(body) ? body.mode : undefined;
+        if (!body || typeof body !== 'object' || Array.isArray(body) ||
+            (mode !== undefined && mode !== null && mode !== 'reset' && mode !== 'compact')) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_reset_mode' });
+        }
         const member = store.getMember(id);
         if (!member) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
         if (member.state === 'running' || ledger.active(id)) return sendJson(res, 409, { ok: false, error: 'member_busy' });
         const current = member.pane_id == null && await rpcSessions?.command(id, 'snapshot', { since: Number.MAX_SAFE_INTEGER });
         if (!current?.ok) return sendJson(res, 409, { ok: false, error: 'agent_session_unavailable' });
         const pane = { ...current.session.pane, rpc_session: current.session.id, rpc_paused: current.session.paused };
+        if (mode === 'compact') {
+          // Manual compaction keeps the live session: never dismiss ACP approvals here.
+          const result = await guard.compact(id, pane);
+          if (result.ok) latestPaneById.set(id, pane);
+          return sendJson(res, result.ok ? 200 : 409, result);
+        }
         const result = await guard.reset(id, pane);
         if (result.ok) {
           latestPaneById.set(id, pane);
@@ -4971,6 +4988,38 @@ export async function startDaemon({
         return sendJson(res, 200, { ok: true, members: store.listMembers().map(member => memberView(member, seeds.get(member.id))) });
       }
       const channelMatch = pathname.match(/^\/members\/([^/]+)\/channel$/);
+      const patchMemberMatch = pathname.match(/^\/members\/([^/]+)$/);
+      if (req.method === 'PATCH' && patchMemberMatch) {
+        if (scopedMember || url.searchParams.has("member") || authHeader !== `Bearer ${token}`) {
+          throw memberOperationError("member_action_forbidden", 403);
+        }
+        const id = decodeURIComponent(patchMemberMatch[1]);
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'context_limit_tokens')) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
+        }
+        const value = body.context_limit_tokens;
+        if (!(value === null || (Number.isSafeInteger(value) && value > 0))) {
+          return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
+        }
+        const team = readTeamJson();
+        const seed = team?.members?.find(m => m.id === id);
+        if (!seed || !ensureRosterMember(id, seed)) return sendJson(res, 404, { ok: false, error: 'member_not_found' });
+        if (isApproverSeat(id) || seed.is_approver === true) return sendJson(res, 409, { ok: false, error: 'approver_protected' });
+        if (value === null) delete seed.context_limit_tokens;
+        else seed.context_limit_tokens = value;
+        writeTeamDoc(team);
+        contextRoster = Array.isArray(team.members) ? team.members : contextRoster;
+        store.recordAudit({ actor: 'human', action: 'member.context_limit_updated', target: id,
+          decision: value === null ? 'cleared' : 'updated', detail: `context_limit_tokens=${value === null ? 'null' : value}` });
+        setImmediate(() => reconcile({ scanPanes: false }).catch(() => {}));
+        return sendJson(res, 200, { ok: true, member: memberView(store.getMember(id), seed), restarted: false });
+      }
       if (req.method === 'POST' && channelMatch) {
         const id = decodeURIComponent(channelMatch[1]);
         const { channel } = await readJsonBody(req);

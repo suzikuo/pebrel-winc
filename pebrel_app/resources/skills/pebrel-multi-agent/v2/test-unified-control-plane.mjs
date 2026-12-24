@@ -241,7 +241,8 @@ test('Hub forwards member stream cursors and keeps each project scoped', async t
   await send(`${base}/mount`);
   await send(`${base}/members`, { id: 'dev' });
   const page = await (await fetch(`${base}/members/dev/stream?since_seq=12&limit=2`)).json();
-  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, last_input_tokens: null, context_limit_tokens: 512000, events: [
+  assert.deepEqual(page, { ok: true, member_id: 'dev', seq: 13, last_input_tokens: null, context_limit_tokens: 512000,
+    configured_context_limit_tokens: null, can_compact: false, events: [
     { seq: 13, ts: 100, member_id: 'dev', type: 'text_delta', data: { text: 'hello' } },
   ] });
   assert.equal((await fetch(`${base}/members/unknown/stream`)).status, 404);
@@ -409,4 +410,122 @@ test("one guest Host mounts two Linux SQLite databases and survives client reatt
   }));
   const invalid = await send(`${url}/host/mount`, { id: "foreign", root: "C:\\repo", bus: "C:\\repo\\bus" }, token);
   assert.equal(invalid.status, 400);
+});
+
+test('PATCH /members/:id hot-updates context_limit_tokens online and offline', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'orch-limit-patch-'));
+  const registryPath = path.join(dir, 'registry.json');
+  const hostDir = path.join(dir, 'pi-runtime');
+  await mkdir(hostDir);
+  let hub;
+  const opened = [];
+  const host = await startAgentRuntimeHost({ dir: hostDir, createSession: ({ target }) => ({
+    target, id: target.member_id, ready: async () => { opened.push(target.member_id); }, close: async () => {},
+    snapshot: () => ({ id: target.member_id, target, pane: { ...target, task_state: 'idle', agent: { session_id: 'ctx' } } }),
+  }) });
+  t.after(async () => { await hub?.stop(); await host.stop(); await rm(dir, { recursive: true, force: true, maxRetries: 6 }); });
+  await writeFile(path.join(hostDir, 'host.json'), JSON.stringify(host.meta));
+  const rosterWithApprover = JSON.stringify({ members: [
+    { id: 'lead', role: 'lead', cli: 'pi', is_coordinator: true, rpc: true },
+    { id: 'approver', role: 'approver', cli: 'pi', is_approver: true, rpc: true },
+  ] });
+  const online = await project(dir, 'online', rosterWithApprover);
+  const offline = await project(dir, 'offline', rosterWithApprover);
+  const guest = { ...await project(dir, 'guest', rosterWithApprover), runtime: 'wsl',
+    wsl: { distro: 'Mock', linux_root: '/guest' } };
+  await writeFile(registryPath, JSON.stringify({ version: 1, projects: [online, offline, guest] }));
+  hub = await orchFixture.hub({ registryPath, projectOptions: { enablePebrel: false } });
+  const base = id => `${hub.meta.url}/api/projects/${id}`;
+  const patch = async (id, member, body) => {
+    const response = await fetch(`${base(id)}/members/${member}`, { method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const mounted = await send(`${base('online')}/mount`, {});
+  assert.equal(mounted.status, 200, await mounted.text());
+  const chat = await send(`${base('online')}/threads`, { title: 'limit-check', members: ['lead'] }).then(r => r.json());
+  assert.deepEqual(chat.started_members, ['lead'], JSON.stringify(chat));
+
+  // Online daemon: hot update without restart or a new runtime session.
+  const sessionsBefore = opened.length;
+  let res = await patch('online', 'lead', { context_limit_tokens: 256000 });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.restarted, false);
+  assert.equal(res.body.member.configured_context_limit_tokens, 256000);
+  assert.equal(res.body.member.context_limit_tokens, 256000);
+  assert.equal(opened.length, sessionsBefore);
+  let team = JSON.parse(await readFile(path.join(online.bus, 'team.json'), 'utf8'));
+  assert.equal(team.members.find(m => m.id === 'lead').context_limit_tokens, 256000);
+  assert.equal(team.members.find(m => m.id === 'lead').pending_agent, undefined);
+  let members = await fetch(`${base('online')}/members`).then(r => r.json());
+  assert.equal(members.members.find(m => m.id === 'lead').configured_context_limit_tokens, 256000);
+  const stream = await fetch(`${base('online')}/members/lead/stream`);
+  assert.equal(stream.status, 200);
+  const page = await stream.json();
+  assert.equal(page.configured_context_limit_tokens, 256000);
+  assert.equal(page.context_limit_tokens, 256000);
+  res = await patch('online', 'lead', { context_limit_tokens: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.member.configured_context_limit_tokens, null);
+  team = JSON.parse(await readFile(path.join(online.bus, 'team.json'), 'utf8'));
+  assert.equal(Object.hasOwn(team.members.find(m => m.id === 'lead'), 'context_limit_tokens'), false);
+
+  // Combined channel + limit applies both in one mutation; channel-only stays compatible.
+  res = await patch('online', 'lead', { channel: 'rpc', context_limit_tokens: 128000 });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.member.configured_context_limit_tokens, 128000);
+  assert.deepEqual(res.body.member.supported_channels, ['rpc', 'pty']);
+  res = await patch('online', 'lead', { channel: 'rpc' });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.member.supported_channels, ['rpc', 'pty']);
+
+  // Approver protection and invalid input.
+  res = await patch('online', 'approver', { context_limit_tokens: 128000 });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'approver_protected');
+  const beforeOnline = await readFile(path.join(online.bus, 'team.json'), 'utf8');
+  for (const bad of [0, -1, 1.5, '512K']) {
+    res = await patch('online', 'lead', { context_limit_tokens: bad });
+    assert.equal(res.status, 400, String(bad));
+    assert.equal(res.body.error, 'invalid_context_limit_tokens');
+  }
+  res = await patch('online', 'lead', {});
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error, 'invalid_request');
+  res = await patch('online', 'lead', { channel: 'bogus', context_limit_tokens: 999999 });
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error, 'unsupported_channel');
+  assert.equal(await readFile(path.join(online.bus, 'team.json'), 'utf8'), beforeOnline);
+
+  // Offline project: atomic team.json write and offline projection.
+  res = await patch('offline', 'lead', { context_limit_tokens: 512000 });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.restarted, false);
+  assert.equal(res.body.member.configured_context_limit_tokens, 512000);
+  assert.equal(res.body.member.context_limit_tokens, 512000);
+  team = JSON.parse(await readFile(path.join(offline.bus, 'team.json'), 'utf8'));
+  assert.equal(team.members.find(m => m.id === 'lead').context_limit_tokens, 512000);
+  res = await patch('offline', 'lead', { context_limit_tokens: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.member.configured_context_limit_tokens, null);
+  team = JSON.parse(await readFile(path.join(offline.bus, 'team.json'), 'utf8'));
+  assert.equal(Object.hasOwn(team.members.find(m => m.id === 'lead'), 'context_limit_tokens'), false);
+  res = await patch('offline', 'approver', { context_limit_tokens: 512000 });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.error, 'approver_protected');
+  res = await patch('offline', 'ghost', { context_limit_tokens: 512000 });
+  assert.equal(res.status, 404);
+  assert.equal(res.body.error, 'member_not_found');
+  const beforeOffline = await readFile(path.join(offline.bus, 'team.json'), 'utf8');
+  res = await patch('offline', 'lead', { context_limit_tokens: -1 });
+  assert.equal(res.status, 400);
+  assert.equal(await readFile(path.join(offline.bus, 'team.json'), 'utf8'), beforeOffline);
+
+  // WSL project without a bus path cannot be written through 9P while offline.
+  hub.registry.projects.find(p => p.id === 'guest').bus = undefined;
+  res = await patch('guest', 'lead', { context_limit_tokens: 512000 });
+  assert.equal(res.status, 503);
+  assert.equal(res.body.error, 'wsl_daemon_offline_9p_unavailable');
 });

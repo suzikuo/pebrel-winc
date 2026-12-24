@@ -1,4 +1,4 @@
-import { contextLimit } from './headless-guard.mjs';
+import { contextLimit, configuredContextLimit } from './headless-guard.mjs';
 import { channelInfo } from '../scripts/cli-catalog.mjs';
 import { pendingAgentOf } from './member-agent-pending.mjs';
 import fs from "node:fs";
@@ -103,6 +103,7 @@ export function localOverview(project, { view = "snapshot", runId = null, daemon
     } catch { /* Optional project policy. */ }
     snapshot.members = (team?.members || []).filter((member) => typeof member?.id === "string").map((member) => ({
       ...channelInfo(member.cli, member), last_input_tokens: null, context_limit_tokens: contextLimit(member, null, policyLimit),
+      configured_context_limit_tokens: configuredContextLimit(member),
       id: member.id, role: member.role, cli: member.cli, model: member.model ?? "default", mode: member.mode ?? null,
       effort: member.effort ?? null, persona: member.persona ?? "", worktree: member.worktree ?? null,
       branch: member.branch ?? null, is_coordinator: member.id === "lead" || member.is_coordinator === true,

@@ -12,7 +12,9 @@ import { APPROVAL_MODES, effectiveOrchConfig, loadOrchConfig, queryOrchConfig } 
 import { isEnhancedSafeReadonlyChain, ResidentApprover } from "./approver.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
-import { formatHubErrorReason, logHubError } from "./orch-hub.mjs";
+import { formatHubErrorReason, logHubError, PROXY_SESSION_MAINTENANCE_TIMEOUT_MS, proxyTimeoutMs } from "./orch-hub.mjs";
+import { contextLimit } from "./headless-guard.mjs";
+import { localOverview } from "./local-overview.mjs";
 
 const orchFixture = useOrchTestFixture();
 
@@ -424,4 +426,106 @@ test("mount/local, mount/wsl, stop and config_invalid failures log structured re
   assert.ok(localDaemon.offline_reason.startsWith("invalid_project_config: "));
   assert.equal(wslDaemon.offline_reason, "WSL_HOST_FAILED: wsl mount transport failed");
   assert.equal(formatHubErrorReason({ code: wslRow.code, message: wslRow.message }), wslDaemon.offline_reason);
+});
+
+test("cli-catalog validates optional per-CLI compact commands", () => {
+  const catalog = loadCatalog();
+  assert.equal(getTuiCommand("gemini", "compact"), "/compress");
+  for (const cli of ["agy", "claude", "codex", "opencode"]) assert.equal(getTuiCommand(cli, "compact"), "/compact", cli);
+  assert.equal(getTuiCommand("qodercli", "compact"), null);
+  try {
+    for (const value of [undefined, null, "/compact", "/compress"]) {
+      catalog.clis.example = { tui: { clear: null } };
+      if (value !== undefined) catalog.clis.example.tui.compact = value;
+      const checked = validateCatalog(catalog);
+      assert.equal(checked.ok, true, JSON.stringify(checked.errors));
+    }
+    for (const value of ["compact", "/comp act", "/", 42]) {
+      catalog.clis.example = { tui: { clear: null, compact: value } };
+      assert.match(validateCatalog(catalog).errors.join("\n"), /example: tui\.compact must be a slash command or null/);
+    }
+  } finally { delete catalog.clis.example; }
+});
+
+test("context_limit_tokens is strictly opt-in and clamps the effective window", (t) => {
+  const dir = fixture(t);
+  const keys = ["ORCH_CONTEXT_LIMIT_TOKENS", "ORCH_CTX_LIMIT_TOKENS"];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  for (const key of keys) delete process.env[key];
+  writeJson(dir, "team.json", { members: [{ id: "dev", role: "dev", cli: "pi", model: "magpie/muyuan/gpt-6.2-sol" }] });
+  assert.equal(loadOrchConfig(dir).contextLimitTokens, undefined);
+  const pi = { cli: "pi", model: "magpie/muyuan/gpt-6.2-sol" };
+  const runtime = { context_limit_tokens: 1000000 };
+  assert.equal(contextLimit(pi, runtime), 1000000);
+  assert.equal(contextLimit({ ...pi, context_limit_tokens: 512000 }, runtime), 512000);
+  assert.equal(contextLimit({ ...pi, context_limit_tokens: 2000000 }, runtime), 1000000);
+  for (const bad of [0, -1, 1.5, "abc", ""]) {
+    assert.equal(contextLimit({ ...pi, context_limit_tokens: bad }, runtime), 1000000, String(bad));
+  }
+  writeJson(dir, "policy.json", { schema_version: 1 });
+  assert.equal(loadOrchConfig(dir).contextLimitTokens, undefined);
+  writeJson(dir, "policy.json", { schema_version: 1, context_limit_tokens: 512000 });
+  const config = loadOrchConfig(dir);
+  assert.equal(config.contextLimitTokens, 512000);
+  assert.equal(contextLimit(pi, runtime, config.contextLimitTokens), 512000);
+  process.env.ORCH_CTX_LIMIT_TOKENS = "600000";
+  assert.equal(contextLimit(pi, runtime), 600000);
+  process.env.ORCH_CONTEXT_LIMIT_TOKENS = "420000";
+  assert.equal(contextLimit(pi, runtime), 420000);
+  process.env.ORCH_CONTEXT_LIMIT_TOKENS = "abc";
+  assert.equal(contextLimit(pi, runtime), 600000);
+  delete process.env.ORCH_CTX_LIMIT_TOKENS;
+  process.env.ORCH_CTX_LIMIT_TOKENS = "0";
+  assert.equal(contextLimit(pi, runtime), 1000000);
+});
+
+test("local overview exposes the configured soft cap and keeps catalog windows offline", (t) => {
+  const dir = fixture(t);
+  const keys = ["ORCH_CONTEXT_LIMIT_TOKENS", "ORCH_CTX_LIMIT_TOKENS"];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  for (const key of keys) delete process.env[key];
+  const bus = path.join(dir, ".agent-bus");
+  fs.mkdirSync(bus, { recursive: true });
+  const project = { bus };
+  fs.writeFileSync(path.join(bus, "team.json"), JSON.stringify({ members: [
+    { id: "lead", cli: "agy", model: "gemini-4-hydrogen-low" },
+    { id: "claude-dev", cli: "claude" },
+    { id: "capped", cli: "agy", model: "gemini-4-hydrogen-low", context_limit_tokens: 256000 },
+    { id: "big", cli: "agy", model: "gemini-4-hydrogen-low", context_limit_tokens: 2000000 },
+  ] }));
+  const view = () => Object.fromEntries(localOverview(project, { view: "members" }).members.map(member => [member.id, member]));
+  let members = view();
+  assert.equal(members.lead.context_limit_tokens, 1000000);
+  assert.equal(members.lead.configured_context_limit_tokens, null);
+  assert.equal(members["claude-dev"].context_limit_tokens, 200000);
+  assert.equal(members.capped.context_limit_tokens, 256000);
+  assert.equal(members.capped.configured_context_limit_tokens, 256000);
+  assert.equal(members.big.context_limit_tokens, 1000000);
+  assert.equal(members.big.configured_context_limit_tokens, 2000000);
+  fs.writeFileSync(path.join(bus, "policy.json"), JSON.stringify({ context_limit_tokens: 512000 }));
+  members = view();
+  assert.equal(members.lead.context_limit_tokens, 512000);
+  assert.equal(members["claude-dev"].context_limit_tokens, 200000);
+  assert.equal(members.big.context_limit_tokens, 1000000);
+  assert.equal(members.capped.context_limit_tokens, 256000);
+});
+
+test("hub proxy grants session maintenance its own long timeout", () => {
+  assert.equal(PROXY_SESSION_MAINTENANCE_TIMEOUT_MS, 90_000);
+  assert.equal(proxyTimeoutMs("POST", "members/lead/reset-session"), 90_000);
+  assert.equal(proxyTimeoutMs("POST", "members/lead/compact"), 3000);
+  assert.equal(proxyTimeoutMs("GET", "members/lead/reset-session"), 3000);
+  assert.ok(proxyTimeoutMs("POST", "scripts/run") >= 3000);
 });

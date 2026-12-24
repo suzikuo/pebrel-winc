@@ -16,7 +16,7 @@ import { AgentRuntimeHostClient, startAgentRuntimeHost } from "./agent-runtime-h
 import { launchMemberAgent } from "./member-agent-runtime.mjs";
 import { switchTarget } from "./member-quota-signals.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
-import { getAcpConfig, hasAcp, loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
+import { getAcpConfig, getTuiCommand, hasAcp, loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
 
 const orchFixture = useOrchTestFixture();
 
@@ -995,4 +995,62 @@ test("live agy acp --stdio smoke via AgentRuntimeHost", { skip: !process.env.PEB
     mcp_ready_calls: readyCalls,
     text_preview: text.trim().slice(0, 80),
   }));
+});
+
+test("ACP compact follows the CLI catalog command and never sends undeclared slash commands", async () => {
+  const commands = list => ({ sessionUpdate: "available_commands_update", availableCommands: list });
+  assert.equal(getTuiCommand("gemini", "compact"), "/compress");
+  for (const [kind, expected] of [["agy", "/compact"], ["claude", "/compact"], ["codex", "/compact"], ["opencode", "/compact"]]) {
+    const child = new FakeAcpChild();
+    const adapter = new AcpProviderAdapter({ kind, client: new AcpClient({ child }), cwd: "/work" });
+    await adapter.start();
+    assert.equal(adapter.canCompact, false, kind);
+    assert.throws(() => adapter.compact(), { code: "compact_unavailable" });
+    assert.equal(child.records.some(r => r.method === "session/prompt"), false, kind);
+    child.sendNotification("session/update", { sessionId: "acp-sess-1", update: commands([{ name: "compact" }]) });
+    await delay(10);
+    assert.equal(adapter.canCompact, true, kind);
+    await adapter.compact();
+    assert.equal(child.records.filter(r => r.method === "session/prompt").at(-1).params.prompt[0].text, expected, kind);
+  }
+  // gemini declares /compress: a bare "compact" offer must not match.
+  const gchild = new FakeAcpChild();
+  const gemini = new AcpProviderAdapter({ kind: "gemini", client: new AcpClient({ child: gchild }), cwd: "/work" });
+  await gemini.start();
+  gchild.sendNotification("session/update", { sessionId: "acp-sess-1", update: commands([{ name: "compact" }]) });
+  await delay(10);
+  assert.equal(gemini.canCompact, false);
+  assert.throws(() => gemini.compact(), { code: "compact_unavailable" });
+  assert.equal(gchild.records.some(r => r.method === "session/prompt"), false);
+  gchild.sendNotification("session/update", { sessionId: "acp-sess-1", update: commands([{ name: "/compress" }]) });
+  await delay(10);
+  assert.equal(gemini.canCompact, true);
+  await gemini.compact();
+  assert.equal(gchild.records.filter(r => r.method === "session/prompt").at(-1).params.prompt[0].text, "/compress");
+  await gemini.resetSession();
+  assert.equal(gemini.canCompact, false);
+
+  // Unconfigured CLIs try compact/compress in order; explicit null or an override wins.
+  for (const [compactCommand, available, expected] of [
+    [undefined, [{ name: "other" }], null],
+    [undefined, [{ name: "compress" }], "/compress"],
+    [undefined, [{ name: "compact" }, { name: "compress" }], "/compact"],
+    [null, [{ name: "compact" }], null],
+    ["/compress", [{ name: "compact" }, { name: "compress" }], "/compress"],
+  ]) {
+    const child = new FakeAcpChild();
+    const adapter = new AcpProviderAdapter({ kind: "cursor", client: new AcpClient({ child }), cwd: "/work", compactCommand });
+    await adapter.start();
+    child.sendNotification("session/update", { sessionId: "acp-sess-1", update: commands(available) });
+    await delay(10);
+    if (expected === null) {
+      assert.equal(adapter.canCompact, false);
+      assert.throws(() => adapter.compact(), { code: "compact_unavailable" });
+      assert.equal(child.records.some(r => r.method === "session/prompt"), false);
+    } else {
+      assert.equal(adapter.canCompact, true);
+      await adapter.compact();
+      assert.equal(child.records.filter(r => r.method === "session/prompt").at(-1).params.prompt[0].text, expected);
+    }
+  }
 });

@@ -68,8 +68,17 @@ const PAIR_TTL_MS = 120_000;
 const PAIR_MAX_CODES = 5;
 const PROXY_TIMEOUT_MS = 3000;
 const APPROVAL_WRITE_TIMEOUT_MS = 40_000;
+// Session maintenance (large-context /compact or /new) can outlive the 3s proxy budget;
+// align with the Rust HubClient WRITE_TIMEOUT (90s).
+export const PROXY_SESSION_MAINTENANCE_TIMEOUT_MS = 90_000;
 // Graceful script stop/restart eats the 3s grace on Windows; script writes get a wider budget.
 const PROXY_SCRIPT_WRITE_TIMEOUT_MS = Math.min(60000, Math.max(3000, Number(process.env.ORCH_PROXY_SCRIPT_WRITE_TIMEOUT_MS) || 15000));
+
+export function proxyTimeoutMs(method, rest) {
+  if (method === "POST" && /^members\/[^/]+\/reset-session$/.test(rest)) return PROXY_SESSION_MAINTENANCE_TIMEOUT_MS;
+  if (/^scripts(\/.*)?$/.test(rest) && !["GET", "HEAD"].includes(method)) return PROXY_SCRIPT_WRITE_TIMEOUT_MS;
+  return PROXY_TIMEOUT_MS;
+}
 const SUMMARY_TTL_MS = 3000;
 const HEARTBEAT_STALE_MS = 30_000;
 
@@ -4979,6 +4988,57 @@ export async function startHub({
         if (channelRoute) {
           const id = decodeURIComponent(channelRoute[1]);
           const body = await readJsonBody(req).catch(() => null);
+          let hasChannel = true;
+          let hasLimit = false;
+          if (method === 'PATCH') {
+            if (!isPlainObject(body)) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+            hasChannel = Object.hasOwn(body, 'channel');
+            hasLimit = Object.hasOwn(body, 'context_limit_tokens');
+            if (!hasChannel && !hasLimit) return sendJson(res, 400, { ok: false, error: 'invalid_request' });
+            const limit = body.context_limit_tokens;
+            if (hasLimit && !(limit === null || (Number.isSafeInteger(limit) && limit > 0))) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_context_limit_tokens' });
+            }
+            if (!hasChannel) {
+              try {
+                const result = await mutateMember(project, id, async () => {
+                  const meta = daemonMetaFor(project);
+                  if (meta?.url && meta?.token) {
+                    try {
+                      const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}`, {
+                        method: 'PATCH', body: { context_limit_tokens: limit },
+                      });
+                      summaryCache.delete(project.id);
+                      scheduleProjectsPush();
+                      return { status: 200, body: saved };
+                    } catch (err) {
+                      if (err?.upstream) return { status: err.status || 502, body: err.upstream };
+                      return { status: 502, body: { ok: false, error: err?.message || 'daemon_unreachable' } };
+                    }
+                  }
+                  if (isWslProject(project) && !project.bus) {
+                    return { status: 503, body: { ok: false, error: 'wsl_daemon_offline_9p_unavailable' } };
+                  }
+                  if (!project.bus) return { status: 503, body: { ok: false, error: 'daemon_offline_team_unavailable' } };
+                  const { team } = readTeamFile(project.bus);
+                  const seed = team?.members?.find(m => m?.id === id);
+                  if (!seed) return { status: 404, body: { ok: false, error: 'member_not_found' } };
+                  if (id === 'approver' || seed.is_approver === true) {
+                    return { status: 409, body: { ok: false, error: 'approver_protected' } };
+                  }
+                  if (limit === null) delete seed.context_limit_tokens;
+                  else seed.context_limit_tokens = limit;
+                  writeJsonAtomic(path.join(project.bus, 'team.json'), { ...team, updated_at: nowIso() }, 0o644);
+                  summaryCache.delete(project.id);
+                  scheduleProjectsPush();
+                  const overview = localOverview(project, { view: 'members' });
+                  return { status: 200, body: { ok: true,
+                    member: overview.members?.find(m => m.id === id) ?? null, restarted: false } };
+                });
+                return sendJson(res, result.status, result.body);
+              } catch (err) { return sendJson(res, err.status ?? 502, err.upstream ?? { ok: false, error: err.message }); }
+            }
+          }
           try {
             const result = await mutateMember(project, id, async () => {
               const seed = readTeamFile(project.bus).team?.members?.find(m => m.id === id);
@@ -4993,6 +5053,13 @@ export async function startHub({
                 if (!stopped.body.ok) return stopped;
               }
               const saved = await daemonFetch(project, `/members/${encodeURIComponent(id)}/channel`, { method: 'POST', body });
+              if (hasLimit) {
+                const limited = await daemonFetch(project, `/members/${encodeURIComponent(id)}`, {
+                  method: 'PATCH', body: { context_limit_tokens: body.context_limit_tokens },
+                });
+                if (limited.member) saved.member = limited.member;
+                summaryCache.delete(project.id);
+              }
               if (!restart) return { status: 200, body: saved };
               const started = await restartMember(project, id);
               if (started.body.ok) started.body.member = { ...started.body.member, ...channelInfo(seed.cli, body) };
@@ -5294,7 +5361,6 @@ export async function startHub({
           const meta = daemonMetaFor(project);
           if (!meta?.url || !meta?.token) return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });
           const rawBody = ["GET", "HEAD"].includes(method) ? null : await readRawBody(req);
-          const isScriptWrite = /^scripts(\/.*)?$/.test(rest) && !["GET", "HEAD"].includes(method);
           const upstreamUrl = `${meta.url}/${rest}${url.search || ""}`;
           let upstream;
           try {
@@ -5306,7 +5372,7 @@ export async function startHub({
                 ...(rawBody && rawBody.length > 0 ? { "Content-Type": req.headers["content-type"] || "application/json" } : {}),
               },
               body: rawBody && rawBody.length > 0 ? rawBody : undefined,
-              signal: AbortSignal.timeout(isScriptWrite ? PROXY_SCRIPT_WRITE_TIMEOUT_MS : PROXY_TIMEOUT_MS),
+              signal: AbortSignal.timeout(proxyTimeoutMs(method, rest)),
             });
           } catch {
             return sendJson(res, 502, { ok: false, error: "daemon_unreachable" });

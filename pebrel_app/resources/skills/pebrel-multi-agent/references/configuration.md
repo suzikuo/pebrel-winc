@@ -88,6 +88,8 @@
 
 `sticky` 复用同一 Thread 的会话，`snapshot` 在新会话恢复最多 30 行工作摘要，`clean` 使用新会话且省略摘要。现有 `session_reset` 字段仍可读取，以兼容既有项目配置，调度器使用 Thread 的上下文模式决定何时切换。共享窗格必须确认新会话身份后才会接收另一个 Thread 的内容。
 
+上下文窗口默认沿用模型实时上报值或能力目录中的窗口。仅当在「编辑 Agent」弹窗、`team.json` 成员项、环境变量 `ORCH_CONTEXT_LIMIT_TOKENS` / `ORCH_CTX_LIMIT_TOKENS` 或项目 `.agent-bus/policy.json` 中显式配置正整数 `context_limit_tokens` 时，该值才作为可选软上限生效（取 `min(显式值, 实际窗口)`）；会话空闲且已用上下文达到软上限时触发自动压缩，未显式配置时不改变默认行为。
+
 
 ## 团队运行手册
 
