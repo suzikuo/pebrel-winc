@@ -87,6 +87,62 @@ function clampPollMs(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+const loggedHubErrors = new WeakSet();
+const SENSITIVE_LOG_KEY = /[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key|authorization|cookie)[\w-]*/i;
+
+export function formatHubErrorReason(error) {
+  const code = error?.code != null && error.code !== "" ? String(error.code) : "";
+  const message = error?.message != null ? String(error.message) : (typeof error === "string" ? error : "");
+  if (code && message && message !== code) return `${code}: ${message}`;
+  return code || message || "unknown_error";
+}
+
+function redactHubLogText(value, maxChars = 400) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim()
+    .replace(/("?[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key|authorization|cookie)[\w-]*"?)\s*[:=]\s*("[^"]*"|'[^']*'|(?:bearer\s+)?[^\s,;}\]]+)/gi, "$1=[REDACTED]")
+    .replace(/\bbearer\s+[^\s,;"']+/gi, "Bearer [REDACTED]");
+  return text.slice(0, Math.max(0, maxChars));
+}
+
+// Single-line, redacted stderr diagnostics. Never serialize headers, env,
+// daemon.json or raw upstream bodies; only code/message and safe field errors.
+export function logHubError(event, projectId, error, extra = undefined) {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    if (loggedHubErrors.has(error)) return false;
+    loggedHubErrors.add(error);
+  }
+  const messageCode = typeof error?.message === "string" && /^[a-z0-9_:-]{2,80}$/i.test(error.message.trim())
+    ? error.message.trim() : null;
+  const rawCode = error?.code ?? messageCode ?? (error?.status ? `http_${error.status}` : "hub_error");
+  const record = {
+    ts: nowIso(),
+    event: redactHubLogText(event, 64),
+    project_id: projectId == null ? "" : String(projectId).slice(0, 120),
+    code: redactHubLogText(rawCode, 80),
+    message: redactHubLogText(error?.message || (typeof error === "string" ? error : "unknown_error"), 400),
+  };
+  const rawErrors = error?.errors ?? error?.upstream?.errors;
+  if (Array.isArray(rawErrors) && rawErrors.length) {
+    const summary = rawErrors.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        return [item.path, item.code, item.message ?? item.error]
+          .filter((part) => part != null && part !== "").map(String).join(": ");
+      }
+      return String(item);
+    }).join("; ");
+    record.errors = redactHubLogText(summary, 500);
+  }
+  if (extra && typeof extra === "object") {
+    for (const [key, value] of Object.entries(extra)) {
+      if (SENSITIVE_LOG_KEY.test(key) || value == null || typeof value === "object") continue;
+      record[key] = typeof value === "number" || typeof value === "boolean" ? value : redactHubLogText(value, 120);
+    }
+  }
+  process.stderr.write(`${JSON.stringify(record)}\n`);
+  return true;
+}
+
 function sendJson(res, status, obj, headers = {}) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
@@ -2174,6 +2230,7 @@ export async function startHub({
       });
     } catch (err) {
       const e = new Error(`wsl_launch_failed:${String(err?.message || err)}`);
+      e.code = err?.code || "wsl_launch_failed";
       e.status = 502;
       throw e;
     }
@@ -2237,9 +2294,8 @@ export async function startHub({
       scheduleProjectsPush();
       return { pid, url, port, already_running: alreadyRunning, mounted: true };
     } catch (error) {
-      const reason = error.code && error.message && error.message !== error.code
-        ? `${error.code}: ${error.message}`
-        : (error.code || error.message);
+      const reason = formatHubErrorReason(error);
+      logHubError("mount_local_failed", project.id, error);
       upsertDaemonEntry({ project_id: project.id, pid: null, url: null, port: null, status: "degraded",
         offline_reason: reason });
       summaryCache.delete(project.id);
@@ -2265,7 +2321,8 @@ export async function startHub({
       summaryCache.delete(project.id);
       return { pid, url, port, already_running, mounted: true, runtime: "wsl" };
     } catch (error) {
-      upsertDaemonEntry({ project_id: project.id, status: "degraded", offline_reason: error.message });
+      logHubError("mount_wsl_failed", project.id, error);
+      upsertDaemonEntry({ project_id: project.id, status: "degraded", offline_reason: formatHubErrorReason(error) });
       summaryCache.delete(project.id);
       throw error;
     }
@@ -2321,7 +2378,17 @@ export async function startHub({
         windowsHide: true,
       },
     );
-    child.on("error", () => {});
+    child.on("error", (error) => {
+      logHubError("start_failed", project.id, error);
+    });
+    child.on("exit", (code, signal) => {
+      if (code !== 0 && !["SIGTERM", "SIGINT"].includes(String(signal || ""))) {
+        logHubError("child_exit_error", project.id, {
+          code: code == null ? `signal_${signal}` : `exit_${code}`,
+          message: `daemon child exited code=${code} signal=${signal || "none"}`,
+        }, { exit_code: code });
+      }
+    });
     child.unref();
 
     const deadline = Date.now() + 10_000;
@@ -3114,6 +3181,7 @@ export async function startHub({
           await wslHosts.unmount(project);
         } catch (error) {
           const reason = wslHostStopErrorCode(error);
+          logHubError("stop_failed", project.id, error, { degraded: Boolean(allowWslHostFailure && reason) });
           if (!allowWslHostFailure || !reason) throw error;
           if (findDaemonEntry(project.id)) {
             upsertDaemonEntry({
@@ -3290,7 +3358,20 @@ export async function startHub({
     const promise = Promise.resolve().then(() => action === "start" ? startTeam(project, body, request) : stopTeam(project));
     teamControls.set(project.id, { action, promise });
     try {
-      return await promise;
+      const result = await promise;
+      if (result?.ok === false) {
+        const memberErrors = Array.isArray(result.members)
+          ? result.members.map((item) => item?.error).filter(Boolean)
+          : Array.isArray(result.panes?.errors) ? result.panes.errors.map((item) => item?.error).filter(Boolean) : [];
+        logHubError(action === "start" ? "start_failed" : "stop_failed", project.id,
+          Object.assign(new Error(String(result.error || `team_${action}_failed`)), {
+            code: String(result.error || `team_${action}_failed`), errors: memberErrors,
+          }));
+      }
+      return result;
+    } catch (error) {
+      logHubError(action === "start" ? "start_failed" : "stop_failed", project.id, error);
+      throw error;
     } finally {
       teamControls.delete(project.id);
       summaryCache.delete(project.id);
@@ -4469,7 +4550,13 @@ export async function startHub({
         const result = handleProjectInit(body, {
           registry, saveRegistry, samePathKey, uniqueProjectId, slugify, validateTeam,
         });
-        if (!result.ok) return sendJson(res, result.status, result.payload);
+        if (!result.ok) {
+          logHubError("config_invalid", result.payload?.project_id || body?.id || "", Object.assign(
+            new Error(String(result.payload?.error || "project_init_invalid")), {
+              code: String(result.payload?.error || "project_init_invalid"), errors: result.payload?.errors,
+            }), { status: result.status });
+          return sendJson(res, result.status, result.payload);
+        }
         const { project, created, team_initialized, startOptions } = result;
         scheduleProjectsPush();
         let start;
@@ -4480,6 +4567,7 @@ export async function startHub({
               start = { ...start, ok: false, partial: true, error: "team_start_partial" };
             }
           } catch (e) {
+            logHubError("start_failed", project.id, e);
             start = { ok: false, error: String(e.message || e), node_preflight: e.nodePreflight };
           }
         }
@@ -4506,6 +4594,7 @@ export async function startHub({
           });
           return sendJson(res, 200, { ok: true, project: await buildSummary(project, { force: true }), team_initialized });
         } catch (e) {
+          logHubError(e.status === 400 ? "config_invalid" : "project_add_failed", "", e, { status: e.status || 400 });
           return sendJson(res, e.status || 400, { ok: false, error: String(e.message || e) });
         }
       }
@@ -4571,6 +4660,7 @@ export async function startHub({
             const daemon = rest === "mount" ? await startProjectDaemon(project, { explicitMount: true }) : await stopProjectDaemon(project);
             return sendJson(res, 200, { ok: true, daemon });
           } catch (error) {
+            logHubError(rest === "mount" ? "start_failed" : "stop_failed", project.id, error);
             return sendJson(res, error.status ?? 502, { ok: false, error: error.code ?? error.message });
           } finally { daemonTransitions.delete(project.id); }
         }
@@ -4776,6 +4866,9 @@ export async function startHub({
             const team = body && isPlainObject(body.team) ? body.team : body;
             const errors = validateTeam(team);
             if (errors.length > 0) {
+              logHubError("config_invalid", project.id, Object.assign(new Error("invalid_team_json"), {
+                code: "invalid_team_json", errors,
+              }), { status: 400 });
               return sendJson(res, 400, { ok: false, error: "invalid_team_json", errors });
             }
             const previous = readRoster(project.bus).team;
@@ -4943,7 +5036,12 @@ export async function startHub({
           if (!getCli(normalizeCliName(built.desired.cli))) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", detail: "unknown cli" });
           const candidate = { ...team, members: team.members.map((entry) => entry?.id === memberId ? { ...entry, ...built.desired } : entry) };
           const errors = validateTeam(candidate);
-          if (errors.length) return sendJson(res, 400, { ok: false, error: "invalid_agent_config", errors });
+          if (errors.length) {
+            logHubError("config_invalid", project.id, Object.assign(new Error("invalid_agent_config"), {
+              code: "invalid_agent_config", errors,
+            }), { status: 400 });
+            return sendJson(res, 400, { ok: false, error: "invalid_agent_config", errors });
+          }
           const staged = stageNextStartAgentOnTeam(team, memberId, body, { now: nowIso() });
           if (!staged.ok) return sendJson(res, staged.error === "member_not_found" ? 404 : 400, { ok: false, error: staged.error });
           writeJsonAtomic(teamPath, { ...team, updated_at: nowIso() }, 0o644);
@@ -5114,7 +5212,12 @@ export async function startHub({
           }
 
           const { request, mode, policy, approver_model: approverModel, error, errors } = approvalUpdate(body);
-          if (error) return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
+          if (error) {
+            logHubError("config_invalid", project.id, Object.assign(new Error(String(error)), {
+              code: String(error), errors,
+            }), { status: 400 });
+            return sendJson(res, 400, { ok: false, error, ...(errors ? { errors } : {}) });
+          }
           if (configured) {
             try {
               const data = await daemonFetch(project, `/${rest}`, {
@@ -5143,6 +5246,7 @@ export async function startHub({
             try {
               writeApproverModelFile(configPath, approverModel);
             } catch (err) {
+              logHubError("config_invalid", project.id, err, { reason: "approver_config_write_failed" });
               return sendJson(res, 400, { ok: false, error: "approver_config_write_failed", detail: String(err?.message || err) });
             }
             const afterModel = resolveApproverModel({ configPath, env: process.env, applyTiming: "next_start" });
@@ -5152,6 +5256,7 @@ export async function startHub({
             try {
               persistApprovalConfig(project.bus, mode, policy, writeJsonAtomic);
             } catch (err) {
+              logHubError("config_invalid", project.id, err, { reason: "team_write_failed" });
               return sendJson(res, 400, { ok: false, error: "team_write_failed", detail: err.message });
             }
           }
@@ -5238,6 +5343,8 @@ export async function startHub({
 
       return sendJson(res, 404, { ok: false, error: `not_found:${pathname}` });
     } catch (err) {
+      const id = pathname.match(/^\/api\/(?:projects|teams)\/([^/]+)/)?.[1] || "";
+      logHubError("request_failed", id, err, { status: err?.status ?? 400 });
       return sendJson(res, 400, { ok: false, error: String(err?.message || err) });
     }
   });

@@ -22,7 +22,7 @@
 
 策略按 **内置默认值 → 项目 `policy.json` → `team.json` → 环境变量 → daemon 启动参数 → 审批热更新** 生效。`team.json` 的 `approval_policy` 对应 `policy.json` 的 `approval`，兼容旧字段 `unattended`。会话重置、保活及审批层阈值在 daemon 启动时读取，存量工作席位的提问限制在下次启动其 CLI 时应用。在线查询显示已加载的运行值，校验读取当前磁盘文件。
 
-会话缓存的 `cache_ttl_ms` 按 **`team.json` 成员 → CLI 能力目录模型 → `policy.json` 模型 → CLI 能力目录 → `policy.json` CLI → `session_reset.cache_ttl_ms` 基线** 解析；`session_reset.cache_expiry_lead_ms` 定义到期前的安全窗口。`on_expiry` 为真时，调度器在派发新一轮任务或唤醒前重置临期或已过期的会话：PTY 发送 `tui.clear`，Pi RPC 调用 `new_session`，确认新会话身份后才继续。`lead`/协调者永不自动重置；PM 席位在缓存尚热时保持跨 Thread/跨 Run 会话，只有临期或过期才重置。重置失败时任务与唤醒保留待重试。`config show` 的 `cache_ttl` 输出基线、`by_cli`、`by_model` 以及每个成员的 `{cache_ttl_ms, source}`。
+会话缓存的 `cache_ttl_ms` 按 **`team.json` 成员 → CLI 能力目录模型 → `policy.json` 模型 → CLI 能力目录 → `policy.json` CLI → `session_reset.cache_ttl_ms` 基线** 解析；`session_reset.cache_expiry_lead_ms` 定义到期前的安全窗口。`on_expiry` 为真时，调度器在派发新一轮任务或唤醒前重置临期或已过期的会话：PTY 发送 `tui.clear`，Pi RPC 调用 `new_session`，确认新会话身份后才继续。`lead`/协调者默认不参与 `cache_ttl` 或跨 Thread 自动重置；可选 `session_reset.lead_stale_reset_hours`（默认 `null` 关闭，合法值为 `null` 或大于 `0` 且不超过 `720` 的数字，负数/`0`/字符串均校验失败）开启后，仅当 `lead`/协调者当前空闲（无活跃 turn、无 `current_job_id`、无活跃账本、非 `running`）且当前会话最近业务活动闲置达到该阈值时，才在下一轮唤醒前执行一次重置并记录 `scheduler:lead-stale-reset` 审计（含闲置小时数与阈值），失败保留待重试；手动 `POST /members/lead/reset-session` 对空闲 headless `lead` 始终可用且不受 `is_coordinator` 阻断；PM 席位在缓存尚热时保持跨 Thread/跨 Run 会话，只有临期或过期才重置。重置失败时任务与唤醒保留待重试。`config show` 的 `cache_ttl` 输出基线、`by_cli`、`by_model` 以及每个成员的 `{cache_ttl_ms, source}`。
 
 保活支持 `ORCH_KEEPALIVE`、`ORCH_KEEPALIVE_INTERVAL_MS`、`ORCH_KEEPALIVE_MAX_COUNT`。重置空闲阈值支持 `ORCH_CACHE_TTL_MS`。审批模式和升级支持 `ORCH_APPROVAL_MODE`、`ORCH_UNATTENDED`、`ORCH_ESCALATION_TIMEOUT_SEC`。项目可以收窄内置只读命令列表。审批解析、作用域检查和系统红线继续由引擎执行。临时工预算限制声明的 `temp-` 席位，已有成员配置中的同 CLI 模型和回退档位可供临时工沿用。
 
@@ -37,7 +37,8 @@
     "cache_expiry_lead_ms": 30000,
     "cache_ttl_by_cli": { "pi": 180000 },
     "cache_ttl_by_model": { "pi:magpie/codex/gpt-6-sol": 600000 },
-    "on_expiry": true
+    "on_expiry": true,
+    "lead_stale_reset_hours": null
   },
   "keepalive": { "enabled": true, "interval_ms": 240000, "max_count": 3 },
   "temporary_workers": { "max_concurrent": 2 }

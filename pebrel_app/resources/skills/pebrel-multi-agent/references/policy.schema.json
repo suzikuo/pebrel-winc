@@ -61,7 +61,8 @@
         "cache_ttl_by_cli": {"$ref": "#/$defs/cacheTtlMap"},
         "cache_ttl_by_model": {"$ref": "#/$defs/cacheTtlMap"},
         "cross_run": {"type": "boolean"},
-        "on_expiry": {"type": "boolean"}
+        "on_expiry": {"type": "boolean"},
+        "lead_stale_reset_hours": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 720}
       }
     },
     "keepalive": {

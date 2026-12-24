@@ -37,7 +37,7 @@ import {
   tokenizeForSearchList,
   detectSecrets,
 } from "./memory.mjs";
-import { resolveSessionCache } from "./cache-policy.mjs";
+import { isLeadStaleResetDue, resolveSessionCache } from "./cache-policy.mjs";
 import { runGc, pruneOrphanWorktrees } from "./gc.mjs";
 import { ResidentApprover, computeFingerprint, APPROVAL_MODES, approverModelFromConfig, writeApproverModelFile } from "./approver.mjs";
 import { applyLaunchedAgent, applyPendingAgent, buildNextStartAgent, commitPendingAgentIfMatches, nextStartAgentProjection, normalizeRosterPendingAgents, pendingAgentOf, stageNextStartAgentOnTeam } from "./member-agent-pending.mjs";
@@ -807,6 +807,20 @@ export async function startDaemon({
     if (!m || String(m.id) === "lead" || m.state !== "idle" || m.current_job_id || (m.pane_id == null && !store.headless.has(m.id))) return false;
     return m.id === reviewRoute() && !m.is_coordinator && !ledger.active(m.id);
   };
+
+  function auditLeadStaleReset(target, decision, { idleHours, thresholdHours, reason = "" } = {}) {
+    try {
+      const cleanReason = String(reason).replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 80);
+      store.recordAudit({
+        actor: "scheduler:lead-stale-reset",
+        action: "session_reset",
+        target,
+        decision,
+        rule: "lead_stale_reset_hours",
+        detail: `idle_hours=${idleHours.toFixed(2)} threshold_hours=${thresholdHours}${cleanReason ? ` reason=${cleanReason}` : ""}`,
+      });
+    } catch {}
+  }
 
   function auditSkippedSessionReset(actor, target, cli, reason) {
     store.recordAudit({
@@ -3859,19 +3873,23 @@ export async function startDaemon({
     const sessionId = pane?.agent?.session_id ? String(pane.agent.session_id) : null;
     if (!member || !sessionId) {
       return { session_id: sessionId, enabled: false, hot: false, expiring: false, expired: false,
-        reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
+        reset_due: false, lead_stale_reset_due: false, ttl_ms: null, remaining_ms: null, cache_ttl_source: "unset" };
     }
     const team = readTeamJson();
     const teamMember = Array.isArray(team?.members) ? team.members.find((m) => m?.id === member.id) || null : null;
+    const activityMs = store.sessionActivity(member.id, sessionId);
     const state = resolveSessionCache({
       member,
       teamMember,
       sessionReset: startupConfig.session_reset,
       catalog: loadCatalog(),
-      activity_ms: store.sessionActivity(member.id, sessionId),
+      activity_ms: activityMs,
       now,
     });
-    return { ...state, session_id: sessionId };
+    const lead_stale_reset_due = isLeadStaleResetDue({
+      sessionReset: startupConfig.session_reset, activity_ms: activityMs, now,
+    });
+    return { ...state, session_id: sessionId, lead_stale_reset_due };
   }
 
   // Rework reasons are captured as candidate memories (never auto-active).
@@ -4501,14 +4519,27 @@ export async function startDaemon({
         const pmSeat = isPmSeat(target);
         const cache = sessionCacheState(target, expectedPane);
         // PM seats keep cross-Thread/cross-Run protection while the cache is hot;
-        // an expiring/expired cache (ttlReset) overrides it. lead/coordinator are
-        // exempt from every automatic reset regardless of cache state.
+        // an expiring/expired cache (ttlReset) overrides it. lead/coordinator stay
+        // exempt from cache_ttl and Thread resets, and opt into only the separate
+        // lead_stale_reset_hours policy after a long idle period.
         const ttlReset = enablePebrel && cache.reset_due;
         const protectedSeat = permanentProtected || (pmSeat && !ttlReset);
+        const leadStaleIdle = !target.current_job_id && target.state !== "running"
+          && !ledger.active(toId) && !guard.maintenance.has(toId)
+          && !expectedPane?.waiting_permission && isWakeIdle(target, expectedPane);
+        const leadStaleReset = !ephemeral && enablePebrel && permanentProtected
+          && cache.lead_stale_reset_due && leadStaleIdle;
+        const leadStaleAudit = (decision, reason = "") => {
+          const activityMs = store.sessionActivity(toId, session);
+          const thresholdHours = Number(startupConfig.session_reset.lead_stale_reset_hours);
+          const idleHours = Number.isFinite(activityMs) ? Math.max(0, (nowFn() - activityMs) / 3_600_000) : 0;
+          auditLeadStaleReset(toId, decision, { idleHours, thresholdHours, reason });
+        };
         const restoredContext = memberQuota.handoffMatches(toId, expectedPane, prospectiveThread);
         const contextReset = needsThreadIsolation({ pmSeat, session, ttlReset, mode: context.mode,
           thread: prospectiveThread, previous, explicit, finished: expectedPane?.task_state === 'finished' });
-        const resetRequired = !ephemeral && !protectedSeat && !restoredContext && (contextReset || ttlReset);
+        const resetRequired = !ephemeral && !restoredContext &&
+          (leadStaleReset || (!protectedSeat && (contextReset || ttlReset)));
         const inFlightReset = contextResets.get(toId);
         const resetOnSamePane = Boolean(inFlightReset) && inFlightReset.paneId === paneId;
         const resetPending = resetOnSamePane && inFlightReset.session === session;
@@ -4524,6 +4555,10 @@ export async function startDaemon({
           const command = expectedPane?.rpc_session ? null : getTuiCommand(target.cli, "clear");
           const canReset = Boolean(session) && Boolean(command || expectedPane?.rpc_session);
           if (!canReset) {
+            if (leadStaleReset) {
+              leadStaleAudit("retry", "lead_stale_reset_unavailable");
+              continue;
+            }
             if (contextReset) {
               auditSkippedSessionReset("scheduler:thread-context", toId, target.cli, "thread_context_isolation");
               continue;
@@ -4544,6 +4579,10 @@ export async function startDaemon({
             // the confirmation window, based on the identity Runtime reports.
             if (!reset?.ok) {
               if (isDefiniteTransportFailure(reset)) contextResets.delete(toId);
+              if (leadStaleReset) {
+                const code = typeof reset?.error === "string" ? reset.error : (reset?.error?.code || "reset_failed");
+                leadStaleAudit("retry", code);
+              }
               continue;
             }
             marker.accepted = true;
@@ -4552,6 +4591,7 @@ export async function startDaemon({
             if (!isWakeIdle(target, expectedPane) || !stillBound() || !expectedPane?.agent?.session_id
                 || expectedPane.agent.session_id === session) continue;
             contextResets.delete(toId);
+            if (leadStaleReset) leadStaleAudit("reset");
           }
         }
         if (!stillBound() || stopping || guard.maintenance.has(toId)) continue;
@@ -6866,6 +6906,7 @@ export async function startDaemon({
     scripts: scriptSupervisor,
     recoveryTick,
     keepaliveTick,
+    sessionCacheState,
     attention,
     sweepApprovals,
     getApprovalConfig: approvalConfigPayload,

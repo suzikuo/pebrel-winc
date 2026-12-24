@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { classifySessionCache, resolveCacheTtl } from "./cache-policy.mjs";
+import { classifySessionCache, isLeadStaleResetDue, resolveCacheTtl } from "./cache-policy.mjs";
 import { effectiveOrchConfig, loadOrchConfig } from "./orch-config.mjs";
 import { validateTeam } from "./orch-hub.mjs";
 import { loadCatalog, validateCatalog } from "../scripts/cli-catalog.mjs";
@@ -906,4 +906,176 @@ test("a summary-only turn artifact (no report_path) still enters PM review", asy
   const withPath = await f.mcp("builder", "submit_turn_artifact", { ...second, body: "see report", report_path: "report.md" });
   assert.equal(withPath.job.state, "review");
   assert.equal(withPath.job.report_path, "report.md");
+});
+
+// ---------------- lead_stale_reset_hours (#4) ----------------
+
+test("isLeadStaleResetDue requires positive hours and a recorded threshold-reaching activity", () => {
+  const hour = 3_600_000;
+  const now = Date.parse("2026-12-10T12:00:00.000Z");
+  const due = (hours, activity) => isLeadStaleResetDue({
+    sessionReset: { lead_stale_reset_hours: hours }, activity_ms: activity, now,
+  });
+  assert.equal(due(null, now - 24 * hour), false);
+  assert.equal(due(undefined, now - 24 * hour), false);
+  for (const bad of [0, -1, "8", Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(due(bad, now - 24 * hour), false);
+  for (const activity of [null, undefined, "123", Number.NaN]) assert.equal(due(8, activity), false);
+  assert.equal(due(8, now - 7.9 * hour), false);
+  assert.equal(due(8, now - 8 * hour), true, "exact threshold is due");
+  assert.equal(due(8.5, now - 8.5 * hour), true, "fractional positive hours are supported");
+});
+
+test("default null lead_stale_reset_hours never auto resets a lead even after 24h idle", async (t) => {
+  const f = await fixture(t, {
+    policy: { session_reset: { lead_stale_reset_hours: null, cache_ttl_ms: 300_000, on_expiry: true } },
+  });
+  f.bind("lead", 1, "lead");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("lead", "session-1", "run:old", f.now() - 24 * 3_600_000);
+  const cache = f.daemon.sessionCacheState(store.getMember("lead"), f.panes.get(1));
+  assert.equal(cache.reset_due, true, "5-minute cache TTL is long expired");
+  assert.equal(cache.lead_stale_reset_due, false);
+
+  const msg = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "lead", body: "morning" });
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 0);
+  assert.equal(f.panes.get(1).agent.session_id, "session-1");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor = 'scheduler:lead-stale-reset'").get().n, 0);
+});
+
+test("short cache_ttl_ms expiry alone still never auto resets lead", async (t) => {
+  const f = await fixture(t, {
+    policy: { session_reset: { lead_stale_reset_hours: null, cache_ttl_ms: 300_000, cache_expiry_lead_ms: 30_000 } },
+  });
+  f.bind("lead", 1, "lead");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("lead", "session-1", "run:old", f.now() - 295_000);
+  const msg = store.sendMessage({ thread_id: "run:new", from_id: "human", to_id: "lead", body: "expiring but protected" });
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 0);
+  assert.equal(f.panes.get(1).agent.session_id, "session-1");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+});
+
+test("lead_stale_reset_hours=8 resets only after 8h idle and keeps failed work queued for retry", async (t) => {
+  const hour = 3_600_000;
+  const policy = { session_reset: { lead_stale_reset_hours: 8, cache_ttl_ms: 300_000 } };
+  const under = await fixture(t, { policy });
+  under.bind("lead", 1, "lead");
+  await under.daemon.reconcile();
+  under.turn("lead", "session-1", "run:old", under.now() - 7.9 * hour);
+  assert.equal(under.daemon.sessionCacheState(under.daemon.store.getMember("lead"), under.panes.get(1)).lead_stale_reset_due, false);
+  const earlyMsg = under.daemon.store.sendMessage({ thread_id: "general", from_id: "human", to_id: "lead", body: "7.9h" });
+  await under.daemon.reconcile();
+  assert.equal(under.sends.filter((send) => send.text === "/new").length, 0, "7.9h must not reset");
+  assert.equal(under.daemon.store.getMessage(earlyMsg.id).status, "delivered");
+
+  const over = await fixture(t, { policy });
+  over.bind("lead", 1, "lead");
+  await over.daemon.reconcile();
+  const { store } = over.daemon;
+  over.turn("lead", "session-1", "run:old", over.now() - 8.1 * hour);
+  assert.equal(over.daemon.sessionCacheState(store.getMember("lead"), over.panes.get(1)).lead_stale_reset_due, true);
+  const msg = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "lead", body: "8.1h idle wake" });
+
+  // A definite reset failure is audited and leaves the wake queued for retry.
+  over.failReset = true;
+  await over.daemon.reconcile();
+  assert.equal(over.sends.filter((send) => send.text === "/new").length, 1);
+  assert.equal(over.panes.get(1).agent.session_id, "session-1");
+  assert.notEqual(store.getMessage(msg.id).status, "delivered");
+  const failedAudit = store.db.prepare("SELECT * FROM audit_log WHERE actor = 'scheduler:lead-stale-reset' AND decision = 'retry'").all();
+  assert.equal(failedAudit.length, 1);
+  assert.match(failedAudit[0].detail, /threshold_hours=8/);
+
+  over.failReset = false;
+  await over.daemon.reconcile();
+  assert.equal(over.sends.filter((send) => send.text === "/new").length, 2);
+  assert.notEqual(over.panes.get(1).agent.session_id, "session-1");
+  assert.equal(store.getMessage(msg.id).status, "delivered");
+  const doneAudit = store.db.prepare("SELECT * FROM audit_log WHERE actor = 'scheduler:lead-stale-reset' AND decision = 'reset'").all();
+  assert.equal(doneAudit.length, 1);
+  assert.match(doneAudit[0].detail, /idle_hours=8\.1/);
+  assert.match(doneAudit[0].detail, /threshold_hours=8/);
+});
+
+test("busy lead or missing session activity never triggers lead stale reset", async (t) => {
+  const f = await fixture(t, {
+    policy: { session_reset: { lead_stale_reset_hours: 8, cache_ttl_ms: 300_000 } },
+  });
+  f.bind("lead", 1, "lead");
+  await f.daemon.reconcile();
+  const { store } = f.daemon;
+  f.turn("lead", "session-1", "run:old", f.now() - 24 * 3_600_000);
+  store.upsertMember({ id: "lead", role: "lead", cli: "pi", pane_id: 1, state: "running", current_job_id: "job-busy" });
+  f.paneState(1, "running");
+  const busyMsg = store.sendMessage({ thread_id: "general", from_id: "human", to_id: "lead", body: "while busy" });
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 0, "busy lead is never reset");
+  assert.notEqual(store.getMessage(busyMsg.id).status, "delivered");
+
+  store.upsertMember({ id: "lead", role: "lead", cli: "pi", pane_id: 1, state: "idle", current_job_id: null });
+  f.paneState(1, "idle");
+  await f.daemon.reconcile();
+  assert.equal(f.sends.filter((send) => send.text === "/new").length, 1, "once idle, queued wake triggers the stale reset");
+  assert.equal(store.getMessage(busyMsg.id).status, "delivered");
+
+  const cold = await fixture(t, {
+    policy: { session_reset: { lead_stale_reset_hours: 8, cache_ttl_ms: 300_000 } },
+  });
+  cold.bind("lead", 1, "lead");
+  await cold.daemon.reconcile();
+  const coldStore = cold.daemon.store;
+  assert.equal(cold.daemon.sessionCacheState(coldStore.getMember("lead"), cold.panes.get(1)).lead_stale_reset_due, false);
+  const coldMsg = coldStore.sendMessage({ thread_id: "general", from_id: "human", to_id: "lead", body: "no prior turn" });
+  await cold.daemon.reconcile();
+  assert.equal(cold.sends.filter((send) => send.text === "/new").length, 0, "no activity_ms means no reset");
+  assert.equal(coldStore.getMessage(coldMsg.id).status, "delivered");
+});
+
+test("manual POST /members/lead/reset-session returns 200 for an idle headless lead", async (t) => {
+  const session = {
+    id: "rpc-lead-1",
+    paused: false,
+    events: [],
+    last_seq: 0,
+    target: { member_id: "lead", pane_id: null },
+    pane: {
+      pane_id: null, member_id: "lead", task_state: "idle", state_change_seq: 1,
+      agent: { session_id: "lead-ctx-1" },
+    },
+  };
+  const calls = [];
+  const agentSessions = {
+    decorate: async (panes) => panes,
+    wantsRpc: () => true,
+    command: async (memberId, name) => {
+      calls.push(`${memberId}:${name}`);
+      if (name === "snapshot") return { ok: true, session };
+      if (name === "new_session") {
+        session.pane.agent.session_id = "lead-ctx-2";
+        session.pane.state_change_seq += 1;
+        return { ok: true, session };
+      }
+      return { ok: true };
+    },
+  };
+  const f = await fixture(t, { agentSessions });
+  const { store } = f.daemon;
+  store.upsertMember({ id: "lead", role: "CEO", cli: "pi", pane_id: null, window_id: null, state: "idle", is_coordinator: true });
+  store.headless.add("lead");
+
+  const res = await fetch(`${f.daemon.meta.url}/members/lead/reset-session`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${f.daemon.meta.token}` },
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  assert.equal(body.ok, true);
+  assert.equal(body.context_id, "lead-ctx-2");
+  assert.ok(calls.includes("lead:new_session"));
+  assert.equal(store.getMember("lead").state, "idle");
 });

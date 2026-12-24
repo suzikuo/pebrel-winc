@@ -12,6 +12,7 @@ import { APPROVAL_MODES, effectiveOrchConfig, loadOrchConfig, queryOrchConfig } 
 import { isEnhancedSafeReadonlyChain, ResidentApprover } from "./approver.mjs";
 import { writeMcpConfigFile } from "./orch.mjs";
 import { useOrchTestFixture } from "./orch-test-fixture.mjs";
+import { formatHubErrorReason, logHubError } from "./orch-hub.mjs";
 
 const orchFixture = useOrchTestFixture();
 
@@ -263,4 +264,164 @@ test("auto-all is opt-in and keeps system redlines and memory ownership", async 
   assert.equal(memPass.decision, "escalate");
   assert.equal(memPass.rule, "memory-skeleton-protected");
   assert.equal(approver.getConfig().stats.allowed_auto_all, 0);
+});
+
+// ---------------- lead_stale_reset_hours config + #12 hub error stderr ----------------
+
+test("lead_stale_reset_hours accepts null and positive numbers up to 720 and rejects invalid values", (t) => {
+  const dir = fixture(t);
+  for (const valid of [null, 0.5, 8, 12, 720]) {
+    writeJson(dir, "policy.json", { session_reset: { lead_stale_reset_hours: valid } });
+    const loaded = loadOrchConfig(dir);
+    assert.deepEqual(loaded.errors, [], JSON.stringify(valid));
+    assert.equal(loaded.sessionReset.lead_stale_reset_hours, valid);
+    const shown = queryOrchConfig(dir, "show");
+    assert.equal(shown.ok, true);
+    assert.equal(shown.effective.session_reset.lead_stale_reset_hours, valid);
+    assert.equal(queryOrchConfig(dir, "validate").ok, true);
+  }
+  for (const invalid of [0, -1, -0.5, "8", 720.5, true, [], {}]) {
+    writeJson(dir, "policy.json", { session_reset: { lead_stale_reset_hours: invalid } });
+    const loaded = loadOrchConfig(dir);
+    assert.ok(loaded.errors.some((error) => error.path === "policy.json.session_reset.lead_stale_reset_hours"),
+      `expected rejection for ${JSON.stringify(invalid)}`);
+    assert.equal(loaded.sessionReset.lead_stale_reset_hours, null, "invalid value falls back to safe null default");
+    assert.equal(queryOrchConfig(dir, "validate").ok, false);
+  }
+});
+
+function captureStderr(fn) {
+  const chunks = [];
+  const original = process.stderr.write;
+  process.stderr.write = (chunk, encoding, callback) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk));
+    if (typeof encoding === "function") encoding();
+    else if (typeof callback === "function") callback();
+    return true;
+  };
+  return Promise.resolve().then(fn).finally(() => { process.stderr.write = original; })
+    .then(value => ({ value, text: chunks.join("") }));
+}
+
+test("logHubError and formatHubErrorReason emit one redacted line with bounded errors summary", async () => {
+  const secretToken = "TokLiveSuperSecret98765";
+  const secretAuth = "AuthBearerSecret45678";
+  const secretCookie = "CookieSessionSecret1122";
+  const err = Object.assign(new Error(
+    `connect failed Authorization: Bearer ${secretAuth} token=${secretToken} Cookie: ${secretCookie}`,
+  ), {
+    code: "WSL_HOST_FAILED",
+    errors: [{ path: "policy.session_reset", message: `secret=${secretToken}` }, "y".repeat(1200)],
+  });
+  const captured = await captureStderr(() => {
+    logHubError("mount_wsl_failed", "proj-redact", err, { token: secretToken, status: 502 });
+    logHubError("mount_wsl_failed", "proj-redact", err); // deduped
+  });
+  assert.equal(captured.text.endsWith("\n"), true);
+  const lines = captured.text.trim().split("\n");
+  assert.equal(lines.length, 1);
+  const row = JSON.parse(lines[0]);
+  assert.equal(new Date(row.ts).toISOString(), row.ts);
+  assert.equal(row.event, "mount_wsl_failed");
+  assert.equal(row.project_id, "proj-redact");
+  assert.equal(row.code, "WSL_HOST_FAILED");
+  assert.ok(row.errors.length <= 500);
+  for (const secret of [secretToken, secretAuth, secretCookie]) assert.ok(!captured.text.includes(secret), secret);
+  assert.equal(formatHubErrorReason({ code: "E_CODE", message: "boom" }), "E_CODE: boom");
+  assert.equal(formatHubErrorReason({ code: "boom", message: "boom" }), "boom");
+  assert.equal(formatHubErrorReason({ message: "boom" }), "boom");
+});
+
+test("mount/local, mount/wsl, stop and config_invalid failures log structured redacted stderr with matching reasons", async (t) => {
+  const dir = fixture(t);
+  const registryPath = path.join(dir, "registry.json");
+  const projects = [];
+  const makeProject = (id, extra = {}) => {
+    const root = path.join(dir, id);
+    const bus = path.join(root, ".agent-bus");
+    fs.mkdirSync(bus, { recursive: true });
+    writeJson(bus, "team.json", { team_name: id, members: [{ id: "lead", role: "CEO", cli: "pi", pane_id: null }] });
+    const project = { id, name: id, root, bus, group: id, roots: [root], ...extra };
+    projects.push(project);
+    return project;
+  };
+  const localBroken = makeProject("broken-local");
+  writeJson(localBroken.bus, "policy.json", { session_reset: { lead_stale_reset_hours: 0 } });
+  const wslBroken = makeProject("broken-wsl", { runtime: "wsl", wsl: { distro: "Mock", linux_root: "/guest" } });
+  fs.writeFileSync(registryPath, JSON.stringify({ version: 1, projects, daemons: [] }));
+
+  const secretInDetail = "DetailSecretToken778899";
+  const fakeWslHosts = {
+    async mount() {
+      throw Object.assign(new Error("wsl mount transport failed"), {
+        code: "WSL_HOST_FAILED",
+        errors: [{ path: "wsl.bus", message: `authorization=${secretInDetail}` }],
+      });
+    },
+    async unmount() {
+      throw Object.assign(new Error("wsl unmount transport failed"), { code: "WSL_UNMOUNT_FAILED" });
+    },
+  };
+  const hub = await orchFixture.hub({
+    registryPath,
+    unified: true,
+    wslHosts: fakeWslHosts,
+    projectOptions: { enablePebrel: false },
+  });
+  t.after(async () => { await hub.stop(); });
+
+  const captured = await captureStderr(async () => {
+    const post = (id, action, body) => fetch(`${hub.meta.url}/api/projects/${id}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    });
+    const localMount = await post("broken-local", "mount");
+    const wslMount = await post("broken-wsl", "mount");
+    const wslUnmount = await post("broken-wsl", "unmount");
+    const invalidTeam = await fetch(`${hub.meta.url}/api/projects/${localBroken.id}/team`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ members: [] }),
+    });
+    return {
+      statuses: [localMount.status, wslMount.status, wslUnmount.status, invalidTeam.status],
+      localBody: await localMount.json(),
+      wslBody: await wslMount.json(),
+    };
+  });
+  const [localStatus, wslStatus, stopStatus, teamStatus] = captured.value.statuses;
+  assert.equal(localStatus, 422);
+  assert.equal(wslStatus, 502);
+  assert.equal(stopStatus, 502);
+  assert.equal(teamStatus, 400);
+  assert.equal(captured.value.localBody?.error, "invalid_project_config");
+  assert.ok(captured.value.wslBody.error);
+
+  const rows = captured.text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  for (const row of rows) {
+    assert.match(row.ts, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.equal(typeof row.project_id, "string");
+    assert.equal(typeof row.code, "string");
+    assert.equal(typeof row.message, "string");
+  }
+  const find = (event, projectId) => rows.find((row) => row.event === event && row.project_id === projectId);
+  const localRow = find("mount_local_failed", "broken-local");
+  assert.ok(localRow, captured.text);
+  assert.equal(localRow.code, "invalid_project_config");
+  assert.match(localRow.message, /lead_stale_reset_hours/);
+  const wslRow = find("mount_wsl_failed", "broken-wsl");
+  assert.ok(wslRow, captured.text);
+  assert.equal(wslRow.code, "WSL_HOST_FAILED");
+  assert.ok(wslRow.errors.length <= 500);
+  assert.ok(find("stop_failed", "broken-wsl"));
+  assert.equal(find("config_invalid", "broken-local")?.code, "invalid_team_json");
+  assert.ok(!captured.text.includes(secretInDetail), captured.text);
+
+  // Both mount paths share the exact `${code}: ${message}` offline_reason format.
+  const localDaemon = hub.registry.daemons.find((entry) => entry.project_id === "broken-local");
+  const wslDaemon = hub.registry.daemons.find((entry) => entry.project_id === "broken-wsl");
+  assert.ok(localDaemon.offline_reason.startsWith("invalid_project_config: "));
+  assert.equal(wslDaemon.offline_reason, "WSL_HOST_FAILED: wsl mount transport failed");
+  assert.equal(formatHubErrorReason({ code: wslRow.code, message: wslRow.message }), wslDaemon.offline_reason);
 });
