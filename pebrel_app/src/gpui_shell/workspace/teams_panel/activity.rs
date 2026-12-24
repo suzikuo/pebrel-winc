@@ -27,9 +27,77 @@ pub(super) enum ActivityScope {
 }
 
 /// One gentle broadcast: the newest checked-category event's single summary.
+/// The category lets a reminder toggle retire the line immediately instead of
+/// letting it ride out its dismiss timer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ActivityBroadcast {
     pub(super) summary: String,
+    pub(super) category: Option<ActivityCategory>,
+}
+
+/// The unresolved-blocking warning the capsule shows. The count is
+/// backend-authoritative (`snapshot.active_alerts` covers blocking alerts that
+/// already scrolled out of the recent page); the summary comes from the newest
+/// visible event when one is still on the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveWarning {
+    pub(super) count: usize,
+    pub(super) summary: Option<String>,
+}
+
+/// Combine the backend `active_alerts` counter (gated by the `alert` toggle)
+/// with the checked-category active events still visible on the page. Returns
+/// `None` when nothing should warn.
+pub(super) fn active_warning(
+    events: &[ActivityEvent],
+    toggles: &pebrel_settings::ActivityReminderToggles,
+    backend_alerts: u32,
+) -> Option<ActiveWarning> {
+    let visible = active_alert_events(events, toggles);
+    let alert_visible = visible
+        .iter()
+        .filter(|event| event.category() == Some(ActivityCategory::Alert))
+        .count();
+    let other_visible = visible.len() - alert_visible;
+    // Backend counts every unresolved `alert`-category blocking event, on or
+    // off the page; visible non-alert actives can only add to it.
+    let count =
+        (if toggles.alert { backend_alerts as usize } else { 0 }).max(alert_visible)
+            + other_visible;
+    (count > 0).then(|| ActiveWarning {
+        count,
+        summary: visible.first().map(|event| event.summary.clone()),
+    })
+}
+
+/// Capsule copy: the visible line (empty on narrow headers) and the always
+/// informative tooltip. Compact icons must keep the current broadcast or
+/// blocking summary instead of a generic hint.
+pub(super) fn capsule_texts(
+    language: crate::i18n::UiLanguage,
+    warning: Option<&ActiveWarning>,
+    broadcast: Option<&ActivityBroadcast>,
+    compact: bool,
+) -> (String, String) {
+    if let Some(warning) = warning {
+        let count = warning.count.to_string();
+        let tip = match &warning.summary {
+            Some(summary) => language.format(
+                Message::WorkspaceTeamsActivityActive,
+                &[("count", &count), ("summary", summary)],
+            ),
+            None => language.format(Message::WorkspaceTeamsActivityActiveCount, &[("count", &count)]),
+        }
+        .to_owned();
+        let line = if compact { String::new() } else { tip.clone() };
+        return (line, tip);
+    }
+    if let Some(broadcast) = broadcast {
+        let summary = broadcast.summary.clone();
+        let line = if compact { String::new() } else { summary.clone() };
+        return (line, summary);
+    }
+    (String::new(), language.text(Message::WorkspaceTeamsActivityHint).to_owned())
 }
 
 /// Persist one reminder-toggles change; the returned error is shown inline.
@@ -225,12 +293,15 @@ impl TeamsPanel {
         let toggles = self.activity.reminders;
         let (candidate, max_seq) =
             broadcast_candidate(&self.data.activity_events, &toggles, self.activity.seen_seq);
-        let Some(max_seq) = max_seq else { return };
         let Some(seen) = self.activity.seen_seq else {
-            // Baseline page after (re)opening a team stays quiet.
-            self.activity.seen_seq = Some(max_seq);
+            // First successful read baselines quietly. An empty journal starts
+            // at seq 0 so the team's very first event still broadcasts; a page
+            // that already holds history stays history. Failed reads never
+            // touch the cursor, so the next successful page baselines.
+            self.activity.seen_seq = Some(max_seq.unwrap_or(0));
             return;
         };
+        let Some(max_seq) = max_seq else { return };
         if max_seq <= seen {
             return;
         }
@@ -238,7 +309,10 @@ impl TeamsPanel {
         let Some(event) = candidate else { return };
         self.activity.broadcast_epoch = self.activity.broadcast_epoch.wrapping_add(1);
         let epoch = self.activity.broadcast_epoch;
-        self.activity.broadcast = Some(ActivityBroadcast { summary: event.summary.clone() });
+        self.activity.broadcast = Some(ActivityBroadcast {
+            summary: event.summary.clone(),
+            category: event.category(),
+        });
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(BROADCAST_DISMISS_AFTER).await;
@@ -314,6 +388,19 @@ impl TeamsPanel {
             ActivityCategory::Keepalive => self.activity.reminders.keepalive = enabled,
             ActivityCategory::Agent => self.activity.reminders.agent = enabled,
         }
+        // A toggle applies to the capsule immediately: retiring the category of
+        // an in-flight broadcast drops that line now instead of letting it ride
+        // out the dismiss timer. The event stays on the timeline either way.
+        let stale = self
+            .activity
+            .broadcast
+            .as_ref()
+            .is_some_and(|broadcast| !reminders_allow(&self.activity.reminders, broadcast.category));
+        if stale {
+            self.activity.broadcast = None;
+            // Retire the pending dismiss timer with the old epoch.
+            self.activity.broadcast_epoch = self.activity.broadcast_epoch.wrapping_add(1);
+        }
         if let Err(error) = (self.activity.save_fn)(&self.activity.reminders) {
             self.feedback_error(
                 FeedbackSource::Notice,
@@ -324,7 +411,9 @@ impl TeamsPanel {
     }
 
     /// The single-line capsule beside the top-bar 「详情」 trigger. Warning
-    /// (unresolved checked alerts) beats the gentle broadcast beats quiet.
+    /// (unresolved checked alerts, backend-counted so blocked events that
+    /// scrolled off the recent page still warn) beats the gentle broadcast
+    /// beats quiet. Narrow headers hide the line but keep the full tooltip.
     pub(super) fn render_activity_capsule(
         &self,
         available: gpui::Pixels,
@@ -332,38 +421,21 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let language = crate::gpui_shell::config::ui_language(cx);
-        let alerts = active_alert_events(&self.data.activity_events, &self.activity.reminders);
+        let warning = active_warning(
+            &self.data.activity_events,
+            &self.activity.reminders,
+            self.data.active_alerts,
+        );
         let broadcast = self.activity.broadcast.clone();
         let compact = capsule_is_compact(available);
-        let quiet_tip = language.text(Message::WorkspaceTeamsActivityHint).to_owned();
-        let (dot, wash, line, tip) = if !alerts.is_empty() {
-            let latest = alerts[0].summary.clone();
-            let count = alerts.len().to_string();
-            let text = if compact {
-                quiet_tip.clone()
-            } else {
-                language
-                    .format(
-                        Message::WorkspaceTeamsActivityActive,
-                        &[("count", &count), ("summary", &latest)],
-                    )
-                    .to_owned()
-            };
-            let aria = language
-                .format(Message::WorkspaceTeamsActivityActiveAria, &[("count", &count)])
-                .to_owned();
-            (theme.warning, theme.warning.opacity(0.14), text, aria)
-        } else if let Some(broadcast) = broadcast {
-            let summary = broadcast.summary;
-            let tip = summary.clone();
-            (
-                theme.primary,
-                theme.primary.opacity(0.12),
-                if compact { quiet_tip.clone() } else { summary },
-                if compact { quiet_tip.clone() } else { tip },
-            )
+        let (line, tip) =
+            capsule_texts(language, warning.as_ref(), broadcast.as_ref(), compact);
+        let (dot, wash) = if warning.is_some() {
+            (theme.warning, theme.warning.opacity(0.14))
+        } else if broadcast.is_some() {
+            (theme.primary, theme.primary.opacity(0.12))
         } else {
-            (theme.muted_foreground, gpui::transparent_black(), String::new(), quiet_tip.clone())
+            (theme.muted_foreground, gpui::transparent_black())
         };
         let open_tip = tip.clone();
         h_flex()
@@ -379,6 +451,7 @@ impl TeamsPanel {
             .cursor_pointer()
             .min_w_0()
             .when(wash.a > 0.0, |capsule| capsule.bg(wash))
+            .aria_label(tip.clone())
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(open_tip.clone()).build(window, cx)
             })
@@ -884,6 +957,64 @@ mod tests {
         // A newer unrelated event does not clear an older unresolved one.
         let mixed = [event(2, "agent", false), event(1, "alert", true)];
         assert_eq!(active_alert_events(&mixed, &toggles).len(), 1);
+    }
+
+    #[test]
+    fn active_warning_uses_the_backend_counter_beyond_the_recent_page() {
+        let all_on = toggles(true, true, true, true, true);
+        let quiet_page = [event(5, "agent", false), event(4, "cache", false)];
+        // Both blocking alerts already scrolled out of the recent page: the
+        // backend counter keeps the warning alive with no visible summary.
+        let warning = active_warning(&quiet_page, &all_on, 2).expect("warning");
+        assert_eq!(warning.count, 2);
+        assert_eq!(warning.summary, None);
+        // A visible active alert keeps its summary alongside the count.
+        let with_visible = [event(6, "alert", true), event(5, "agent", false)];
+        let warning = active_warning(&with_visible, &all_on, 2).expect("warning");
+        assert_eq!(warning.count, 2);
+        assert_eq!(warning.summary.as_deref(), Some("s6"));
+        // Resolution clears the warning.
+        assert!(active_warning(&quiet_page, &all_on, 0).is_none());
+        // Disabling the alert toggle drops even backend-counted alerts.
+        let alert_off = toggles(false, true, true, true, true);
+        assert!(active_warning(&quiet_page, &alert_off, 3).is_none());
+        // …but checked non-alert actives still warn on their own.
+        let cache_active = [event(7, "cache", true)];
+        let warning = active_warning(&cache_active, &alert_off, 3).expect("warning");
+        assert_eq!(warning.count, 1);
+        assert_eq!(warning.summary.as_deref(), Some("s7"));
+        // Visible checked actives never lower the backend count.
+        let warning = active_warning(&with_visible, &all_on, 5).expect("warning");
+        assert_eq!(warning.count, 5);
+    }
+
+    #[test]
+    fn capsule_texts_keep_summaries_on_narrow_icons() {
+        let language = crate::i18n::UiLanguage::ZhCn;
+        let warning = ActiveWarning { count: 2, summary: Some("m1 等待权限审批".into()) };
+        // Narrow warning icon: tooltip and aria keep count and summary.
+        let (line, tip) = capsule_texts(language, Some(&warning), None, true);
+        assert!(line.is_empty());
+        assert!(tip.contains('2'), "tip={tip}");
+        assert!(tip.contains("m1 等待权限审批"), "tip={tip}");
+        // No visible summary: count-only warning text.
+        let warning = ActiveWarning { count: 3, summary: None };
+        let (line, tip) = capsule_texts(language, Some(&warning), None, false);
+        assert!(line.contains('3'));
+        assert!(tip.contains("3 项阻塞待解除"), "tip={tip}");
+        assert!(!tip.contains('·'));
+        // Narrow broadcast icon: tooltip carries the broadcast summary.
+        let broadcast = ActivityBroadcast {
+            summary: "dev 触发卡顿恢复".into(),
+            category: Some(ActivityCategory::Alert),
+        };
+        let (line, tip) = capsule_texts(language, None, Some(&broadcast), true);
+        assert!(line.is_empty());
+        assert_eq!(tip, "dev 触发卡顿恢复");
+        // Quiet state keeps the generic hint.
+        let (line, tip) = capsule_texts(language, None, None, true);
+        assert!(line.is_empty());
+        assert_eq!(tip, "团队动态与提醒");
     }
 
     #[test]

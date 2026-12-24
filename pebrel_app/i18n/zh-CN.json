@@ -2258,7 +2258,7 @@
       "activity_all_loading": "正在加载全部团队动态…",
       "activity_all_empty": "暂无全部团队动态",
       "activity_active": "{count} 项阻塞 · {summary}",
-      "activity_active_aria": "{count} 项阻塞等待解除",
+      "activity_active_count": "{count} 项阻塞待解除",
       "activity_category_alert": "阻塞/限流异常",
       "activity_category_cache": "缓存失效/冷启动",
       "activity_category_reset_compact": "重置与压缩",

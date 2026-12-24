@@ -62,6 +62,34 @@ fn scoped_fetch(
     })
 }
 
+/// Serves a failed read first (e.g. a hub hiccup), then the shared snapshot.
+/// Failed reads must leave the journal cursor untouched.
+fn failing_then_fetch(
+    queries: Arc<Mutex<Vec<TeamsFetchQuery>>>,
+    state: SharedState,
+) -> TeamsFetch {
+    let failed = Arc::new(Mutex::new(false));
+    Arc::new(move |query: TeamsFetchQuery| {
+        queries.lock().unwrap().push(query.clone());
+        let mut failed = failed.lock().unwrap();
+        if !*failed {
+            *failed = true;
+            return TeamsFetchResult {
+                endpoint: Some(endpoint()),
+                online: true,
+                snapshot: Err("fixture read failure".into()),
+                matches: Vec::new(),
+            };
+        }
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok(state.lock().unwrap().clone()),
+            matches: Vec::new(),
+        }
+    })
+}
+
 fn open_activity_chat(
     cx: &mut TestAppContext,
     state: SharedState,
@@ -358,4 +386,206 @@ fn unresolved_checked_alerts_keep_the_capsule_wide_until_resolved(cx: &mut TestA
         narrow_bounds.size
     );
     assert!(narrow_bounds.size.width > px(10.0), "compact capsule must stay clickable");
+}
+
+#[gpui::test]
+fn active_alerts_warn_after_scrolling_out_of_the_recent_page(cx: &mut TestAppContext) {
+    // The recent page holds only resolved events while two approvals are still
+    // pending off-page: the backend counter must keep the warning alive.
+    let state = Arc::new(Mutex::new({
+        let mut data = activity_snapshot(vec![
+            activity_event("a2", 2, "agent", false, "dev 已应用 Agent 配置"),
+            activity_event("a1", 1, "alert", false, "已解除的阻塞"),
+        ]);
+        data.active_alerts = 2;
+        data
+    }));
+    let queries: Arc<Mutex<Vec<TeamsFetchQuery>>> = Arc::new(Mutex::new(Vec::new()));
+    let (panel, window) = open_activity_chat(cx, state.clone(), TeamsSnapshot::default(), queries);
+    panel.read_with(window, |panel, _| {
+        let warning = crate::gpui_shell::workspace::teams_panel::activity::active_warning(
+            &panel.data.activity_events,
+            &panel.activity.reminders,
+            panel.data.active_alerts,
+        )
+        .expect("off-page alerts still warn");
+        assert_eq!(warning.count, 2);
+        assert_eq!(warning.summary, None);
+    });
+    let wide_bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(wide_bounds.size.width > px(40.0), "count-only warning keeps a line");
+
+    // Disabling the alert toggle retires even backend-counted warnings.
+    panel.update(window, |panel, cx| {
+        let noop: crate::gpui_shell::workspace::teams_panel::activity::ActivitySaveFn =
+            Arc::new(|_| Ok(()));
+        panel.activity.save_fn = noop;
+        panel.set_activity_reminders(crate::teams::ActivityCategory::Alert, false, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.activity.reminders.alert);
+        assert!(
+            crate::gpui_shell::workspace::teams_panel::activity::active_warning(
+                &panel.data.activity_events,
+                &panel.activity.reminders,
+                panel.data.active_alerts,
+            )
+            .is_none()
+        );
+    });
+    let quiet_bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(quiet_bounds.size.width < px(30.0), "warning cleared with the toggle");
+
+    // Resolving the pending approvals (counter back to 0) restores quiet too.
+    *state.lock().unwrap() = {
+        let mut data = activity_snapshot(vec![activity_event(
+            "a2",
+            2,
+            "agent",
+            false,
+            "dev 已应用 Agent 配置",
+        )]);
+        data.active_alerts = 0;
+        data
+    };
+    panel.update(window, |panel, cx| {
+        panel.activity.reminders.alert = true;
+        panel.start_fetch(cx);
+    });
+    draw(window);
+    let bounds = window.debug_bounds("teams-activity-capsule").expect("capsule");
+    assert!(bounds.size.width < px(30.0), "resolved alerts return to quiet");
+}
+
+#[gpui::test]
+fn empty_first_page_then_first_event_broadcasts(cx: &mut TestAppContext) {
+    let state = Arc::new(Mutex::new(activity_snapshot(Vec::new())));
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = scoped_fetch(
+            Arc::new(Mutex::new(Vec::new())),
+            state.clone(),
+            TeamsSnapshot::default(),
+        );
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    // A successful empty page is a real baseline: the team's first event must
+    // still broadcast instead of being swallowed as pre-open history.
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, Some(0));
+        assert!(panel.activity.broadcast.is_none());
+    });
+    *state.lock().unwrap() = activity_snapshot(vec![activity_event(
+        "a1",
+        1,
+        "alert",
+        false,
+        "第一条团队动态",
+    )]);
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(
+            panel.activity.broadcast.as_ref().map(|b| b.summary.as_str()),
+            Some("第一条团队动态")
+        );
+    });
+}
+
+#[gpui::test]
+fn failed_reads_stay_baseline_pending_and_history_stays_quiet(cx: &mut TestAppContext) {
+    let state = Arc::new(Mutex::new(activity_snapshot(vec![activity_event(
+        "a1",
+        1,
+        "alert",
+        false,
+        "打开前已有的事件",
+    )])));
+    let queries: Arc<Mutex<Vec<TeamsFetchQuery>>> = Arc::new(Mutex::new(Vec::new()));
+    let (panel, window) = open_default(cx);
+    panel.update(window, |panel, cx| {
+        panel.fetch = failing_then_fetch(queries, state.clone());
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    // The failed read leaves the cursor unset without inventing a baseline.
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, None);
+    });
+
+    // The next successful page with existing history baselines quietly…
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.activity.seen_seq, Some(1));
+        assert!(panel.activity.broadcast.is_none());
+    });
+
+    // …and only strictly newer events broadcast afterwards.
+    *state.lock().unwrap() = activity_snapshot(vec![
+        activity_event("a2", 2, "alert", false, "dev 触发卡顿恢复"),
+        activity_event("a1", 1, "alert", false, "打开前已有的事件"),
+    ]);
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(
+            panel.activity.broadcast.as_ref().map(|b| b.summary.as_str()),
+            Some("dev 触发卡顿恢复")
+        );
+    });
+}
+
+#[gpui::test]
+fn unchecking_broadcast_category_retires_the_line_and_keeps_the_row(cx: &mut TestAppContext) {
+    let state = Arc::new(Mutex::new(activity_snapshot(vec![activity_event(
+        "a1",
+        1,
+        "alert",
+        false,
+        "基线事件",
+    )])));
+    let (panel, window) = open_activity_chat(
+        cx,
+        state.clone(),
+        TeamsSnapshot::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    *state.lock().unwrap() = activity_snapshot(vec![
+        activity_event("a2", 2, "alert", false, "dev 等待额度或限流恢复"),
+        activity_event("a1", 1, "alert", false, "基线事件"),
+    ]);
+    panel.update(window, |panel, cx| panel.start_fetch(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.activity.broadcast.is_some());
+    });
+
+    // Unchecking the broadcasting category applies immediately — no lingering
+    // summary until the dismiss timer.
+    panel.update(window, |panel, cx| {
+        let noop: crate::gpui_shell::workspace::teams_panel::activity::ActivitySaveFn =
+            Arc::new(|_| Ok(()));
+        panel.activity.save_fn = noop;
+        panel.set_activity_reminders(crate::teams::ActivityCategory::Alert, false, cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(!panel.activity.reminders.alert);
+        assert!(panel.activity.broadcast.is_none());
+    });
+    // The broadcast event remains on the timeline, just silent.
+    click_control(window, "teams-activity-capsule");
+    draw(window);
+    assert!(window.debug_bounds("teams-activity-row-a2").is_some());
+
+    // The retired timer must not resurrect anything later.
+    window.executor().advance_clock(std::time::Duration::from_secs(5));
+    window.run_until_parked();
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert!(panel.activity.broadcast.is_none());
+    });
 }
