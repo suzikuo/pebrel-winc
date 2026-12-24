@@ -1139,6 +1139,7 @@ impl TeamsPanel {
 
 impl Render for TeamsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rail_spinner.visible.set(false);
         let content = if self.wide_chat {
             let width = self.workspace_bounds.map_or(window.viewport_size().width, |bounds| bounds.width);
             let body = self.render_teams_content(width, window, cx);

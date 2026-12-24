@@ -279,6 +279,8 @@ impl TeamsPanel {
         }
         self.chat_feed = None;
         self.chat_feed_dirty = true;
+        self.chat_jump_visible = false;
+        self.chat_unseen_count = 0;
     }
 }
 

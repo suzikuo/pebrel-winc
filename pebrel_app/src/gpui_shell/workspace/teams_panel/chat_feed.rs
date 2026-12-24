@@ -237,7 +237,9 @@ fn chat_message_card(
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let bubble = crate::gpui_shell::theme::teams_persistent_surface(
-        if own { theme.list_active } else { theme.secondary }, 0.82, cx,
+        if own { theme.list_active } else { theme.secondary },
+        crate::gpui_shell::theme::TEAMS_BUBBLE_MIN_ALPHA,
+        cx,
     );
     let font = theme.font_size;
     let meta_size = font * (11. / 14.);
@@ -940,7 +942,11 @@ fn joint_review_block(
         .rounded_md()
         .text_size(theme.font_size * (12. / 14.))
         .line_height(theme.font_size * (16. / 14.))
-        .bg(crate::gpui_shell::theme::teams_persistent_surface(theme.group_box, 0.82, cx))
+        .bg(crate::gpui_shell::theme::teams_persistent_surface(
+            theme.group_box,
+            crate::gpui_shell::theme::TEAMS_JOINT_CARD_MIN_ALPHA,
+            cx,
+        ))
         .text_color(theme.group_box_foreground)
         .debug_selector(move || format!("teams-joint-review-{id}"))
         .child(

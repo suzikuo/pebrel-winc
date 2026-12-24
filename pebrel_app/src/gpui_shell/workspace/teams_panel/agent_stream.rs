@@ -21,11 +21,78 @@ struct Block {
     key: String,
     text: String,
     detail: String,
+    status: String,
     usage_fields: Vec<(&'static str, String)>,
+    usage_tooltip: String,
+}
+
+const USAGE_PREFIX: &str = "回合累计";
+
+fn format_token_compact(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let text = format!("{:.1}", tokens as f64 / 1000.0);
+    let trimmed = text.strip_suffix(".0").unwrap_or(&text);
+    format!("{trimmed}K")
+}
+
+fn token_count(usage: &serde_json::Value, key: &str) -> u64 {
+    usage.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+/// `cache_read / (input + cache_read + cache_write)` as a percentage.
+fn cache_hit_rate(usage: &serde_json::Value) -> Option<f64> {
+    let input = token_count(usage, "input_tokens");
+    let read = token_count(usage, "cache_read_tokens");
+    let write = token_count(usage, "cache_write_tokens");
+    let denominator = input.saturating_add(read).saturating_add(write);
+    if denominator == 0 {
+        return None;
+    }
+    Some(read as f64 / denominator as f64 * 100.0)
 }
 
 fn usage_fields(usage: &serde_json::Value) -> Vec<(&'static str, String)> {
     [
+        ("input_tokens", "输入"),
+        ("output_tokens", "输出"),
+        ("cache_read_tokens", "缓存读"),
+        ("cache_write_tokens", "缓存写"),
+        ("cost_usd", "费用"),
+    ]
+    .into_iter()
+    .filter_map(|(key, name)| {
+        usage.get(key).filter(|value| value.is_number()).map(|value| {
+            let compact = if key == "cost_usd" {
+                value.to_string()
+            } else {
+                value
+                    .as_u64()
+                    .map(format_token_compact)
+                    .unwrap_or_else(|| value.to_string())
+            };
+            (name, compact)
+        })
+    })
+    .collect()
+}
+
+fn usage_line(usage: &serde_json::Value) -> String {
+    let fields = usage_fields(usage);
+    if fields.is_empty() {
+        return String::new();
+    }
+    let body = fields
+        .into_iter()
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!("{USAGE_PREFIX} {body}")
+}
+
+fn usage_tooltip(usage: &serde_json::Value) -> String {
+    let raw = [
         ("input_tokens", "输入"),
         ("output_tokens", "输出"),
         ("cache_read_tokens", "缓存读取"),
@@ -33,16 +100,21 @@ fn usage_fields(usage: &serde_json::Value) -> Vec<(&'static str, String)> {
         ("cost_usd", "美元"),
     ]
     .into_iter()
-    .filter_map(|(key, name)| usage.get(key).filter(|v| v.is_number()).map(|v| (name, v.to_string())))
-    .collect()
-}
-
-fn usage_line(usage: &serde_json::Value) -> String {
-    usage_fields(usage)
-        .into_iter()
-        .map(|(name, value)| format!("{name} {value}"))
-        .collect::<Vec<_>>()
-        .join(" · ")
+    .filter_map(|(key, name)| {
+        usage
+            .get(key)
+            .filter(|value| value.is_number())
+            .map(|value| format!("{name} {}", value))
+    })
+    .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    if !raw.is_empty() {
+        lines.push(raw.join(" · "));
+    }
+    if let Some(hit_rate) = cache_hit_rate(usage) {
+        lines.push(format!("缓存命中率 {hit_rate:.1}%"));
+    }
+    lines.join("\n")
 }
 
 pub(super) fn context_badge(tokens: u64, limit: Option<u64>, theme: &gpui_component::Theme) -> (String, gpui::Hsla) {
@@ -91,6 +163,8 @@ impl Transcript {
         let mut detail = String::new();
         let mut kind = event.kind;
         let mut block_usage = Vec::new();
+        let mut block_status = String::new();
+        let mut block_tooltip = String::new();
         let text = match kind.as_str() {
             "session_state" => {
                 if field("state") == "context_changed" {
@@ -116,9 +190,11 @@ impl Transcript {
                     .reduce(u64::saturating_add)
                     .or(self.tokens);
                 block_usage = usage_fields(&data["usage"]);
+                block_tooltip = usage_tooltip(&data["usage"]);
                 let usage = usage_line(&data["usage"]);
                 let status =
                     if event.truncated == Some(true) { "输出已截断" } else { field("status") };
+                block_status = status.to_owned();
                 [status, &usage]
                     .into_iter()
                     .filter(|s| !s.is_empty())
@@ -185,7 +261,9 @@ impl Transcript {
             key,
             text,
             detail,
+            status: block_status,
             usage_fields: block_usage,
+            usage_tooltip: block_tooltip,
         });
     }
 }
@@ -214,7 +292,88 @@ fn stream_replays_six_events_once_and_accepts_legacy_text() {
     assert!(transcript.blocks[0].text.is_empty());
     assert_eq!(transcript.blocks[3].text, "├ ✓ read  lib.rs");
     assert_eq!(transcript.blocks[4].key, "a");
-    assert_eq!(transcript.blocks[5].text, "输入 10 · 输出 3");
+    assert_eq!(transcript.blocks[5].text, "回合累计 输入 10 · 输出 3");
+    assert_eq!(transcript.blocks[5].status, "");
+    assert!(transcript.blocks[5].usage_tooltip.starts_with("输入 10 · 输出 3"));
+    assert!(transcript.blocks[5].usage_tooltip.contains("缓存命中率 0.0%"));
+}
+
+#[test]
+fn turn_usage_formats_compact_k_values_and_keeps_exact_tooltip() {
+    assert_eq!(format_token_compact(0), "0");
+    assert_eq!(format_token_compact(937), "937");
+    assert_eq!(format_token_compact(999), "999");
+    assert_eq!(format_token_compact(1_000), "1K");
+    assert_eq!(format_token_compact(1_500), "1.5K");
+    assert_eq!(format_token_compact(10_387), "10.4K");
+    assert_eq!(format_token_compact(389_922), "389.9K");
+
+    let usage = serde_json::json!({
+        "input_tokens": 10387,
+        "output_tokens": 937,
+        "cache_read_tokens": 389922,
+        "cache_write_tokens": 1024,
+        "cost_usd": 0.04
+    });
+    let fields = usage_fields(&usage);
+    assert_eq!(
+        fields,
+        vec![
+            ("输入", "10.4K".to_owned()),
+            ("输出", "937".to_owned()),
+            ("缓存读", "389.9K".to_owned()),
+            ("缓存写", "1K".to_owned()),
+            ("费用", "0.04".to_owned()),
+        ]
+    );
+    let line = usage_line(&usage);
+    assert!(line.starts_with("回合累计 "), "line={line}");
+    assert!(line.contains("输入 10.4K · 输出 937"), "line={line}");
+    let tooltip = usage_tooltip(&usage);
+    assert!(tooltip.contains("输入 10387 · 输出 937 · 缓存读取 389922 · 缓存写入 1024 · 美元 0.04"), "{tooltip}");
+    assert!(tooltip.contains("缓存命中率 97.2%"), "{tooltip}");
+}
+
+#[test]
+fn cache_hit_rate_handles_zero_and_missing_fields() {
+    let empty = serde_json::json!({});
+    assert_eq!(cache_hit_rate(&empty), None);
+    assert_eq!(usage_fields(&empty), Vec::new());
+    assert_eq!(usage_line(&empty), "");
+    assert_eq!(usage_tooltip(&empty), "");
+
+    let zeros = serde_json::json!({
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+    });
+    assert_eq!(cache_hit_rate(&zeros), None);
+    let tooltip = usage_tooltip(&zeros);
+    assert!(!tooltip.contains("缓存命中率"), "{tooltip}");
+    assert!(tooltip.contains("输入 0"), "{tooltip}");
+
+    let no_cache = serde_json::json!({"input_tokens": 100});
+    assert_eq!(cache_hit_rate(&no_cache), Some(0.0));
+    assert!(usage_tooltip(&no_cache).contains("缓存命中率 0.0%"));
+
+    let cached = serde_json::json!({
+        "input_tokens": 100,
+        "cache_read_tokens": 300,
+        "cache_write_tokens": 100
+    });
+    let rate = cache_hit_rate(&cached).expect("denominator > 0");
+    assert!((rate - 60.0).abs() < 1e-6, "rate={rate}");
+
+    // Output tokens are not part of the cache hit denominator.
+    let with_output = serde_json::json!({
+        "input_tokens": 100,
+        "output_tokens": 900,
+        "cache_read_tokens": 300,
+        "cache_write_tokens": 100
+    });
+    let rate = cache_hit_rate(&with_output).expect("denominator > 0");
+    assert!((rate - 60.0).abs() < 1e-6, "rate={rate}");
 }
 
 #[test]
@@ -798,12 +957,8 @@ impl TeamsPanel {
                 },
                 "turn" => feed = feed.child(div().w_full().h(px(1.)).my_1().bg(theme.border)),
                 "end" if !block.text.is_empty() => {
-                    let status_prefix = block
-                        .text
-                        .split(" · ")
-                        .next()
-                        .filter(|first| !block.usage_fields.iter().any(|(name, value)| *first == format!("{name} {value}")));
                     let mut stats = h_flex()
+                        .id(SharedString::from(format!("agent-turn-usage-{seq}")))
                         .w_full()
                         .min_w_0()
                         .flex_wrap()
@@ -815,9 +970,17 @@ impl TeamsPanel {
                         .text_color(theme.muted_foreground)
                         .debug_selector(move || format!("agent-turn-usage-{seq}"));
                     if !block.usage_fields.is_empty() {
-                        if let Some(status) = status_prefix.filter(|s| !s.is_empty()) {
-                            stats = stats.child(div().flex_shrink_0().child(status.to_owned()));
+                        if !block.status.is_empty() {
+                            stats = stats.child(
+                                div().flex_shrink_0().child(block.status.clone()),
+                            );
                         }
+                        stats = stats.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(USAGE_PREFIX),
+                        );
                         for (name, value) in &block.usage_fields {
                             stats = stats.child(
                                 h_flex()
@@ -826,6 +989,13 @@ impl TeamsPanel {
                                     .child(div().child(*name))
                                     .child(div().text_color(theme.popover_foreground).child(value.clone())),
                             );
+                        }
+                        if !block.usage_tooltip.is_empty() {
+                            let tip = block.usage_tooltip.clone();
+                            stats = stats.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            });
                         }
                     } else {
                         stats = stats.child(div().min_w_0().whitespace_normal().child(block.text.clone()));

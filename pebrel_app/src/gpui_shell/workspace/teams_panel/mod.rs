@@ -56,6 +56,7 @@ mod chat_workspace;
 mod discussion_sidebar;
 mod member_editor;
 mod pending;
+mod rail_spinner;
 mod clear_history;
 mod chat_mentions;
 mod chat_joint;
@@ -321,6 +322,10 @@ pub(super) struct TeamsPanel {
     pub(super) pending_reminder_jump: Option<ReminderJump>,
     pub(super) chat_anchor_scroll_pending: bool,
     pub(super) pending_anchor_refetch: bool,
+    /// Floating "jump to bottom" visibility and unread counter accumulated
+    /// while the transcript is scrolled off the tail.
+    pub(super) chat_jump_visible: bool,
+    pub(super) chat_unseen_count: u32,
     /// Right-sidebar Overview member detail and its focus restoration.
     pub(super) sidebar_member_detail: Option<SidebarMemberDetail>,
     pub(super) sidebar_detail_focus: gpui::FocusHandle,
@@ -344,6 +349,7 @@ pub(super) struct TeamsPanel {
     /// A feed model change is pending the next transcript prepaint; the scroll
     /// handle can only consume a scroll-to-bottom request on that frame.
     chat_feed_dirty: bool,
+    rail_spinner: rail_spinner::RailSpinner,
     /// New discussion group creation in flight.
     pub(super) creating_thread: bool,
     /// Protocol human_override request in flight.
@@ -513,6 +519,8 @@ impl TeamsPanel {
             pending_reminder_jump: None,
             chat_anchor_scroll_pending: false,
             pending_anchor_refetch: false,
+            chat_jump_visible: false,
+            chat_unseen_count: 0,
             sidebar_member_detail: None,
             sidebar_detail_focus: cx.focus_handle(),
             member_row_focus: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -528,6 +536,7 @@ impl TeamsPanel {
             chat_folds: Default::default(),
             chat_feed: None,
             chat_feed_dirty: false,
+            rail_spinner: rail_spinner::RailSpinner::new(cx.background_executor().now()),
             creating_thread: false,
             overriding_thread: false,
             decide_dialog_error: None,
@@ -723,6 +732,9 @@ impl TeamsPanel {
                     self.chat_read_retry_pending = false;
                     self.chat_anchor_rowid = None;
                     self.chat_anchor_scroll_pending = false;
+                    self.pending_anchor_refetch = false;
+                    self.chat_jump_visible = false;
+                    self.chat_unseen_count = 0;
                     if self
                         .pending_reminder_jump
                         .as_ref()

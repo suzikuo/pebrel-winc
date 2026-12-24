@@ -274,7 +274,11 @@ impl TeamsPanel {
                 surface.bg(theme.popover).text_color(theme.popover_foreground)
             }, |surface| {
                 surface
-                    .bg(crate::gpui_shell::theme::teams_persistent_surface(theme.muted, 0.82, cx))
+                    .bg(crate::gpui_shell::theme::teams_persistent_surface(
+                        theme.muted,
+                        crate::gpui_shell::theme::TEAMS_SIDEBAR_MIN_ALPHA,
+                        cx,
+                    ))
                     .text_color(theme.foreground)
                     .border_r_1().border_color(theme.border)
             })
@@ -324,8 +328,13 @@ impl TeamsPanel {
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let language = crate::gpui_shell::config::ui_language(cx);
-        let surface = crate::gpui_shell::theme::teams_persistent_surface(theme.muted, 0.82, cx);
+        let surface = crate::gpui_shell::theme::teams_persistent_surface(
+            theme.muted,
+            crate::gpui_shell::theme::TEAMS_SIDEBAR_MIN_ALPHA,
+            cx,
+        );
         let mut rows = v_flex().w_full().items_center().gap_2();
+        let panel = cx.entity().downgrade();
         let bound_missing = self.data.project.as_ref().filter(|bound| {
             !self.data.all_projects.iter().any(|project| project.id == bound.id)
         });
@@ -342,6 +351,7 @@ impl TeamsPanel {
                 .count()
                 .max(project.pending_approvals as usize);
             let daemon_error = format::project_daemon_error(project).map(str::to_owned);
+            let busy = rail_spinner::project_busy(project, selected, &self.data);
             let mut tip = format!("{name} · {status}");
             if count > 0 {
                 tip.push_str(&format!("\n待审批 {count}"));
@@ -354,9 +364,12 @@ impl TeamsPanel {
             let badge_selector = format!("teams-workspace-collapsed-badge-{id}");
             let error_selector = format!("teams-workspace-collapsed-error-{id}");
             let status_selector = format!("teams-workspace-collapsed-status-{id}");
+            let spinner_selector = format!("teams-workspace-collapsed-spinner-{id}");
+            let ring_selector = format!("teams-workspace-collapsed-ring-{id}");
             let state_color = format::state_color(&theme, &project.state);
             let avatar = member_identity::avatar(&project.id, 34.0);
             let has_error = daemon_error.is_some();
+            let phase = self.rail_spinner.phase;
             let button = Button::new(SharedString::from(selector.clone()))
                 .small()
                 .ghost()
@@ -383,10 +396,30 @@ impl TeamsPanel {
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .when(selected, |circle| {
-                            circle.bg(theme.list_active).border_2().border_color(theme.ring)
+                        .when(selected, |circle| circle.bg(theme.list_active))
+                        .when(busy, |circle| {
+                            let (track, head) =
+                                crate::gpui_shell::theme::sidebar_spinner_colors(cx, selected);
+                            circle.child(rail_spinner::halo(
+                                phase,
+                                track,
+                                head,
+                                panel.clone(),
+                                spinner_selector.clone(),
+                            ))
                         })
                         .child(avatar)
+                        .when(selected && !busy, |circle| {
+                            circle.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(theme.primary)
+                                    .debug_selector(move || ring_selector.clone()),
+                            )
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -396,7 +429,7 @@ impl TeamsPanel {
                                 .rounded_full()
                                 .bg(state_color)
                                 .border_1()
-                                .border_color(theme.muted)
+                                .border_color(surface)
                                 .debug_selector(move || status_selector.clone()),
                         )
                         .when(count > 0, |circle| {

@@ -9,6 +9,21 @@ use crate::i18n::UiLanguage;
 use crate::teams::{ThreadInfo, ThreadProtocol};
 
 const CHAT_STREAM_LIMIT: usize = 50;
+/// Scrolling farther than this from the newest message reveals the jump button.
+const CHAT_JUMP_THRESHOLD_PX: f32 = 140.0;
+
+/// Count messages newer than the previously rendered tail. A missing baseline
+/// yields zero so initial loads never look like incoming messages.
+fn count_messages_after_tail(
+    messages: &[TeamMessage],
+    previous_tail: Option<&str>,
+) -> u32 {
+    let Some(previous) = previous_tail else { return 0 };
+    match messages.iter().position(|message| message.id == previous) {
+        Some(index) => messages.len().saturating_sub(index + 1).min(u32::MAX as usize) as u32,
+        None => messages.len().min(u32::MAX as usize) as u32,
+    }
+}
 
 struct ResizeComposer(std::cell::Cell<Option<f32>>);
 
@@ -516,6 +531,8 @@ impl TeamsPanel {
     /// Update the channel and its saved view before the caller chooses what to fetch.
     pub(super) fn select_channel(&mut self, thread_id: String, cx: &mut Context<'_, Self>) -> bool {
         let was_anchored = self.chat_anchor_rowid.is_some();
+        self.chat_unseen_count = 0;
+        self.chat_jump_visible = false;
         if self.selected_thread_id != thread_id {
             self.stash_channel_view(cx);
         }
@@ -526,6 +543,7 @@ impl TeamsPanel {
         self.chat_read_retry_pending = false;
         self.chat_anchor_rowid = None;
         self.chat_anchor_scroll_pending = false;
+        self.pending_anchor_refetch = false;
         self.pending_reminder_jump = None;
         if self.selected_thread_id == thread_id {
             // Re-selecting an anchored channel returns to the newest messages.
@@ -737,13 +755,10 @@ impl TeamsPanel {
         feed: &gpui::Entity<super::chat_feed::ChatFeed>,
         cx: &App,
     ) {
+        let feed_model = feed.read(cx);
+        let messages = &feed_model.model().messages;
         if let Some(anchor_id) = self.chat_folds.take_pending_anchor()
-            && let Some(index) = feed
-                .read(cx)
-                .model()
-                .messages
-                .iter()
-                .position(|message| message.id == anchor_id)
+            && let Some(index) = messages.iter().position(|message| message.id == anchor_id)
         {
             self.chat_feed_dirty = false;
             self.pending_chat_bottom = false;
@@ -759,20 +774,34 @@ impl TeamsPanel {
             // to the newest page later.
             self.chat_at_tail = false;
             self.pending_chat_bottom = false;
+            self.chat_jump_visible = true;
             if std::mem::take(&mut self.chat_anchor_scroll_pending) {
                 self.chat_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                // The first anchored page swap is not a new-message arrival.
+                self.chat_unseen_count = 0;
+            } else if latest.is_some() && latest != self.rendered_chat_tail {
+                let added = count_messages_after_tail(messages, self.rendered_chat_tail.as_deref());
+                self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
             }
             self.rendered_chat_tail = latest;
             return;
         }
         let feed_changed = std::mem::take(&mut self.chat_feed_dirty);
         let gap = self.chat_scroll.max_offset().y + self.chat_scroll.offset().y;
+        let latest_changed = latest.is_some() && latest != self.rendered_chat_tail;
         let pinned = self.pending_chat_bottom
             || gap <= px(0.)
-            || (latest.is_some() && latest != self.rendered_chat_tail && gap <= px(24.));
+            || (latest_changed && gap <= px(24.));
         // Reading only advances when the transcript is parked at its tail; a
         // user who scrolled back into history keeps earlier messages unread.
         self.chat_at_tail = pinned;
+        self.chat_jump_visible = !pinned && gap > px(CHAT_JUMP_THRESHOLD_PX);
+        if pinned {
+            self.chat_unseen_count = 0;
+        } else if latest_changed {
+            let added = count_messages_after_tail(messages, self.rendered_chat_tail.as_deref());
+            self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
+        }
         // A cached transcript never consumes the handle's scroll-to-bottom flag,
         // so only arm it on frames that actually re-render the feed.
         if pinned && feed_changed {
@@ -780,6 +809,27 @@ impl TeamsPanel {
             self.chat_scroll.scroll_to_bottom();
         }
         self.rendered_chat_tail = latest;
+    }
+
+    /// Return the transcript to the newest page from an off-tail or anchored view.
+    pub(super) fn jump_chat_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let was_anchored =
+            self.chat_anchor_rowid.is_some() || self.pending_anchor_refetch;
+        self.chat_anchor_rowid = None;
+        self.chat_anchor_scroll_pending = false;
+        self.pending_anchor_refetch = false;
+        self.pending_chat_bottom = true;
+        self.chat_unseen_count = 0;
+        self.chat_jump_visible = false;
+        if was_anchored {
+            self.start_fetch(cx);
+        } else {
+            self.chat_feed_dirty = true;
+            if let Some(feed) = &self.chat_feed {
+                feed.update(cx, |_, cx| cx.notify());
+            }
+        }
+        cx.notify();
     }
 
     /// Current send destination shown inside the composer: team · channel.
@@ -1246,14 +1296,33 @@ impl TeamsPanel {
         let theme = cx.theme();
         let theme_secondary = theme.secondary;
         let theme_secondary_foreground = theme.secondary_foreground;
+        let jump_bg = theme.popover;
+        let jump_fg = theme.popover_foreground;
+        let jump_border = theme.border;
+        let jump_accent = theme.primary;
         let font = theme.font_size;
         let active_protocol = self.protocol_for_thread(&self.active_thread_id()).cloned();
+        let toast_visible = self
+            .feedback
+            .as_ref()
+            .is_some_and(|f| matches!(f.notice, Some(Message::WorkspaceTeamsChatSent)));
         self.prepare_chat_scroll(latest.clone(), &feed, cx);
-        let stream = v_flex().relative().flex_1().min_h_0().w_full().child(feed_element).when(
-            self.feedback
-                .as_ref()
-                .is_some_and(|f| matches!(f.notice, Some(Message::WorkspaceTeamsChatSent))),
-            |layer| {
+        let jump_visible = self.chat_jump_visible;
+        let unseen = self.chat_unseen_count;
+        let jump_label = if unseen > 0 { format!("↓ {unseen}") } else { "↓".to_owned() };
+        let jump_tip = if unseen > 0 {
+            format!("回到底部（{unseen} 条新消息）")
+        } else {
+            "回到底部".to_owned()
+        };
+        let jump_bottom = if toast_visible { px(42.0) } else { px(8.0) };
+        let stream = v_flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(feed_element)
+            .when(toast_visible, |layer| {
                 layer.child(
                     div()
                         .absolute()
@@ -1269,8 +1338,40 @@ impl TeamsPanel {
                         .debug_selector(|| "teams-chat-toast".into())
                         .child("✓ 已发送"),
                 )
-            },
-        );
+            })
+            .when(jump_visible, |layer| {
+                layer.child(
+                    div()
+                        .id("teams-chat-jump-bottom")
+                        .debug_selector(|| "teams-chat-jump-bottom".into())
+                        .absolute()
+                        .right_3()
+                        .bottom(jump_bottom)
+                        .h(px(28.0))
+                        .px_3()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .bg(jump_bg)
+                        .text_color(jump_fg)
+                        .border_1()
+                        .border_color(jump_border)
+                        .text_size(font * (12. / 14.))
+                        .line_height(font * (16. / 14.))
+                        .cursor_pointer()
+                        .aria_label(jump_tip.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(jump_tip.clone())
+                                .build(window, cx)
+                        })
+                        .hover(|style| style.border_color(jump_accent))
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.jump_chat_to_bottom(cx);
+                        }))
+                        .child(jump_label),
+                )
+            });
 
         let element = v_flex()
             .size_full()
@@ -1351,7 +1452,11 @@ impl TeamsPanel {
             .border_2()
             .border_color(gpui::transparent_black())
             .in_focus(|style| style.border_color(theme.ring))
-            .bg(crate::gpui_shell::theme::teams_persistent_surface(theme.group_box, 0.84, cx))
+            .bg(crate::gpui_shell::theme::teams_persistent_surface(
+                theme.group_box,
+                crate::gpui_shell::theme::TEAMS_COMPOSER_MIN_ALPHA,
+                cx,
+            ))
             .text_color(theme.group_box_foreground)
             .text_size(theme.font_size)
             .line_height(theme.font_size * (22. / 14.))

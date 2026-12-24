@@ -6,6 +6,7 @@ mod polish6_drawer;
 mod polish6_hotfix;
 mod polish6_media;
 mod polish6_surfaces;
+mod polish7_ui;
 mod rpc_stream;
 
 use super::*;

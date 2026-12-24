@@ -3,7 +3,10 @@
 //! collaboration popover, and daemon error display.
 
 use super::*;
-use crate::gpui_shell::theme::teams_persistent_surface;
+use crate::gpui_shell::theme::{
+    teams_persistent_surface, TEAMS_BUBBLE_MIN_ALPHA, TEAMS_COMPOSER_MIN_ALPHA,
+    TEAMS_DETAIL_DRAWER_MIN_ALPHA, TEAMS_JOINT_CARD_MIN_ALPHA, TEAMS_SIDEBAR_MIN_ALPHA,
+};
 use crate::gpui_shell::wallpaper::{
     card_surface_opacity, test_install_unified_wallpaper_effects,
     test_install_visual_effects, unified_workspace_backdrop, window_opacity,
@@ -142,18 +145,40 @@ fn persistent_surface_follows_global_transparency_without_hiding_unified_wallpap
         cx.set_global(crate::gpui_shell::config::Settings::load(pebrel_settings::ThemeName::Nord));
         crate::gpui_shell::theme::apply_chrome_theme(cx);
         let base = gpui::hsla(0.60, 0.20, 0.30, 1.0);
-        // No VisualEffects: opaque fallback, byte-for-byte base color.
+        // No VisualEffects: opaque fallback, byte-for-byte base color for every
+        // Teams persistent surface floor.
         assert_eq!(window_opacity(cx), 1.0);
         assert_eq!(card_surface_opacity(cx), 1.0);
-        assert_eq!(teams_persistent_surface(base, 0.82, cx), base);
+        for floor in [
+            TEAMS_SIDEBAR_MIN_ALPHA,
+            TEAMS_BUBBLE_MIN_ALPHA,
+            TEAMS_JOINT_CARD_MIN_ALPHA,
+            TEAMS_COMPOSER_MIN_ALPHA,
+        ] {
+            assert_eq!(teams_persistent_surface(base, floor, cx), base);
+        }
 
         // Non-unified transparent window follows min(window, card).
         test_install_visual_effects(cx, 0.8, BlurModeName::None);
         assert_eq!(window_opacity(cx), 0.8);
         assert!((card_surface_opacity(cx) - 0.8).abs() < 1e-3);
         assert!(!unified_workspace_backdrop(cx));
-        let translucent = teams_persistent_surface(base, 0.82, cx);
-        assert!(translucent.a > 0.82 && translucent.a < 1.0, "alpha={}", translucent.a);
+        let translucent = teams_persistent_surface(base, TEAMS_SIDEBAR_MIN_ALPHA, cx);
+        assert!(
+            translucent.a > TEAMS_SIDEBAR_MIN_ALPHA && translucent.a < 1.0,
+            "alpha={}",
+            translucent.a
+        );
+
+        // Low window transparency lets the background show through below the
+        // old 0.82 floor that used to make teams surfaces look too solid.
+        test_install_visual_effects(cx, 0.4, BlurModeName::None);
+        let low = teams_persistent_surface(base, TEAMS_SIDEBAR_MIN_ALPHA, cx);
+        assert!(
+            low.a >= TEAMS_SIDEBAR_MIN_ALPHA && low.a < 0.82,
+            "low transparency alpha={}",
+            low.a
+        );
 
         // Static unified wallpaper: card_surface_opacity is 0.0, but panels
         // must stay visible (using window_opacity, never multiplying by 0).
@@ -161,9 +186,15 @@ fn persistent_surface_follows_global_transparency_without_hiding_unified_wallpap
         assert!(unified_workspace_backdrop(cx));
         assert_eq!(window_opacity(cx), 0.8);
         assert_eq!(card_surface_opacity(cx), 0.0);
-        let wallpaper = teams_persistent_surface(base, 0.82, cx);
+        let wallpaper = teams_persistent_surface(base, TEAMS_SIDEBAR_MIN_ALPHA, cx);
         assert!(wallpaper.a > 0.0 && wallpaper.a < 1.0, "alpha={}", wallpaper.a);
-        assert!(wallpaper.a >= 0.82);
+        assert!(wallpaper.a >= TEAMS_SIDEBAR_MIN_ALPHA);
+
+        // The right detail drawer deliberately keeps its 0.88 floor and is not
+        // part of the chat/sidebar transparency follow.
+        assert_eq!(TEAMS_DETAIL_DRAWER_MIN_ALPHA, 0.88);
+        let drawer = teams_persistent_surface(cx.theme().popover, 0.88, cx);
+        assert!(drawer.a >= 0.88, "drawer alpha={}", drawer.a);
 
         // Independent popover surfaces keep their opaque theme tokens.
         let theme = cx.theme();
@@ -212,12 +243,12 @@ fn persistent_surface_readability_floor_keeps_text_contrast_over_black_and_white
                 test_install_unified_wallpaper_effects(cx, driver);
                 let theme = cx.theme();
                 let surfaces = [
-                    (theme.muted, 0.82, "sidebar", vec![theme.foreground, theme.secondary_foreground]),
-                    (theme.secondary, 0.82, "other bubble", vec![theme.secondary_foreground]),
-                    (theme.list_active, 0.82, "own bubble", vec![theme.foreground]),
-                    (theme.group_box, 0.82, "joint card", vec![theme.group_box_foreground]),
-                    (theme.group_box, 0.84, "composer", vec![theme.group_box_foreground]),
-                    (theme.popover, 0.88, "drawer", vec![theme.popover_foreground]),
+                    (theme.muted, TEAMS_SIDEBAR_MIN_ALPHA, "sidebar", vec![theme.foreground, theme.secondary_foreground]),
+                    (theme.secondary, TEAMS_BUBBLE_MIN_ALPHA, "other bubble", vec![theme.secondary_foreground]),
+                    (theme.list_active, TEAMS_BUBBLE_MIN_ALPHA, "own bubble", vec![theme.foreground]),
+                    (theme.group_box, TEAMS_JOINT_CARD_MIN_ALPHA, "joint card", vec![theme.group_box_foreground]),
+                    (theme.group_box, TEAMS_COMPOSER_MIN_ALPHA, "composer", vec![theme.group_box_foreground]),
+                    (theme.popover, TEAMS_DETAIL_DRAWER_MIN_ALPHA, "drawer", vec![theme.popover_foreground]),
                 ];
                 for (base, floor, name, texts) in surfaces {
                     let surface = teams_persistent_surface(base, floor, cx);

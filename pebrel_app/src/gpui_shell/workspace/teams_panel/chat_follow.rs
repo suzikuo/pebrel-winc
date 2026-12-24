@@ -372,6 +372,8 @@ impl TeamsPanel {
         self.chat_anchor_rowid = None;
         self.chat_anchor_scroll_pending = false;
         self.pending_anchor_refetch = false;
+        self.chat_jump_visible = false;
+        self.chat_unseen_count = 0;
         self.chat_read_retry_pending = false;
         self.chat_read_inflight = None;
         self.chat_read_tail = None;

@@ -667,6 +667,16 @@ pub fn settings_hover_bg(cx: &App, strong: bool) -> Hsla {
     wash(Rgba::new(sk.accent.r, sk.accent.g, sk.accent.b, alpha))
 }
 
+/// Teams persistent surface readability floors follow the shell/settings sidebar
+/// transparency feel without sacrificing text contrast at low window opacity.
+pub const TEAMS_SIDEBAR_MIN_ALPHA: f32 = 0.62;
+pub const TEAMS_BUBBLE_MIN_ALPHA: f32 = 0.66;
+pub const TEAMS_JOINT_CARD_MIN_ALPHA: f32 = 0.66;
+pub const TEAMS_COMPOSER_MIN_ALPHA: f32 = 0.70;
+/// The right detail drawer keeps its existing floor; it is intentionally
+/// excluded from the chat/sidebar transparency follow.
+pub const TEAMS_DETAIL_DRAWER_MIN_ALPHA: f32 = 0.88;
+
 /// Teams persistent panel surface that follows the global window transparency
 /// (including static unified-wallpaper mode where `card_surface_opacity` is 0).
 /// Opaque modes keep `base` untouched; independent popovers/dialogs must never
