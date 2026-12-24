@@ -46,9 +46,10 @@ fn local_path(raw: &str, root: &Path) -> Option<PathBuf> {
 /// Resolve a draft/message attachment against the project root. Hosted pastes
 /// (`.agent-bus/attachments/...`), user-picked absolute paths and historical
 /// `%TEMP%/pebrel-chat-*` files all resolve through this single entry point.
-/// WSL teams map guest POSIX paths and WSL-root-relative paths onto the host
-/// UNC share so thumbnails, galleries, HD decode and Explorer reveal all see
-/// one host location.
+/// WSL teams map guest POSIX paths, WSL-root-relative paths and same-distro
+/// `\\wsl.localhost\<distro>\...` / `\\wsl$\<distro>\...` UNC paths onto one
+/// canonical host UNC share so thumbnails, galleries, HD decode and Explorer
+/// reveal all see one host location and resolved attachments round-trip.
 pub(super) fn attachment_path(
     raw: &str,
     root: &Path,
@@ -69,31 +70,41 @@ pub(super) fn attachment_path(
                 let guest = crate::display::side_panel::normalize_wsl_guest_path(&decoded);
                 return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
             }
-            if !decoded.starts_with("//") && !decoded.starts_with("\\\\") {
-                let path = Path::new(&decoded);
-                if !path.is_absolute() {
-                    let root_raw = root.to_string_lossy();
-                    if let Some(guest_root) = wsl_guest_root_for(&root_raw, distro) {
-                        if path.components().any(|part| {
-                            matches!(
-                                part,
-                                std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                            )
-                        }) {
-                            return None;
-                        }
-                        let relative = decoded.replace('\\', "/");
-                        let relative = relative.trim_start_matches('/');
-                        if relative.is_empty() {
-                            return None;
-                        }
-                        let guest = if guest_root == "/" {
-                            format!("/{relative}")
-                        } else {
-                            format!("{guest_root}/{relative}")
-                        };
-                        return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
+            if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+                let Some(guest) = wsl_guest_root_for(&decoded, distro) else {
+                    return None;
+                };
+                if Path::new(&guest)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
+            }
+            let path = Path::new(&decoded);
+            if !path.is_absolute() {
+                let root_raw = root.to_string_lossy();
+                if let Some(guest_root) = wsl_guest_root_for(&root_raw, distro) {
+                    if path.components().any(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                        )
+                    }) {
+                        return None;
                     }
+                    let relative = decoded.replace('\\', "/");
+                    let relative = relative.trim_start_matches('/');
+                    if relative.is_empty() {
+                        return None;
+                    }
+                    let guest = if guest_root == "/" {
+                        format!("/{relative}")
+                    } else {
+                        format!("{guest_root}/{relative}")
+                    };
+                    return Some(crate::shell_detect::wsl_unc_path(distro, &guest));
                 }
             }
         }

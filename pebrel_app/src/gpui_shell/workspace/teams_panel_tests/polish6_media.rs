@@ -414,6 +414,107 @@ fn wsl_message_attachments_resolve_host_paths_for_preview_and_explorer(
     crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
 }
 
+#[gpui::test]
+fn wsl_unc_draft_attachments_round_trip_through_paste_thumbnails_and_gallery(
+    cx: &mut TestAppContext,
+) {
+    let _cache_guard = super::THUMBNAIL_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
+    let mut data = media_snapshot();
+    let project = data.project.as_mut().unwrap();
+    project.root = "/home/me/My Projects".into();
+    project.runtime = Some("wsl".into());
+    project.wsl_distro = Some("PebrelTestDistro".into());
+    let (panel, window) = open_conversation_with(cx, data);
+    let first_host =
+        PathBuf::from(r"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\pic.png");
+    let second_host = PathBuf::from(
+        r"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\.agent-bus\attachments\second.png",
+    );
+    let pasted_alias = PathBuf::from(
+        r"\\wsl$\PebrelTestDistro\home\me\My Projects\.agent-bus\attachments\second.png",
+    );
+    panel.update(window, |panel, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                vec![first_host.clone(), pasted_alias.clone()].into(),
+            ))],
+        });
+        panel.paste_chat_files(cx);
+    });
+    panel.read_with(window, |panel, _| {
+        assert_eq!(
+            panel.chat_files,
+            vec![
+                first_host.to_string_lossy().into_owned(),
+                pasted_alias.to_string_lossy().into_owned(),
+            ]
+        );
+    });
+    // The test-distro share does not exist, so the background decode settles
+    // on the chip fallback without starting any installed distribution.
+    wait_media(window, |window| {
+        window.debug_bounds("teams-attachment-file-draft-0").is_some()
+            && window.debug_bounds("teams-attachment-file-draft-1").is_some()
+    });
+    let keys = panel.read_with(window, |panel, cx| {
+        panel.chat_feed.as_ref().expect("chat feed").read(cx).draft_thumbnails.keys()
+    });
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.contains(&first_host.to_string_lossy().into_owned()), "{keys:?}");
+    assert!(keys.contains(&second_host.to_string_lossy().into_owned()), "{keys:?}");
+
+    click_control(window, "teams-attachment-file-draft-0");
+    wait_media(window, |window| {
+        panel.read_with(window, |panel, _| panel.image_lightbox.is_some())
+    });
+    panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().expect("lightbox open");
+        assert_eq!(lightbox.index, 0);
+        assert_eq!(lightbox.paths, vec![first_host.clone(), second_host.clone()]);
+        assert_eq!(lightbox.wsl_distro.as_deref(), Some("PebrelTestDistro"));
+        for (path, expected) in [
+            (
+                &first_host,
+                r#"/select,"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\pic.png""#,
+            ),
+            (&second_host, r#"/select,"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\.agent-bus\attachments\second.png""#),
+        ] {
+            assert_eq!(
+                crate::platform::file_manager::windows_reveal_argument(
+                    path,
+                    lightbox.wsl_distro.as_deref(),
+                ),
+                OsString::from(expected)
+            );
+        }
+    });
+
+    click_control(window, "teams-image-lightbox-next");
+    wait_media(window, |window| {
+        panel.read_with(window, |panel, _| {
+            panel.image_lightbox.as_ref().is_some_and(|lightbox| lightbox.index == 1)
+        })
+    });
+    panel.read_with(window, |panel, _| {
+        let lightbox = panel.image_lightbox.as_ref().expect("lightbox open");
+        assert_eq!(lightbox.paths.get(lightbox.index), Some(&second_host));
+        assert_eq!(
+            crate::platform::file_manager::windows_reveal_argument(
+                &lightbox.paths[lightbox.index],
+                lightbox.wsl_distro.as_deref(),
+            ),
+            OsString::from(
+                r#"/select,"\\wsl.localhost\PebrelTestDistro\home\me\My Projects\.agent-bus\attachments\second.png""#
+            )
+        );
+    });
+    window.simulate_keystrokes("escape");
+    draw(window);
+    panel.read_with(window, |panel, _| assert!(panel.image_lightbox.is_none()));
+    crate::gpui_shell::workspace::teams_panel::chat_files::clear_thumbnail_cache();
+}
+
 fn wait_lightbox_ready(panel: &Entity<TeamsPanel>, window: &mut VisualTestContext) {
     wait_media(window, |window| {
         panel.read_with(window, |panel, _| {

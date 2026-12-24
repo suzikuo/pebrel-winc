@@ -425,6 +425,60 @@ mod hosted_attachment_tests {
     }
 
     #[test]
+    fn wsl_unc_attachments_round_trip_and_reject_other_unc_or_traversal() {
+        let root = Path::new("/home/me/My Projects");
+        let host = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\My Projects\pic.png");
+        let alias = PathBuf::from(r"\\wsl$\Ubuntu\home\me\My Projects\pic.png");
+        assert_eq!(
+            attachment_path(host.to_string_lossy().as_ref(), root, Some("Ubuntu")),
+            Some(host.clone())
+        );
+        assert_eq!(
+            attachment_path(alias.to_string_lossy().as_ref(), root, Some("Ubuntu")),
+            Some(host.clone())
+        );
+        let guest = attachment_path("/home/me/My Projects/pic.png", root, Some("Ubuntu")).unwrap();
+        assert_eq!(guest, host);
+        assert_eq!(
+            attachment_path(guest.to_string_lossy().as_ref(), root, Some("Ubuntu")),
+            Some(host.clone())
+        );
+        let relative =
+            attachment_path(".agent-bus/attachments/a%20b.png", root, Some("Ubuntu")).unwrap();
+        assert_eq!(
+            attachment_path(relative.to_string_lossy().as_ref(), root, Some("Ubuntu")),
+            Some(relative.clone())
+        );
+        assert_eq!(
+            attachment_path(
+                r"//wsl.localhost/Ubuntu/home/me/My Projects/pic.png",
+                root,
+                Some("Ubuntu")
+            ),
+            Some(host.clone())
+        );
+        assert_eq!(
+            attachment_path(
+                r"\\wsl.localhost\Ubuntu\home\me%20space\pic.png",
+                root,
+                Some("Ubuntu")
+            ),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me space\pic.png"))
+        );
+        assert_eq!(attachment_path(r"\\server\share\pic.png", root, Some("Ubuntu")), None);
+        assert_eq!(
+            attachment_path(r"\\wsl.localhost\Other\home\me\pic.png", root, Some("Ubuntu")),
+            None
+        );
+        assert_eq!(attachment_path(host.to_string_lossy().as_ref(), root, None), None);
+        assert_eq!(
+            attachment_path(r"\\wsl.localhost\Ubuntu\home\me\..\pic.png", root, Some("Ubuntu")),
+            None
+        );
+        assert_eq!(attachment_path(r"\\wsl$\Ubuntu\..\pic.png", root, Some("Ubuntu")), None);
+    }
+
+    #[test]
     fn local_attachments_keep_host_paths_and_wsl_rejects_traversal() {
         let local = tempfile::tempdir().unwrap();
         let relative = ".agent-bus/attachments/paste-a.png";
