@@ -204,6 +204,7 @@ impl TeamsPanel {
                         panel.release_deferred_follow(cx);
                         panel.chat_anchor_rowid = None;
                         panel.chat_anchor_scroll_pending = false;
+                        panel.chat_anchor_live = None;
                         panel.chat_read_retry_pending = false;
                         panel.pending_chat_bottom = true;
                         panel.feedback_success(Message::WorkspaceTeamsChatSent, cx);

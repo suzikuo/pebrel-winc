@@ -372,6 +372,7 @@ impl TeamsPanel {
         self.chat_anchor_rowid = None;
         self.chat_anchor_scroll_pending = false;
         self.pending_anchor_refetch = false;
+        self.chat_anchor_live = None;
         self.chat_jump_visible = false;
         self.chat_unseen_count = 0;
         self.chat_read_retry_pending = false;
@@ -417,6 +418,8 @@ impl TeamsPanel {
         if anchor.is_some() {
             self.pending_chat_bottom = false;
             self.chat_at_tail = false;
+            self.chat_anchor_live = None;
+            self.chat_unseen_count = 0;
             self.pending_anchor_refetch = true;
         }
         true

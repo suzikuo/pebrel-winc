@@ -179,6 +179,13 @@ pub(super) struct SidebarMemberDetail {
     pub(super) previous_segment: Segment,
 }
 
+/// Tail of the live channel projection already counted while the transcript
+/// is pinned to a historical anchor page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AnchorLiveBaseline {
+    pub(super) tail: Option<String>,
+}
+
 pub(super) struct TeamsPanel {
     pub(super) data: TeamsSnapshot,
     pub(super) endpoint: Option<HubEndpoint>,
@@ -322,6 +329,7 @@ pub(super) struct TeamsPanel {
     pub(super) pending_reminder_jump: Option<ReminderJump>,
     pub(super) chat_anchor_scroll_pending: bool,
     pub(super) pending_anchor_refetch: bool,
+    pub(super) chat_anchor_live: Option<AnchorLiveBaseline>,
     /// Floating "jump to bottom" visibility and unread counter accumulated
     /// while the transcript is scrolled off the tail.
     pub(super) chat_jump_visible: bool,
@@ -519,6 +527,7 @@ impl TeamsPanel {
             pending_reminder_jump: None,
             chat_anchor_scroll_pending: false,
             pending_anchor_refetch: false,
+            chat_anchor_live: None,
             chat_jump_visible: false,
             chat_unseen_count: 0,
             sidebar_member_detail: None,
@@ -733,6 +742,7 @@ impl TeamsPanel {
                     self.chat_anchor_rowid = None;
                     self.chat_anchor_scroll_pending = false;
                     self.pending_anchor_refetch = false;
+                    self.chat_anchor_live = None;
                     self.chat_jump_visible = false;
                     self.chat_unseen_count = 0;
                     if self

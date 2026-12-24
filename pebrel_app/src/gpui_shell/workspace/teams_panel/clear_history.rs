@@ -249,6 +249,7 @@ impl TeamsPanel {
             self.chat_anchor_rowid = None;
             self.data.thread_anchor_rowid = None;
             self.chat_anchor_scroll_pending = false;
+            self.chat_anchor_live = None;
             self.pending_chat_bottom = true;
             self.chat_read_tail = None;
             self.chat_read_inflight = None;

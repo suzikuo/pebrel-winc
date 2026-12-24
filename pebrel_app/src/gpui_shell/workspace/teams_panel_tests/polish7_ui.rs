@@ -446,6 +446,7 @@ fn anchored_page_jump_returns_to_latest_fetch_and_read_cursor(cx: &mut TestAppCo
         assert!(panel.chat_anchor_rowid.is_none());
         assert!(!panel.chat_anchor_scroll_pending);
         assert!(!panel.pending_anchor_refetch);
+        assert!(panel.chat_anchor_live.is_none());
         assert_eq!(panel.chat_unseen_count, 0);
         assert!(!panel.chat_jump_visible);
         assert!(panel.chat_at_tail, "returning from anchor resumes live tail follow");
@@ -481,4 +482,129 @@ fn anchored_page_jump_returns_to_latest_fetch_and_read_cursor(cx: &mut TestAppCo
         assert_eq!(panel.chat_read_tail.as_deref(), Some("a2#12"));
         assert!(panel.chat_at_tail);
     });
+}
+
+#[gpui::test]
+fn anchored_fixed_page_counts_live_messages_without_double_counting(cx: &mut TestAppContext) {
+    let (panel, window) = open(cx);
+    window.simulate_resize(size(px(1000.), px(700.)));
+    let anchor_page: Vec<TeamMessage> = (101..=150)
+        .map(|seq| chat_msg(&format!("anchor-{seq}"), "general", seq, "锚点历史消息"))
+        .collect();
+    let mut data = chat_snapshot();
+    data.active_thread_id = Some("general".to_owned());
+    data.thread_messages = anchor_page.clone();
+    data.recent_messages = (161..=200)
+        .map(|seq| chat_msg(&format!("live-{seq}"), "general", seq, "实时消息"))
+        .collect();
+    let state = Arc::new(std::sync::Mutex::new(data));
+    let fetch_state = state.clone();
+    let fetch: TeamsFetch = Arc::new(move |query: TeamsFetchQuery| {
+        let mut snapshot = fetch_state.lock().unwrap().clone();
+        let thread_id = query.thread_id.clone().unwrap_or_else(|| "general".to_owned());
+        snapshot.thread_anchor_rowid = query.thread_anchor_rowid;
+        snapshot.active_thread_id = Some(thread_id.clone());
+        if query.thread_anchor_rowid.is_some() {
+            snapshot.thread_messages = anchor_page.clone();
+        } else {
+            snapshot.thread_messages = snapshot
+                .recent_messages
+                .iter()
+                .filter(|message| message.thread_id == thread_id)
+                .cloned()
+                .collect();
+        }
+        TeamsFetchResult {
+            endpoint: Some(endpoint()),
+            online: true,
+            snapshot: Ok(snapshot),
+            matches: Vec::new(),
+        }
+    });
+    panel.update(window, |panel, cx| {
+        panel.wide_chat = true;
+        panel.fetch = fetch;
+        panel.selected_thread_id = "general".to_owned();
+        panel.set_active(true, None, cx);
+    });
+    draw(window);
+    panel.update(window, |panel, cx| {
+        panel.chat_anchor_rowid = Some(101);
+        panel.chat_anchor_scroll_pending = true;
+        panel.chat_at_tail = false;
+        panel.pending_chat_bottom = false;
+        panel.refresh(cx);
+    });
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.thread_messages.len(), 50);
+        assert_eq!(panel.data.thread_messages.last().map(|m| m.id.as_str()), Some("anchor-150"));
+        assert_eq!(panel.chat_anchor_rowid, Some(101));
+        assert_eq!(panel.chat_unseen_count, 0, "historical unread must not count as new");
+        assert!(panel.chat_jump_visible);
+        assert_eq!(
+            panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
+            Some("live-200")
+        );
+    });
+    assert!(window.debug_bounds("teams-chat-jump-bottom").is_some());
+
+    // Two live messages arrive while the anchor page remains the same 50 rows.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.recent_messages.drain(0..2);
+        guard.recent_messages.push(chat_msg("live-201", "general", 201, "新消息一"));
+        guard.recent_messages.push(chat_msg("live-202", "general", 202, "新消息二"));
+        assert_eq!(guard.thread_messages.len(), 50);
+        assert_eq!(guard.recent_messages.len(), 40);
+    }
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.data.thread_messages.len(), 50);
+        assert_eq!(panel.data.thread_messages.last().map(|m| m.id.as_str()), Some("anchor-150"));
+        assert_eq!(panel.chat_unseen_count, 2);
+        assert!(panel.chat_jump_visible);
+        assert_eq!(
+            panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
+            Some("live-202")
+        );
+    });
+    assert!(window.debug_bounds("teams-chat-jump-bottom").is_some());
+
+    // Polling the same live projection again must not count the same rows twice.
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_unseen_count, 2);
+        assert!(panel.chat_jump_visible);
+    });
+
+    // Only the newly arrived tail message increments the count.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.recent_messages.drain(0..1);
+        guard.recent_messages.push(chat_msg("live-203", "general", 203, "新消息三"));
+    }
+    panel.update(window, |panel, cx| panel.refresh(cx));
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.chat_unseen_count, 3);
+        assert_eq!(
+            panel.chat_anchor_live.as_ref().and_then(|baseline| baseline.tail.as_deref()),
+            Some("live-203")
+        );
+    });
+
+    // Switching channels clears the anchored counter and baseline.
+    click_control(window, "teams-chat-thread-second");
+    draw(window);
+    panel.read_with(window, |panel, _| {
+        assert_eq!(panel.selected_thread_id, "second");
+        assert!(panel.chat_anchor_rowid.is_none());
+        assert!(panel.chat_anchor_live.is_none());
+        assert_eq!(panel.chat_unseen_count, 0);
+        assert!(!panel.chat_jump_visible);
+    });
+    assert!(window.debug_bounds("teams-chat-jump-bottom").is_none());
 }

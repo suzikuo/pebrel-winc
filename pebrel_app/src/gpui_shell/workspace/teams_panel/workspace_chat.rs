@@ -247,6 +247,7 @@ impl TeamsPanel {
             },
         );
         self.chat_feed_dirty = true;
+        self.chat_anchor_live = None;
     }
 
     pub(super) fn restore_channel_view(&mut self, cx: &mut Context<Self>) {
@@ -279,6 +280,7 @@ impl TeamsPanel {
         }
         self.chat_feed = None;
         self.chat_feed_dirty = true;
+        self.chat_anchor_live = None;
         self.chat_jump_visible = false;
         self.chat_unseen_count = 0;
     }

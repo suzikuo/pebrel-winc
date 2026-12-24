@@ -25,6 +25,17 @@ fn count_messages_after_tail(
     }
 }
 
+/// Count live-projection messages newer than the last accounted tail. A missing
+/// baseline or a tail dropped from the bounded projection counts every visible
+/// message as new.
+fn count_live_messages_after(live_ids: &[String], previous_tail: Option<&str>) -> u32 {
+    let Some(previous) = previous_tail else { return live_ids.len().min(u32::MAX as usize) as u32 };
+    match live_ids.iter().position(|id| id == previous) {
+        Some(index) => live_ids.len().saturating_sub(index + 1).min(u32::MAX as usize) as u32,
+        None => live_ids.len().min(u32::MAX as usize) as u32,
+    }
+}
+
 struct ResizeComposer(std::cell::Cell<Option<f32>>);
 
 impl gpui::Render for ResizeComposer {
@@ -533,6 +544,7 @@ impl TeamsPanel {
         let was_anchored = self.chat_anchor_rowid.is_some();
         self.chat_unseen_count = 0;
         self.chat_jump_visible = false;
+        self.chat_anchor_live = None;
         if self.selected_thread_id != thread_id {
             self.stash_channel_view(cx);
         }
@@ -709,6 +721,19 @@ impl TeamsPanel {
             .filter(move |m| m.thread_id == id || (id == "general" && m.thread_id.is_empty()))
     }
 
+    /// Live channel messages from the team snapshot projection, independent of
+    /// any anchored history page currently replacing `thread_messages`.
+    fn live_channel_message_ids(&self, language: UiLanguage) -> Vec<String> {
+        let id = self.active_thread_id();
+        self.data
+            .recent_messages
+            .iter()
+            .filter(|m| m.thread_id == id || (id == "general" && m.thread_id.is_empty()))
+            .filter(|m| !format::is_noise_message(m, language))
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     pub(super) fn chat_placeholder(&self) -> String {
         let id = self.active_thread_id();
         let thread = self.data.threads.iter().find(|t| t.id == id);
@@ -775,13 +800,31 @@ impl TeamsPanel {
             self.chat_at_tail = false;
             self.pending_chat_bottom = false;
             self.chat_jump_visible = true;
+            let live_ids =
+                self.live_channel_message_ids(crate::gpui_shell::config::ui_language(cx));
+            let live_tail = live_ids.last().cloned();
+            if self.chat_anchor_live.is_none() {
+                // Existing unread history at entry is the baseline, not new arrivals.
+                self.chat_anchor_live = Some(AnchorLiveBaseline { tail: live_tail });
+                self.chat_unseen_count = 0;
+            } else {
+                let added = count_live_messages_after(
+                    &live_ids,
+                    self.chat_anchor_live
+                        .as_ref()
+                        .and_then(|baseline| baseline.tail.as_deref()),
+                );
+                if added > 0 {
+                    self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
+                }
+                if let Some(tail) = live_tail
+                    && let Some(baseline) = self.chat_anchor_live.as_mut()
+                {
+                    baseline.tail = Some(tail);
+                }
+            }
             if std::mem::take(&mut self.chat_anchor_scroll_pending) {
                 self.chat_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                // The first anchored page swap is not a new-message arrival.
-                self.chat_unseen_count = 0;
-            } else if latest.is_some() && latest != self.rendered_chat_tail {
-                let added = count_messages_after_tail(messages, self.rendered_chat_tail.as_deref());
-                self.chat_unseen_count = self.chat_unseen_count.saturating_add(added);
             }
             self.rendered_chat_tail = latest;
             return;
@@ -818,6 +861,7 @@ impl TeamsPanel {
         self.chat_anchor_rowid = None;
         self.chat_anchor_scroll_pending = false;
         self.pending_anchor_refetch = false;
+        self.chat_anchor_live = None;
         self.pending_chat_bottom = true;
         self.chat_unseen_count = 0;
         self.chat_jump_visible = false;
